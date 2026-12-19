@@ -39,6 +39,27 @@ def verification_report_lines(result: AdversarialValidationResult) -> list[str]:
     lines: list[str] = []
     receipt = result.verification_execution
     if receipt is not None:
+        preparation = receipt.preparation
+        if preparation is not None:
+            lines.extend(
+                [
+                    "### Native test environment preparation",
+                    "",
+                    f"- Preparation: status={_markdown(preparation.status)}; stage={_markdown(preparation.stage)}; runner={_markdown(preparation.profile_name)}; reused={_state(preparation.reused)}.",
+                    f"- Selection: requested={_markdown(preparation.requested_target)}; translated={_markdown(preparation.translated_target)}; revision={_markdown(preparation.expected_sha)}.",
+                    f"- Identity SHA-256: profile={_markdown(preparation.profile_digest)}; configuration={_markdown(preparation.configuration_digest)}; request={_markdown(preparation.request_digest)}.",
+                ]
+            )
+            for operation in preparation.observations:
+                lines.append(
+                    f"- {_markdown(operation.stage)} process: started={_state(operation.started)}; completed={_state(operation.completed)}; exit={_markdown(operation.returncode)}; "
+                    f"outcome={_markdown(operation.outcome)}; fences intact={_state(operation.fences_intact)}; revision before={_markdown(operation.head_before)}, after={_markdown(operation.head_after)}."
+                )
+            if preparation.diagnostic:
+                lines.append(f"- Preparation diagnostic: {_markdown(preparation.diagnostic)}.")
+            if preparation.metadata_truncated or preparation.command_omitted_count:
+                lines.append(f"- Preparation metadata is bounded; truncated={_state(preparation.metadata_truncated)}; omitted command arguments={preparation.command_omitted_count}.")
+            lines.extend(["", "Preparation observations describe this workspace only. Test launch and completion are recorded separately below.", ""])
         identity = receipt.invocation_id if receipt.execution_kind == "probe" else receipt.requested_target
         lines.extend(
             [
@@ -96,6 +117,37 @@ def verification_trace_facts(result: AdversarialValidationResult) -> dict[str, o
                 "verification_metadata_truncated": receipt.metadata_truncated,
             }
         )
+        preparation = receipt.preparation
+        if preparation is not None:
+            facts.update(
+                {
+                    "preparation_status": _text(preparation.status),
+                    "preparation_stage": _text(preparation.stage),
+                    "preparation_profile": _text(preparation.profile_name),
+                    "preparation_profile_digest": _text(preparation.profile_digest),
+                    "preparation_configuration_digest": _text(preparation.configuration_digest),
+                    "preparation_request_digest": _text(preparation.request_digest),
+                    "preparation_target": _text(preparation.requested_target),
+                    "preparation_translated_target": _text(preparation.translated_target),
+                    "preparation_expected_sha": _text(preparation.expected_sha),
+                    "preparation_reused": preparation.reused,
+                    "preparation_diagnostic": _text(preparation.diagnostic or "none recorded"),
+                    "preparation_metadata_truncated": preparation.metadata_truncated,
+                }
+            )
+            for operation in preparation.observations:
+                if operation.stage not in {"prepare", "readiness"}:
+                    continue
+                prefix = f"preparation_{operation.stage}"
+                facts.update(
+                    {
+                        f"{prefix}_started": operation.started if operation.started is not None else "unknown",
+                        f"{prefix}_completed": operation.completed if operation.completed is not None else "unknown",
+                        f"{prefix}_exit_code": operation.returncode if operation.returncode is not None else "unknown",
+                        f"{prefix}_outcome": _text(operation.outcome),
+                        f"{prefix}_fences_intact": operation.fences_intact if operation.fences_intact is not None else "unknown",
+                    }
+                )
         if receipt.execution_kind == "probe":
             facts.update(
                 {

@@ -53,7 +53,7 @@ def _registered_findings(tmp_path, monkeypatch, control):
     failure.update(requirement_texts=[requirement_texts["REQ-002"]], actual_behavior="The runner discards a child shard failure status.", expected_behavior="Return a nonzero status and retain the failing shard log.", counterexample="A child shard exits with status 3 but the runner exits 0.")
     if control == "duplicate_registered_obligation":
         failure["expected_behavior"] = "  " + "   ".join(coverage["expected_behavior"].split()) + "  "
-    with patch("tests.test_accepted_finding_bridge.CONTRACT", ContractSnapshot(("#9",), body)):
+    with patch("tests.test_accepted_finding_bridge.CONTRACT", ContractSnapshot(("#9",), "\n".join(f"Issue #9 {key}: {text}" for key, text in requirement_texts.items()))):
         inputs = accept_strong(env, PR, [coverage, failure])
     before = env.bridge().project(env.target(PR))
     assert before.complete
@@ -138,9 +138,11 @@ def test_native_scoped_source_is_claimed_once_without_replaying_unknown_old(tmp_
     incarnation = slots.establish_incarnation(owner)
     CodexWorkAccounting(slots).initialize_fresh(owner, incarnation)
     assert slots.record_implementation_pr(owner, PR)
-    CloudRunRepository(REPO).save(CloudRun(REPO, 9, 1, "codex-cloud", task_id=TASK, backend_name="codex-cloud", launch_identity="launch-9", publication_head_repository=REPO, publication_head_ref="work-branch", pull_request_numbers=[PR]))
     data = {"number": PR, "body": "Fixes #9", "head": {"ref": "work-branch", "sha": HEAD, "repo": {"full_name": REPO}}, "base": {"ref": "main", "sha": "b" * 40, "repo": {"id": 3}}, "labels": []}
     github = MagicMock()
+    from tests.issue_execution_support import admitted_cloud_publication
+
+    admitted_cloud_publication(monkeypatch, github, data, CloudRun(REPO, 9, 1, "codex-cloud", task_id=TASK, backend_name="codex-cloud", launch_identity="launch-9", publication_head_repository=REPO, publication_head_ref="work-branch", pull_request_numbers=[PR]))
     threads = _registered_findings(tmp_path, monkeypatch, control)
     github.get_pr_review_threads_strict.side_effect = lambda *_args: threads
     github.get_pull_request_metadata_strict.return_value = {**data, "state": "open"}

@@ -90,21 +90,6 @@
       ]
     },
     {
-      "id": "jules-autonomy-checkpoint-recovery",
-      "prompt_dependencies": [
-        {
-          "path": "src/auto_coder/prompts.yaml",
-          "keys": [
-            "cloud_provider_instructions.jules.initial"
-          ]
-        }
-      ],
-      "config": "prompt-evals/targets/jules-autonomy-checkpoint-recovery/promptfooconfig.yaml",
-      "cases": [
-        "prompt-evals/targets/jules-autonomy-checkpoint-recovery/cases/*.yaml"
-      ]
-    },
-    {
       "id": "test-oracle-gap-completion",
       "prompt_dependencies": [
         {
@@ -127,6 +112,7 @@
           "keys": [
             "pr.adversarial_validation",
             "pr.adversarial_validation_rereview",
+            "pr.editable_review_permissions",
             "policies.objective_requirements_boundary",
             "policies.parent_child_contract_boundary",
             "policies.pr_validation_contract_boundary",
@@ -138,6 +124,40 @@
       "config": "prompt-evals/targets/incremental-pr-rereview/promptfooconfig.yaml",
       "cases": [
         "prompt-evals/targets/incremental-pr-rereview/cases/*.yaml"
+      ]
+    },
+    {
+      "id": "specification-candidate",
+      "prompt_dependencies": [
+        {
+          "path": "src/auto_coder/prompts.yaml",
+          "keys": [
+            "specification_candidate.assess"
+          ]
+        }
+      ],
+      "config": "prompt-evals/targets/specification-candidate/promptfooconfig.yaml",
+      "cases": [
+        "prompt-evals/targets/specification-candidate/cases/*.yaml"
+      ]
+    },
+    {
+      "id": "specification-product-verification",
+      "prompt_dependencies": [
+        {
+          "path": "src/auto_coder/prompts.yaml",
+          "keys": [
+            "header",
+            "specification_product_verification.no_change"
+          ]
+        },
+        {
+          "path": "prompt-evals/targets/specification-product-verification/prompt.py"
+        }
+      ],
+      "config": "prompt-evals/targets/specification-product-verification/promptfooconfig.yaml",
+      "cases": [
+        "prompt-evals/targets/specification-product-verification/cases/*.yaml"
       ]
     }
   ]

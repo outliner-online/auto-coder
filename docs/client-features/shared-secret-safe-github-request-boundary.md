@@ -19,6 +19,14 @@ Every API-origin redirect hop is independently governed. Cross-origin artifact
 downloads preserve their bytes but are excluded from GitHub quota observations,
 and authorization is not forwarded by the redirecting HTTP client.
 
+Controller authentication opts into resolving the current admission/observation pair at
+each send, so selecting its client before engine construction cannot omit the later
+governor. Each attempt retains its admitting observation callback through response-body
+completion or failure. Other explicitly configured transport hooks keep their existing
+snapshot semantics. Synthetic regressions are
+`tests/test_github_controller_auth.py::test_scope_cache_and_auth_http_remain_governed_during_cooldown`
+and `tests/test_github_request_outcomes.py::test_late_bound_auth_transport_keeps_each_attempt_observation_pair`.
+
 GraphQL-envelope throttle inference applies only to successful HTTP responses
 (2xx). An ordinary HTTP 404/503 with an `errors` array, Retry-After or zero
 remaining quota remains `remote_error`; those incidental fields cannot turn it

@@ -293,8 +293,11 @@ class TestAS001DisabledOnGreenPRSkipsValidatorAndMerges:
 class TestAS002ExistingVerdictDoesNotBlockOrDeprioritize:
     """REQ-003 / AS-002: Existing NEEDS_FIX/NEEDS_TESTS does not lower priority or block merge when disabled."""
 
-    def test_is_current_head_adversarial_review_blocked_returns_false_when_disabled(self):
+    def test_is_current_head_adversarial_review_blocked_returns_false_when_disabled(self, tmp_path, monkeypatch):
         client = MagicMock()
+        from tests.fixtures.review_specification import ReviewSpecifications
+
+        ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 100, 42, "## Requirements\nREQ-001: Preserve the product behavior.")
         head_sha = "a" * 40
         pr_data = _pr_data(100, head_sha)
         client.get_pr_reviews_strict.return_value = [_adversarial_review(head_sha, "NEEDS_FIX")]
@@ -601,8 +604,11 @@ class TestAS006AndAS007ReEnablingSemantics:
     """REQ-007 / AS-006 / AS-007: Re-enabling restores ordinary enabled semantics."""
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
-    def test_re_enabling_on_unchanged_head_re_engages_blocking_verdict(self, mock_check_actions, mock_github_client):
+    def test_re_enabling_on_unchanged_head_re_engages_blocking_verdict(self, mock_check_actions, mock_github_client, tmp_path, monkeypatch):
         """AS-006: Re-enabling on unchanged HEAD re-engages blocking verdict and deprioritizes to 1."""
+        from tests.fixtures.review_specification import ReviewSpecifications
+
+        ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 100, 42, "## Requirements\nREQ-001: Preserve the product behavior.")
         head_sha = "a" * 40
         pr_data = _pr_data(100, head_sha)
         mock_github_client.get_open_prs_json.return_value = [pr_data]

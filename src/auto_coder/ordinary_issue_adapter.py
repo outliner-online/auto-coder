@@ -7,11 +7,12 @@ from .automation_config import AutomationConfig
 from .implementation_slots import ImplementationSlotRepository
 from .issue_dispatch import AdapterOutcome, CandidateHandoff, DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 from .issue_stage_routing import ImplementationRetryRequest
-from .label_manager import LabelManagerContext, filter_legacy_auto_coder_label
+from .label_manager import LabelManagerContext
 from .util.gh_cache import GitHubClient
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobStore
+    from .specification_repository import ResolvedSpecificationPair
 
 
 @dataclass(frozen=True)
@@ -50,13 +51,14 @@ class OrdinaryIssueAdapterInput:
     retry_authority: Optional[ImplementationRetryRequest] = None
     local_job_store: Optional["LocalJobStore"] = None
     implementation_execution_id: str = ""
+    specification_pair: Optional["ResolvedSpecificationPair"] = None
 
 
 class OrdinaryIssueAdapterComposition:
     """Resolve candidates and invoke the existing provider effect owners."""
 
     _REMOTE_TYPES = {"codex-cloud", "claude-routine"}
-    _LOCAL_TYPES = {"codex", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "opencode"}
+    _LOCAL_TYPES = {"codex", "codex-exec-cloud", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "opencode"}
 
     def __init__(self, dispatch_guard: Optional[IssueDispatchGuard] = None) -> None:
         self._dispatch_guard = dispatch_guard or IssueDispatchGuard()
@@ -67,13 +69,27 @@ class OrdinaryIssueAdapterComposition:
         from .cloud_run import CloudRunRepository
         from .exceptions import AutoCoderUsageLimitError, CloudSubmissionNotStartedError
         from .execution_trace import EventKind, Outcome
-        from .git_info import get_commit_log
+        from .issue_provider_deferral import IssueProviderNotStarted
         from .llm_backend_config import get_llm_config
-        from .prompt_loader import render_prompt
+        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+        from .managed_implementation_handoff import implementation_prompt
         from .retry_dispatch import RetryDispatchRepository
         from .worktree_utils import LocalPreparationNotStartedError
 
         issue_number = request.identity.issue_number
+        pair = request.specification_pair
+        try:
+            contracts = ManagedImplementationContracts(request.github_client, dispatch_guard=self._dispatch_guard)
+            baseline = contracts.admitted_baseline(request.repo_name, issue_number)
+            if pair != baseline.pair:
+                raise ManagedContractUnavailable("Recorded specification pair does not match the adopted product and specification repositories")
+            retained = self._dispatch_guard.inspect(request.identity, import_legacy=not request.authorize_new_attempt)
+            if retained is not None:
+                contracts.work.pin_implementation_attempt(baseline, request.identity.implementation_attempt_id, retained.claim_incarnation, require_existing=True)
+        except Exception as exc:
+            reason = f"Deferred issue #{issue_number}: adopted implementation contract unavailable: {exc}"
+            return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=reason), [reason])
+        implementation_branch = baseline.pair.implementation.target_branch
         llm_config = get_llm_config(repo_name=request.repo_name)
         candidates: List[CandidateHandoff] = []
         for name in request.candidate_names:
@@ -85,12 +101,19 @@ class OrdinaryIssueAdapterComposition:
 
         def invoke(candidate: CandidateHandoff) -> AdapterOutcome:
             nonlocal actions
-            backend_type = candidate.provider.lower()
-            if backend_type == "jules":
-                return AdapterOutcome(
-                    DispatchOutcome.NOT_STARTED,
-                    diagnostic=f"ordinary Issue backend '{candidate.backend_name}' resolves to retired provider jules",
+            active = self._dispatch_guard.inspect(request.identity)
+            try:
+                managed_contract = ManagedImplementationContracts(request.github_client, dispatch_guard=self._dispatch_guard).resolve_attempt(
+                    request.repo_name,
+                    issue_number,
+                    request.identity.implementation_attempt_id,
+                    incarnation=active.claim_incarnation if active else "",
+                    expected_pair=pair,
+                    expected_adoption_id=baseline.adoption_id,
                 )
+            except ManagedContractUnavailable as exc:
+                return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"Adopted implementation contract unavailable: {exc}")
+            backend_type = candidate.provider.lower()
             observed_acceptance: List[AdapterOutcome] = []
 
             def accepted_evidence(diagnostic: str = "") -> Optional[AdapterOutcome]:
@@ -104,7 +127,18 @@ class OrdinaryIssueAdapterComposition:
                         if retry_handoff is not None and retry_handoff.numeric_attempt is not None:
                             match_attempt = retry_handoff.numeric_attempt
                     runs = CloudRunRepository(request.repo_name).list_for_issue(issue_number)
-                    matching = [run for run in runs if str(run.attempt) == str(match_attempt) and run.backend_name == candidate.backend_name and run.task_id and run.submission_outcome == "accepted"]
+                    matching = [
+                        run
+                        for run in runs
+                        if str(run.attempt) == str(match_attempt)
+                        and run.backend_name == candidate.backend_name
+                        and run.task_id
+                        and run.submission_outcome == "accepted"
+                        and run.adoption_id == managed_contract.adoption.adoption_id
+                        and run.implementation_attempt == request.identity.implementation_attempt_id
+                        and active is not None
+                        and run.implementation_incarnation == active.claim_incarnation
+                    ]
                     if matching:
                         run = matching[-1]
                         exact_binding = binding is not None and binding.provider == backend_type and binding.backend_name == candidate.backend_name and binding.task_id == run.task_id
@@ -115,8 +149,6 @@ class OrdinaryIssueAdapterComposition:
                             evidence_diagnostic = retry_handoff.diagnostic or evidence_diagnostic
                         combined = "; ".join(part for part in (evidence_diagnostic, diagnostic) if part)
                         return AdapterOutcome(DispatchOutcome.REMOTE_ACCEPTED, run.task_id, combined, tracking_complete=tracking_complete)
-                if binding is not None and binding.provider == backend_type and binding.backend_name == candidate.backend_name:
-                    return AdapterOutcome(DispatchOutcome.REMOTE_ACCEPTED, binding.task_id, diagnostic)
                 return None
 
             request.effects.record_dispatch_stage(
@@ -124,7 +156,21 @@ class OrdinaryIssueAdapterComposition:
                 "issue.dispatch.selection",
                 f"issue#{issue_number} dispatch candidate selected",
                 Outcome.UNKNOWN,
-                {"candidate_pool": "cloud" if backend_type in self._REMOTE_TYPES else "local", "backend_type": backend_type, "backend_name": candidate.backend_name},
+                {
+                    "candidate_pool": "cloud" if backend_type in self._REMOTE_TYPES else "local",
+                    "backend_type": backend_type,
+                    "backend_name": candidate.backend_name,
+                    **(
+                        {
+                            "implementation_repository": pair.implementation.canonical_name,
+                            "implementation_branch": pair.implementation.target_branch,
+                            "specification_repository": pair.specification.canonical_name,
+                            "specification_branch": pair.specification.target_branch,
+                        }
+                        if pair is not None
+                        else {}
+                    ),
+                },
                 kind=EventKind.STAGE_STARTED,
             )
             try:
@@ -136,6 +182,10 @@ class OrdinaryIssueAdapterComposition:
                         request.github_client,
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
+                        **({"specification_pair": pair} if pair is not None else {}),
+                        managed_contract=managed_contract,
+                        implementation_attempt=request.identity.implementation_attempt_id,
+                        implementation_incarnation=active.claim_incarnation if active else "",
                         **({"implementation_slots": request.implementation_slots} if request.implementation_slots is not None else {}),  # type: ignore[arg-type]
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
@@ -148,6 +198,10 @@ class OrdinaryIssueAdapterComposition:
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
                         acceptance_observer=observed_acceptance.append,
+                        **({"specification_pair": pair} if pair is not None else {}),
+                        managed_contract=managed_contract,
+                        implementation_attempt=request.identity.implementation_attempt_id,
+                        implementation_incarnation=active.claim_incarnation if active else "",
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
                 elif backend_type in self._LOCAL_TYPES:
@@ -159,21 +213,9 @@ class OrdinaryIssueAdapterComposition:
                     )
                     if request.local_job_store is not None:
                         from .local_job_handoff import LocalJobKind, LocalJobOffer
+                        from .specification_repository import specification_pair_identity
 
-                        issue_labels = filter_legacy_auto_coder_label(request.issue_data.get("labels", []))
-                        prompt = render_prompt(
-                            "issue.local_implementation",
-                            repo_name=request.repo_name,
-                            issue_number=issue_number,
-                            issue_title=request.issue_data.get("title", "Unknown"),
-                            issue_body=request.issue_data.get("body") or "",
-                            issue_labels=", ".join(issue_labels),
-                            issue_state=request.issue_data.get("state", "open"),
-                            issue_author=(request.issue_data.get("user") or {}).get("login", request.issue_data.get("author", "unknown")),
-                            commit_log=get_commit_log(base_branch=request.config.MAIN_BRANCH) or "(No commit history)",
-                            parent_issue_body=request.issue_data.get("parent_issue_body", ""),
-                            main_branch=request.config.MAIN_BRANCH,
-                        )
+                        prompt = implementation_prompt(managed_contract)
                         accepted = request.local_job_store.offer_issue(
                             LocalJobOffer(
                                 LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -183,6 +225,11 @@ class OrdinaryIssueAdapterComposition:
                                 candidate.backend_name,
                                 prompt,
                                 request.implementation_execution_id,
+                                pair.specification.canonical_name if pair is not None else str(request.issue_data.get("specification_repository", "")),
+                                pair.specification.target_branch if pair is not None else str(request.issue_data.get("specification_branch", "")),
+                                implementation_branch,
+                                specification_pair_identity(pair),
+                                managed_contract.adoption.adoption_id,
                             ),
                             request.identity,
                             self._dispatch_guard,
@@ -209,11 +256,24 @@ class OrdinaryIssueAdapterComposition:
                         implementation_slots=request.implementation_slots,
                         implementation_attempt=request.identity.implementation_attempt_id,
                         raise_on_failure=True,
+                        **({"specification_pair": pair} if pair is not None else {}),
+                        managed_contract=managed_contract,
+                        implementation_incarnation=active.claim_incarnation if active else "",
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),
                     )
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)
                 else:
                     return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"unsupported backend type: {backend_type}")
+            except IssueProviderNotStarted as exc:
+                evidence = exc.evidence
+                if (
+                    backend_type != "codex-cloud"
+                    or active is None
+                    or (evidence.repository, evidence.issue_number, evidence.attempt, evidence.incarnation, evidence.adoption_id) != (request.repo_name, issue_number, request.identity.implementation_attempt_id, active.claim_incarnation, managed_contract.adoption.adoption_id)
+                ):
+                    return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="Unattributable provider read deferral")
+                actions = [f"Deferred implementation for issue #{issue_number}: {exc}"]
+                return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic=str(exc), read_deferral=evidence)
             except (AutoCoderUsageLimitError, CloudSubmissionNotStartedError, FileNotFoundError, LocalPreparationNotStartedError) as exc:
                 return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=str(exc))
             except Exception as exc:
@@ -231,4 +291,13 @@ class OrdinaryIssueAdapterComposition:
             return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="remote adapter returned without durable provider acceptance evidence")
 
         result = self._dispatch_guard.dispatch_candidates(request.identity, candidates, invoke, authorize_new_attempt=request.authorize_new_attempt)
+        if result.read_deferral is not None:
+            evidence = result.read_deferral
+            request.effects.record_dispatch_stage(
+                issue_number,
+                "issue.dispatch.codex-cloud",
+                f"issue#{issue_number} Codex Cloud dispatch",
+                Outcome.DEFERRED,
+                {"backend": "codex-cloud", "reason": "github read deferred before submission", "phase": evidence.phase, "retry_at": evidence.retry_at},
+            )
         return IssueDispatchExecution(result, actions)

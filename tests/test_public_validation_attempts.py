@@ -75,7 +75,7 @@ def _run(tmp_path, monkeypatch, store, body=None, responses=None):
 # -- AS-001 ------------------------------------------------------------------------
 
 
-def test_mismatch_is_observable_through_the_mounted_route_by_id_and_sequence(tmp_path, monkeypatch, audit_store, client):  # noqa: F811
+def test_unique_short_id_resolution_is_observable_through_the_mounted_route_by_id_and_sequence(tmp_path, monkeypatch, audit_store, client):  # noqa: F811
     scenario, attempt_id, sequence = _run(tmp_path, monkeypatch, audit_store)
     unqualified = [f"REQ-{i:03d}" for i in range(1, 13)]
     qualified = [f"#99/REQ-{i:03d}" for i in range(1, 13)]
@@ -100,8 +100,11 @@ def test_mismatch_is_observable_through_the_mounted_route_by_id_and_sequence(tmp
 
     consumed = evidence["input"]
     assert consumed["pr_body"]["sha256"] == _sha(scenario.pr_data["body"])
-    issue = consumed["resolved_issues"][0]
-    assert issue["body"]["sha256"] == _sha(scenario.issue_body) and issue["github_issue"] == f"https://github.com/{REPO_NAME}/issues/99"
+    assert consumed["resolved_issues"] == []
+    source = consumed["adopted_specification"]
+    assert source["document"]["sha256"] == _sha(scenario.issue_body)
+    assert source["repository"] == "owner/planning" and source["pr_number"] == 71 and source["commit"]
+    assert source["path"]["sha256"] == _sha("changes/99.md")
     supplied = next(m for m in evidence["manifests"]["items"] if m["role"] == "supplied")
     checked = next(m for m in evidence["manifests"]["items"] if m["role"] == "checked")
     assert [e["id"] for e in supplied["entries"]] == qualified == [e["id"] for e in checked["entries"]]
@@ -112,11 +115,11 @@ def test_mismatch_is_observable_through_the_mounted_route_by_id_and_sequence(tmp
     assert [(e["id"], e["status"]) for e in response["parse"]["returned_entries"]] == [(rid, "VERIFIED") for rid in unqualified]
     assert response["interaction"]["backend_alias"] == "reviewer"
     check = evidence["coverage_checks"]["items"][0]
-    assert check["returned"]["ids"] == unqualified and check["expected"]["ids"] == qualified and check["unknown"]["ids"] == unqualified
-    assert check["unknown"]["count"]["source_count"] == 12 and check["unknown"]["count"]["http_clipped"] == 0
-    assert (check["verdict_before"], check["verdict_after"], check["diagnostic_category"]) == ("PASS", "ERROR", "unknown_requirement_coverage_id")
+    assert check["returned"]["ids"] == check["expected"]["ids"] == qualified and check["unknown"]["ids"] == []
+    assert check["unknown"]["count"]["source_count"] == 0 and check["unknown"]["count"]["http_clipped"] == 0
+    assert (check["verdict_before"], check["verdict_after"], check["diagnostic_category"]) == ("PASS", "PASS", None)
     final = evidence["final"]
-    assert (final["verdict"], final["kind"], final["source_response_id"]) == ("ERROR", "semantic_response", "r1")
+    assert (final["verdict"], final["kind"], final["source_response_id"]) == ("PASS", "semantic_response", "r1")
     assert body["http_limits"]["clipped"] is False
 
     # Final bytes: no raw content, only fingerprints.
@@ -140,7 +143,7 @@ def test_exact_selection_never_mixes_attempts_prs_or_processes(tmp_path, monkeyp
         for selector in ({"attempt_id": attempt_id}, {"attempt_sequence": sequence}):
             body = client.get(_url(pr_number=PR_NUMBER, **selector)).json()
             assert body["evidence"]["identity"]["attempt_id"] == attempt_id
-            assert body["evidence"]["input"]["resolved_issues"][0]["body"]["sha256"] == expected_sha
+            assert body["evidence"]["input"]["adopted_specification"]["document"]["sha256"] == expected_sha
 
     for wrong in (_url(pr_number=PR_NUMBER + 1, attempt_id=first_id), _url(pr_number=PR_NUMBER, attempt_id="0" * 32), _url(pr_number=PR_NUMBER, attempt_sequence=first_seq + 1000)):
         body = client.get(wrong).json()
@@ -338,7 +341,7 @@ def test_outer_capture_omissions_and_nested_loss_propagate_to_section_state(tmp_
 
 
 def test_byte_bound_clips_collections_but_keeps_identity_and_verdicts(tmp_path, monkeypatch, audit_store, client):  # noqa: F811
-    scenario, attempt_id, _ = _run(tmp_path, monkeypatch, audit_store)
+    scenario, attempt_id, _ = _run(tmp_path, monkeypatch, audit_store, responses=[_verified_payload([f"#98/REQ-{i:03d}" for i in range(1, 13)])])
 
     def inflate(payload):
         checks = payload["coverage_checks"]

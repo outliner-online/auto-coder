@@ -31,7 +31,7 @@ from tests.test_local_conflict_repair_job import git as conflict_git
 from tests.test_local_conflict_repair_job import history
 from tests.test_z_local_ci_repair_job import Harness, git, metadata, wait_until
 
-pytestmark = pytest.mark.pr_repair_contract
+pytestmark = [pytest.mark.pr_repair_contract, pytest.mark.usefixtures("repair_controller_identity")]
 
 
 def _assert_fresh_h2_gates(h2: str, invalidation_path: Path, pr_number: int) -> None:
@@ -330,3 +330,158 @@ def test_conflict_terminal_failure_recovery_retires_exact_execution(tmp_path: Pa
     wake.assert_not_called()
     assert slots.active_execution_ids(owner) == ()
     assert slots.start_execution(owner) is not None
+
+
+@pytest.mark.parametrize("fault", ["resume", "lost_receipt", "interrupted", "push", "pending", "missing", "legacy", "workspace", "protection", "index", "files", "base", "head", "identity", "hook"])
+def test_explicit_ci_restart_dispatch_fence(tmp_path, monkeypatch, _use_real_commands, _use_real_sleep, fault):
+    import os
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from auto_coder.automation_config import CandidateProcessingResult
+    from auto_coder.automation_engine import AutomationEngine
+    from auto_coder.controller_git_identity import ControllerGitIdentity
+    from auto_coder.git_branch import git_commit_with_retry
+    from auto_coder.local_job_handoff import LocalJobClaim
+    from auto_coder.pr_repair_dispatch import LocalPRRepairHandoff, PRRepairResult, RepairDisposition, RepairKind
+
+    harness = Harness.create(tmp_path)
+    slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json")
+    harness.implementation_execution_id = slots.start_execution(ImplementationOwner("pr", 17)) or ""
+    job_id = harness.offer_from_pr_handler()
+    runner = harness.runner()
+    assert runner.poll() == 1
+    wait_until(lambda: runner.active_count() == 0)
+    runner.close()
+    job = harness.store.get(job_id)
+    assert job and job.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING and harness.editor_calls == 1
+    workspace = Path(job.workspace_path)
+    commands = tmp_path / "commands"
+    commands.touch()
+    wrapper = tmp_path / "git"
+    wrapper.write_text(f'#!/bin/sh\nfor arg do case "$arg" in commit|push) echo "$arg" >> "{commands}"; break;; esac; done\nexec "{shutil.which("git")}" "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    remote = harness.remote
+    observe = _remote_observer(remote, harness.base)
+    with patch.object(harness.store, "authorize_ci_commit_dispatch", side_effect=RuntimeError("before dispatch")):
+        first = PRRepairJobFinalizer(harness.store, observe, lambda *_: False).finalize(job_id)
+    assert first.diagnostic == "before dispatch"
+    assert commands.read_text() == ""
+    assert git(workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == harness.head
+    assert git(workspace, "show", ":feature.txt") == "repaired"
+    store = LocalJobStore(harness.store.path)
+    key = (job_id, job.execution_incarnation)
+    prepared = store.get_effect_strict(*key, "commit")
+    assert prepared and prepared.state == "pending"
+    if fault in {"push", "pending"}:
+        assert store.record_effect(LocalJobClaim(job, True), "push", "indeterminate" if fault == "push" else "pending", "unknown")
+    elif fault in {"missing", "legacy"}:
+        legacy = PRRepairJobFinalizer._evidence(artifact_id=job.result_reference, expected_parents=[harness.head], changed_files=["feature.txt"], head_ref="feature")
+        assert store.record_effect(LocalJobClaim(job, True), "commit", "pending", legacy if fault == "legacy" else "{}")
+        prepared = store.get_effect_strict(*key, "commit")
+    elif fault == "protection":
+        workspace.parent.chmod(0o755)
+    elif fault == "workspace":
+        original = workspace.with_name("original")
+        workspace.rename(original)
+        shutil.copytree(original, workspace)
+    elif fault == "index":
+        git(workspace, "reset", "HEAD", "--", "feature.txt")
+    elif fault == "files":
+        (workspace / "feature.txt").write_text("different\n")
+    elif fault == "head":
+        git(workspace, "update-ref", "HEAD", harness.base)
+    elif fault == "identity":
+        monkeypatch.setattr("auto_coder.pr_repair_finalizer.resolve_controller_git_identity", lambda repo: ControllerGitIdentity(repo, "another[bot]", 23, 41))
+    elif fault == "hook":
+        hook = workspace / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+
+    lost = []
+    if fault == "lost_receipt":
+        retain = store.record_effect
+
+        def lose_once(claim, name, state, evidence=""):
+            if name == "commit" and state == "completed" and not lost:
+                lost.append(git(workspace, "rev-parse", "HEAD"))
+                return False
+            return retain(claim, name, state, evidence)
+
+        monkeypatch.setattr(store, "record_effect", lose_once)
+
+    competing = []
+
+    def enter_during_dispatch(*args, **kwargs):
+        competing.append(PRRepairJobFinalizer(LocalJobStore(store.path), observe, lambda *_: False).finalize(job_id))
+        if fault == "interrupted":
+            raise RuntimeError("after durable dispatch")
+        return git_commit_with_retry(*args, **kwargs)
+
+    base = harness.head if fault == "base" else harness.base
+    harness.github.get_pull_request_metadata_strict.side_effect = lambda *_: metadata(git(remote, "rev-parse", "feature"), base)
+    engine = AutomationEngine(harness.github, AutomationConfig())
+    engine.local_job_store = store
+    engine.implementation_slots = slots
+    engine.invalidations = DurableInvalidationQueue(tmp_path / "wake.sqlite3")
+    handoff = LocalPRRepairHandoff(job_id, "owner/repo", 17, RepairKind.CI_FAILURE, harness.head, harness.base, job.implementation_execution_id)
+    result = CandidateProcessingResult("pr", 17, repair_result=PRRepairResult(RepairDisposition.DEFERRED, local_handoff=handoff))
+    with ThreadPoolExecutor(max_workers=1) as pool, patch.object(engine.invalidations, "invalidate_with_transition", wraps=engine.invalidations.invalidate_with_transition) as wake:
+        if fault == "resume":
+            # Interleave a separate store while the preparation is still unconsumed.
+            contender = LocalJobStore(store.path)
+            entered = Event()
+            read = contender.get
+            authorize = store.authorize_ci_commit_dispatch
+            attempts = []
+
+            def signal_read(target):
+                current = read(target)
+                entered.set()
+                return current
+
+            def race(*args):
+                other = PRRepairJobFinalizer(contender, observe, lambda *_: False)
+                attempts.append(pool.submit(other.finalize, job_id))
+                assert entered.wait(5)
+                assert contender.get_effect_strict(*key, "commit") == prepared
+                assert not attempts[0].done() and commands.read_text() == ""
+                return authorize(*args)
+
+            monkeypatch.setattr(contender, "get", signal_read)
+            monkeypatch.setattr(store, "authorize_ci_commit_dispatch", race)
+
+        with patch("auto_coder.pr_repair_finalizer.git_commit_with_retry", side_effect=enter_during_dispatch):
+            engine._complete_explicit_local_pr_repair("owner/repo", result)
+        repeated = PRRepairJobFinalizer(LocalJobStore(store.path), observe, lambda *_: False).finalize(job_id)
+        if fault == "resume":
+            assert len(attempts) == 1
+            assert attempts[0].result(timeout=5) == repeated
+            assert repeated.disposition is PRRepairPublicationDisposition.PUBLISHED
+    assert harness.editor_calls == 1
+    assert store.get_execution_result_artifact(*key).artifact_id == job.result_reference
+    published = fault in {"resume", "lost_receipt"}
+    assert len(competing) == int(published or fault in {"interrupted", "hook"})
+    if competing:
+        assert competing[0].disposition is PRRepairPublicationDisposition.PENDING
+        assert "active sender" in competing[0].diagnostic
+    assert wake.call_count == int(published)
+    if published:
+        assert commands.read_text().splitlines() == ["commit", "push"]
+        assert result.repair_result.disposition is RepairDisposition.APPLIED
+        candidate = result.repair_result.resulting_head
+        assert lost == ([candidate] if fault == "lost_receipt" else [])
+        assert git(workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == repeated.candidate_sha == candidate
+        assert git(remote, "show", "-s", "--format=%P", candidate) == harness.head
+        assert git(remote, "show", "feature:feature.txt") == "repaired"
+        for effect in ("commit", "push", "ci_wake"):
+            receipt = store.get_effect_strict(*key, effect)
+            assert receipt.state == "completed" and candidate in receipt.evidence
+    else:
+        assert commands.read_text().splitlines() == (["commit"] if fault == "hook" else [])
+        assert git(remote, "rev-parse", "feature") == harness.head
+        assert store.get_effect_strict(*key, "ci_wake") is None
+        assert (store.get_effect_strict(*key, "commit") != prepared) == (fault in {"interrupted", "hook"})

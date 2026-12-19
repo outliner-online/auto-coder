@@ -25,6 +25,7 @@ from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.dashboard import init_dashboard
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotSnapshotUnavailable
+from tests.issue_execution_support import adopt_issue
 
 REPO = "owner/repo"
 
@@ -120,6 +121,28 @@ def test_production_ownership_reaches_mounted_main_page(mock_ui, tmp_path):
     # 2 used = 3, no emergency usage.
     assert any("Normal: 2/5 used, 3 available" in text for text in labels)
     assert any("Emergency: 0" in text for text in labels)
+
+
+@patch("auto_coder.dashboard.ui")
+def test_parked_owner_reaches_mounted_slot_panel(mock_ui, tmp_path):
+    from auto_coder.implementation_reclamation_scheduler import run_due_reclamation_checks, schedule_reevaluation_for_pr_owner
+    from tests.test_implementation_reclamation_scheduler import _make_github_client
+
+    pr = {"number": 5021, "state": "open", "merged": False, "labels": [{"name": "pending"}]}
+    slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
+    assert slots.reserve(ImplementationOwner("pr", 5021))
+    github = _make_github_client(pr_responses={5021: pr}, open_prs=[pr])
+    assert schedule_reevaluation_for_pr_owner(pr, slots, github, reason="pending-label")
+    run_due_reclamation_checks(slots, github_client=github)
+
+    engine = AutomationEngine(github, AutomationConfig())
+    engine.implementation_slots = slots
+    _mount_main(mock_ui, engine)
+    asyncio.run(_slots_refresh_callback(mock_ui)())
+    assert ("Pr #5021", "/detail/pr/5021") in _link_calls(mock_ui)
+    labels = _label_texts(mock_ui)
+    assert "Slot released while paused" in labels
+    assert any("Normal: 0/1 used, 1 available" in text for text in labels)
 
 
 @patch("auto_coder.dashboard.ui")
@@ -529,9 +552,13 @@ def test_real_controller_admission_origin_reaches_mounted_page(mock_ui, tmp_path
         "user": {"id": 1},
         "created_at": "2020-01-01T00:00:00Z",
     }
+    admitted = adopt_issue(REPO, 9001)
+    issue.update(admitted.github.issues[9001])
     github = MagicMock(spec=GitHubClient)
     github.token = "test-token"
-    github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_: dict(issue)
+    github.api_for.side_effect = admitted.github.api_for
+    github.get_blocked_by_strict.return_value = []
+    github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, _number, *, fresh=False: dict(issue)
     github.get_parent_issue_details_strict.return_value = None
     github.get_direct_sub_issues_strict.return_value = []
     github.get_open_sub_issues_strict.return_value = []
@@ -545,7 +572,7 @@ def test_real_controller_admission_origin_reaches_mounted_page(mock_ui, tmp_path
     github.get_issue_hierarchy_generation_strict.return_value = "standalone-generation"
 
     config = AutomationConfig()
-    config.ISSUE_ALLOWLIST = [1]
+    config.ISSUE_ALLOWLIST = [issue["user"]["id"]]
     engine = AutomationEngine(github, config)
     slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
     engine.implementation_slots = slots

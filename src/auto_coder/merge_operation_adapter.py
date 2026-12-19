@@ -35,8 +35,8 @@ from .merge_operation_state import (
     MergeOperationIdentity,
     MergeOperationStore,
 )
-from .util.gh_cache import get_ghapi_client
-from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, GitHubRequestRefused
+from .util.gh_cache import GitHubClient, get_ghapi_client
+from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestError, GitHubRequestRefused
 
 logger = get_logger(__name__)
 
@@ -251,7 +251,7 @@ def _record_refusal(store: MergeOperationStore, identity: MergeOperationIdentity
     """A local admission refusal: definitely not sent (REQ-001/REQ-006)."""
     reason = getattr(exc, "reason", "") or (exc.outcome.message or "refused")
     retry_at = getattr(exc, "retry_at", None)
-    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, retry_after_seconds=0.0, governor_deadline=retry_at, detail=reason)
+    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, definitely_not_sent=True, retry_after_seconds=0.0, governor_deadline=retry_at, detail=reason)
     resolved = operation or _resolve(store, identity, fallback)
     return AdapterResult(AdapterOutcomeKind.DEFERRED, resolved, delivery="definitely_not_sent", reason=reason, retry_at=resolved.not_before)
 
@@ -305,7 +305,7 @@ def _record_classified_error(store: MergeOperationStore, identity: MergeOperatio
     # Any residual classification (e.g. REFUSED reaching this branch through
     # a non-governor admission hook) is treated conservatively as a
     # definitely-not-sent local deferral rather than guessed as delivered.
-    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, retry_after_seconds=0.0, detail=detail)
+    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, definitely_not_sent=outcome.delivery is DeliveryCertainty.DEFINITELY_NOT_SENT, retry_after_seconds=0.0, detail=detail)
     resolved = operation or _resolve(store, identity, fallback)
     return AdapterResult(AdapterOutcomeKind.DEFERRED, resolved, http_status=status, reason=classification.value, retry_at=resolved.not_before)
 
@@ -430,6 +430,21 @@ def attempt_approval(
     return AdapterResult(AdapterOutcomeKind.INDETERMINATE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="incomplete_or_mismatched_review_response")
 
 
+def controller_merge_sender(github: GitHubClient, repository: str) -> tuple[str, EffectSenderBinding | None]:
+    """Select the exact repository credential used for a native REST merge."""
+    credential = github._credential_for(repository, {"contents": "write"})
+    if not credential.token or credential.repository.casefold() != repository.casefold() or credential.api_origin != "https://api.github.com":
+        raise MergeOperationAdapterError("Controller merge credential does not match its repository and API origin")
+    if credential.mode == "personal":
+        return credential.token, None
+    if credential.mode != "app" or credential.app_id is None or credential.installation_id is None:
+        raise MergeOperationAdapterError("Controller App mutation credential is unavailable")
+    controller = github.get_authenticated_controller_identity(repository)
+    if controller.app_id != credential.app_id or not controller.login:
+        raise MergeOperationAdapterError("Controller App mutation identity is unavailable")
+    return credential.token, EffectSenderBinding("controller", credential.api_origin, repository, credential.app_id, credential.installation_id, controller.login)
+
+
 def attempt_merge(
     store: MergeOperationStore,
     token: str,
@@ -437,17 +452,22 @@ def attempt_merge(
     *,
     sender_binding: EffectSenderBinding | None = None,
     new_effect_authorizer: Optional[Callable[[], None]] = None,
+    attempt_authorizer: Callable[[MergeOperationIdentity, int, str], None] | None = None,
+    attempt_scope: str = "",
     expected_generation: int | None = None,
     expected_head_sha: str | None = None,
     require_approval_complete: bool = False,
 ) -> AdapterResult:
     """Perform one merge attempt: reserve, send, record (REQ-002/005/006/007)."""
+    if attempt_scope and attempt_authorizer is None:
+        raise MergeOperationAdapterError("A role-bound native merge requires its final attempt authorizer")
     operation = _require_operation(store, identity)
     reservation = (
         store.reserve_app_attempt(
             identity,
             EffectName.MERGE,
             sender_binding,
+            attempt_scope=attempt_scope,
             expected_generation=expected_generation,
             expected_head_sha=expected_head_sha,
             require_approval_complete=require_approval_complete,
@@ -456,6 +476,7 @@ def attempt_merge(
         else store.reserve_attempt(
             identity,
             EffectName.MERGE,
+            attempt_scope=attempt_scope,
             expected_generation=expected_generation,
             expected_head_sha=expected_head_sha,
             require_approval_complete=require_approval_complete,
@@ -480,6 +501,8 @@ def attempt_merge(
                 raise RuntimeError("Merge approval prerequisite no longer matches the active target")
         if new_effect_authorizer is not None:
             new_effect_authorizer()
+        if attempt_authorizer is not None:
+            attempt_authorizer(identity, generation, attempt_id)
 
     _authorize_new_effect(store, identity, EffectName.MERGE, attempt_id, generation, authorize_correlated_merge)
     try:

@@ -14,8 +14,8 @@ import sys
 import tempfile
 import zipfile
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import rapidfuzz
@@ -28,10 +28,12 @@ from auto_coder.progress_decorators import progress_stage
 
 from ..automation_config import AutomationConfig
 from ..ci_observation import CheckObservation, CIConclusion, CIObservationSnapshot, ObservationAvailability, WorkflowObservation
-from ..dispatch_claim_store import DispatchOutcome
+from ..dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
 from ..execution_trace import EventKind, Outcome, get_trace_collector
 from ..github_ci_observer import approve_waiting_deployment, end_ci_read_phase, observe_ci
+from ..github_request_governor import GitHubRequestDeferred
 from ..logger_config import get_logger
+from ..pr_automation_guard import PRGuardDecision, assess_pr_automation
 from ..security_utils import redact_string
 from ..test_log_utils import extract_all_failed_tests, generate_merged_playwright_report
 from ..utils import CommandExecutor, log_action
@@ -492,6 +494,8 @@ def _check_github_actions_status(repo_name: str, pr_data: Dict[str, Any], config
     try:
         api = _ci_api_for(client, repo_name, required_permissions=permissions, extra_headers={"Cache-Control": "no-cache"}, subsystem="github-ci-observer")
         authority_key = _ci_authority_key(client, repo_name, required_permissions=permissions)
+    except GitHubRequestDeferred:
+        raise
     except Exception as exc:
         return GitHubActionsStatusResult(success=False, error=f"GitHub credential is unavailable: {exc}")
     snapshot = observe_ci(api, authority_key, repo_name, pr_number, head_sha)
@@ -532,6 +536,59 @@ def _check_github_actions_status(repo_name: str, pr_data: Dict[str, Any], config
         eligibility_outcome = Outcome.COMPLETED
     _record_ci_observation_stage(pr_number, eligibility_outcome, {**observation_facts, "run_ids": run_ids})
     return GitHubActionsStatusResult(success=not failing, ids=run_ids, in_progress=pending, waiting_runs=waiting_runs, observation=snapshot)
+
+
+def ci_watch_pr_identity(repository: str, pr: dict[str, Any]) -> Optional[tuple]:
+    """Require a complete open PR and bind the routing fields already on its strict response."""
+    base = pr.get("base") or {}
+    base_repo = (base.get("repo") or {}).get("full_name")
+    if not isinstance(base_repo, str) or base_repo.casefold() != repository.casefold() or not base.get("sha") or not pr.get("id") or pr.get("state") != "open" or pr.get("merged") is not False:
+        return None
+    if not isinstance(pr.get("draft"), bool) or not base.get("ref"):
+        return None
+    return (pr["id"], base_repo, base["ref"], base["sha"], pr["draft"], pr.get("body"), pr.get("labels"), (pr.get("user") or {}).get("login"), pr["head"].get("ref"))
+
+
+def settled_ci_dispatch(checks: GitHubActionsStatusResult) -> bool:
+    """Only the exact manual workflow can satisfy the fallback watch."""
+    snapshot = checks.observation
+    if not snapshot or not is_ci_observation_recovered(checks):
+        return False
+    workflows = [fact for fact in snapshot.facts if isinstance(fact, WorkflowObservation)]
+    if not any(fact.completed_dispatch and fact.workflow_path == ".github/workflows/ci.yml" for fact in workflows):
+        return False
+    subject = snapshot.subject
+    claim = DispatchIdentity(subject.repository, subject.pr_number, subject.head_sha, "ci.yml")
+    receipt = get_dispatch_claim_store().accepted_run_id(claim)
+    if receipt is None:
+        return False
+    matches = [fact for fact in workflows if fact.execution.run_id == str(receipt)]
+    if len(matches) != 1:
+        return False
+    run = matches[0]
+    return run.workflow_path == ".github/workflows/ci.yml" and run.completed_dispatch and run.conclusion is CIConclusion.SUCCESS and type(run.execution.attempt) is int
+
+
+def ci_watch_fingerprint(repository: str, pr: dict[str, Any], checks: GitHubActionsStatusResult) -> Optional[str]:
+    """Compare settled waits only. Never persist a reusable CI authorization."""
+    snapshot = checks.observation
+    if not isinstance(snapshot, CIObservationSnapshot) or not is_ci_observation_recovered(checks):
+        return None
+    subject = snapshot.subject
+    if (subject.repository, subject.pr_number, subject.head_sha) != (repository, pr.get("number"), (pr.get("head") or {}).get("sha")):
+        return None
+    workflows = [fact for fact in snapshot.facts if isinstance(fact, WorkflowObservation)]
+    if not workflows or any(fact.execution.attempt is None or fact.waiting_for_deployment for fact in workflows):
+        return None
+    if any(fact.conclusion not in {CIConclusion.SUCCESS, CIConclusion.SKIPPED, CIConclusion.NEUTRAL} for fact in snapshot.facts):
+        return None
+    # Keep independent App checks as checks. They cannot establish a run/attempt.
+    facts = sorted(json.dumps(asdict(fact), sort_keys=True) for fact in snapshot.facts)
+    identity = ci_watch_pr_identity(repository, pr)
+    if identity is None:
+        return None
+    scope = (asdict(subject), asdict(snapshot.request), identity, facts)
+    return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
 
 
 def is_ci_observation_recovered(github_checks: Optional[GitHubActionsStatusResult]) -> bool:
@@ -1054,12 +1111,14 @@ class WorkflowDispatchResult:
 
     outcome: DispatchOutcome
     error: Optional[str] = None
+    refusal: Optional[PRGuardDecision] = None
+    workflow_run_id: int | None = None
 
     def __bool__(self) -> bool:
         return self.outcome == DispatchOutcome.ACCEPTED
 
 
-def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github_client: GitHubClient) -> WorkflowDispatchResult:
+def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github_client: GitHubClient, *, new_effect_guard: Optional[Callable[[], PRGuardDecision]] = None) -> WorkflowDispatchResult:
     """Trigger a GitHub Actions workflow via workflow_dispatch.
 
     Args:
@@ -1071,18 +1130,39 @@ def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github
         A WorkflowDispatchResult carrying the observable outcome class
         (ACCEPTED, REJECTED, or INDETERMINATE). It is truthy iff ACCEPTED.
     """
+
+    def check_guard() -> Optional[WorkflowDispatchResult]:
+        if new_effect_guard is not None:
+            decision = new_effect_guard()
+            if not decision.allowed:
+                return WorkflowDispatchResult(DispatchOutcome.REJECTED, decision.reason, refusal=decision)
+        return None
+
     try:
         logger.info(f"Triggering workflow '{workflow_id}' on '{ref}' for {repo_name}")
 
         owner, repo = repo_name.split("/")
         api = github_client.api_for(repo_name, required_permissions={"actions": "write"})
 
-        # API: api.actions.create_workflow_dispatch(owner, repo, workflow_id, ref)
-        # Note: input parameters are not currently supported by this wrapper function
-        api.actions.create_workflow_dispatch(owner, repo, workflow_id, ref=ref)
+        def send_dispatch() -> WorkflowDispatchResult:
+            # The pinned generated method drops return_run_details. Use the same
+            # scoped CachedGhApi transport and request the receipt on this POST.
+            response = api(
+                "/repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches",
+                "POST",
+                route={"owner": owner, "repo": repo, "workflow_id": workflow_id},
+                data={"ref": ref, "return_run_details": True},
+            )
+            run_id = response.get("workflow_run_id") if isinstance(response, dict) else None
+            return WorkflowDispatchResult(DispatchOutcome.ACCEPTED, workflow_run_id=run_id if type(run_id) is int and 0 < run_id < 2**63 else None)
+
+        refusal = check_guard()
+        if refusal is not None:
+            return refusal
+        result = send_dispatch()
 
         logger.info(f"Successfully triggered workflow '{workflow_id}'")
-        return WorkflowDispatchResult(outcome=DispatchOutcome.ACCEPTED)
+        return result
 
     except GitHubRequestRefused as e:
         logger.info(f"Workflow dispatch deferred before send for '{workflow_id}'")
@@ -1146,19 +1226,25 @@ def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github
                         # Let's use API commit to be safe and independent of local state
                         message = f"Auto-Coder: Add workflow_dispatch trigger to {workflow_id}"
 
+                        refusal = check_guard()
+                        if refusal is not None:
+                            return refusal
                         repair_api.repos.create_or_update_file_contents(owner=owner, repo=repo, path=file_path, message=message, content=base64.b64encode(new_content.encode("utf-8")).decode("utf-8"), sha=sha, branch=ref)
 
                         logger.info(f"Updated {workflow_id} on {ref}. Retrying trigger...")
                         time.sleep(2)  # Wait for propagation
                         try:
-                            api.actions.create_workflow_dispatch(owner, repo, workflow_id, ref=ref)
+                            refusal = check_guard()
+                            if refusal is not None:
+                                return refusal
+                            result = send_dispatch()
                         except Exception as retry_dispatch_e:
                             # This is itself a completed (or attempted) dispatch call, so
                             # its own outcome is what determines the final classification.
                             logger.error(f"Retry of workflow_dispatch for '{workflow_id}' failed: {retry_dispatch_e}")
                             return WorkflowDispatchResult(outcome=_classify_dispatch_exception(retry_dispatch_e), error=str(retry_dispatch_e))
                         logger.info(f"Successfully triggered workflow '{workflow_id}' after fallback")
-                        return WorkflowDispatchResult(outcome=DispatchOutcome.ACCEPTED)
+                        return result
                     else:
                         logger.warning(f"workflow_dispatch already present in {workflow_id}, 422 might be due to other reasons.")
 
@@ -2120,7 +2206,7 @@ def check_github_actions_and_exit_if_in_progress(
             api = _ci_api_for(client, repo_name, required_permissions=permissions, extra_headers={"Cache-Control": "no-cache"}, subsystem="github-ci-observer")
             authority_key = _ci_authority_key(client, repo_name, required_permissions=permissions)
             for run_id, attempt, head_sha in github_checks.waiting_runs:
-                approve_waiting_deployment(api, authority_key, repo_name, run_id, attempt, head_sha)
+                approve_waiting_deployment(api, authority_key, repo_name, run_id, attempt, head_sha, new_effect_allowed=lambda: assess_pr_automation(client, repo_name, number).allowed)
 
         # If GitHub Actions are still in progress
         if github_checks.in_progress:

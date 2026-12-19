@@ -21,8 +21,8 @@ from .invocation_admission import pr_review_designated
 from .logger_config import get_logger
 from .pr_review_cycle import ContractSnapshot, Finding, StrongPolicyIdentity
 from .prompt_loader import render_prompt
-from .requirement_contract import parse_requirement_contract
-from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker
+from .requirement_contract import parse_requirement_contract, unique_requirement_aliases
+from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
 from .security_utils import redact_string
 from .utils import CommandExecutor, bind_command_execution_cwd, reset_command_execution_cwd
 
@@ -129,7 +129,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         pr_number=review_input.pr_number,
         open_epoch=review_input.open_epoch,
         attempt_sequence=review_input.attempt_sequence,
-        requirements_text=review_input.contract.requirements_text,
+        requirements_text=review_input.contract.adopted_context or review_input.contract.requirements_text,
         audited_head_sha=review_input.audited_head_sha or review_input.head_sha,
         finding_set_revision=review_input.finding_set_revision,
         findings=findings,
@@ -155,7 +155,9 @@ def execute_review(
         basis, refusal = _review_correction_basis(review_input, result)
         try:
             assert_review_workspace_unchanged(basis, refusal)
-        except ReviewChangesProduced:
+        except ReviewChangesProduced as changes:
+            if basis is not None:
+                changes.strong_findings = result
             session_id = getattr(backend_manager, "_last_session_id", None)
             if isinstance(session_id, str) and session_id:
                 backend_manager.release_local_session(session_id)
@@ -166,17 +168,11 @@ def execute_review(
     return result
 
 
-def _review_correction_basis(
-    review_input: ReviewExecutionInput,
-    result: ReviewExecutionResult,
-) -> tuple[Optional[ReviewCorrectionBasis], str]:
-    """Bind a Strong correction to findings about the admitted input revision."""
-    if review_input.mode is not ReviewMode.STRONG_AUDIT or not result.is_complete or result.verdict != "FINDINGS" or not result.findings:
-        return None, "source edits require a complete pre-edit Strong FINDINGS result"
+def _review_manifest(review_input: ReviewExecutionInput) -> tuple[Optional[dict[str, str]], str]:
     declarations: dict[str, list[str]] = {}
     for issue_id in review_input.contract.issue_ids:
         if not re.fullmatch(r"#\d+", issue_id) or issue_id in declarations:
-            return None, "Strong correction has no valid explicit Requirements snapshot"
+            return None, "The Strong report has no valid explicit Requirements snapshot"
         declarations[issue_id] = []
     for line in review_input.contract.requirements_text.splitlines():
         if not line.strip():
@@ -187,37 +183,48 @@ def _review_correction_basis(
         elif len(declarations) == 1 and not line.startswith("Issue "):
             next(iter(declarations.values())).append(line)
         else:
-            return None, "Strong correction Requirement declarations are ambiguous"
+            return None, "The Strong report Requirement declarations are ambiguous"
     manifest: dict[str, str] = {}
     for issue_id, lines in declarations.items():
         if not lines:
             continue
         parsed = parse_requirement_contract(int(issue_id[1:]), "## Requirements\n" + "\n".join(lines))
         if parsed.error or not parsed.entries:
-            return None, "Strong correction has no valid explicit Requirements snapshot"
+            return None, "The Strong report has no valid explicit Requirements snapshot"
         manifest.update((f"{issue_id}/{requirement_id}", text) for requirement_id, text in parsed.entries)
     if not manifest:
-        return None, "Strong correction has no valid explicit Requirements snapshot"
+        return None, "The Strong report has no valid explicit Requirements snapshot"
+    return manifest, ""
+
+
+def _review_correction_basis(
+    review_input: ReviewExecutionInput,
+    result: ReviewExecutionResult,
+) -> tuple[Optional[ReviewCorrectionBasis], str]:
+    """Validate findings about the admitted revision when a reviewer leaves edits."""
+    if review_input.mode is not ReviewMode.STRONG_AUDIT or not result.is_complete or result.verdict != "FINDINGS" or not result.findings:
+        return None, "source edits require a complete pre-edit Strong FINDINGS result"
+    manifest, error = _review_manifest(review_input)
+    if manifest is None:
+        return None, error
     blockers = []
     for finding in result.findings:
-        if len(set(finding.requirement_ids)) != len(finding.requirement_ids):
-            return None, "Strong correction repeats a Requirement binding"
+        if not finding.requirement_ids or len(finding.requirement_texts) != len(finding.requirement_ids) or len(set(finding.requirement_ids)) != len(finding.requirement_ids):
+            return None, "The Strong report repeats a Requirement binding"
         for requirement_id, text in zip(finding.requirement_ids, finding.requirement_texts):
             authoritative_text = manifest.get(requirement_id)
             if authoritative_text is None:
-                return None, "Strong correction does not match a current explicit Requirement"
+                return None, "The Strong report does not match a current explicit Requirement"
             requirement_body = " ".join(authoritative_text.split())
             declaration = f"{requirement_id.rsplit('/', 1)[1]}: {requirement_body}"
             if " ".join(text.split()) not in {requirement_body, declaration}:
-                return None, "Strong correction does not match a current explicit Requirement"
+                return None, "The Strong report does not match a current explicit Requirement"
         evidence = finding.evidence
         if finding.is_regression_gap:
             evidence += f"\nPlausible incorrect implementation: {finding.plausible_incorrect_implementation}" f"\nWhy current tests admit it: {finding.why_tests_admit_it}" f"\nMaterial consequence: {finding.material_consequence}"
         blockers.append(
             ReviewCorrectionBlocker(
                 requirement_ids=finding.requirement_ids,
-                # Preserve the portable finding while retaining authoritative bodies
-                # for the independent publication and recovery Requirements check.
                 requirement_texts=tuple(manifest[requirement_id] for requirement_id in finding.requirement_ids),
                 boundary=finding.affected_boundary,
                 evidence=evidence,
@@ -228,7 +235,9 @@ def _review_correction_basis(
                 kind="TEST_ORACLE" if finding.is_regression_gap else "IMPLEMENTATION",
             )
         )
-    return ReviewCorrectionBasis(review_input.head_sha, review_input.contract.identity, result.verdict, tuple(blockers)), ""
+    basis = ReviewCorrectionBasis(review_input.head_sha, review_input.contract.identity, result.verdict, tuple(blockers))
+    refusal = validate_review_correction_basis_json(basis.to_json(), review_input.head_sha)
+    return (None, refusal) if refusal else (basis, "")
 
 
 def _bounded_review_preview(response: str) -> str:
@@ -511,7 +520,7 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
         return _diagnostic(expected, reviewer_provenance, "Invalid result")
 
     if expected.mode is ReviewMode.STRONG_AUDIT:
-        findings = _parse_findings(raw.get("findings"), expected.round_id, allow_scope=True)
+        findings = _parse_findings(raw.get("findings"), expected, allow_scope=True)
         if findings is None or (verdict == "FINDINGS") != bool(findings) or (verdict == "PASS" and findings):
             return _diagnostic(expected, reviewer_provenance, "Strong finding bundle is incomplete or contradicts verdict")
         return _result(expected, reviewer_provenance, str(verdict), findings=findings)
@@ -531,7 +540,7 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
     unresolved = any(item.status in {"OPEN", "INCONCLUSIVE"} for item in dispositions)
     if verdict == "PASS" and unresolved:
         return _diagnostic(expected, reviewer_provenance, "PASS contradicts unresolved finding dispositions")
-    new_findings = _parse_findings(raw.get("findings", []), expected.round_id)
+    new_findings = _parse_findings(raw.get("findings", []), expected)
     if new_findings is None:
         return _diagnostic(expected, reviewer_provenance, "New ordinary findings are malformed")
     if new_findings and verdict == "PASS":
@@ -539,20 +548,28 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
     return _result(expected, reviewer_provenance, str(verdict), findings=new_findings, dispositions=dispositions, scope=scope, scope_evidence=scope_evidence)
 
 
-def _parse_findings(value: object, origin: str, *, allow_scope: bool = False) -> Optional[Tuple[Finding, ...]]:
+def _parse_findings(value: object, expected: ReviewExecutionInput, *, allow_scope: bool = False) -> Optional[Tuple[Finding, ...]]:
     if not isinstance(value, list):
         return None
     parsed = []
-    required = ("finding_id", "requirement_ids", "requirement_texts", "counterexample", "expected_behavior", "actual_behavior", "evidence", "affected_boundary", "focused_regression_scenario")
+    origin = expected.round_id
+    manifest, _ = _review_manifest(expected)
+    aliases = unique_requirement_aliases(manifest or {})
+    required = ("finding_id", "counterexample", "expected_behavior", "actual_behavior", "evidence", "affected_boundary", "focused_regression_scenario")
     for item in value:
-        if not isinstance(item, dict) or any(key not in item for key in required):
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key].strip() for key in required):
             return None
-        strings = [item[key] for key in required if key not in {"requirement_ids", "requirement_texts"}]
-        if not all(isinstance(part, str) and part.strip() for part in strings):
+        references = item.get("requirement_ids")
+        if not manifest or not isinstance(references, list) or not references:
             return None
-        ids, texts = item["requirement_ids"], item["requirement_texts"]
-        if not isinstance(ids, list) or not ids or not isinstance(texts, list) or len(ids) != len(texts) or not all(isinstance(x, str) and x.strip() for x in ids + texts):
+        ids: list[str] = []
+        for reference in references:
+            if not isinstance(reference, str):
+                return None
+            ids.append(aliases.get(reference, reference))
+        if len(ids) != len(set(ids)) or any(key not in manifest for key in ids):
             return None
+        texts = [manifest[key] for key in ids]
         regression = item.get("is_regression_gap", False)
         if not isinstance(regression, bool):
             return None
@@ -568,7 +585,11 @@ def _parse_findings(value: object, origin: str, *, allow_scope: bool = False) ->
             try:
                 scope = parse_attestation(item["correction_scope"])
             except ValueError:
-                return None
+                if not isinstance(item["correction_scope"], dict) or item["correction_scope"].get("version") != 2:
+                    return None
+                # Preserve the finding and publication; an invalid optional
+                # proposal cannot register a correction birth or send authority.
+                scope = json.dumps(item["correction_scope"], sort_keys=True)
         parsed.append(
             Finding(
                 finding_id=item["finding_id"],

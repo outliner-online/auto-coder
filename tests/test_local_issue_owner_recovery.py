@@ -10,8 +10,15 @@ from auto_coder.automation_engine import AutomationEngine
 from auto_coder.execution_trace import get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotUnavailable
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_issue_job_workspace import git, repository
@@ -23,9 +30,22 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     git(tmp_path, "config", "--global", "user.email", "test@example.com")
     git(tmp_path, "config", "--global", "user.name", "Test")
     snapshot = {"number": 61, "title": "Retained implementation", "state": "open", "body": "## Objective\nUpdate the value.\n\n## Requirements\nREQ-001: Update value.txt.", "labels": []}
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+    from tests.issue_execution_support import adopt_issue
+
+    admitted = adopt_issue("owner/repo", 61)
     github = MagicMock()
-    github.get_issue_dispatch_snapshot_strict.return_value = snapshot
-    github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {"number": 77, "head": {"ref": branch}, "body": "Closes #61"}
+    snapshot.update(admitted.github.issues[61])
+    admitted.github.issues[61] = snapshot
+    for method in ("api_for", "get_issue_dispatch_snapshot_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_parent_issue_details_strict"):
+        getattr(github, method).side_effect = getattr(admitted.github, method)
+
+    github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {
+        "number": 77,
+        "head": {"ref": branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": "Closes #61",
+    }
     engine = AutomationEngine(github, AutomationConfig())
     monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_: None)
     generation = engine._compute_implementation_generation("owner/repo", snapshot, None)
@@ -41,9 +61,33 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     store = LocalJobStore()
     engine.local_job_store = store
     identity = IssueAttemptIdentity("owner", "repo", 61, "attempt-61")
-    guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
-    assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
-    offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 61, "attempt-61", "codex", "implement", execution), identity, guard)
+    guard = IssueDispatchGuard()
+    claim = guard.reserve(identity, CandidateHandoff("codex", "local"))
+    assert claim.admitted
+    contract = ManagedImplementationContracts(github).resolve_attempt("owner/repo", 61, "attempt-61", incarnation=claim.claim_incarnation)
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+        "owner/specifications",
+    )
+    SpecificationPairStore().bind(61, "attempt-61", pair)
+    offered = store.offer_issue(
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            61,
+            "attempt-61",
+            "codex",
+            contract.render(),
+            execution,
+            "owner/specifications",
+            "main",
+            specification_pair_identity=specification_pair_identity(pair),
+            adopted_specification_id=contract.adoption.adoption_id,
+        ),
+        identity,
+        guard,
+    )
     assert offered is not None
     claim = store.claim(offered.job_id)
     assert claim is not None
@@ -53,6 +97,16 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
         return "ACTION_SUMMARY: implemented and verified"
 
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(claim, IssueJobSource("owner/repo", source, "main", "issue-61"), implement)
+    # Model an accepted create whose response was lost.  The later strict
+    # lookup is reconciliation evidence, not attribution from metadata alone.
+    current = store.get(checkpoint.job_id)
+    assert current is not None
+    assert store.record_effect(
+        IssueJobFinalizer._claim(current),
+        "pr_dispatch",
+        "completed",
+        "accepted:77",
+    )
     return engine, slots, store, owner, execution, checkpoint, remote, snapshot
 
 

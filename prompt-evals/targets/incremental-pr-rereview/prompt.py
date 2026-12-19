@@ -58,6 +58,7 @@ def render(context):
         "pr_diff": variables["current_evidence"],
         "claimed_review_threads": variables["review_demand"],
         "prior_test_oracle_gaps": json.dumps([gap], indent=2, sort_keys=True),
+        "prior_requirement_observations": "(No accepted observation-level evidence has been recorded for this PR.)",
         "accepted_strong_findings": "(No accepted Strong audit findings are recorded for this PR.)",
         "correction_references": "null",
         "ordinary_requirement_ids": '["REQ-001"]',

@@ -20,6 +20,7 @@ from auto_coder.pr_processor import _review_feedback_identity
 from auto_coder.review_thread_validation import ClaimedReviewThread
 from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.fixtures.review_specification import ReviewSpecifications
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_local_review_repair import _git, _repository, _request
 
@@ -524,13 +525,14 @@ def test_scoped_human_root_verification_does_not_authorize_thread_resolution(ver
 
 @pytest.mark.parametrize("force", [False, True])
 @pytest.mark.parametrize("status", ["NEEDS_FIX", "NEEDS_TESTS"])
-def test_same_commit_actionable_validation_routes_to_local_repair_even_with_force(monkeypatch, status, force):
+def test_same_commit_actionable_validation_routes_to_local_repair_even_with_force(monkeypatch, tmp_path, status, force):
     from auto_coder.adversarial_validator import AdversarialValidationFinding, AdversarialValidationResult, format_adversarial_finding_comment, format_adversarial_validation_comment
     from auto_coder.local_review_repair import LocalReviewRepairOutcome
     from auto_coder.pr_processor import ClaimedReviewThreadGateState, ReviewRepairRouteDecision, ReviewRepairRouteDisposition, _handle_pr_merge
     from auto_coder.util.gh_cache import PullRequestRoutingMetadata
     from auto_coder.util.github_action import GitHubActionsStatusResult
 
+    ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 42, 7, "## Requirements\nREQ-001: Preserve the reviewed correction.")
     head = "unchanged-commit"
     finding = AdversarialValidationFinding(violated_requirement="REQ-001", counterexample="Original demonstrated counterexample")
     saved = AdversarialValidationResult(result=status, summary="Unresolved original validation", findings=[finding])

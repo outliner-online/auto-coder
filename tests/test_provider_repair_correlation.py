@@ -2,7 +2,7 @@
 
 Covers:
 - AS-001: A real accepted follow-up, then its completion (REQ-001..REQ-004, REQ-007, REQ-010, REQ-011)
-  across Local, Jules, Codex Cloud, and Claude Routine boundaries.
+  across Local, Codex Cloud, and Claude Routine boundaries.
 - AS-002: Known, unavailable, same known state (REQ-004..REQ-006, REQ-008).
 - AS-003: Intervening request and no-code completion (REQ-004..REQ-006).
 - AS-004: Lost acceptance and quota refusal are different (REQ-002, REQ-003, REQ-008, REQ-009).
@@ -92,6 +92,31 @@ def _make_bundle(bundle_id: str, blocker_ids: tuple[str, ...], head_sha: str = H
     )
 
 
+def test_retired_jules_provider_has_no_executable_repair_adapter(coordinator: ProviderRepairCoordinator) -> None:
+    client = MagicMock()
+    bundle = _make_bundle("bnd_retired_jules", ("blk_retired_jules",))
+
+    with pytest.raises(ValueError, match="Unsupported repair provider: jules"):
+        coordinator.get_adapter(ProviderType.JULES.value)
+    with pytest.raises(ValueError, match="Unsupported repair provider: jules"):
+        coordinator.register_adapter(ProviderType.JULES.value, MagicMock())
+    with pytest.raises(ValueError, match="Unsupported repair provider: jules"):
+        coordinator.bind_admission_ticket(
+            API_ORIGIN,
+            REPO,
+            PR_NUMBER,
+            bundle,
+            ProviderType.JULES.value,
+            "historical-jules-session",
+            client=client,
+        )
+
+    client.assert_not_called()
+    assert coordinator.get_adapter(ProviderType.CODEX_CLOUD.value).__class__.__name__ == "CodexCloudRepairAdapter"
+    assert coordinator.get_adapter(ProviderType.CLAUDE_ROUTINE.value).__class__.__name__ == "ClaudeRoutineRepairAdapter"
+    assert ProviderType("jules") is ProviderType.JULES
+
+
 # ---------------------------------------------------------------------------
 # Mock Native Provider Objects
 # ---------------------------------------------------------------------------
@@ -125,29 +150,6 @@ class MockCodexCloudClient:
         return True
 
 
-class MockJulesClient:
-    def __init__(self, session_dict: Optional[dict[str, Any]] = None):
-        self.session_data: dict[str, Any] = (
-            session_dict
-            if session_dict is not None
-            else {
-                "id": "jules-task-1",
-                "state": "IN_PROGRESS",
-                "updateTime": "2026-09-19T00:00:00Z",
-                "messages": [],
-                "outputs": {},
-            }
-        )
-        self.send_call_count = 0
-
-    def get_session(self, session_id: str) -> dict[str, Any]:
-        return self.session_data
-
-    def send_followup(self, task_id: str, message: str) -> bool:
-        self.send_call_count += 1
-        return True
-
-
 class MockClaudeRoutineClient:
     def __init__(self, task: Optional[CloudTask] = None):
         self.current_task: Optional[CloudTask] = task or CloudTask(
@@ -171,7 +173,7 @@ class MockClaudeRoutineClient:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("provider", ["local", "jules", "codex-cloud", "claude-routine"])
+@pytest.mark.parametrize("provider", ["local", "codex-cloud", "claude-routine"])
 def test_as001_real_accepted_followup_then_completion(coordinator: ProviderRepairCoordinator, provider: str) -> None:
     """AS-001: For each provider and local execution, drive the supported repair entry
 
@@ -186,15 +188,6 @@ def test_as001_real_accepted_followup_then_completion(coordinator: ProviderRepai
     client: Any = None
     if provider == "codex-cloud":
         client = MockCodexCloudClient([MockWhamTurn("asst_turn_0", "assistant")])
-    elif provider == "jules":
-        client = MockJulesClient(
-            {
-                "id": owner_id,
-                "state": "IN_PROGRESS",
-                "updateTime": "2026-09-19T01:00:00Z",
-                "messages": [],
-            }
-        )
     elif provider == "claude-routine":
         client = MockClaudeRoutineClient(
             CloudTask(
@@ -234,13 +227,6 @@ def test_as001_real_accepted_followup_then_completion(coordinator: ProviderRepai
     if provider == "codex-cloud":
         client.turns.append(MockWhamTurn("user_turn_1", "user", content="Fix the issue"))
         client.turns.append(MockWhamTurn("asst_turn_1", "assistant", content="Fixed the issue with code change"))
-    elif provider == "jules":
-        client.session_data = {
-            "id": owner_id,
-            "state": "COMPLETED",
-            "updateTime": "2026-09-19T02:00:00Z",
-            "outputs": {"pullRequest": "https://github.com/owner/repo/pull/1"},
-        }
     elif provider == "claude-routine":
         client.current_task = CloudTask(
             task_id=owner_id,
@@ -304,18 +290,12 @@ def test_as002_known_unavailable_same_known_state(coordinator: ProviderRepairCoo
     """
     blocker_id = "blk_as002"
     bundle = _make_bundle("bnd_as002", (blocker_id,))
-    owner_id = "jules-session-as002"
-
-    old_session = {
-        "id": owner_id,
-        "state": "COMPLETED",
-        "updateTime": "2026-09-19T01:00:00Z",
-        "outputs": {"pullRequest": "pr-1"},
-    }
-    client = MockJulesClient(old_session)
+    owner_id = "claude-session-as002"
+    baseline_time = datetime(2026, 9, 19, 1, 0, 0, tzinfo=timezone.utc)
+    client = MockClaudeRoutineClient(CloudTask(task_id=owner_id, state=CloudTaskState.COMPLETED, updated_at=baseline_time))
 
     # 1. Bind ticket and dispatch repair
-    ticket = coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle, ProviderType.JULES.value, owner_id, client=client)
+    ticket = coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle, ProviderType.CLAUDE_ROUTINE.value, owner_id, client=client)
     coordinator.dispatch_repair(ticket, "Fix please", owner_id, ticket.expected_epoch, client=client)
 
     # Observation is temporarily unavailable or returns same old timestamp
@@ -323,7 +303,7 @@ def test_as002_known_unavailable_same_known_state(coordinator: ProviderRepairCoo
     assert corr_obs.completion_status == CorrectionCompletionStatus.UNAVAILABLE
 
     # Reveal same old state with refreshed timestamp (same updateTime <= baseline)
-    old_session["updateTime"] = "2026-09-19T01:00:00Z"  # Still at baseline
+    client.current_task = CloudTask(task_id=owner_id, state=CloudTaskState.COMPLETED, updated_at=baseline_time)
     corr_obs_refreshed = coordinator.observe_and_correlate_completion(ticket, client=client)
     assert corr_obs_refreshed.completion_status == CorrectionCompletionStatus.UNAVAILABLE
 
@@ -334,21 +314,12 @@ def test_as002_known_unavailable_same_known_state(coordinator: ProviderRepairCoo
     assert gen.lifecycle_state == GenerationLifecycleState.CONFIRMED_DELIVERED
 
     # 2. Test PAUSED state: PAUSED must never count as completed correction (REQ-005)
-    client.session_data = {
-        "id": owner_id,
-        "state": "AWAITING_USER_FEEDBACK",
-        "updateTime": "2026-09-19T03:00:00Z",  # Advanced timestamp
-    }
+    client.current_task = CloudTask(task_id=owner_id, state=CloudTaskState.PAUSED, updated_at=datetime(2026, 9, 19, 3, 0, 0, tzinfo=timezone.utc))
     corr_obs_paused = coordinator.observe_and_correlate_completion(ticket, client=client)
     assert corr_obs_paused.completion_status == CorrectionCompletionStatus.UNAVAILABLE
 
     # 3. Test completion from another task (task ID mismatch) (REQ-006)
-    client.session_data = {
-        "id": "foreign-task-999",
-        "state": "COMPLETED",
-        "updateTime": "2026-09-19T04:00:00Z",
-        "outputs": {"pullRequest": "pr-foreign"},
-    }
+    client.current_task = CloudTask(task_id="foreign-task-999", state=CloudTaskState.COMPLETED, updated_at=datetime(2026, 9, 19, 4, 0, 0, tzinfo=timezone.utc))
     corr_obs_foreign = coordinator.observe_and_correlate_completion(ticket, client=client)
     assert corr_obs_foreign.completion_status == CorrectionCompletionStatus.UNAVAILABLE
 
@@ -478,12 +449,12 @@ def test_as004_generic_false_or_lost_response_is_indeterminate(coordinator: Prov
     """
     blocker_id = "blk_as004_indet"
     bundle = _make_bundle("bnd_as004_indet", (blocker_id,))
-    owner_id = "task_jules_indet"
+    owner_id = "task_claude_indet"
 
-    client = MockJulesClient()
+    client = MockClaudeRoutineClient()
     client.send_followup = MagicMock(return_value=False)  # Generic False
 
-    ticket = coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle, ProviderType.JULES.value, owner_id, client=client)
+    ticket = coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle, ProviderType.CLAUDE_ROUTINE.value, owner_id, client=client)
     deliv_obs = coordinator.dispatch_repair(ticket, "Fix", owner_id, ticket.expected_epoch, client=client)
 
     assert deliv_obs.delivery_status == DeliveryStatus.INDETERMINATE
@@ -496,7 +467,7 @@ def test_as004_generic_false_or_lost_response_is_indeterminate(coordinator: Prov
     # Outstanding slot is held, blocking another speculative admission (REQ-003)
     bundle_new = _make_bundle("bnd_speculative", (blocker_id,))
     with pytest.raises(AdmissionRefusalError, match="already has outstanding generation"):
-        coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle_new, ProviderType.JULES.value, owner_id, client=client)
+        coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle_new, ProviderType.CLAUDE_ROUTINE.value, owner_id, client=client)
 
 
 # ---------------------------------------------------------------------------
@@ -583,10 +554,10 @@ def test_as006_owner_or_epoch_change_refuses_dispatch(coordinator: ProviderRepai
     """
     blocker_id = "blk_as006_owner"
     bundle = _make_bundle("bnd_as006_owner", (blocker_id,))
-    owner_id = "task_jules_as006"
+    owner_id = "task_claude_as006"
 
-    client = MockJulesClient()
-    ticket = coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle, ProviderType.JULES.value, owner_id, client=client)
+    client = MockClaudeRoutineClient()
+    ticket = coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle, ProviderType.CLAUDE_ROUTINE.value, owner_id, client=client)
 
     # Attempt dispatch with a different owner task
     with pytest.raises(OwnerMismatchError, match="Authoritative owner task changed"):
@@ -643,7 +614,7 @@ def test_req008_reconstruction_after_restart(db_paths: tuple[Path, Path]) -> Non
 def test_req001_provider_routing_preserves_canonical_blocker_and_allowance_identity(
     coordinator: ProviderRepairCoordinator,
 ) -> None:
-    """REQ-001: Provider routing across Codex Cloud, Jules, and Local must NOT
+    """REQ-001: Provider routing across Codex Cloud, Claude Routine, and Local must NOT
 
     change canonical blocker or allowance identity. Allowance failure counts
     accumulate across provider switches up to exhaustion.
@@ -663,18 +634,32 @@ def test_req001_provider_routing_preserves_canonical_blocker_and_allowance_ident
     s1 = coordinator.settle_validation_results(vb1, [ValidationObservation(blocker_id=blocker_id, still_unmet=True, validation_seq=vb1.completion_seq + 1)])
     assert s1.get_blocker_allowance(blocker_id).failed_count == 1
 
-    # Generation 2: via Jules
-    client_jules = MockJulesClient({"id": "task_jules", "state": "IN_PROGRESS", "updateTime": "2026-09-19T01:00:00Z"})
-    t2 = coordinator.bind_admission_ticket(API_ORIGIN, REPO, PR_NUMBER, bundle, ProviderType.JULES.value, "task_jules", client=client_jules)
+    # Generation 2: via Claude Routine
+    client_claude = MockClaudeRoutineClient(
+        CloudTask(
+            task_id="task_claude",
+            state=CloudTaskState.RUNNING,
+            updated_at=datetime(2026, 9, 19, 1, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+    t2 = coordinator.bind_admission_ticket(
+        API_ORIGIN,
+        REPO,
+        PR_NUMBER,
+        bundle,
+        ProviderType.CLAUDE_ROUTINE.value,
+        "task_claude",
+        client=client_claude,
+    )
     s2 = coordinator.allowance_ledger.get_snapshot(API_ORIGIN, REPO, PR_NUMBER)
-    coordinator.dispatch_repair(t2, "Fix 2", "task_jules", s2.epoch, client=client_jules)
-    client_jules.session_data = {
-        "id": "task_jules",
-        "state": "COMPLETED",
-        "updateTime": "2026-09-19T02:00:00Z",
-        "outputs": {"pullRequest": "pr-2"},
-    }
-    coordinator.observe_and_correlate_completion(t2, client=client_jules)
+    coordinator.dispatch_repair(t2, "Fix 2", "task_claude", s2.epoch, client=client_claude)
+    client_claude.current_task = CloudTask(
+        task_id="task_claude",
+        state=CloudTaskState.COMPLETED,
+        updated_at=datetime(2026, 9, 19, 2, 0, 0, tzinfo=timezone.utc),
+        pull_request="pr-2",
+    )
+    coordinator.observe_and_correlate_completion(t2, client=client_claude)
     vb2 = coordinator.capture_validation_evidence(t2, HEAD_SHA)
     s2 = coordinator.settle_validation_results(vb2, [ValidationObservation(blocker_id=blocker_id, still_unmet=True, validation_seq=vb2.completion_seq + 1)])
     assert s2.get_blocker_allowance(blocker_id).failed_count == 2

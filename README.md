@@ -139,7 +139,6 @@ auto-coder process-issues [OPTIONS]
 
 - `--repo TEXT`: GitHub repository (owner/repo). Auto-detected if not specified.
 - `--github-token TEXT`: GitHub API token.
-- `--jules-mode / --no-jules-mode`: Run in jules mode (default: on).
 - `--disable-labels / --no-disable-labels`: Disable GitHub label operations (default: false).
 - `--skip-main-update / --no-skip-main-update`: Skip merging base branch into PR when checks fail (default: skip).
 - `--ignore-dependabot-prs / --no-ignore-dependabot-prs`: Skip all dependency-bot PRs (Dependabot/Renovate/[bot]), including ready ones (default: false).
@@ -507,111 +506,19 @@ When you run `auto-coder process` from a non-main branch, the system automatical
 3. If PR found, resumes work on that PR
 4. If no PR found, extracts issue number from branch name (e.g., `fix/123-description` → issue #123)
 
-## Parent Issue Auto-Reopen
+## Issue work and specification PRs
 
-When processing child issues in a parent-child relationship, Auto-Coder automatically handles closed parent issues:
+Create the product Issue with a short, fixed Objective and relevant context. Configure a distinct specification repository. For a family, link the children to their tracking parent in GitHub and declare each child's direct prerequisites with `Blocked-By:`. The authorized owner can apply `review-ready` to the Issue or tracking parent. Auto-Coder validates the [submitted family](docs/client-features/managed-family-submission.md), synchronizes the declared dependencies and confirms them on GitHub before drafting the specification PR. Write stable requirements and acceptance scenarios in `changes/<product Issue number>.md`. The approved commit and path identify the contract for implementation and product PR review.
 
-### Auto-Reopen Behavior
+Alternatively, establish matching native dependencies first and submit explicitly.
 
-**When processing a child issue whose parent is closed:**
-1. The system automatically reopens the parent issue before continuing
-2. Branch selection and base branch selection use the parent issue context
-3. Attempt tracking operates within the parent issue context
-4. This ensures proper workflow continuity and prevents branch naming conflicts
-
-### Why This Matters
-
-This behavior is critical for maintaining consistency when:
-- Working with hierarchical issue structures
-- Managing parent-child issue dependencies
-- Ensuring branch and attempt tracking remain coherent
-- Preventing branch naming and base selection issues during child issue processing
-
-### Example
-
-If you have issue #100 (parent) with child issue #101:
-- Issue #101 is being processed
-- Issue #100 (parent) is closed
-- Auto-Coder automatically reopens #100
-- All branch operations and attempts now use #100's context
-- Processing continues with proper parent context maintained
-
-## Parent Issue Context Injection
-
-When processing sub-issues (child issues), Auto-Coder automatically injects parent issue context into LLM prompts to help maintain awareness of the broader context.
-
-### What is Parent Issue Context?
-
-**Parent Issue Context** is a feature that automatically retrieves and includes a parent issue's description and details when processing its sub-issues. This gives the LLM a complete understanding of the larger goal while maintaining focus on the specific sub-issue implementation.
-
-### When and Why It's Used
-
-**When:**
-- Only for sub-issues (issues that have a parent issue)
-- Automatically detected and applied during issue processing
-- Works across all prompt types (default, bug fix, urgent, breaking-change)
-
-**Why:**
-- Helps the LLM understand the broader context and goals
-- Ensures sub-issue implementations align with parent requirements
-- Provides visibility into the overall feature or project scope
-- Enables better decision-making during implementation
-
-### How It Works
-
-When processing a sub-issue:
-
-1. **Detection**: Auto-Coder detects if the issue has a parent using GitHub's sub-issues API
-2. **Context Retrieval**: Fetches the parent issue's title, body, and details
-3. **Prompt Injection**: Injects parent context into the LLM prompt with explicit scope limitations
-4. **LLM Processing**: The LLM receives both sub-issue and parent context to make informed decisions
-
-### Scope Limitations
-
-To prevent over-implementation, the feature includes **explicit scope limitations** in the prompt:
-
-```
-PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-This issue is a sub-issue of #<parent_number>: <parent_title>
-
-Parent Issue Description:
-<parent_body>...
-
-IMPORTANT SCOPE LIMITATIONS:
-- The parent issue content above is for CONTEXT ONLY
-- Implementation must be LIMITED to the current sub-issue scope (Issue #<number>)
-- Changes should align with parent goals but only implement the specific requirements of this sub-issue
-- Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
+```sh
+auto-coder management submit-work --repo example/product --issue 17 --request-id operator-17
 ```
 
-### Example Scenario
+A tracking parent coordinates its direct children. Independent children can start after their own specification adoption. A dependent child also waits for verified delivery by each prerequisite. Completed product work can release the next child while specification cleanup proceeds. The Issue links to the adopted file at its historical commit, including when per-requirement verification finds that the product already satisfies the contract and no product PR is needed.
 
-**Parent Issue #200**: "Implement user authentication system"
-
-**Sub-Issue #201**: "Add password reset functionality"
-
-When processing sub-issue #201:
-- The LLM receives context about the parent authentication system
-- Understands that password reset is part of a larger authentication feature
-- Remains focused on implementing only the password reset functionality
-- Ensures the implementation aligns with the overall authentication architecture
-
-### Benefits
-
-1. **Informed Decisions**: LLM can make better implementation choices with full context
-2. **Architectural Consistency**: Sub-issues align with overall parent goals
-3. **Reduced Rework**: Fewer implementation conflicts between parent and children
-4. **Better Testing**: Tests consider parent context for more comprehensive coverage
-
-### Technical Details
-
-- Uses GitHub's GraphQL API with the `sub_issues` feature flag
-- Retrieves parent issue via `get_parent_issue_details()` and `get_parent_issue_body()`
-- Injects context into all label-based prompts (default, bug, urgent, breaking-change, etc.)
-- Does not affect regular issues without parent issues
-- Branch and attempt tracking also respect parent-child relationships
-
-For complete technical documentation, see [docs/parent_issue_context.md](docs/parent_issue_context.md).
+For installation, submission, migration of existing queues, and activation of a single writer, see the [operator cutover runbook](docs/client-features/specification-workflow-cutover.md). For authoring a family, use the [repository preflight](docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md).
 
 ## Configuration
 
@@ -857,83 +764,14 @@ Auto-Coder supports multiple backend types. When using custom backend names, you
 | `gemini` | Google Gemini | Antigravity CLI | Direct Google API integration |
 | `qwen` | Qwen Code | Qwen CLI | Native Qwen CLI with OAuth |
 | `claude` | Anthropic Claude | Claude CLI | Direct Anthropic API integration |
-| `jules` | Jules AI Assistant | Jules CLI | Session-based AI with PR feedback loop |
 | `auggie` | Auggie | Auggie CLI (`npm install -g @augmentcode/auggie`) | Auggie integration |
 
-**Important:** Custom backend names require the `backend_type` field. Standard backend names (`codex`, `gemini`, `qwen`, `claude`, `jules`, `auggie`) work without this field.
+**Important:** Custom backend names require the `backend_type` field. Standard backend names (`codex`, `gemini`, `qwen`, `claude`, `auggie`) work without this field.
 
 For more details, see:
 - [Configuration Guide](docs/configuration.md)
 - [OpenRouter Setup Guide](OPENROUTER_SETUP.md)
 - [Example Configuration File](docs/llm_backend_config.example.toml)
-
-### Jules Mode Configuration
-
-Jules mode is a special operational mode that adds the `jules` label to issues and processes them using the Jules AI assistant. Jules mode can be enabled in two ways:
-
-#### 1. CLI Flag (Per-Command)
-
-You can enable or disable Jules mode for each command using the `--jules-mode` or `--no-jules-mode` flag:
-
-```bash
-# Enable Jules mode (default: ON)
-auto-coder process-issues --jules-mode
-
-# Disable Jules mode
-auto-coder process-issues --no-jules-mode
-```
-
-Jules mode is **ON by default** for `process-issues` commands.
-
-#### 2. Configuration File (Persistent)
-
-You can configure Jules as a backend in your `llm_config.toml` file for persistent settings:
-
-```toml
-[backend]
-# Add jules to your backend order
-order = ["jules", "antigravity", "codex", "claude"]
-default = "codex"
-
-[backends.jules]
-enabled = true
-backend_type = "jules"
-# No additional configuration needed - uses Jules CLI with OAuth
-```
-
-**Configuration Options:**
-
-- **`enabled`**: Set to `true` to enable Jules backend, `false` to disable (default: true)
-- **`backend_type`**: Must be set to `"jules"` for Jules backend configuration
-- **`model`**: Optional - Jules model name (defaults to Jules CLI default)
-- **`temperature`**: Optional - Controls randomness (default: 0.7)
-- **`timeout`**: Optional - Request timeout in seconds (default: 300)
-- **`max_retries`**: Optional - Maximum retry attempts (default: 3)
-
-**Notes:**
-- Jules uses OAuth authentication - no API keys required
-- Requires Jules CLI to be installed and authenticated
-- Sessions are tracked in `~/.auto-coder/<repo>/cloud.csv` files
-- Jules automatically comments on issues with session information
-
-**Issue timeout fallback:**
-
-When a Jules session works on an issue for longer than `[jules].issue_pr_timeout_hours`
-(default: 12) without opening a pull request, Auto-Coder sends a `stop` message to the
-session, increments the attempt counter of the issue, and implements the issue with the
-`backend_with_high_score` backend instead. The `@auto-coder` label stays on the issue for
-the whole hand-over so no other instance starts working on it in parallel:
-
-```toml
-# config.toml
-[jules]
-issue_pr_timeout_hours = 12
-```
-
-Sessions that already produced a PR, issues that already have a linked PR, and closed
-issues are never taken away from Jules.
-
-For more details about Jules mode architecture and migration from legacy Jules label logic, see the [Migration Guide: v2026.2.0](docs/MIGRATION_GUIDE_v2026.2.0.md).
 
 ### Retry Configuration
 
@@ -1645,7 +1483,6 @@ For detailed usage patterns, see [GLOBAL_BACKEND_MANAGER_USAGE.md](GLOBAL_BACKEN
 Execution results are saved in JSON format in the `~/.auto-coder/{repository}/` directory:
 
 - `automation_report_*.json`: Results of automation processing (saved per repository)
-- `jules_automation_report_*.json`: Results of automation processing in Jules mode
 
 Example: For `owner/repo` repository, reports are saved in `~/.auto-coder/owner_repo/`.
 

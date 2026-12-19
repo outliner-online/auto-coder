@@ -2,21 +2,32 @@
 
 import json
 import math
+import os
+import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 
+from .issue_provider_deferral import IssueProviderReadDeferral
 from .logger_config import get_logger
 
 logger = get_logger(__name__)
+_WaitResult = TypeVar("_WaitResult")
 
 ISSUE_STABILIZATION_SECONDS = 60
+PROCESSING_FAILURE_BACKOFF_SECONDS = 60
 CI_RECONCILIATION_SECONDS = 300
+CI_CORRELATION_INTERVAL_SECONDS = 300
+EXTERNAL_MERGE_APPROVAL_WAIT = "Awaiting retained open-PR approval"
+EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS = 300
+_PRODUCT_APPROVAL_RECHECK_REQUESTED = "Fresh evidence during product approval reconciliation"
 
 
 def issue_stabilization_deadline(created_at: str) -> Optional[float]:
@@ -220,6 +231,12 @@ class DurableInvalidationQueue:
                 PRIMARY KEY(repository, delivery_id, pr_number),
                 FOREIGN KEY(repository, delivery_id) REFERENCES ci_webhook_deliveries(repository, delivery_id)
             );
+            CREATE TABLE IF NOT EXISTS ci_provisional_wakes (
+                repository TEXT NOT NULL, delivery_id TEXT NOT NULL,
+                pr_number INTEGER NOT NULL, applied INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(repository, delivery_id, pr_number),
+                FOREIGN KEY(repository, delivery_id) REFERENCES ci_webhook_deliveries(repository, delivery_id)
+            );
             CREATE TABLE IF NOT EXISTS ci_pending_prs (
                 repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
                 observation_epoch INTEGER NOT NULL, first_seen REAL NOT NULL,
@@ -231,6 +248,11 @@ class DurableInvalidationQueue:
                 observation_epoch INTEGER NOT NULL, first_seen REAL NOT NULL,
                 latest_seen REAL NOT NULL, eligible_at REAL NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('pending', 'processing')),
+                PRIMARY KEY(repository, head_sha)
+            );
+            CREATE TABLE IF NOT EXISTS ci_correlation_schedule (
+                repository TEXT NOT NULL, head_sha TEXT NOT NULL,
+                not_before REAL NOT NULL,
                 PRIMARY KEY(repository, head_sha)
             );
             CREATE TABLE IF NOT EXISTS ci_watches (
@@ -323,6 +345,10 @@ class DurableInvalidationQueue:
         if "capacity_waiting" not in invalidation_columns:
             self._connection.execute("ALTER TABLE entity_invalidations ADD COLUMN capacity_waiting INTEGER NOT NULL DEFAULT 0")
         ci_delivery_columns = {row[1] for row in self._connection.execute("PRAGMA table_info(ci_webhook_deliveries)")}
+        if "correlation_pending" not in ci_delivery_columns:
+            with self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                self._connection.execute("ALTER TABLE ci_webhook_deliveries ADD COLUMN correlation_pending INTEGER NOT NULL DEFAULT 0")
         for column in ("job_id", "conclusion"):
             if column not in ci_delivery_columns:
                 self._connection.execute(f"ALTER TABLE ci_webhook_deliveries ADD COLUMN {column} TEXT")
@@ -366,6 +392,92 @@ class DurableInvalidationQueue:
                 INSERT INTO github_deliveries SELECT * FROM github_deliveries_v2;
                 DROP TABLE github_deliveries_v2;
                 """)
+        try:
+            self._connection.execute("CREATE INDEX IF NOT EXISTS github_delivery_entity_events ON github_deliveries(repository,entity_type,entity_number,event_type)")
+        except sqlite3.Error:
+            pass  # Optional negative-reuse indexing cannot gate queue initialization.
+        self._reconcile_ci_correlations()
+        self._queue_path = path.absolute()
+        self._ci_waits_available = str(path) != ":memory:" and bool(self._with_ci_waits(lambda _: True, initialize=True))
+
+    def _with_ci_waits(self, operation: Callable[[sqlite3.Connection], _WaitResult], *, initialize: bool = False) -> Optional[_WaitResult]:
+        """Never attach comparison storage to the queue or wait for its locks."""
+        columns = """(
+                repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL, workflow_id TEXT NOT NULL,
+                observation_epoch INTEGER NOT NULL, last_attempt_at REAL,
+                next_reconcile_at REAL NOT NULL, fingerprint TEXT NOT NULL,
+                PRIMARY KEY(repository, pr_number, head_sha, workflow_id)
+            )"""
+        try:
+            side = Path(str(self._queue_path.resolve()) + ".ci-waits")
+            directory = side.resolve().parent
+            if not directory.stat().st_mode & 0o222 or not os.access(directory, os.W_OK):
+                raise PermissionError("CI comparison journal directory is not writable")
+            if side.exists() and (not side.is_file() or not side.stat().st_mode & 0o222):
+                raise PermissionError("CI comparison file is read-only")
+            # Only startup may initialize a new file. Reopen for every operation
+            # so an unlinked file or a revoked permission cannot supply evidence.
+            uri = side.as_uri() + ("?mode=rwc" if initialize else "?mode=rw")
+            with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db, db:
+                db.execute("BEGIN" if initialize else "BEGIN IMMEDIATE")
+                if initialize and db.execute("PRAGMA page_count").fetchone()[0] == 0:
+                    db.execute("CREATE TABLE ci_waits " + columns)
+                schema = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL LIMIT 2").fetchall()
+                if schema != [("CREATE TABLE ci_waits " + columns,)]:
+                    raise sqlite3.DatabaseError("Unrecognized CI comparison schema")
+                db.execute("DELETE FROM ci_waits WHERE 0")
+                return operation(db)
+        except Exception as exc:
+            # Only comparison I/O runs inside this boundary. Native SQL errors
+            # must still propagate and roll back the queue transaction.
+            logger.warning(f"CI wait evidence unavailable, retaining ordinary admission: {exc}")
+            return None
+
+    def _reconcile_ci_correlations(self) -> None:
+        """Resume normal legacy handoffs without reinterpreting settled history."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            # A scope's epoch counts its deduplicated numberless receipts.
+            # They are the newest unmapped receipts for that repository/SHA:
+            # legacy completion atomically maps them all (or settles empty)
+            # and deletes the scope. Use insertion order, not wall-clock time,
+            # so older settled-empty receipts cannot reenter a later scope.
+            self._connection.execute("""WITH ranked AS (
+                SELECT d.rowid AS receipt_rowid, c.observation_epoch,
+                    ROW_NUMBER() OVER (PARTITION BY d.repository, d.head_sha ORDER BY d.rowid DESC) AS position
+                FROM ci_webhook_deliveries d JOIN ci_correlations c
+                    ON c.repository = d.repository AND c.head_sha = d.head_sha
+                WHERE NOT EXISTS (SELECT 1 FROM ci_delivery_targets t
+                    WHERE t.repository = d.repository AND t.delivery_id = d.delivery_id))
+                UPDATE ci_webhook_deliveries SET correlation_pending = rowid IN (
+                    SELECT receipt_rowid FROM ranked WHERE position <= observation_epoch)
+                WHERE correlation_pending = 1 OR EXISTS (SELECT 1 FROM ci_correlations c
+                    WHERE c.repository = ci_webhook_deliveries.repository
+                      AND c.head_sha = ci_webhook_deliveries.head_sha)""")
+            self._connection.execute("""UPDATE ci_provisional_wakes SET applied = 1
+                WHERE applied = 0 AND EXISTS (SELECT 1 FROM ci_delivery_targets t
+                    WHERE t.repository = ci_provisional_wakes.repository
+                      AND t.delivery_id = ci_provisional_wakes.delivery_id
+                      AND t.pr_number = ci_provisional_wakes.pr_number AND t.applied = 1)""")
+            # Legacy promotion can consume the batch without marking our
+            # provisional pair. Requeue that unacknowledged wake once; normal
+            # candidate promotion always marks the pair in the same transaction.
+            self._connection.execute("""INSERT INTO ci_pending_prs
+                SELECT p.repository, p.pr_number, COUNT(*), MIN(d.received_at), MAX(d.received_at),
+                    MIN(MIN(d.received_at) + 10, MAX(d.received_at) + 2)
+                FROM ci_provisional_wakes p JOIN ci_webhook_deliveries d USING(repository, delivery_id)
+                WHERE p.applied = 0 AND NOT EXISTS (SELECT 1 FROM ci_pending_prs b
+                    WHERE b.repository = p.repository AND b.pr_number = p.pr_number)
+                GROUP BY p.repository, p.pr_number""")
+            # Preserve both candidate success floors and legacy retry deadlines.
+            self._connection.execute("""INSERT INTO ci_correlation_schedule
+                SELECT repository, head_sha, eligible_at FROM ci_correlations WHERE 1
+                ON CONFLICT(repository, head_sha) DO UPDATE
+                SET not_before = MAX(not_before, excluded.not_before)""")
+            self._connection.execute("""UPDATE ci_correlations SET eligible_at = MAX(eligible_at,
+                (SELECT not_before FROM ci_correlation_schedule s
+                 WHERE s.repository = ci_correlations.repository AND s.head_sha = ci_correlations.head_sha))""")
 
     @staticmethod
     def _receipt(row: tuple[Any, ...]) -> ReevaluationReceipt:
@@ -497,10 +609,32 @@ class DurableInvalidationQueue:
                  generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END""",
             (identity.repository, identity.entity_type, identity.number),
         )
+        self._release_passive_product_wait(identity)
         if row is None:
             return InvalidationDisposition.NEW_PENDING, 1
         disposition = InvalidationDisposition.FOLLOWUP_REQUIRED if row[0] == "processing" else InvalidationDisposition.COALESCED
         return disposition, int(row[1]) + (1 if row[0] == "processing" else 0)
+
+    def _release_passive_product_wait(self, identity: EntityIdentity) -> None:
+        """Inside an intake transaction, revoke only the unchanged approval wait."""
+        if identity.entity_type == "pr":
+            # The existing reason field carries a one-evaluation wake marker;
+            # no shared-queue schema change or native evidence is manufactured.
+            # An independent future retry retains both its reason and deadline.
+            self._connection.execute(
+                """UPDATE entity_invalidations
+                   SET retry_not_before = CASE WHEN deferral_reason = ? THEN NULL ELSE retry_not_before END,
+                       deferral_api_origin = CASE WHEN deferral_reason = ? THEN NULL ELSE deferral_api_origin END,
+                       deferral_reason = CASE
+                           WHEN state = 'processing' AND
+                               (deferral_reason = ? OR retry_not_before IS NULL OR retry_not_before <= ?)
+                           THEN ?
+                           WHEN deferral_reason = ? THEN NULL
+                           ELSE deferral_reason END
+                   WHERE repository = ? AND entity_type = 'pr' AND entity_number = ?
+                   """,
+                (EXTERNAL_MERGE_APPROVAL_WAIT, EXTERNAL_MERGE_APPROVAL_WAIT, EXTERNAL_MERGE_APPROVAL_WAIT, time.time(), _PRODUCT_APPROVAL_RECHECK_REQUESTED, EXTERNAL_MERGE_APPROVAL_WAIT, identity.repository, identity.number),
+            )
 
     def accept_ci_delivery(self, delivery: CIWebhookDelivery, now: Optional[float] = None) -> bool:
         """Atomically retain a CI delivery and advance its durable observation scopes."""
@@ -515,9 +649,20 @@ class DurableInvalidationQueue:
             )
             if cursor.rowcount == 0:
                 return False
-            for number in delivery.pull_request_numbers:
+            # Local watches route a wake, never settle authoritative membership.
+            numbers = set(delivery.pull_request_numbers)
+            if delivery.head_sha:
+                numbers.update(
+                    row[0]
+                    for row in self._connection.execute(
+                        "SELECT DISTINCT pr_number FROM ci_watches WHERE repository = ? AND head_sha = ? AND active = 1",
+                        (delivery.repository, delivery.head_sha),
+                    )
+                )
+            for number in sorted(numbers):
+                target_table = "ci_delivery_targets" if delivery.pull_request_numbers else "ci_provisional_wakes"
                 self._connection.execute(
-                    "INSERT INTO ci_delivery_targets(repository, delivery_id, pr_number) VALUES (?, ?, ?)",
+                    f"INSERT INTO {target_table}(repository, delivery_id, pr_number) VALUES (?, ?, ?)",
                     (delivery.repository, delivery.delivery_id, number),
                 )
                 prior_batch = self._connection.execute("SELECT first_seen FROM ci_pending_prs WHERE repository = ? AND pr_number = ?", (delivery.repository, number)).fetchone()
@@ -528,16 +673,32 @@ class DurableInvalidationQueue:
                 self._advance_ci_batch_watches(delivery, number, received, prior_batch is None)
             if not delivery.pull_request_numbers and delivery.head_sha:
                 self._connection.execute(
+                    "UPDATE ci_webhook_deliveries SET correlation_pending = 1 WHERE repository = ? AND delivery_id = ?",
+                    (delivery.repository, delivery.delivery_id),
+                )
+                schedule = self._connection.execute(
+                    "SELECT not_before FROM ci_correlation_schedule WHERE repository = ? AND head_sha = ?",
+                    (delivery.repository, delivery.head_sha),
+                ).fetchone()
+                not_before = float(schedule[0]) if schedule else 0.0
+                self._connection.execute(
                     """INSERT INTO ci_correlations(repository, head_sha, observation_epoch,
                            first_seen, latest_seen, eligible_at, state)
                        VALUES (?, ?, 1, ?, ?, ?, 'pending')
                        ON CONFLICT(repository, head_sha) DO UPDATE SET
                            observation_epoch = observation_epoch + 1,
                            latest_seen = excluded.latest_seen,
-                           eligible_at = MIN(first_seen + 10, excluded.latest_seen + 2),
+                           eligible_at = MAX(?, MIN(first_seen + 10, excluded.latest_seen + 2)),
                            state = 'pending'""",
-                    (delivery.repository, delivery.head_sha, received, received, received + 2),
+                    (delivery.repository, delivery.head_sha, received, received, max(received + 2, not_before), not_before),
                 )
+            try:
+                from .util.gh_cache import evict_github_entity_cache
+
+                for number in numbers.difference(delivery.pull_request_numbers):
+                    evict_github_entity_cache(delivery.repository, "pr", number)
+            except Exception as exc:
+                logger.debug(f"Failed to evict locally routed CI PR cache: {exc}")
             return True
 
     def ci_recovery_signal_state(self, repository: str, head_sha: str) -> tuple[bool, bool]:
@@ -609,22 +770,156 @@ class DurableInvalidationQueue:
             )
         return True
 
-    def promote_due_ci_watches(self, repository: str, now: Optional[float] = None) -> int:
-        """Promote only due targeted watches and retain their 300-second clock."""
-        attempted = time.time() if now is None else now
+    def record_ci_wait(self, repository: str, number: int, head: str, fingerprint: str, *, dispatch_complete: bool = False) -> None:
+        """Bind the fallback only to the same verified snapshot as the ordinary wait."""
         with self._lock, self._connection:
-            rows = self._connection.execute(
-                """SELECT pr_number, head_sha, workflow_id FROM ci_watches
-                   WHERE repository = ? AND active = 1 AND operational_block IS NULL
-                     AND next_reconcile_at <= ?""",
-                (repository, attempted),
-            ).fetchall()
-            for number, head_sha, workflow_id in rows:
-                self._connection.execute(
-                    """UPDATE ci_watches SET last_attempt_at = ?, next_reconcile_at = ?, batch_first_seen = NULL, batch_watchdog_at = NULL
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._clear_ci_wait(repository, number)
+            if not self._ci_waits_available or not fingerprint:
+                return
+            group = self._idle_watch_group(repository, number, head, "unavailable")
+            if not group or (len(group) == 2 and not dispatch_complete):
+                return
+            self._save_ci_wait(repository, number, head, group, fingerprint)
+
+    def _clear_ci_wait(self, repository: str, number: int) -> None:
+        # Revocation belongs to the native transaction, including when the
+        # comparison file is missing, locked or restored from an older copy.
+        self._connection.execute(
+            """UPDATE ci_watches SET observation_availability = 'unavailable',
+                      batch_watchdog_at = CASE WHEN batch_first_seen IS NOT NULL THEN batch_watchdog_at END
+               WHERE repository = ? AND pr_number = ? AND observation_availability GLOB 'ci-wait-v1:*'""",
+            (repository, number),
+        )
+
+    def _idle_watch_group(self, repository: str, number: int, head: str, version: str) -> list[tuple]:
+        """Return the exact native membership and clocks to fence across a read."""
+        # Both deployed and current writers clear the saved watchdog on
+        # ensure/retire/restore, even when epoch and deadline are identical.
+        # With no batch bound, it is only a copy of the periodic deadline.
+        rows = self._connection.execute(
+            """SELECT workflow_id, observation_epoch, next_reconcile_at, last_attempt_at,
+                      head_sha = ? AND observation_availability = ? AND operational_block IS NULL
+                      AND publication_state = 'none' AND throttle_attempts = 0
+                      AND batch_first_seen IS NULL
+                      AND CASE WHEN observation_availability = 'unavailable' THEN batch_watchdog_at IS NULL
+                               ELSE batch_watchdog_at = next_reconcile_at END
+                      AND (workflow_id = '' OR (run_id IS NULL AND run_attempt IS NULL AND run_number IS NULL))
+                 FROM ci_watches WHERE repository = ? AND pr_number = ? AND active = 1 ORDER BY workflow_id""",
+            (head, version, repository, number),
+        ).fetchall()
+        if [row[0] for row in rows] not in ([""], ["", "ci.yml"]) or not all(row[4] for row in rows):
+            return []
+        return [row[:4] for row in rows]
+
+    @staticmethod
+    def _read_ci_wait(db: sqlite3.Connection, key: tuple[str, int, str], group: list[tuple], version: str) -> Optional[str]:
+        rows = db.execute(
+            """SELECT workflow_id, observation_epoch, next_reconcile_at, last_attempt_at, fingerprint
+               FROM ci_waits WHERE repository = ? AND pr_number = ? AND head_sha = ? ORDER BY workflow_id LIMIT 3""",
+            key,
+        ).fetchall()
+        if not rows or [row[:4] for row in rows] != group:
+            return None
+        value = rows[0][4]
+        if not isinstance(value, str) or not value.startswith(version + ":") or any(row[4] != value for row in rows):
+            return None
+        return value[len(version) + 1 :] or None
+
+    def _save_ci_wait(self, repository: str, number: int, head: str, group: list[tuple], fingerprint: str, *, previous: Optional[str] = None, attempted: Optional[float] = None) -> bool:
+        # Publish side first, then bind a fresh nonce in the caller's native
+        # transaction. A rollback or crash leaves an unmatchable side record.
+        key = (repository, number, head)
+
+        def publish(db: sqlite3.Connection) -> Optional[str]:
+            if previous is not None and self._read_ci_wait(db, key, group, previous) != fingerprint:
+                return None
+            version = "ci-wait-v1:" + secrets.token_hex(16)
+            db.execute("DELETE FROM ci_waits WHERE repository = ? AND pr_number = ?", key[:2])
+            for workflow, epoch, deadline, last in group:
+                if attempted is not None:
+                    last, deadline = attempted, attempted + CI_RECONCILIATION_SECONDS
+                db.execute("INSERT INTO ci_waits VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*key, workflow, epoch, last, deadline, version + ":" + fingerprint))
+            return version
+
+        version = self._with_ci_waits(publish)
+        if version is None:
+            return False
+        self._connection.execute(
+            """UPDATE ci_watches SET observation_availability = ?, batch_watchdog_at = next_reconcile_at
+               WHERE repository = ? AND pr_number = ? AND head_sha = ? AND active = 1""",
+            (version, *key),
+        )
+        return True
+
+    def ci_watch_due(self, repository: str) -> bool:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM ci_watches WHERE repository = ? AND active = 1 AND operational_block IS NULL AND next_reconcile_at <= ? LIMIT 1",
+                (repository, time.time()),
+            ).fetchone()
+            return row is not None
+
+    def promote_due_ci_watches(self, repository: str, now: Optional[float] = None, *, observe: Optional[Callable[[int, str, bool], Optional[str]]] = None, stopping: Optional[Callable[[], bool]] = None) -> int:
+        """Probe idle timers outside SQLite. A crash leaves the original deadline due."""
+        due_at = time.time() if now is None else now
+        query = """SELECT pr_number, head_sha, workflow_id, observation_epoch, next_reconcile_at,
+                     CASE WHEN observation_availability GLOB 'ci-wait-v1:*' AND batch_watchdog_at = next_reconcile_at
+                       AND publication_state = 'none' AND throttle_attempts = 0 AND batch_first_seen IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM ci_pending_prs WHERE repository = w.repository AND pr_number = w.pr_number)
+                       AND NOT EXISTS (SELECT 1 FROM entity_invalidations WHERE repository = w.repository AND entity_type = 'pr' AND entity_number = w.pr_number)
+                     THEN observation_availability END AS idle_wait
+                   FROM ci_watches w WHERE repository = ? AND active = 1 AND operational_block IS NULL
+                     AND next_reconcile_at <= ?"""
+        with self._lock:
+            # Queue independent work before starting potentially slow probes.
+            rows = self._connection.execute(query + " ORDER BY idle_wait IS NOT NULL, next_reconcile_at", (repository, due_at)).fetchall()
+        single_watch = query + " AND pr_number = ? AND head_sha = ? AND workflow_id = ?"
+        promoted = 0
+        for row in rows:
+            if stopping and stopping():
+                break
+            number, head_sha, workflow_id, epoch, deadline, version = row
+            attempted = time.time() if now is None else now
+            params = (repository, attempted, number, head_sha, workflow_id)
+            current = None
+            group: list[tuple] = []
+            prior = None
+            if version and observe and self._ci_waits_available:
+                # A previous probe may have taken long enough for a webhook or retirement.
+                with self._lock:
+                    if self._connection.execute(single_watch, params).fetchone() != row:
+                        continue
+                    group = self._idle_watch_group(repository, number, head_sha, version)
+                if group:
+                    prior = self._with_ci_waits(lambda db: self._read_ci_wait(db, (repository, number, head_sha), group, version))
+                if prior:
+                    current = observe(number, head_sha, len(group) == 2)
+            if stopping and stopping():
+                break
+            with self._lock, self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                # A webhook, lifecycle change or independent retry owns its new clock.
+                latest = self._connection.execute(single_watch, params).fetchone()
+                if latest != row:
+                    continue
+                if group and self._idle_watch_group(repository, number, head_sha, version) != group:
+                    continue
+                unchanged = bool(prior and current == prior and self._save_ci_wait(repository, number, head_sha, group, prior, previous=version, attempted=attempted))
+                # Only a verified match may service a sibling before its own deadline.
+                workflows = [member[0] for member in group if unchanged or member[2] <= attempted] if group else [workflow_id]
+                deadline_after_attempt = attempted + CI_RECONCILIATION_SECONDS
+                updates = [(attempted, deadline_after_attempt, deadline_after_attempt if unchanged else None, repository, number, head_sha, workflow) for workflow in workflows]
+                self._connection.executemany(
+                    """UPDATE ci_watches SET last_attempt_at = ?, next_reconcile_at = ?, batch_first_seen = NULL, batch_watchdog_at = ?
                        WHERE repository = ? AND pr_number = ? AND head_sha = ? AND workflow_id = ?""",
-                    (attempted, attempted + CI_RECONCILIATION_SECONDS, repository, number, head_sha, workflow_id),
+                    updates,
                 )
+                if unchanged:
+                    logger.info(f"Unchanged CI watch repository={repository} pr={number} head={head_sha} epoch={epoch} deadline={deadline}")
+                    continue
+                self._clear_ci_wait(repository, number)
+                promoted += 1
                 self._connection.execute(
                     """INSERT INTO entity_invalidations(repository, entity_type, entity_number, generation, state)
                        VALUES (?, 'pr', ?, 1, 'dirty')
@@ -632,7 +927,7 @@ class DurableInvalidationQueue:
                          generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END""",
                     (repository, number),
                 )
-        return len(rows)
+        return promoted
 
     def retire_ci_watches(self, repository: str, pr_number: int, current_head: Optional[str] = None) -> None:
         """Stop obsolete periodic work while retaining watch and claim history."""
@@ -697,6 +992,8 @@ class DurableInvalidationQueue:
                    WHERE repository = ? AND pr_number = ? AND head_sha = ? AND active = 1""",
                 (target, repository, pr_number, head_sha),
             )
+            if cursor.rowcount:
+                self._clear_ci_wait(repository, pr_number)
             return cursor.rowcount > 0
 
     def _advance_ci_pr(self, repository: str, number: int, received: float) -> None:
@@ -727,6 +1024,9 @@ class DurableInvalidationQueue:
     def finish_ci_correlation(self, repository: str, sha: str, numbers: list[int]) -> bool:
         """Fan a completely resolved correlation into recoverable delivery targets."""
         with self._lock, self._connection:
+            # Fence other queue connections before reading the generation.
+            # Otherwise intake could supersede it between SELECT and first INSERT.
+            self._connection.execute("BEGIN IMMEDIATE")
             scope = self._connection.execute(
                 """SELECT observation_epoch, first_seen, latest_seen, eligible_at, state
                    FROM ci_correlations WHERE repository = ? AND head_sha = ?""",
@@ -740,20 +1040,28 @@ class DurableInvalidationQueue:
                 # of terminating the controller or applying stale PR membership.
                 return False
             deliveries = self._connection.execute(
-                """SELECT delivery_id FROM ci_webhook_deliveries
-                   WHERE repository = ? AND head_sha = ? AND NOT EXISTS
-                     (SELECT 1 FROM ci_delivery_targets t WHERE t.repository = ci_webhook_deliveries.repository
-                      AND t.delivery_id = ci_webhook_deliveries.delivery_id)""",
+                """SELECT delivery_id, received_at FROM ci_webhook_deliveries
+                   WHERE repository = ? AND head_sha = ? AND correlation_pending = 1""",
                 (repository, sha),
             ).fetchall()
-            for (delivery_id,) in deliveries:
+            additions: dict[int, list[float]] = {}
+            for delivery_id, received_at in deliveries:
                 for number in sorted(set(numbers)):
-                    self._connection.execute(
-                        "INSERT OR IGNORE INTO ci_delivery_targets(repository, delivery_id, pr_number) VALUES (?, ?, ?)",
+                    provisional = self._connection.execute(
+                        "SELECT applied FROM ci_provisional_wakes WHERE repository = ? AND delivery_id = ? AND pr_number = ?",
                         (repository, delivery_id, number),
+                    ).fetchone()
+                    inserted = self._connection.execute(
+                        "INSERT OR IGNORE INTO ci_delivery_targets(repository, delivery_id, pr_number, applied) VALUES (?, ?, ?, ?)",
+                        (repository, delivery_id, number, provisional[0] if provisional else 0),
                     )
+                    if inserted.rowcount and provisional is None:
+                        additions.setdefault(number, []).append(float(received_at))
             epoch, first_seen, latest_seen, eligible_at, _ = scope
-            for number in sorted(set(numbers)):
+            # An already locally targeted delivery has its epoch and wake.
+            # Only newly discovered delivery/PR pairs advance them again.
+            for number, receipts in additions.items():
+                epoch, first_seen, latest_seen = len(receipts), min(receipts), max(receipts)
                 self._connection.execute(
                     """INSERT INTO ci_pending_prs(repository, pr_number, observation_epoch,
                            first_seen, latest_seen, eligible_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -769,6 +1077,12 @@ class DurableInvalidationQueue:
                        WHERE repository = ? AND pr_number = ? AND active = 1""",
                     (epoch, eligible_at, repository, number),
                 )
+            self._connection.execute("UPDATE ci_webhook_deliveries SET correlation_pending = 0 WHERE repository = ? AND head_sha = ? AND correlation_pending = 1", (repository, sha))
+            self._connection.execute(
+                """INSERT INTO ci_correlation_schedule VALUES (?, ?, ?)
+                   ON CONFLICT(repository, head_sha) DO UPDATE SET not_before = MAX(not_before, excluded.not_before)""",
+                (repository, sha, time.time() + CI_CORRELATION_INTERVAL_SECONDS),
+            )
             self._connection.execute("DELETE FROM ci_correlations WHERE repository = ? AND head_sha = ?", (repository, sha))
             try:
                 from .util.gh_cache import evict_github_entity_cache
@@ -781,6 +1095,11 @@ class DurableInvalidationQueue:
 
     def release_ci_correlation(self, repository: str, sha: str, retry_after: float = 60) -> None:
         with self._lock, self._connection:
+            self._connection.execute(
+                """INSERT INTO ci_correlation_schedule VALUES (?, ?, ?)
+                   ON CONFLICT(repository, head_sha) DO UPDATE SET not_before = MAX(not_before, excluded.not_before)""",
+                (repository, sha, time.time() + retry_after),
+            )
             self._connection.execute(
                 "UPDATE ci_correlations SET state = 'pending', eligible_at = MAX(eligible_at, ?) WHERE repository = ? AND head_sha = ?",
                 (time.time() + retry_after, repository, sha),
@@ -799,8 +1118,11 @@ class DurableInvalidationQueue:
                 target_rows = self._connection.execute(
                     """SELECT t.delivery_id, d.event_type, d.action FROM ci_delivery_targets t
                        JOIN ci_webhook_deliveries d USING(repository, delivery_id)
+                       WHERE t.repository = ? AND t.pr_number = ? AND t.applied = 0
+                       UNION SELECT t.delivery_id, d.event_type, d.action FROM ci_provisional_wakes t
+                       JOIN ci_webhook_deliveries d USING(repository, delivery_id)
                        WHERE t.repository = ? AND t.pr_number = ? AND t.applied = 0""",
-                    (repository, number),
+                    (repository, number, repository, number),
                 ).fetchall()
                 for delivery_id, event_type, action in target_rows:
                     self._connection.execute(
@@ -813,6 +1135,12 @@ class DurableInvalidationQueue:
                         "UPDATE ci_delivery_targets SET applied = 1 WHERE repository = ? AND delivery_id = ? AND pr_number = ?",
                         (repository, delivery_id, number),
                     )
+                    self._connection.execute(
+                        "UPDATE ci_provisional_wakes SET applied = 1 WHERE repository = ? AND delivery_id = ? AND pr_number = ?",
+                        (repository, delivery_id, number),
+                    )
+                if target_rows:
+                    self._release_passive_product_wait(EntityIdentity(repository, "pr", number))
                 self._connection.execute(
                     """INSERT INTO entity_invalidations(repository, entity_type, entity_number, generation, state)
                        VALUES (?, 'pr', ?, 1, 'dirty')
@@ -840,15 +1168,30 @@ class DurableInvalidationQueue:
                 promoted += 1
         return promoted
 
-    def seconds_until_next_ci(self, repository: str) -> Optional[float]:
+    def seconds_until_next_ci_correlation(self, repository: str) -> Optional[float]:
+        """Return the next residual deadline without known-PR watch timers."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT MIN(eligible_at) FROM ci_correlations WHERE repository = ? AND state = 'pending'",
+                (repository,),
+            ).fetchone()
+        return None if not row or row[0] is None else max(0.0, float(row[0]) - time.time())
+
+    def seconds_until_next_ci(self, repository: str, *, include_correlations: bool = True) -> Optional[float]:
+        return self._ci_delay(repository, include_correlations=include_correlations, include_watches=True)
+
+    def seconds_until_next_ci_webhook(self, repository: str, *, include_correlations: bool = True) -> Optional[float]:
+        return self._ci_delay(repository, include_correlations=include_correlations, include_watches=False)
+
+    def _ci_delay(self, repository: str, *, include_correlations: bool, include_watches: bool) -> Optional[float]:
         with self._lock:
             row = self._connection.execute(
                 """SELECT MIN(eligible_at) FROM (
                      SELECT eligible_at FROM ci_pending_prs WHERE repository = ?
-                     UNION ALL SELECT eligible_at FROM ci_correlations WHERE repository = ? AND state = 'pending'
+                     UNION ALL SELECT eligible_at FROM ci_correlations WHERE repository = ? AND state = 'pending' AND ?
                      UNION ALL SELECT next_reconcile_at FROM ci_watches
-                       WHERE repository = ? AND active = 1 AND operational_block IS NULL)""",
-                (repository, repository, repository),
+                       WHERE repository = ? AND active = 1 AND operational_block IS NULL AND ?)""",
+                (repository, repository, include_correlations, repository, include_watches),
             ).fetchone()
         return None if not row or row[0] is None else max(0.0, float(row[0]) - time.time())
 
@@ -868,6 +1211,7 @@ class DurableInvalidationQueue:
         (Issue #2001). No existing caller consumed the previous `None`
         return, so this is purely additive.
         """
+        self._reconcile_ci_correlations()
         with self._lock, self._connection:
             rows = self._connection.execute(
                 """UPDATE entity_invalidations SET state = 'dirty', claimed_generation = NULL
@@ -953,7 +1297,66 @@ class DurableInvalidationQueue:
                 disposition = InvalidationDisposition.FOLLOWUP_REQUIRED
             else:
                 disposition = InvalidationDisposition.COALESCED
+            if event_type in {"pull_request", "pull_request_review", "pull_request_review_comment", "pull_request_review_thread", "issue_comment"}:
+                self._release_passive_product_wait(identity)
             return InvalidationTransition(True, disposition)
+
+    def issue_change_revision(self, identity: EntityIdentity) -> int:
+        """Read the scoped native-delivery fence from the existing append-only journal.
+
+        Queue generations coalesce while dirty and disappear on completion;
+        accepted native deliveries persist across both transitions and restart.
+        Scheduled unchanged specification observations are not native changes.
+        This revision can only revoke negative reuse, never authorize work.
+        """
+        if identity.entity_type != "issue":
+            raise ValueError("A native Issue change fence requires an Issue identity")
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT COUNT(*) FROM github_deliveries
+                   WHERE repository=? AND entity_type='issue' AND entity_number=?
+                     AND event_type IN ('issues','issue_comment')""",
+                (identity.repository, identity.number),
+            ).fetchone()
+        return int(row[0])
+
+    def observe_product_refresh(self, repository: str, number: int, key: str | None) -> bool:
+        """Return whether a separate strict observation matches an existing wait."""
+        wait = self.get_deferred(EntityIdentity(repository, "pr", number))
+        if not wait or wait.reason != EXTERNAL_MERGE_APPROVAL_WAIT or not (wait.api_origin or "").startswith("external-v1:"):
+            return False
+        if wait.api_origin == key:
+            return True
+        with self._lock, self._connection:
+            self._connection.execute(
+                """UPDATE entity_invalidations SET retry_not_before = NULL, deferral_reason = NULL, deferral_api_origin = NULL
+                   WHERE repository = ? AND entity_type = 'pr' AND entity_number = ? AND state = 'dirty'
+                   AND deferral_reason = ? AND deferral_api_origin = ? AND generation = ?""",
+                (repository, number, EXTERNAL_MERGE_APPROVAL_WAIT, wait.api_origin, wait.generation),
+            )
+        return False
+
+    def refresh_approval_waits(self, repository: str, unchanged: Callable[[int, str], bool]) -> None:
+        """Check only local evidence outside the lock. A concurrent wake always wins."""
+        with self._lock:
+            waits = self._connection.execute(
+                """SELECT entity_number, generation, retry_not_before, deferral_api_origin
+                   FROM entity_invalidations WHERE repository = ? AND entity_type = 'pr'
+                   AND state = 'dirty' AND deferral_reason = ? AND deferral_api_origin LIKE 'external-v1:%'""",
+                (repository, EXTERNAL_MERGE_APPROVAL_WAIT),
+            ).fetchall()
+        for number, generation, deadline, key in waits:
+            same = unchanged(number, key)
+            now = time.time()
+            if same and deadline is not None and deadline > now:
+                continue
+            with self._lock, self._connection:
+                self._connection.execute(
+                    """UPDATE entity_invalidations SET retry_not_before = ?, deferral_reason = ?, deferral_api_origin = ?
+                       WHERE repository = ? AND entity_type = 'pr' AND entity_number = ? AND state = 'dirty'
+                       AND generation = ? AND retry_not_before IS ? AND deferral_reason = ? AND deferral_api_origin = ?""",
+                    (now + EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS if same else None, EXTERNAL_MERGE_APPROVAL_WAIT if same else None, key if same else None, repository, number, generation, deadline, EXTERNAL_MERGE_APPROVAL_WAIT, key),
+                )
 
     def claim(self, repository: str) -> Optional[ClaimedInvalidation]:
         """Atomically reserve one dirty identity for the in-memory queue."""
@@ -965,12 +1368,14 @@ class DurableInvalidationQueue:
                        SELECT rowid FROM entity_invalidations
                        WHERE repository = ? AND state = 'dirty'
                          AND capacity_waiting = 0
+                         -- A deadline may pass between the local comparison and this claim.
+                         AND NOT (entity_type = 'pr' AND deferral_reason IS ? AND COALESCE(deferral_api_origin, '') LIKE 'external-v1:%')
                          AND (not_before IS NULL OR not_before <= ?)
                          AND (retry_not_before IS NULL OR retry_not_before <= ?)
                        ORDER BY rowid LIMIT 1
                    ) AND state = 'dirty'
                    RETURNING entity_type, entity_number, generation, urgent_admission""",
-                (repository, time.time(), time.time()),
+                (repository, EXTERNAL_MERGE_APPROVAL_WAIT, time.time(), time.time()),
             ).fetchone()
             if row is None:
                 return None
@@ -996,12 +1401,26 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             cursor = self._connection.execute(
-                """UPDATE entity_invalidations SET state = 'processing'
+                """UPDATE entity_invalidations SET state = 'processing',
+                       deferral_reason = CASE WHEN deferral_reason = ? THEN NULL ELSE deferral_reason END
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?
                      AND state = 'queued' AND claimed_generation = ?""",
-                (identity.repository, identity.entity_type, identity.number, claim.generation),
+                (_PRODUCT_APPROVAL_RECHECK_REQUESTED, identity.repository, identity.entity_type, identity.number, claim.generation),
             )
+            if cursor.rowcount and identity.entity_type == "pr":
+                self._clear_ci_wait(identity.repository, identity.number)
             return cursor.rowcount == 1
+
+    @contextmanager
+    def latest_processing_claim(self, claim: ClaimedInvalidation) -> Iterator[bool]:
+        """Fence newer deliveries across a short local decision, never a network read."""
+        identity = claim.identity
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            yield self._connection.execute(
+                "SELECT 1 FROM entity_invalidations WHERE repository=? AND entity_type=? AND entity_number=? " "AND state='processing' AND claimed_generation=? AND generation=?",
+                (identity.repository, identity.entity_type, identity.number, claim.generation, claim.generation),
+            ).fetchone() is not None
 
     def complete(self, claim: ClaimedInvalidation) -> bool:
         """Complete evaluated generation; return True when a later generation remains."""
@@ -1018,19 +1437,26 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             row = self._connection.execute(
-                """SELECT generation, claimed_generation, state FROM entity_invalidations
+                """SELECT generation, claimed_generation, state, deferral_reason FROM entity_invalidations
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?""",
                 (identity.repository, identity.entity_type, identity.number),
             ).fetchone()
             if row is None or row[1] != claim.generation or row[2] != "processing":
                 return CompletionTransition(CompletionOutcome.STALE_NO_OP, False, None)
             if row[0] > claim.generation:
-                self._connection.execute(
-                    """UPDATE entity_invalidations SET state = 'dirty', claimed_generation = NULL,
+                if row[3] == "issue_provider_read_deferred":
+                    self._connection.execute(
+                        """UPDATE entity_invalidations SET state = 'dirty', claimed_generation = NULL
+                           WHERE repository = ? AND entity_type = ? AND entity_number = ?""",
+                        (identity.repository, identity.entity_type, identity.number),
+                    )
+                else:
+                    self._connection.execute(
+                        """UPDATE entity_invalidations SET state = 'dirty', claimed_generation = NULL,
                            retry_not_before = NULL, deferral_reason = NULL, deferral_api_origin = NULL
                        WHERE repository = ? AND entity_type = ? AND entity_number = ?""",
-                    (identity.repository, identity.entity_type, identity.number),
-                )
+                        (identity.repository, identity.entity_type, identity.number),
+                    )
                 return CompletionTransition(CompletionOutcome.FOLLOWUP_PENDING, True, int(row[0]))
             self._connection.execute(
                 "DELETE FROM entity_invalidations WHERE repository = ? AND entity_type = ? AND entity_number = ?",
@@ -1101,14 +1527,19 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             row = self._connection.execute(
-                """SELECT generation, not_before, retry_not_before FROM entity_invalidations
+                """SELECT generation, not_before, retry_not_before, deferral_reason FROM entity_invalidations
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?
                      AND state = 'processing' AND claimed_generation = ?""",
                 (identity.repository, identity.entity_type, identity.number, claim.generation),
             ).fetchone()
             if row is None:
                 raise RuntimeError("invalidation deferral claim is no longer current")
-            generation, stabilization, retained_retry = row
+            generation, stabilization, retained_retry, prior_reason = row
+            if reason == EXTERNAL_MERGE_APPROVAL_WAIT and prior_reason == _PRODUCT_APPROVAL_RECHECK_REQUESTED:
+                # A notification during the read requires a normal follow-up;
+                # the older observation cannot impose a new passive wait.
+                supplied = 0.0
+                api_origin = "pr-merge-reconciliation"
             deadline = max(
                 handled_at + 1.0,
                 supplied,
@@ -1126,6 +1557,34 @@ class DurableInvalidationQueue:
             if cursor.rowcount != 1:
                 raise RuntimeError("invalidation deferral transition was not committed")
         return DeferredInvalidation(identity, int(generation), deadline, reason, api_origin)
+
+    def retain_issue_dispatch_wait(self, evidence: IssueProviderReadDeferral, retry_at: float) -> DeferredInvalidation:
+        """Transfer an already-proven unsent dispatch wait into ordinary queue custody.
+
+        Unlike a claimed worker deferral, refill and pending-work callers may
+        have no native invalidation yet. Never steal an existing queue claim or
+        clear a stricter stabilization/retry bound. An in-flight older evaluation
+        must leave a follow-up generation rather than acknowledge this wait.
+        """
+        identity = EntityIdentity(evidence.repository, "issue", evidence.issue_number)
+        if not math.isfinite(retry_at) or retry_at < evidence.retry_at:
+            raise ValueError("Dispatch wake cannot precede its proven read deadline")
+        deadline = max(time.time() + 1, retry_at)
+        reason = "issue_provider_read_deferred"
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                """INSERT INTO entity_invalidations
+                   (repository, entity_type, entity_number, generation, state,
+                    retry_not_before, deferral_reason)
+                   VALUES (?, 'issue', ?, 1, 'dirty', ?, ?)
+                   ON CONFLICT(repository, entity_type, entity_number) DO UPDATE SET
+                       generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END,
+                       retry_not_before = MAX(COALESCE(retry_not_before, 0), COALESCE(not_before, 0), excluded.retry_not_before),
+                       deferral_reason = excluded.deferral_reason, deferral_api_origin = NULL
+                   RETURNING generation, retry_not_before""",
+                (identity.repository, identity.number, deadline, reason),
+            ).fetchone()
+        return DeferredInvalidation(identity, int(row[0]), float(row[1]), reason, None)
 
     def wake_dependency_waiters(self, repository: str) -> None:
         """Issue notifications may release advisory waits, never GitHub cooldowns."""

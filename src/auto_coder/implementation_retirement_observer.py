@@ -626,7 +626,7 @@ def _observe_pr(github_client: Any, repo_name: str, pr_number: int) -> Implement
     if raw_state == "closed":
         return ImplementationPRObservation(pr_number, PRTerminalState.CLOSED, merged=False)
     if raw_state == "open":
-        return ImplementationPRObservation(pr_number, PRTerminalState.OPEN)
+        return ImplementationPRObservation.open(pr_number, pr_data.get("labels") if callable(strict_getter) else None)
 
     return ImplementationPRObservation(pr_number, PRTerminalState.UNKNOWN)
 
@@ -1179,6 +1179,8 @@ def collect_retirement_observation(
     cloud_manager: Optional[Any] = None,
     cloud_run_store: Optional[Any] = None,
     cloud_provider_stores_available: bool = True,
+    *,
+    check_standalone_pause: bool = False,
 ) -> Optional[ImplementationRetirementObservation]:
     """Derive an authoritative ImplementationRetirementObservation for *owner*.
 
@@ -1194,7 +1196,7 @@ def collect_retirement_observation(
     complete PR/session membership, local execution evidence, and continuing
     obligations. Missing required evidence produces UNKNOWN, not empty sets.
     """
-    if owner.kind != "issue":
+    if owner.kind != "issue" and not (check_standalone_pause and owner.kind == "pr"):
         return None
 
     # Read live slot state
@@ -1212,6 +1214,26 @@ def collect_retirement_observation(
         return None
 
     expected_repo = slots.repo_name
+
+    if owner.kind == "pr":
+        # Standalone owners have no source Issue/provider-reconstruction authority.
+        # Only a purely local, idle reservation can yield capacity here.
+        pr = _observe_pr(github_client, expected_repo, owner.number)
+        if pr.is_terminal or pr.pending is False:
+            return None
+        reasons: tuple[RetirementCollectionReason, ...] = ()
+        if record.get("provider_sessions") or "codex_work_accounting" in record:
+            reasons = (RetirementCollectionReason(CollectionReasonKind.UNAVAILABLE_EVIDENCE, "standalone-provider-work"),)
+        return ImplementationRetirementObservation(
+            expected_repo,
+            owner,
+            incarnation,
+            activity_revision,
+            (pr,),
+            local_executions=tuple(_observe_local_executions(slots, owner)),
+            continuing_obligations=_read_continuing_obligations(record),
+            collection_reasons=reasons,
+        )
 
     # Check for unsupported provider conditions (REQ-004)
     jules_resolution = _resolve_jules_session_ownership(

@@ -15,6 +15,10 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+from tests.issue_execution_support import invoke_adopted
+
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
+
 from auto_coder.automation_config import AutomationConfig, Candidate, ExplicitTargetOutcome
 from auto_coder.automation_engine import (
     ISSUE_PROCESSING_STAGE,
@@ -25,6 +29,8 @@ from auto_coder.automation_engine import (
 from auto_coder.execution_trace import EventKind, Outcome, TraceCollector, get_trace_collector
 from auto_coder.github_pending_work import PendingObligation, PendingReason, WorkIdentity
 from auto_coder.llm_backend_config import LLMBackendConfiguration
+from tests.issue_execution_support import use_adopted_engine_issue
+from tests.objective_submission_fakes import record_owner_submission
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +72,7 @@ class TestPreAdmissionGateVisible:
         engine = AutomationEngine(MagicMock(), config)
         candidate = Candidate(type="issue", data={"number": 501, "title": "T", "body": "B", "labels": []}, priority=0)
 
+        use_adopted_engine_issue(engine, candidate)
         result = engine._process_single_candidate_unified("owner/repo", candidate, config)
 
         assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
@@ -88,8 +95,7 @@ class TestDispatchRouteRecorded:
 
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
-    @patch("auto_coder.issue_processor._process_issue_jules_mode")
-    def test_difficult_label_routes_to_high_score_cloud(self, mock_jules_mode, mock_high_score_cloud, mock_label_manager):
+    def test_difficult_label_routes_to_high_score_cloud(self, mock_high_score_cloud, mock_label_manager):
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
         mock_ctx.__bool__.return_value = True
@@ -99,19 +105,19 @@ class TestDispatchRouteRecorded:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 601, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 601, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=True)
 
         assert result.success is True
-        mock_jules_mode.assert_not_called()
 
         snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=601)
         route_events = [e for e in snapshot.events if e.stage_id == "issue.dispatch-route"]
@@ -135,14 +141,15 @@ class TestDispatchRouteRecorded:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 604, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 604, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
 
@@ -167,12 +174,19 @@ class TestDispatchRouteRecorded:
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
+            "specification_repository": "owner/spec",
+            "specification_branch": "planning",
+            "number": number,
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "labels": [{"name": "implementation-ready"}],
+        }
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 602, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 602, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        use_adopted_engine_issue(engine, candidate)
 
         cloud_config = LLMBackendConfiguration.load_from_dict(
             {
@@ -207,12 +221,13 @@ class TestDispatchRouteRecorded:
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 603, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 603, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
 
@@ -323,8 +338,9 @@ class TestValidationJobsGetTheirOwnExecutionIdentity:
         engine = AutomationEngine(MagicMock(), config)
         engine._is_issue_decomposition_validation_enabled = Mock(return_value=False)  # type: ignore[method-assign]
         engine._is_issue_specification_validation_enabled = Mock(return_value=False)  # type: ignore[method-assign]
-        parent = {"number": 950, "title": "Parent", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior."}
-        children = [{"number": 951, "title": "Child", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior."}]
+        parent = {"number": 950, "title": "Parent", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior."}
+        children = [{"number": 951, "title": "Child", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior."}]
+        record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
 
         with get_trace_collector().start_execution("owner/repo", "issue", 950, origin="worker"):
             engine._schedule_parent_validations("owner/repo", (parent, children), config)
@@ -349,7 +365,8 @@ class TestNoFabricatedPrPublication:
             patch("auto_coder.issue_processor.validate_issue_references", side_effect=ValueError("bad reference")),
             get_trace_collector().start_execution("owner/repo", "issue", 1001, origin="worker"),
         ):
-            message = _create_pr_for_issue(
+            message = invoke_adopted(
+                _create_pr_for_issue,
                 repo_name="owner/repo",
                 issue_data={"number": 1001, "title": "T", "body": "B"},
                 work_branch="issue-1001",
@@ -369,37 +386,6 @@ class TestNoFabricatedPrPublication:
 class TestDispatchOutcomesAreHonest:
     """AS-003: cloud submissions distinguish accepted handoff from failure."""
 
-    @patch("auto_coder.issue_processor.get_commit_log")
-    @patch("auto_coder.issue_processor.JulesClient")
-    @patch("auto_coder.issue_processor.CloudManager")
-    @patch("auto_coder.issue_processor.render_prompt")
-    def test_jules_dispatch_records_accepted_handoff(self, mock_render, mock_cloud_manager_class, mock_jules_client_class, mock_get_commit_log):
-        from auto_coder.issue_processor import _process_issue_jules_mode
-
-        mock_jules_client = Mock()
-        mock_jules_client.start_session.return_value = "session_123"
-        mock_jules_client_class.return_value = mock_jules_client
-        mock_cloud_manager = Mock()
-        mock_cloud_manager.add_session.return_value = True
-        mock_cloud_manager_class.return_value = mock_cloud_manager
-        mock_get_commit_log.return_value = "No commits"
-
-        mock_github_client = Mock()
-        mock_config = Mock()
-        mock_config.MAIN_BRANCH = "main"
-        mock_config.JULES_SPECULATIVE_PARALLELISM = 1
-        issue_data = {"number": 1101, "title": "T", "body": "B"}
-
-        with get_trace_collector().start_execution("owner/repo", "issue", 1101, origin="worker"):
-            _process_issue_jules_mode(repo_name="owner/repo", issue_data=issue_data, config=mock_config, github_client=mock_github_client)
-
-        snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=1101)
-        dispatch_events = [e for e in snapshot.events if e.stage_id == "issue.dispatch.jules"]
-        assert len(dispatch_events) == 1
-        assert dispatch_events[0].outcome == Outcome.ACCEPTED_HANDOFF.value
-        assert dispatch_events[0].facts["backend"] == "jules"
-        assert dispatch_events[0].facts["session_id"] == "session_123"
-
 
 class TestRecorderFailureIsNonInterfering:
     """AS-006: an injected diagnostic-recorder failure never changes the business outcome."""
@@ -418,38 +404,7 @@ class TestRecorderFailureIsNonInterfering:
         engine = AutomationEngine(MagicMock(), config)
         candidate = Candidate(type="issue", data={"number": 1201, "title": "T", "body": "B", "labels": []}, priority=0)
 
+        use_adopted_engine_issue(engine, candidate)
         result = engine._process_single_candidate_unified("owner/repo", candidate, config)
 
         assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
-
-    def test_dispatch_recording_failure_does_not_block_business_dispatch(self, monkeypatch):
-        from auto_coder.issue_processor import _process_issue_jules_mode
-
-        class _ExplodingCollector:
-            def record_event(self, *args, **kwargs):
-                raise RuntimeError("injected recorder failure")
-
-        monkeypatch.setattr("auto_coder.issue_processor.get_trace_collector", lambda: _ExplodingCollector())
-
-        with (
-            patch("auto_coder.issue_processor.get_commit_log", return_value="No commits"),
-            patch("auto_coder.issue_processor.JulesClient") as mock_jules_client_class,
-            patch("auto_coder.issue_processor.CloudManager") as mock_cloud_manager_class,
-            patch("auto_coder.issue_processor.render_prompt"),
-        ):
-            mock_jules_client = Mock()
-            mock_jules_client.start_session.return_value = "session_456"
-            mock_jules_client_class.return_value = mock_jules_client
-            mock_cloud_manager = Mock()
-            mock_cloud_manager.add_session.return_value = True
-            mock_cloud_manager_class.return_value = mock_cloud_manager
-
-            mock_github_client = Mock()
-            mock_config = Mock()
-            mock_config.MAIN_BRANCH = "main"
-            mock_config.JULES_SPECULATIVE_PARALLELISM = 1
-            issue_data = {"number": 1202, "title": "T", "body": "B"}
-
-            actions = _process_issue_jules_mode(repo_name="owner/repo", issue_data=issue_data, config=mock_config, github_client=mock_github_client)
-
-        assert any("Started Jules session" in action for action in actions)

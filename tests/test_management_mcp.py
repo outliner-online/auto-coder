@@ -432,9 +432,6 @@ def test_real_discovery_firebase_exchange_and_whoami(real_boundary) -> None:
             "auto_coder_pr_diagnostics",
             "auto_coder_operation_get",
             "auto_coder_reevaluate_target",
-            "auto_coder_request_issue_guidance_correction",
-            "auto_coder_issue_guidance_correction_get",
-            "auto_coder_publish_issue_guidance_correction",
             "auto_coder_update_management_service",
             "auto_coder_deployment_status",
             "auto_coder_beta_source_readback",
@@ -457,7 +454,6 @@ def test_real_discovery_firebase_exchange_and_whoami(real_boundary) -> None:
             "auto_coder_validation_attempt",
             "auto_coder_pr_diagnostics",
             "auto_coder_operation_get",
-            "auto_coder_issue_guidance_correction_get",
             "auto_coder_deployment_status",
             "auto_coder_beta_source_readback",
             "auto_coder_beta_acceptance_get",
@@ -465,10 +461,6 @@ def test_real_discovery_firebase_exchange_and_whoami(real_boundary) -> None:
         assert all(values["readOnlyHint"] is (name in read_tools) for name, values in annotations.items())
         assert annotations["auto_coder_whoami"]["idempotentHint"] is True
         assert annotations["auto_coder_update_management_service"]["destructiveHint"] is True
-        for name in ("auto_coder_request_issue_guidance_correction", "auto_coder_publish_issue_guidance_correction"):
-            assert annotations[name]["idempotentHint"] is True
-            assert annotations[name]["openWorldHint"] is True
-        assert annotations["auto_coder_publish_issue_guidance_correction"]["destructiveHint"] is True
         identity = _mcp(client, token, "tools/call", 3, {"name": "auto_coder_whoami", "arguments": {}}).json()["result"]["structuredContent"]
         assert identity == {"project_id": "mcp-test-project", "uid": "alice", "client_id": "alice-client", "scopes": ["auto-coder.read"], "resource": settings.oauth.resource}
 

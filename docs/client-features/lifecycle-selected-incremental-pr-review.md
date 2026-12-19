@@ -43,10 +43,11 @@ is recorded as fresh execution.
 
 Transport selection occurs before continuation is attempted. A refused retained
 or cloud continuation remains a failure; it is never replaced after refusal.
-The same current-head, Requirements, canonical-finding, source-correction and
-thread-disposition checks apply to the fresh response. Successful tests alone
-cannot supply a verdict, and a source-changing response still requires a later
-independent review. Validation attempt evidence fingerprints the actual transmitted prompt,
+The fresh response is subject to the same current-head, Requirements,
+canonical-finding, workspace and thread-disposition checks. Successful tests
+alone cannot supply a verdict. Remaining source edits restrict the report to
+demonstrated blockers on the admitted revision. Validation attempt evidence
+fingerprints the actual transmitted prompt,
 including the complete fresh-call context and its Requirements manifest.
 
 An operational BLOCKED result retained before this fix remains historical

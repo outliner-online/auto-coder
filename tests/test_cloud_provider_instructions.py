@@ -39,9 +39,6 @@ def prompts_file(tmp_path):
 
 SENTINELS_YAML = """
 cloud_provider_instructions:
-  jules:
-    initial: |-
-      JULES_SENTINEL
   claude-routine:
     initial: |-
       CLAUDE_SENTINEL
@@ -51,13 +48,11 @@ cloud_provider_instructions:
 """
 
 
-# --- AS-001: independent provider entries, not a disguised Jules switch -----
+# --- AS-001: independent provider entries ----------------------------------
 
 
 def test_default_shipped_claude_and_codex_entries_are_empty_and_neutral():
-    """Only Jules ships non-empty guidance text (Issue #2092); Claude Routine
-    and Codex Cloud remain empty/neutral shipped defaults (REQ-001).
-    """
+    """Supported providers have empty/neutral shipped defaults (REQ-001)."""
     raw = "Implement the feature."
     for provider in ("claude-routine", "codex-cloud"):
         prepared = prepare_cloud_task(raw, recipient=provider, operation=CloudTaskOperation.NEW_TASK, no_edit=False)
@@ -65,30 +60,16 @@ def test_default_shipped_claude_and_codex_entries_are_empty_and_neutral():
         assert prepared.instruction_text is None
 
 
-def test_default_shipped_jules_entry_is_non_empty_and_composed():
-    """The shipped Jules entry now carries guidance text (Issue #2092) and is
-    composed exactly once onto an eligible new-task call.
-    """
-    raw = "Implement the feature."
-    prepared = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False)
-    assert prepared.instruction_text is not None
-    assert prepared.instruction_text.strip() != ""
-    assert prepared.prepared_task != raw
-    assert raw in prepared.prepared_task
-    assert prepared.prepared_task.count("AUTO-CODER CLOUD PROVIDER INITIAL INSTRUCTIONS (jules)") == 1
-
-
 def test_each_provider_receives_only_its_own_component(prompts_file):
     path = prompts_file(SENTINELS_YAML)
     raw = "Task body."
-    jules = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     claude = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     codex = prepare_cloud_task(raw, recipient="codex-cloud", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
-    assert "JULES_SENTINEL" in jules.prepared_task and "CLAUDE_SENTINEL" not in jules.prepared_task and "CODEX_SENTINEL" not in jules.prepared_task
-    assert "CLAUDE_SENTINEL" in claude.prepared_task and "JULES_SENTINEL" not in claude.prepared_task and "CODEX_SENTINEL" not in claude.prepared_task
-    assert "CODEX_SENTINEL" in codex.prepared_task and "JULES_SENTINEL" not in codex.prepared_task and "CLAUDE_SENTINEL" not in codex.prepared_task
-    assert jules.prepared_task.startswith(raw)
+    assert "CLAUDE_SENTINEL" in claude.prepared_task
+    assert "CODEX_SENTINEL" not in claude.prepared_task
+    assert "CODEX_SENTINEL" in codex.prepared_task
+    assert "CLAUDE_SENTINEL" not in codex.prepared_task
     assert claude.prepared_task.startswith(raw)
     assert codex.prepared_task.startswith(raw)
 
@@ -96,14 +77,10 @@ def test_each_provider_receives_only_its_own_component(prompts_file):
 def test_editing_one_provider_entry_does_not_change_others(prompts_file):
     path = prompts_file(SENTINELS_YAML)
     raw = "Task body."
-    jules_before = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     codex_before = prepare_cloud_task(raw, recipient="codex-cloud", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
     changed_path = prompts_file("""
         cloud_provider_instructions:
-          jules:
-            initial: |-
-              JULES_SENTINEL
           claude-routine:
             initial: |-
               CLAUDE_SENTINEL_V2_CHANGED
@@ -111,26 +88,21 @@ def test_editing_one_provider_entry_does_not_change_others(prompts_file):
             initial: |-
               CODEX_SENTINEL
         """)
-    jules_after = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=changed_path)
     codex_after = prepare_cloud_task(raw, recipient="codex-cloud", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=changed_path)
 
-    assert jules_after.prepared_task == jules_before.prepared_task
     assert codex_after.prepared_task == codex_before.prepared_task
 
 
 def test_missing_and_whitespace_only_entries_yield_exact_input_equality(prompts_file):
     path = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: "   \n  "
-          claude-routine: {}
         """)
     raw = "Task body."
-    jules = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     claude = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     codex = prepare_cloud_task(raw, recipient="codex-cloud", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
-    assert jules.prepared_task == raw
     assert claude.prepared_task == raw
     assert codex.prepared_task == raw
 
@@ -138,35 +110,35 @@ def test_missing_and_whitespace_only_entries_yield_exact_input_equality(prompts_
 def test_non_string_selected_entry_fails_explicitly(prompts_file):
     path = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: 42
         """)
     with pytest.raises(CloudProviderInstructionError):
-        prepare_cloud_task("Task body.", recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+        prepare_cloud_task("Task body.", recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
 
 def test_invalid_unused_entry_does_not_affect_valid_provider(prompts_file):
     path = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: |-
-              JULES_SENTINEL
+              CLAUDE_SENTINEL
           codex-cloud:
             initial: 42
         """)
-    result = prepare_cloud_task("Task body.", recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
-    assert "JULES_SENTINEL" in result.prepared_task
+    result = prepare_cloud_task("Task body.", recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    assert "CLAUDE_SENTINEL" in result.prepared_task
 
 
 def test_flat_key_precedence_over_nested(prompts_file):
     path = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: |-
               NESTED_VALUE
-        cloud_provider_instructions.jules.initial: FLAT_VALUE
+        cloud_provider_instructions.claude-routine.initial: FLAT_VALUE
         """)
-    result = prepare_cloud_task("Task body.", recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    result = prepare_cloud_task("Task body.", recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     assert "FLAT_VALUE" in result.prepared_task
     assert "NESTED_VALUE" not in result.prepared_task
 
@@ -174,12 +146,12 @@ def test_flat_key_precedence_over_nested(prompts_file):
 def test_empty_flat_value_suppresses_nested_without_fallback(prompts_file):
     path = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: |-
               NESTED_VALUE
-        cloud_provider_instructions.jules.initial: "   "
+        cloud_provider_instructions.claude-routine.initial: "   "
         """)
-    result = prepare_cloud_task("Task body.", recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    result = prepare_cloud_task("Task body.", recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     assert result.prepared_task == "Task body."
     assert result.instruction_text is None
 
@@ -187,13 +159,13 @@ def test_empty_flat_value_suppresses_nested_without_fallback(prompts_file):
 def test_invalid_flat_value_errors_instead_of_falling_back_to_nested(prompts_file):
     path = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: |-
               NESTED_VALUE
-        cloud_provider_instructions.jules.initial: 7
+        cloud_provider_instructions.claude-routine.initial: 7
         """)
     with pytest.raises(CloudProviderInstructionError):
-        prepare_cloud_task("Task body.", recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+        prepare_cloud_task("Task body.", recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
 
 # --- REQ-002: eligibility gating -------------------------------------------
@@ -202,8 +174,8 @@ def test_invalid_flat_value_errors_instead_of_falling_back_to_nested(prompts_fil
 @pytest.mark.parametrize(
     "recipient,operation,no_edit",
     [
-        ("jules", CloudTaskOperation.CONTINUATION, False),
-        ("jules", CloudTaskOperation.NEW_TASK, True),
+        ("claude-routine", CloudTaskOperation.CONTINUATION, False),
+        ("claude-routine", CloudTaskOperation.NEW_TASK, True),
         ("local", CloudTaskOperation.NEW_TASK, False),
         ("unrecognized-provider", CloudTaskOperation.NEW_TASK, False),
     ],
@@ -219,14 +191,14 @@ def test_ineligible_combinations_yield_original_task_exactly(prompts_file, recip
 def test_operation_accepts_string_value_equivalent_to_enum(prompts_file):
     path = prompts_file(SENTINELS_YAML)
     raw = "Task body."
-    via_enum = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
-    via_string = prepare_cloud_task(raw, recipient="jules", operation="new_task", no_edit=False, prompts_path=path)
+    via_enum = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    via_string = prepare_cloud_task(raw, recipient="claude-routine", operation="new_task", no_edit=False, prompts_path=path)
     assert via_enum.prepared_task == via_string.prepared_task
 
 
 def test_unsupported_operation_string_raises():
     with pytest.raises(CloudProviderInstructionError):
-        prepare_cloud_task("Task body.", recipient="jules", operation="not-a-real-operation", no_edit=False)
+        prepare_cloud_task("Task body.", recipient="claude-routine", operation="not-a-real-operation", no_edit=False)
 
 
 # --- AS-002: task data cannot impersonate composition state -----------------
@@ -236,23 +208,23 @@ def test_raw_task_with_marker_and_fenced_component_survives_byte_for_byte(prompt
     path = prompts_file(SENTINELS_YAML)
     raw = (
         "Issue: discuss the marker '===== AUTO-CODER CLOUD PROVIDER INITIAL "
-        "INSTRUCTIONS (jules) =====' verbatim.\n\n"
+        "INSTRUCTIONS (claude-routine) =====' verbatim.\n\n"
         "```\n"
-        "===== AUTO-CODER CLOUD PROVIDER INITIAL INSTRUCTIONS (jules) =====\n"
-        "JULES_SENTINEL\n"
+        "===== AUTO-CODER CLOUD PROVIDER INITIAL INSTRUCTIONS (claude-routine) =====\n"
+        "CLAUDE_SENTINEL\n"
         "===== END AUTO-CODER CLOUD PROVIDER INITIAL INSTRUCTIONS =====\n"
         "```\n\n"
         "Dollar sign literal: $5, and unicode: café, 日本語."
     )
-    result = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    result = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
     assert result.prepared_task.startswith(raw)
     remainder = result.prepared_task[len(raw) :]
-    assert remainder.count("JULES_SENTINEL") == 1
+    assert remainder.count("CLAUDE_SENTINEL") == 1
     assert raw in result.prepared_task
     # The two occurrences of the sentinel/heading inside `raw` are untouched;
     # composition adds exactly one more (not zero, not two).
-    assert result.prepared_task.count("JULES_SENTINEL") == 2
+    assert result.prepared_task.count("CLAUDE_SENTINEL") == 2
 
 
 # --- AS-003 / REQ-004 / REQ-005: repeated preparation and serialization -----
@@ -261,68 +233,68 @@ def test_raw_task_with_marker_and_fenced_component_survives_byte_for_byte(prompt
 def test_repeated_preparation_with_identical_inputs_is_idempotent(prompts_file):
     path = prompts_file(SENTINELS_YAML)
     raw = "Task body."
-    first = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
-    second = prepare_cloud_task(first, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    first = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    second = prepare_cloud_task(first, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
     assert second.prepared_task == first.prepared_task
-    assert second.prepared_task.count("JULES_SENTINEL") == 1
+    assert second.prepared_task.count("CLAUDE_SENTINEL") == 1
 
 
 def test_preparing_prepared_value_for_different_recipient_rebuilds_from_original(prompts_file):
     path = prompts_file(SENTINELS_YAML)
-    raw = "Task body with a quoted Jules block:\n```\nJULES_SENTINEL\n```"
-    jules_prepared = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    raw = "Task body with a quoted Claude Routine block:\n```\nCLAUDE_SENTINEL\n```"
+    claude_prepared = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
-    claude_prepared = prepare_cloud_task(jules_prepared, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    codex_prepared = prepare_cloud_task(claude_prepared, recipient="codex-cloud", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
-    assert claude_prepared.original_task == raw
-    assert "CLAUDE_SENTINEL" in claude_prepared.prepared_task
+    assert codex_prepared.original_task == raw
+    assert "CODEX_SENTINEL" in codex_prepared.prepared_task
     # No trace of the former recipient's managed component; the quoted block
     # inside the original task text is untouched (still present, unmodified).
-    assert claude_prepared.prepared_task.count("JULES_SENTINEL") == 1
-    assert "===== AUTO-CODER CLOUD PROVIDER INITIAL INSTRUCTIONS (jules) =====" not in claude_prepared.prepared_task
-    assert "```\nJULES_SENTINEL\n```" in claude_prepared.prepared_task
+    assert codex_prepared.prepared_task.count("CLAUDE_SENTINEL") == 1
+    assert "===== AUTO-CODER CLOUD PROVIDER INITIAL INSTRUCTIONS (claude-routine) =====" not in codex_prepared.prepared_task
+    assert "```\nCLAUDE_SENTINEL\n```" in codex_prepared.prepared_task
 
 
 def test_serialization_round_trip_preserves_captured_bytes(prompts_file):
     path = prompts_file(SENTINELS_YAML)
     raw = "Task body."
-    prepared = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    prepared = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
     payload = prepared.to_json()
     del prepared
 
     restored = restore_prepared_cloud_task(payload)
     assert isinstance(restored, PreparedCloudPrompt)
-    assert restored.prepared_task == prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path).prepared_task
+    assert restored.prepared_task == prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path).prepared_task
     assert restored.original_task == raw
-    assert restored.recipient == "jules"
+    assert restored.recipient == "claude-routine"
     assert restored.instruction_revision is not None
 
 
 def test_explicit_new_preparation_from_restored_original_uses_new_configuration(prompts_file):
     path_a = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: |-
-              JULES_REVISION_A
+              CLAUDE_REVISION_A
         """)
     raw = "Task body."
-    prepared_a = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path_a)
+    prepared_a = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path_a)
     restored = restore_prepared_cloud_task(prepared_a.to_json())
 
     path_b = prompts_file("""
         cloud_provider_instructions:
-          jules:
+          claude-routine:
             initial: |-
-              JULES_REVISION_B
+              CLAUDE_REVISION_B
         """)
-    prepared_b = prepare_cloud_task(restored, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path_b)
-    assert "JULES_REVISION_B" in prepared_b.prepared_task
-    assert "JULES_REVISION_A" not in prepared_b.prepared_task
+    prepared_b = prepare_cloud_task(restored, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path_b)
+    assert "CLAUDE_REVISION_B" in prepared_b.prepared_task
+    assert "CLAUDE_REVISION_A" not in prepared_b.prepared_task
     assert prepared_a.instruction_revision != prepared_b.instruction_revision
 
-    prepared_claude = prepare_cloud_task(restored, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path_b)
-    assert prepared_claude.prepared_task == raw  # claude-routine entry unset in path_b
+    prepared_codex = prepare_cloud_task(restored, recipient="codex-cloud", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path_b)
+    assert prepared_codex.prepared_task == raw  # codex-cloud entry unset in path_b
 
 
 def test_malformed_serialized_payload_raises_rather_than_reinterpreted_as_raw():
@@ -338,7 +310,7 @@ def test_malformed_serialized_payload_raises_rather_than_reinterpreted_as_raw():
                 {
                     "schema_version": 999,
                     "original_task": "x",
-                    "recipient": "jules",
+                    "recipient": "claude-routine",
                     "operation": "new_task",
                     "no_edit": False,
                     "instruction_text": None,
@@ -354,13 +326,13 @@ def test_malformed_serialized_payload_raises_rather_than_reinterpreted_as_raw():
 
 def test_leading_frontmatter_stays_at_the_very_start(prompts_file):
     path = prompts_file(SENTINELS_YAML)
-    raw = "---\nname: recurring-task\ntags: [jules, recurrent]\n---\nBody line one.\nBody line two."
-    result = prepare_cloud_task(raw, recipient="jules", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
+    raw = "---\nname: recurring-task\ntags: [claude-routine, recurrent]\n---\nBody line one.\nBody line two."
+    result = prepare_cloud_task(raw, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=False, prompts_path=path)
 
-    assert result.prepared_task.startswith("---\nname: recurring-task\ntags: [jules, recurrent]\n---\n")
+    assert result.prepared_task.startswith("---\nname: recurring-task\ntags: [claude-routine, recurrent]\n---\n")
     # Round trip through serialization preserves this exactly too.
     restored = restore_prepared_cloud_task(result.to_json())
-    assert restored.prepared_task.startswith("---\nname: recurring-task\ntags: [jules, recurrent]\n---\n")
+    assert restored.prepared_task.startswith("---\nname: recurring-task\ntags: [claude-routine, recurrent]\n---\n")
     assert restored.original_task == raw
 
 
@@ -376,10 +348,7 @@ def test_raw_task_without_final_newline_is_losslessly_recoverable(prompts_file):
 
 
 def test_loading_shipped_claude_and_codex_empty_entries_leaves_output_unchanged():
-    """The real, shipped prompts.yaml ships Claude Routine and Codex Cloud
-    entries empty (REQ-001); Jules is covered separately since it now ships
-    non-empty guidance text (Issue #2092).
-    """
+    """The shipped prompts leave both supported provider entries neutral."""
     raw = "Implement the feature."
     for provider in ("claude-routine", "codex-cloud"):
         result = prepare_cloud_task(raw, recipient=provider, operation=CloudTaskOperation.NEW_TASK, no_edit=False)

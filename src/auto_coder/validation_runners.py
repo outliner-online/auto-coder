@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -33,6 +34,8 @@ class ValidationRunnerProfile:
     timeout_seconds: int
     required_commands: tuple[str, ...]
     aggregate: bool = False
+    prepare_argv: tuple[str, ...] | None = None
+    readiness_argv: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,48 @@ class ResolvedValidationTarget:
     requested_target: str
     translated_target: str | None
     command: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RunnerPreparationStage:
+    """Observed setup process facts, never a selected test's receipt."""
+
+    stage: str = ""
+    command: tuple[str, ...] = ()
+    started: bool | None = False
+    completed: bool | None = False
+    returncode: int | None = None
+    outcome: str = "not_started"
+    head_before: str | None = None
+    head_after: str | None = None
+    fences_intact: bool | None = None
+
+
+@dataclass(frozen=True)
+class RunnerPreparationMetadata:
+    """Non-authorizing evidence for one controller-owned preparation request.
+
+    Identity digests cover the complete values before display clipping. A saved
+    ready receipt is historical evidence, not authority to reuse another setup.
+    """
+
+    profile_name: str = ""
+    profile_digest: str = ""
+    configuration_digest: str = ""
+    request_digest: str = ""
+    requested_target: str = ""
+    translated_target: str | None = None
+    command: tuple[str, ...] = ()
+    workspace_root: str = ""
+    expected_sha: str = ""
+    source_digest: str = ""
+    status: str = "not_started"
+    stage: str = "binding"
+    observations: tuple[RunnerPreparationStage, ...] = ()
+    reused: bool = False
+    diagnostic: str = ""
+    metadata_truncated: bool = False
+    command_omitted_count: int = 0
 
 
 @dataclass
@@ -82,6 +127,7 @@ class DynamicCheckExecution:
     stdout_complete: bool | None = None
     stderr_complete: bool | None = None
     policy_violation: bool = False
+    preparation: RunnerPreparationMetadata | None = None
 
 
 @dataclass(frozen=True)
@@ -116,10 +162,12 @@ class VerificationExecutionMetadata:
     adjudication_status: str = ""
     metadata_truncated: bool = False
     command_omitted_count: int = 0
+    preparation: RunnerPreparationMetadata | None = None
 
 
 VERIFICATION_METADATA_TEXT_LIMIT = 512
 VERIFICATION_METADATA_COMMAND_LIMIT = 32
+PREPARATION_METADATA_STAGE_LIMIT = 4
 
 
 def redact_verification_text(value: str, limit: int = VERIFICATION_METADATA_TEXT_LIMIT) -> tuple[str, bool]:
@@ -135,13 +183,65 @@ def redact_verification_text(value: str, limit: int = VERIFICATION_METADATA_TEXT
     return redacted[: max(0, limit - len(marker))] + marker, True
 
 
+def _safe_preparation_metadata(metadata: RunnerPreparationMetadata) -> RunnerPreparationMetadata:
+    """Bound setup display independently while retaining its exact identity."""
+    truncated = metadata.metadata_truncated
+    omitted = metadata.command_omitted_count
+
+    def safe_text(value: str) -> str:
+        nonlocal truncated
+        sanitized, clipped = redact_verification_text(value)
+        truncated = truncated or clipped
+        return sanitized
+
+    def safe_optional_text(value: str | None) -> str | None:
+        return None if value is None else safe_text(value)
+
+    def safe_digest(value: str) -> str:
+        return value if re.fullmatch(r"[a-f0-9]{64}", value) else safe_text(value)
+
+    def safe_command(command: tuple[str, ...]) -> tuple[str, ...]:
+        nonlocal truncated, omitted
+        omitted += max(0, len(command) - VERIFICATION_METADATA_COMMAND_LIMIT)
+        retained = command[:VERIFICATION_METADATA_COMMAND_LIMIT]
+        truncated = truncated or len(retained) != len(command)
+        return tuple(safe_text(argument) for argument in retained)
+
+    observations: list[RunnerPreparationStage] = []
+    truncated = truncated or len(metadata.observations) > PREPARATION_METADATA_STAGE_LIMIT
+    for observation in metadata.observations[:PREPARATION_METADATA_STAGE_LIMIT]:
+        observations.append(replace(observation, stage=safe_text(observation.stage), command=safe_command(observation.command), outcome=safe_text(observation.outcome), head_before=safe_optional_text(observation.head_before), head_after=safe_optional_text(observation.head_after)))
+    sanitized = replace(
+        metadata,
+        profile_name=safe_text(metadata.profile_name),
+        profile_digest=safe_digest(metadata.profile_digest),
+        configuration_digest=safe_digest(metadata.configuration_digest),
+        request_digest=safe_digest(metadata.request_digest),
+        requested_target=safe_text(metadata.requested_target),
+        translated_target=safe_optional_text(metadata.translated_target),
+        command=safe_command(metadata.command),
+        workspace_root=safe_text(metadata.workspace_root),
+        expected_sha=safe_text(metadata.expected_sha),
+        source_digest=safe_digest(metadata.source_digest),
+        status=safe_text(metadata.status),
+        stage=safe_text(metadata.stage),
+        observations=tuple(observations),
+        diagnostic=safe_text(metadata.diagnostic),
+    )
+    return replace(sanitized, metadata_truncated=truncated, command_omitted_count=omitted)
+
+
 def _safe_verification_metadata(metadata: VerificationExecutionMetadata) -> VerificationExecutionMetadata:
     changes: dict[str, Any] = {}
     truncated = metadata.metadata_truncated
     omitted = metadata.command_omitted_count
     for item in fields(metadata):
         value = getattr(metadata, item.name)
-        if isinstance(value, str):
+        if isinstance(value, RunnerPreparationMetadata):
+            preparation = _safe_preparation_metadata(value)
+            changes[item.name] = preparation
+            truncated = truncated or preparation.metadata_truncated
+        elif isinstance(value, str):
             changes[item.name], clipped = redact_verification_text(value)
             truncated = truncated or clipped
         elif isinstance(value, tuple):
@@ -218,8 +318,8 @@ def parse_validation_runner_profiles(value: object) -> tuple[ValidationRunnerPro
     """Reject malformed profiles; an explicit empty array disables the defaults."""
     if not isinstance(value, list):
         raise ValueError("adversarial_validation.runner_profiles must be an array of tables")
-    fields = {"name", "argv", "target_root", "suffixes", "argument_base", "selector_kind", "selection_kind", "timeout_seconds", "required_commands", "aggregate"}
-    required = fields - {"aggregate"}
+    fields = {"name", "argv", "target_root", "suffixes", "argument_base", "selector_kind", "selection_kind", "timeout_seconds", "required_commands", "aggregate", "prepare_argv", "readiness_argv"}
+    required = fields - {"aggregate", "prepare_argv", "readiness_argv"}
     profiles: list[ValidationRunnerProfile] = []
     names: set[str] = set()
     for entry in value:
@@ -251,11 +351,29 @@ def parse_validation_runner_profiles(value: object) -> tuple[ValidationRunnerPro
         aggregate = entry.get("aggregate", False)
         if type(aggregate) is not bool:
             raise ValueError("runner aggregate must be a boolean")
-        profiles.append(ValidationRunnerProfile(name, argv, target_root, suffixes, argument_base, cast(SelectorKind, selector), cast(SelectionKind, selection), timeout, commands, aggregate))
+        prepare_argv = readiness_argv = None
+        if ("prepare_argv" in entry) != ("readiness_argv" in entry):
+            raise ValueError("runner prepare_argv and readiness_argv must be configured together")
+        if "prepare_argv" in entry:
+            prepare_argv = _strings(entry["prepare_argv"], "prepare_argv")
+            readiness_argv = _strings(entry["readiness_argv"], "readiness_argv")
+        profiles.append(ValidationRunnerProfile(name, argv, target_root, suffixes, argument_base, cast(SelectorKind, selector), cast(SelectionKind, selection), timeout, commands, aggregate, prepare_argv, readiness_argv))
         names.add(name)
     if sum(profile.aggregate for profile in profiles) > 1:
         raise ValueError("at most one runner profile may designate the aggregate 'all' target")
     return tuple(profiles)
+
+
+def validation_runner_profile_digest(profile: ValidationRunnerProfile) -> str:
+    """Identify every effective field of the selected operator profile."""
+    encoded = json.dumps(asdict(profile), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def validation_runner_configuration_digest(profiles: tuple[ValidationRunnerProfile, ...]) -> str:
+    """Identify the full selected profile array, including resolution policy."""
+    encoded = json.dumps([asdict(profile) for profile in profiles], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def default_validation_runner_profiles(test_script_path: str = "scripts/test.sh") -> tuple[ValidationRunnerProfile, ...]:
@@ -334,13 +452,20 @@ def missing_runner_commands(profile: ValidationRunnerProfile, repository_root: P
     return tuple(command for command in dict.fromkeys((profile.argv[0], *profile.required_commands)) if resolve_runtime_command(command, repository_root) is None)
 
 
+def missing_preparation_commands(profile: ValidationRunnerProfile, repository_root: Path) -> tuple[str, ...]:
+    """Check host requirements without requiring a runner generated by setup."""
+    if profile.prepare_argv is None:
+        return missing_runner_commands(profile, repository_root)
+    return tuple(command for command in dict.fromkeys((*profile.required_commands, profile.prepare_argv[0])) if resolve_runtime_command(command, repository_root) is None)
+
+
 def format_validation_runner_capabilities(config: AutomationConfig, repository_root: Path) -> str:
     try:
         profiles = effective_validation_runner_profiles(config)
     except ValueError as exc:
         return json.dumps({"configuration_error": str(exc), "profiles": []}, sort_keys=True)
     payload = {
-        "profiles": [{**asdict(profile), "missing_commands": missing_runner_commands(profile, repository_root)} for profile in profiles],
+        "profiles": [{**asdict(profile), "missing_commands": missing_preparation_commands(profile, repository_root), "preparation_configured": profile.prepare_argv is not None} for profile in profiles],
         "timeout_semantics": "inactivity timeout; the existing executor resets its timer on output",
         "all_profile": next((profile.name for profile in profiles if profile.aggregate), None),
     }

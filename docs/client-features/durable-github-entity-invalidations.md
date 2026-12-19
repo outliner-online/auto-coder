@@ -22,6 +22,61 @@ part of its unfinished generation. Definitely-not-sent governor deferrals retain
 their existing independent deadlines, and cancellation still releases interrupted
 work for recovery.
 
+An ordinary managed Codex Cloud Issue's structured, same-execution pre-submission
+read deferral retains `issue_provider_read_deferred` at its recorded deadline,
+plus any later existing queue or stabilization bound. It does not use the generic
+60-second failure retry or specification-intake classification. The worker stops
+with its processing claim intact if this write fails. Refill and pending Issue
+evaluation can hand the exact wait to this same native queue without taking an
+existing claim. An older in-flight evaluation leaves a follow-up generation and
+preserves this deadline when it completes. Generic notifications and restart do
+not shorten it. Early queued races re-park before authority reads; due selection
+re-enters all normal Issue, edition, generation, ownership and provider gates.
+See `tests/test_ordinary_cloud_read_wait_worker.py` for production-worker,
+resumption, failure, unknown-delivery and handoff regressions at both read sites.
+
+For a previously verified managed Codex publication whose required source
+Issue GET returns HTTP 500, 502, 503 or 504, or a classified 403/429 throttle,
+the worker retains the same PR invalidation with the HTTP status and a deadline
+at least 60 seconds away. GitHub's existing response classifier distinguishes
+primary and secondary throttles from access denial. A later Retry-After,
+primary rate-limit reset or existing queue bound takes precedence. The normal
+HTTP governor continues to enforce its shared cooldown and episode backoff
+before another request can send. At the deadline
+the ordinary worker reads current authority again before eligibility checks.
+The processor also propagates this retry when a later revalidation fails after
+healthy ingress, before projection, empty-diff closure, or label handling.
+The same exact managed-source retry is retained before any retired-Jules
+history has been initialized. Missing installation history supplies no ordinary
+authority; recovery still revalidates the accepted task, current native PR,
+adoption and execution receipt. Retained Jules associations and conflicting or
+unaccepted Codex launches keep their existing ownership fence.
+
+Native managed-intake Bot denials do not participate in webhook custody. The
+ordinary `invalidate_entity` path writes its existing durable transition without
+opening or revoking the optional denial store. During later intake, an indexed
+read of the scoped native Issue/comment delivery history fences older denials.
+That history survives queue completion and restart; distinct native deliveries
+remain distinguishable when their pending generations coalesce. Duplicate
+deliveries, unrelated entities and ordinary unchanged specification observations
+do not advance the scoped fence. A claimed invalidation always requires fresh
+native intake, including when no delivery identifier was supplied. These facts
+only disable negative reuse; they cannot authorize a submission or provider call.
+See `tests/test_native_bot_webhook_handoff.py` for actual webhook/queue handoff,
+optional-cleanup failure, stale-denial restart and claim controls. Existing queue
+write, acknowledgement, coalescing and recovery semantics are unchanged.
+
+Scheduled changed-Issue custody is likewise independent of optional Bot-denial
+bookkeeping. A successful complete native list produces ordinary durable
+invalidations and the normal cursor update even when the denial table cannot be
+created, migrated, read or maintained. Optional schema work uses its own
+transaction after mandatory intake schema commits. Failed/partial native
+enumeration produces no handoff or cursor advancement, and retains its primary
+error if optional cleanup also fails. Real mandatory state and cursor failures
+still propagate. `tests/test_native_bot_polling_handoff.py` verifies those exact
+producer/queue/cursor boundaries with SQLite authorizers and an actual mandatory
+database lock, plus optional change-journal indexing/read controls.
+
 If the retry transaction fails, the affected worker exits with its processing
 claim retained; it neither acknowledges the entity nor immediately releases it
 for another read. A repository-scoped `worker.failure-backoff` diagnostic reports
@@ -62,3 +117,58 @@ worker/scheduler/SQLite and dashboard-row regressions.
       - "Each process startup performs one fail-closed, cache-bypassing REST reconciliation of every currently open Issue and pull request before webhook-driven steady state begins. The scan emits stable identities through the same durable invalidation queue as webhooks and preserves the shared creation-anchored Issue stabilization deadline; it neither processes snapshots directly nor repeats on a timer. Partial enumeration keeps startup explicitly not reconciled and prevents steady-state loops from starting, while invalidation generations preserve newer concurrent webhook changes."
       - "A typed, definitely-not-sent governor deferral during a worker's strict authoritative refresh is retained on the same durable entity identity with its reason, API origin, generation, and an independent retry lower bound. The bound is no earlier than one second after handling, the governor deadline, the existing retry guard, or Issue stabilization; webhook and generic wakes cannot bypass it, restart recovery preserves it, and eligibility automatically wakes the ordinary strict-refresh path without holding worker or implementation capacity."
       - "A successful strict PR response must identify the requested pull request. Empty or mismatched metadata remains a visible malformed-authority error and leaves its reevaluation pending; only an authoritative 404 can represent absence."
+
+## Confirmed managed product PR non-delivery
+
+The ordinary closed-PR worker consumes the product merge policy's affirmative
+`closed_without_delivery` evidence separately from permission to finalize managed
+work. It retires only that PR's CI watches and completes the claimed invalidation
+generation, then uses the existing owner-reclamation scheduler and slot safeguards.
+This does not deliver or cancel the work, close its Issue, or start implementation.
+An active sibling remains independently monitored and can retain owner capacity.
+
+Unknown or in-flight merge effects, unavailable or conflicted evidence, formal
+specification holds, and external merges without required attribution still defer.
+A closed snapshot alone supplies no non-delivery authority. Watch retirement must
+persist before the worker acknowledges completion; failures retain a durable retry.
+Newer invalidations survive completion of the older claim, and a fresh open-PR
+refresh restores existing watch history through the normal reopening path.
+
+Successful PR-local retirement emits `pr.closed-nondelivery` as `COMPLETED` with
+`work_settled=false`; it is not a successful merge-delivery event.
+
+For an exact, authoritatively closed and merged product PR whose only missing
+evidence is the retained complete open-PR approval, the policy returns the typed
+`MISSING_RETAINED_APPROVAL` pending cause. The strict refresh supplies both
+the closed state and the exact native evidence for this wait. The worker
+requires a confirmed implementation binding, the adopted repository pair,
+matching base and head identities, full head and merge revisions, eligible work
+and no ambiguous operation. Incomplete evidence keeps ordinary reconciliation.
+
+The queue retains the PR watches and a visible pending reason. Its existing
+deferral origin stores a versioned comparison key covering those revisions,
+binding, adoption, work generation and operation. On ordinary wakes and restart
+the consumer checks that local evidence and approval absence. Every 300 seconds
+it renews an unchanged wait locally, without another GitHub read or trace result.
+A changed local record, newly retained approval or conflicting strict refresh
+releases the wait for normal verification. The key grants no authority.
+A newly accepted relevant native PR event (including a due CI
+delivery batch) or an authorized management recheck releases only this passive
+wait for its target. Duplicate deliveries and unchanged watch promotions do not.
+An event arriving during reconciliation retains a prompt follow-up generation.
+Independent operational retry guards and stabilization bounds still apply.
+Intake writes the wake marker into the existing deferral-reason field while
+processing; the shared queue's tables, columns and SQL schema remain identical to the pinned
+former version. It replaces neither an independent future retry reason nor its
+deadline. A new processing pass consumes the marker before reading current
+evidence, so it cannot release another unchanged passive wait. The accepted
+native/operator intake transaction owns the marker; generic generation advances,
+duplicate deliveries and unrelated targets cannot manufacture a fresh recheck.
+Unknown/in-flight delivery, holds, unavailable or mismatched native evidence,
+actual retained approvals and sibling PRs keep their ordinary behavior.
+
+`tests/test_closed_product_invalidation.py` exercises the production consumer,
+real SQLite restart, controlled clock, authenticated strict HTTP transport counts,
+fresh evidence, explicit rechecks and independent peer behavior. Missing approval
+never settles work, retires ambiguous state, writes native state or dispatches a
+provider; actionable open PRs still require the ordinary independent approval.

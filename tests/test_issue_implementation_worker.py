@@ -109,7 +109,9 @@ def test_production_lane_skips_pending_high_priority_review_and_dispatches_ready
     urgent = _standalone_snapshot(1, created)
     urgent["labels"].append({"name": "breaking-change"})
     ready = _standalone_snapshot(2, created)
-    engine, _github, lifecycle, analyzer, dispatch = _production_lane(tmp_path, monkeypatch, {1: urgent, 2: ready})
+    snapshots = {2: ready}
+    engine, _github, lifecycle, analyzer, dispatch = _production_lane(tmp_path, monkeypatch, snapshots)
+    snapshots[1] = urgent
     _persist_ready(lifecycle, ready)
     engine._route_issue_stages_authoritatively(REPO, 1, urgent)
     engine._route_issue_stages_authoritatively(REPO, 2, ready)
@@ -151,12 +153,10 @@ def test_production_lane_final_refresh_rejects_readiness_loss_without_slot_or_re
     """REQ-007/011: readiness removal between queueing and dispatch retires the item."""
     created = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     initial = _standalone_snapshot(1, created)
-    current = dict(initial)
-    current["labels"] = []
     engine, github, lifecycle, analyzer, dispatch = _production_lane(tmp_path, monkeypatch, {1: initial})
     _persist_ready(lifecycle, initial)
     engine._route_issue_stages_authoritatively(REPO, 1, initial)
-    github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, _number: dict(current)
+    initial["state"] = "closed"
 
     outcomes = engine.pump_issue_implementation_lane(REPO, max_items=1)
 

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from contextlib import AbstractContextManager, nullcontext
-from dataclasses import asdict, dataclass
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from .ci_repair_authority import CIRepairAuthority
 from .local_ci_repair_execution import (
@@ -17,6 +17,7 @@ from .local_ci_repair_execution import (
 )
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
+from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
 from .pr_processing_evidence import begin_invocation_observation, observed_invocations
 from .pr_repair_workspace import PreparedPRRepairWorkspace, PRRepairSource, PRRepairWorkspaceProducer
@@ -32,6 +33,14 @@ class DurableCICorrection:
     ports: CorrectionPorts
     extract_failed_tests: Callable[[str], list[str]]
     execution_context: Callable[[], AbstractContextManager[object]] = nullcontext
+    initial_reads: ExitStack = field(default_factory=ExitStack)
+
+    @contextmanager
+    def entry_reads(self) -> Iterator[None]:
+        """Close on refusal or at initial rendering, whichever comes first."""
+        with self.initial_reads:
+            self.initial_reads.enter_context(reuse_verified_implementation_artifacts())
+            yield
 
 
 @dataclass(frozen=True)
@@ -88,10 +97,11 @@ class LocalCIRepairJobAdapter:
         if correction is None or github is None or correction.request.expected_head != retained.head_sha:
             raise LocalJobProviderEntryRefused("captured backend or correction inputs are unavailable")
 
-        with self._ports.authority(github, job.repository, job.target_number, retained.head_sha) as authority:
+        with self._ports.authority(github, job.repository, job.target_number, retained.head_sha) as authority, correction.entry_reads():
             if not authority.allowed or authority.failure_identities != retained.failed_check_identities:
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
             try:
+                ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
                 metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
                 base = metadata.get("base") or {}
                 head = metadata.get("head") or {}
@@ -99,10 +109,10 @@ class LocalCIRepairJobAdapter:
                 exact_base = base_repo == retained.base_repository and base.get("ref") == retained.base_ref and (base.get("sha") or base.get("identity")) == retained.base_identity
                 exact_head = (head.get("repo") or {}).get("full_name") == retained.head_repository and head.get("ref") == retained.head_ref and head.get("sha") == retained.head_sha
                 open_pr = metadata.get("state") == "open" and not metadata.get("merged_at") and not metadata.get("merged")
-                routed = self._ports.local_route(job, metadata)
+                routed = exact_head and exact_base and open_pr and self._ports.local_route(job, metadata)
             except Exception as exc:
                 raise LocalJobProviderEntryRefused(f"fresh PR route read unavailable: {exc}") from exc
-            if not exact_head or not exact_base or not open_pr or not routed:
+            if not routed:
                 raise LocalJobProviderEntryRefused("PR head, base, open state, or local repair route changed")
             if not checkpoint():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")

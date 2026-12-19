@@ -257,3 +257,43 @@ def test_success_payload_is_preserved_and_cache_result_is_separate():
         result = get_ghapi_client("token", observation_hook=observations.append)("/repos/acme/widgets")
     assert result == {"private": "application payload"}
     assert observations[-1].provenance is RequestProvenance.LOCAL_CACHE
+
+
+@pytest.mark.parametrize("failure", ["none", "body", "transport"])
+def test_late_bound_auth_transport_keeps_each_attempt_observation_pair(failure):
+    from auto_coder.util.github_request_outcome import configure_github_request_boundary, instrument_github_client
+
+    admitted, observed, later_observed, sent = [], [], [], []
+
+    def handler(request):
+        sent.append(request.url.path)
+        # Reconfiguration during a send must not strand the admitting governor.
+        configure_github_request_boundary(lambda context: False, later_observed.append)
+        if failure == "transport":
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        if failure == "body":
+            return httpx.Response(200, stream=_RaisingStream())
+        return httpx.Response(200, json={"id": 123})
+
+    client = instrument_github_client(httpx.Client(transport=httpx.MockTransport(handler)), subsystem="controller-auth", resolve_boundary_at_send=True)
+    configure_github_request_boundary(lambda context: admitted.append(context) or True, observed.append)
+    try:
+        if failure == "none":
+            assert client.get("https://api.github.com/app").json() == {"id": 123}
+        else:
+            expected_error = GitHubRequestError if failure == "transport" else httpx.RemoteProtocolError
+            with pytest.raises(expected_error):
+                client.get("https://api.github.com/app")
+        assert sent == ["/app"]
+        assert len(admitted) == len(observed) == 1
+        assert observed[0].context.attempt_id == admitted[0].attempt_id
+        assert observed[0].delivery is (DeliveryCertainty.INDETERMINATE if failure == "transport" else DeliveryCertainty.HTTP_RESPONSE_RECEIVED)
+        assert later_observed == []
+        with pytest.raises(GitHubRequestRefused):
+            client.get("https://api.github.com/app")
+        assert sent == ["/app"]
+        assert len(later_observed) == 1
+        assert later_observed[0].delivery is DeliveryCertainty.DEFINITELY_NOT_SENT
+    finally:
+        client.close()
+        configure_github_request_boundary()

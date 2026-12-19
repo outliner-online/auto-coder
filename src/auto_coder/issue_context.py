@@ -1,11 +1,22 @@
+from __future__ import annotations
+
+import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, TypedDict
 
 from .logger_config import get_logger
 from .markdown_regions import authored_lifecycle_markdown
+from .prompt_loader import render_prompt
+
+if TYPE_CHECKING:
+    from .managed_implementation_contract import ManagedImplementationContract
 
 logger = get_logger(__name__)
+
+
+def managed_review_context(contract: ManagedImplementationContract) -> str:
+    return render_prompt("pr.adopted_review_context", contract=contract.render(), include_header=False)
 
 
 @dataclass(frozen=True)
@@ -23,6 +34,16 @@ class IssueOracleResolution:
     candidates: Tuple[int, ...] = ()
     issues: Tuple[VerifiedIssueOracle, ...] = ()
     error: Optional[str] = None
+    managed_contract: Optional[ManagedImplementationContract] = None
+    managed_unavailable: bool = False
+
+    @property
+    def adopted_identity(self) -> str:
+        if self.managed_contract is None:
+            return ""
+        adoption = self.managed_contract.adoption
+        ref = self.managed_contract.artifact.reference
+        return json.dumps([adoption.adoption_id, ref.implementation_repository, ref.issue_number, ref.specification_repository, adoption.pr_number, ref.commit, ref.path], separators=(",", ":"))
 
     @property
     def has_verified_issue(self) -> bool:
@@ -73,6 +94,23 @@ _LIFECYCLE_DIRECTIVE_KEYWORDS = r"(?:close|closes|closed|closing|fix|fixes|fixed
 # A directive starts a line/list item or a sentence. A keyword embedded in
 # narrative ("existing closed #5459/REQ-007") is not an ownership declaration.
 _LIFECYCLE_DIRECTIVE_PATTERN = r"(?:^|[.!?;,:][ \t]+)[ \t]*(?:(?:[-*+]|\d+[.)]|\#{1,6})[ \t]+)?" rf"(?:also[ \t]+)?(?:this[ \t]+(?:(?:pr|pull request|change)[ \t]+)?)?" rf"{_LIFECYCLE_DIRECTIVE_KEYWORDS}\b:?\s+([a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+)?#(\d+)(?!\w|/REQ-)"
+
+
+_MERGE_ISSUE_TOKEN = r"(?:(?:https?://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/)|(?:(?P<short_repo>[\w.-]+/[\w.-]+)?#)|GH-)(?P<number>[0-9]+)"
+_MERGE_CLOSER = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b\s*:?\s*\[?" + _MERGE_ISSUE_TOKEN, re.IGNORECASE)
+_MERGE_LIST_ITEM = re.compile(r"(?:\]\(\s*|\s*(?:,\s*(?:and\s+)?|and\s+)\[?)" + _MERGE_ISSUE_TOKEN, re.IGNORECASE)
+
+
+def merge_closing_issue_references(text: str, repository: str) -> set[tuple[str, int]]:
+    """Identify possible GitHub closing targets in titles, descriptions and integrated commit messages."""
+    references = set()
+    for first in _MERGE_CLOSER.finditer(text):
+        match: re.Match[str] | None = first
+        while match:
+            qualified = match["url_repo"] or match["short_repo"] or repository
+            references.add((qualified.casefold(), int(match["number"])))
+            match = _MERGE_LIST_ITEM.match(text, match.end())
+    return references
 
 
 def extract_lifecycle_directive_issue_references(pr_body: str) -> List[Tuple[Optional[str], int]]:
@@ -249,50 +287,24 @@ def resolve_issue_oracles(
     the ordinary cached lookup. Use it only when re-confirming a validation
     snapshot is still current: the general path stays cached for performance.
     """
-    candidates = tuple(extract_associated_issue_numbers(pr_data=pr_data, pr_body=pr_body))
-    if not candidates:
-        return IssueOracleResolution()
-    if not github_client:
-        return IssueOracleResolution(candidates=candidates, error="GitHub client unavailable while resolving linked Issue oracle")
+    number = (pr_data or {}).get("number")
+    if type(number) is int and number > 0:
+        from .managed_implementation_contract import ManagedImplementationContracts
 
-    strict_snapshot_getter = getattr(type(github_client), "get_issue_dispatch_snapshot_strict", None)
-    strict_getter = getattr(type(github_client), "get_issue_strict", None)
-    verified_issues = []
-    for issue_number in candidates:
         try:
-            if bypass_cache and callable(strict_snapshot_getter):
-                retrieval_mode = "strict_snapshot"
-                issue = github_client.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-            elif callable(strict_getter):
-                retrieval_mode = "strict"
-                issue = github_client.get_issue_strict(repo_name, issue_number)
-            else:
-                retrieval_mode = "default"
-                issue = github_client.get_issue(repo_name, issue_number)
-        except Exception as e:
-            return IssueOracleResolution(candidates=candidates, error=f"Failed to retrieve referenced Issue #{issue_number}: {e}")
+            managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, number)
+        except Exception as exc:
+            return IssueOracleResolution(error=f"Cannot resolve the managed implementation contract for {repo_name}#{number}: {exc}", managed_unavailable=True)
+        if managed is not None:
+            issue = managed.adoption.issue_number
+            entries = managed.artifact.manifest.requirements
+            body = "## Requirements\n" + "\n".join(f"{row.requirement_id}: {row.text}" for row in entries)
+            oracle = VerifiedIssueOracle(issue, title="Adopted change specification", body=body, retrieval_mode="adopted_specification")
+            return IssueOracleResolution((issue,), (oracle,), managed_contract=managed)
 
-        if not issue:
-            return IssueOracleResolution(candidates=candidates, error=f"Referenced Issue #{issue_number} was not found")
-
-        if isinstance(issue, dict):
-            if issue.get("pull_request") is not None:
-                return IssueOracleResolution(candidates=candidates, error=f"Reference #{issue_number} resolves to a pull request, not an Issue")
-            title = issue.get("title") or "Unknown"
-            body = issue.get("body") or ""
-            observed_updated_at = issue.get("updated_at")
-        else:
-            raw_data = getattr(issue, "_rawData", None)
-            if isinstance(raw_data, dict) and raw_data.get("pull_request") is not None:
-                return IssueOracleResolution(candidates=candidates, error=f"Reference #{issue_number} resolves to a pull request, not an Issue")
-            title = getattr(issue, "title", "Unknown") or "Unknown"
-            body = getattr(issue, "body", "") or ""
-            observed_updated_at = raw_data.get("updated_at") if isinstance(raw_data, dict) else None
-
-        updated_at = observed_updated_at if isinstance(observed_updated_at, str) and observed_updated_at else None
-        verified_issues.append(VerifiedIssueOracle(number=issue_number, title=str(title), body=str(body), updated_at=updated_at, retrieval_mode=retrieval_mode))
-
-    return IssueOracleResolution(candidates=candidates, issues=tuple(verified_issues))
+    # A reference in an independently admitted PR does not grant an implementation
+    # role. Review the PR on its native scope; historical Issue text is not an oracle.
+    return IssueOracleResolution()
 
 
 class _ParentIssueContext(TypedDict):
@@ -363,6 +375,13 @@ def get_linked_issues_context(
     parent absence must be observed successfully before using that fallback.
     Existing callers keep the best-effort behavior unless they opt in.
     """
+    resolution = resolution or resolve_issue_oracles(github_client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=strict)
+    if resolution.managed_unavailable:
+        from .managed_implementation_contract import ManagedContractUnavailable
+
+        raise ManagedContractUnavailable(resolution.error or "Managed specification contract is unavailable")
+    if resolution.managed_contract is not None:
+        return managed_review_context(resolution.managed_contract)
     if not github_client:
         if strict:
             raise RuntimeError("GitHub client unavailable while reading linked Issue context")
@@ -370,7 +389,6 @@ def get_linked_issues_context(
 
     linked_issues_context = ""
     try:
-        resolution = resolution or resolve_issue_oracles(github_client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=strict)
         if resolution.error:
             if strict:
                 raise RuntimeError(resolution.error)

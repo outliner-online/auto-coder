@@ -93,8 +93,6 @@ def main() -> None:
     review_complete = None
     review_verdict = None
     if review_mode == "strong":
-        # This fixture grants no publication authority. A source correction must
-        # withhold the editing verdict; the publication flow has separate tests.
         accepted, reason = _execute_pending_strong_audit("local/review", 2387, inputs)
     else:
         # An explicitly no-edit verification uses the production execution
@@ -145,6 +143,7 @@ def main() -> None:
                 "peer": (root / "peer" / "marker.txt").read_text(),
                 "caller_git_unchanged": (repository / ".git" / "config").read_bytes() == caller_git,
                 "source": (repository / "tracked.txt").read_text(),
+                "caller_has_probe": (repository / ".agent-tmp" / "check.sh").exists(),
             }
         )
     )

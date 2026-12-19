@@ -65,6 +65,20 @@ publication is acknowledged the bridge also runs once (best effort) to retain
 identities and roots; affected PRs are reconstructed idempotently on the next
 ordinary read.
 
+A bounded ordinary INVALID certification can supersede an earlier local
+VERIFIED_CORRECTION for the same Strong finding. The bridge checks the current
+round, epoch, finding set and target, the unique source and original scope,
+and the local closure operation in the PR ledger journal. The verification
+must precede certification and match the exact head and base. The bridge
+appends one AUTHORIZED_INVALIDATION with the owner's evidence, preserving
+the original verification, blocker and aliases across retries. The cycle owner
+checks its revision under the store lock and holds that lock through the local
+ledger commit. A competing PASS on a changed head, base or contract that
+supersedes the certification first forces projection to reread both stores.
+A proposal, missing provenance or other conflicting terminal evidence leaves projection
+incomplete. Publication, thread resolution, CI and final merge checks still
+run independently.
+
 Explicit requirement references retain their qualified `#<issue>/REQ-NNN` identity in accepted gap representations. A root or thread can have independently retained non-Strong owners, including historical imports. Ordinary dispositions resolve against the accepted Strong source aliases: one accepted source is unambiguous, while multiple accepted sources still require reconciliation. The bridge leaves every other owner and its disposition intact. An already accepted exact closure remains authoritative when the root is reobserved.
 
 ## Closure-pending findings are not current-head violations

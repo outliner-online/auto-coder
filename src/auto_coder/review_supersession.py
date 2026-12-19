@@ -1,4 +1,4 @@
-"""Evidence-only reconciliation of settled, uncommitted reviewer corrections."""
+"""Read-only evidence for retiring reviewer attempts created before durable push entry tracking."""
 
 from __future__ import annotations
 
@@ -10,31 +10,14 @@ import stat
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 from .git_info import parse_github_repo_from_url
 from .local_review_repair import (
-    LocalReviewRepairOutcome,
     LocalReviewRepairRecord,
     LocalReviewRepairRequest,
-    LocalReviewRepairStore,
     get_origin_push_url,
 )
-from .logger_config import get_logger
-
-logger = get_logger(__name__)
-
-
-@dataclass(frozen=True)
-class ReviewSupersessionTarget:
-    """An uncached observation of the same open PR and its branch."""
-
-    repository: str
-    pr_number: int
-    head_repository: str
-    head_ref: str
-    head_sha: str
-    state: str = "open"
 
 
 @dataclass(frozen=True)
@@ -70,22 +53,11 @@ class RetainedReviewEvidence:
     paths: tuple[RetainedPathEvidence, ...]
 
 
-@dataclass(frozen=True)
-class ReviewSupersessionEvidence:
-    classification: str
-    retained: RetainedReviewEvidence
-    target: ReviewSupersessionTarget
-
-
 class SupersessionBlocked(RuntimeError):
     def __init__(self, category: str, detail: str, *, returncode: Optional[int] = None) -> None:
         self.category = category
         self.returncode = returncode
         super().__init__(f"{category}: {detail}")
-
-
-def _json(value: RetainedReviewEvidence | ReviewSupersessionEvidence) -> str:
-    return json.dumps(asdict(value), sort_keys=True, separators=(",", ":"))
 
 
 def _git(root: Path, *args: str) -> bytes:
@@ -290,86 +262,10 @@ def _retained_evidence(
     )
 
 
-def capture_pre_push_evidence(request: LocalReviewRepairRequest, record: LocalReviewRepairRecord, root: Path) -> str:
-    """Checkpoint a verified settled output after a local commit failure."""
-    return _json(_retained_evidence(request, record, root, historical=False))
-
-
-def _target_evidence(
-    request: LocalReviewRepairRequest,
-    retained: RetainedReviewEvidence,
-    root: Path,
-    current_target: Callable[[], ReviewSupersessionTarget],
-    *,
-    fetch: bool,
-) -> ReviewSupersessionTarget:
+def legacy_pre_push_is_proven(request: LocalReviewRepairRequest, record: LocalReviewRepairRecord, root: Path) -> bool:
+    """Prove a pre-marker attempt never created a pushable candidate."""
     try:
-        target = current_target()
-    except Exception as exc:
-        raise SupersessionBlocked("target_readback_unavailable", "fresh PR metadata could not be read") from exc
-    if not isinstance(target, ReviewSupersessionTarget) or (target.repository, target.pr_number, target.head_repository, target.head_ref, target.state) != (request.repository, request.pr_number, request.repository, request.head_ref, "open"):
-        raise SupersessionBlocked("target_mismatch", "the current open PR, repository or head branch differs")
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", target.head_sha):
-        raise SupersessionBlocked("target_readback_unavailable", "the current head identity is incomplete")
-    if target.head_sha == request.head_sha:
-        raise SupersessionBlocked("unchanged_head", "the correction still belongs to the current head")
-    remote = _git(root, "ls-remote", "--heads", "--exit-code", "origin", f"refs/heads/{request.head_ref}").splitlines()
-    if len(remote) != 1 or remote[0].split() != [target.head_sha.encode(), f"refs/heads/{request.head_ref}".encode()]:
-        raise SupersessionBlocked("remote_head_mismatch", "the PR observation and authoritative branch head disagree")
-    try:
-        _git(root, "cat-file", "-e", f"{target.head_sha}^{{commit}}")
-    except SupersessionBlocked:
-        if not fetch:
-            raise
-        _git(root, "fetch", "--no-tags", "--no-write-fetch-head", "origin", target.head_sha)
-        _git(root, "cat-file", "-e", f"{target.head_sha}^{{commit}}")
-    try:
-        _git(root, "merge-base", "--is-ancestor", request.head_sha, target.head_sha)
-    except SupersessionBlocked as exc:
-        if exc.returncode != 1:
-            raise
-        raise SupersessionBlocked("unrelated_lineage", "the replacement does not descend from the original head") from exc
-    replacement = _tree(root, target.head_sha)
-    for entry in retained.paths:
-        if replacement.get(entry.path, ("", "")) != (entry.mode, entry.oid):
-            raise SupersessionBlocked("correction_not_incorporated", "the replacement does not retain every affected path's full content and mode")
-    return target
-
-
-def reconcile_review_supersession(
-    request: LocalReviewRepairRequest,
-    store: LocalReviewRepairStore,
-    record: LocalReviewRepairRecord,
-    root: Path,
-    current_target: Optional[Callable[[], ReviewSupersessionTarget]],
-) -> LocalReviewRepairOutcome:
-    """Release one proven old blocker, without publishing or replaying anything."""
-    try:
-        if current_target is None:
-            raise SupersessionBlocked("target_readback_unavailable", "no authoritative PR observer is available")
         retained = _retained_evidence(request, record, root, historical=not bool(record.pre_push_evidence_json))
-        if record.pre_push_evidence_json and _json(retained) != record.pre_push_evidence_json:
-            raise SupersessionBlocked("retained_output_changed", "the retained output differs from its durable pre-push checkpoint")
-        target = _target_evidence(request, retained, root, current_target, fetch=True)
-        provenance = _json(ReviewSupersessionEvidence("checkpointed_pre_push" if record.pre_push_evidence_json else "corroborated_legacy_pre_push", retained, target))
-
-        def confirm() -> bool:
-            # The database write lock fences attempt ownership; fresh Git and PR
-            # observations fence changed output and target evidence at settlement.
-            if _retained_evidence(request, record, root, historical=not bool(record.pre_push_evidence_json)) != retained:
-                raise SupersessionBlocked("retained_output_changed", "the retained output changed before settlement")
-            if _target_evidence(request, retained, root, current_target, fetch=False) != target:
-                raise SupersessionBlocked("target_changed", "the current PR head changed before settlement")
-            if _retained_evidence(request, record, root, historical=not bool(record.pre_push_evidence_json)) != retained:
-                raise SupersessionBlocked("retained_output_changed", "the retained output changed during target readback")
-            return True
-
-        if not store.settle_superseded(request, record, target.head_sha, provenance, confirm):
-            raise SupersessionBlocked("attempt_owner_changed", "the durable attempt or its ownership changed before settlement")
-        logger.info("PR #{} retained review {} superseded by {}; independent CI and review remain required", request.pr_number, record.attempt_id, target.head_sha)
-        return LocalReviewRepairOutcome("superseded", f"retained correction {record.attempt_id} is fully incorporated in {target.head_sha}", executed=True)
-    except SupersessionBlocked as exc:
-        return LocalReviewRepairOutcome("indeterminate", f"reviewer supersession blocked [{exc}]", executed=True)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        logger.debug("Retained review evidence is unavailable: {}", type(exc).__name__)
-        return LocalReviewRepairOutcome("indeterminate", f"reviewer supersession blocked [evidence_unavailable: {type(exc).__name__}]", executed=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+    return not record.pre_push_evidence_json or json.dumps(asdict(retained), sort_keys=True, separators=(",", ":")) == record.pre_push_evidence_json

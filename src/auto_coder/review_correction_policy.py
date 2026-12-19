@@ -1,8 +1,4 @@
-"""Controller-validated evidence for bounded reviewer source corrections.
-
-This evidence permits publication of a correction candidate only. It never
-approves the changed candidate or replaces independent review and CI.
-"""
+"""Input-head blocker evidence shared by editable review and legacy publication records."""
 
 from __future__ import annotations
 
@@ -27,7 +23,7 @@ class ReviewCorrectionBlocker:
 
 @dataclass(frozen=True)
 class ReviewCorrectionBasis:
-    """The validated pre-edit decision retained with its correction attempt."""
+    """Blockers and Requirements bound to the original, unmodified revision."""
 
     head_sha: str
     contract_identity: str

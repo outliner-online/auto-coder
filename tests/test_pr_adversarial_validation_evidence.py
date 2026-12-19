@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from auto_coder.effective_decision_application import EffectiveDecisionStore
 from auto_coder.execution_trace import get_trace_collector
 from auto_coder.github_app_reviewer import ReviewPublicationResult
 from auto_coder.pr_processor import _handle_pr_merge
@@ -121,10 +122,10 @@ def _by_id(items: List[dict], key: str, value: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tmp_path, monkeypatch, audit_store):
+def test_twelve_unknown_verified_entries_are_diagnosable_and_not_accepted(tmp_path, monkeypatch, audit_store):
     body = _issue_body(12)
-    unqualified = [f"REQ-{index:03d}" for index in range(1, 13)]
-    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=body, responses=[_verified_payload(unqualified)])
+    unknown = [f"#98/REQ-{index:03d}" for index in range(1, 13)]
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=body, responses=[_verified_payload(unknown)])
 
     scenario.run()
 
@@ -149,10 +150,10 @@ def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tm
 
     consumed = payload["input"]
     assert consumed["pr_body"]["sha256"] == _sha(scenario.pr_data["body"]) and consumed["pr_body"]["byte_length"] == len(scenario.pr_data["body"].encode())
-    assert [(issue["repository"], issue["number"]) for issue in consumed["resolved_issues"]] == [(REPO_NAME, 99)]
-    assert consumed["resolved_issues"][0]["body"] == {"state": "present", "sha256": _sha(body), "byte_length": len(body.encode())}
-    assert consumed["resolved_issues"][0]["source_updated_at"] is None  # not supplied by the retrieval: unknown, not guessed
-    assert consumed["resolved_issues"][0]["retrieval_mode"] == "default"
+    assert consumed["resolved_issues"] == []
+    source = consumed["adopted_specification"]
+    assert source["repository"] == "owner/planning" and source["path"]["sha256"] == _sha("changes/99.md") and source["commit"]
+    assert source["document"] == {"state": "present", "sha256": _sha(body), "byte_length": len(body.encode())}
     assert consumed["capture_time_is_not_freshness"] is True
     assert consumed["linked_issue_context"]["sha256"]
 
@@ -168,10 +169,10 @@ def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tm
     assert response["stage"] == "initial" and response["response_id"] == "r1"
     assert response["prompt"]["sha256"] == _sha(scenario.reviewer.prompts[0]) and response["prompt"]["byte_length"] == len(scenario.reviewer.prompts[0].encode())
     assert response["manifest_transmitted"] is True and response["supplied_manifest_id"] == supplied["manifest_id"]
-    assert response["response"]["sha256"] == _sha(_verified_payload(unqualified)) and response["response_state"] == "nonempty"
+    assert response["response"]["sha256"] == _sha(_verified_payload(unknown)) and response["response_state"] == "nonempty"
     assert response["semantic_payload"] is None  # direct JSON: normalization changed nothing
     assert response["parse"]["state"] == "parsed" and response["parse"]["parsed_verdict"] == "PASS"
-    assert [(entry["id"], entry["status"]) for entry in response["parse"]["returned_entries"]] == [(rid, "VERIFIED") for rid in unqualified]
+    assert [(entry["id"], entry["status"]) for entry in response["parse"]["returned_entries"]] == [(rid, "VERIFIED") for rid in unknown]
     interaction = response["interaction"]
     assert interaction["association"] == "verified_review_scoped_interaction_records"
     assert interaction["interaction_ids"] == [record.interactions[0].interaction_id]
@@ -179,8 +180,8 @@ def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tm
 
     first = payload["coverage_checks"][0]
     assert first["performed"] is True and first["response_id"] == "r1"
-    assert first["expected_ids"] == qualified and first["returned_ids"] == unqualified
-    assert first["unknown_ids"] == unqualified and first["missing_ids"] == qualified and first["duplicate_ids"] == []
+    assert first["expected_ids"] == qualified and first["returned_ids"] == unknown
+    assert first["unknown_ids"] == unknown and first["missing_ids"] == qualified and first["duplicate_ids"] == []
     assert first["returned_count"] == 12 and first["counts_are_returned_evidence_not_acceptance"] is True
     assert first["verdict_before"] == "PASS" and first["verdict_after"] == "ERROR"
     assert first["diagnostic_category"] == "unknown_requirement_coverage_id"
@@ -266,7 +267,9 @@ def test_overlapping_attempts_keep_their_own_consumed_inputs(tmp_path, monkeypat
     first.start()
     assert first_reviewer.entered.wait(timeout=60)
     # The Issue changes after the first attempt consumed it, before the second starts.
-    client.get_issue.return_value = {"number": 99, "title": "Add greet()", "body": second_body, "state": "open"}
+    from tests import test_pr_adversarial_review_audit as audit
+
+    audit._audit_specifications.adopt(REPO_NAME, PR_NUMBER, 99, second_body)
     second = threading.Thread(target=_run)
     second.start()
     assert second_reviewer.entered.wait(timeout=60)
@@ -290,8 +293,8 @@ def test_overlapping_attempts_keep_their_own_consumed_inputs(tmp_path, monkeypat
     assert first_payload["identity"]["attempt_id"] != second_payload["identity"]["attempt_id"]
     assert first_payload["identity"]["attempt_sequence"] != second_payload["identity"]["attempt_sequence"]
     assert first_payload["identity"]["review_id"] != second_payload["identity"]["review_id"]
-    assert first_payload["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(first_body)
-    assert second_payload["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(second_body)
+    assert first_payload["input"]["adopted_specification"]["document"]["sha256"] == _sha(first_body)
+    assert second_payload["input"]["adopted_specification"]["document"]["sha256"] == _sha(second_body)
     assert first_payload["responses"][0]["prompt"]["sha256"] == _sha(first_reviewer.prompts[0])
     assert second_payload["responses"][0]["prompt"]["sha256"] == _sha(second_reviewer.prompts[0])
     assert first_payload["responses"][0]["response"]["sha256"] != second_payload["responses"][0]["response"]["sha256"]
@@ -351,21 +354,18 @@ def test_duplicate_returned_ids_are_retained_as_parsed(tmp_path, monkeypatch, au
     assert payload["final"]["kind"] == "semantic_response"
 
 
-def test_dynamic_followup_gets_its_own_response_and_check(tmp_path, monkeypatch, audit_store):
-    from tests.test_pr_adversarial_review_audit import _add_dynamic_check_script
-
-    repo, head_sha = _build_pr_repo(tmp_path)
-    head_sha = _add_dynamic_check_script(repo, head_sha)
+@pytest.mark.parametrize(
+    "submitted_id,checked_id,unknown_ids,verdict",
+    [
+        ("REQ-001", "#99/REQ-001", [], "PASS"),
+        ("#98/REQ-001", "#98/REQ-001", ["#98/REQ-001"], "ERROR"),
+    ],
+)
+def test_dynamic_followup_gets_its_own_response_and_check(tmp_path, monkeypatch, audit_store, submitted_id, checked_id, unknown_ids, verdict):
     ids = ["#99/REQ-001"]
-    initial = json.loads(_verified_payload(ids))
-    initial["dynamic_check_requested"] = "tests/test_sample.py::test_greet"
-    reviewer = RecordingReviewer("reviewer", responses=[json.dumps(initial), _verified_payload(["REQ-001"])], session_id="session-S")
-    scenario = Scenario(tmp_path / "unused", monkeypatch, audit_store, issue_body=_issue_body(1), responses=[], reviewer=reviewer)
-    scenario.repo, scenario.head_sha = repo, head_sha
-    scenario.client = _build_github_client(head_sha, issue_body=_issue_body(1), repo=repo)
-    scenario.pr_data = _build_pr_data(head_sha, repo=repo)
-    scenario.config.TEST_SCRIPT_PATH = str(repo / "scripts" / "test.sh")
-    monkeypatch.setattr("auto_coder.pr_processor.isolated_pr_head_worktree", lambda *a, **k: _static_worktree(repo))
+    followup = _verified_payload([submitted_id])
+    reviewer = RecordingReviewer("reviewer", responses=[_initial_with_dynamic_check(), followup], session_id="session-S")
+    scenario = _dynamic_followup_scenario(tmp_path, monkeypatch, audit_store, reviewer)
 
     scenario.run()
 
@@ -376,12 +376,18 @@ def test_dynamic_followup_gets_its_own_response_and_check(tmp_path, monkeypatch,
     assert second["manifest_transmitted"] is True and second["supplied_manifest_id"] == first["supplied_manifest_id"]
     assert first["interaction"]["interaction_ids"] == [record.interactions[0].interaction_id]
     assert second["interaction"]["interaction_ids"] == [record.interactions[1].interaction_id]
-    # The earlier favorable coverage is never attached to the later (unknown-ID) response.
+    # Capture the submitted spelling even when both checks resolve to the same owner.
+    assert second["response"]["sha256"] == _sha(followup)
+    assert second["parse"]["returned_entries"] == [{"id": submitted_id, "status": "VERIFIED"}]
     assert first["parse"]["parsed_verdict"] == "PASS" and second["parse"]["parsed_verdict"] == "PASS"
     performed = [check for check in payload["coverage_checks"] if check["performed"]]
     assert [check["response_id"] for check in performed][:2] == ["r1", "r2"]
-    assert performed[0]["unknown_ids"] == [] and performed[1]["unknown_ids"] == ["REQ-001"]
-    assert payload["final"]["source_response_id"] == "r2" and payload["final"]["verdict"] == "ERROR"
+    assert performed[0]["returned_ids"] == ids and performed[0]["unknown_ids"] == []
+    assert performed[1]["expected_ids"] == ids and performed[1]["returned_ids"] == [checked_id]
+    assert performed[1]["unknown_ids"] == unknown_ids
+    assert performed[1]["verdict_after"] == verdict
+    assert payload["final"]["source_response_id"] == "r2"
+    assert payload["final"]["verdict"] == record.native_verdict == verdict
 
 
 def test_target_correction_continuation_names_the_manifest_it_continues(tmp_path, monkeypatch, audit_store):
@@ -408,14 +414,10 @@ def test_local_refusal_before_invocation_has_no_response(tmp_path, monkeypatch, 
     scenario.manager.get_current_backend_identity.side_effect = AssertionError("no backend before the manifest gate")
     _wire_backend(monkeypatch, scenario.manager)
 
-    scenario.run()
-
-    record, payload = scenario.evidence()
-    assert record.interactions == []
-    assert payload["responses"] == [] and payload["coverage_checks"] == []
-    assert payload["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(duplicate)
-    assert payload["final"]["kind"] == "local_without_semantic_response" and payload["final"]["verdict"] == "BLOCKED"
-    assert payload["final"]["source_response_id"] is None
+    actions = scenario.run()
+    assert any("eligibility" in action and "REQ-001" in action for action in actions), actions
+    assert audit_store.get_recent_history(REPO_NAME, limit=10).records == []
+    scenario.manager.get_current_backend_identity.assert_not_called()
 
 
 def test_backend_fallback_attributes_the_response_to_the_producing_backend(tmp_path, monkeypatch, audit_store):
@@ -469,7 +471,7 @@ def test_input_capture_is_partial_until_the_response_completes(tmp_path, monkeyp
         partial = found.producer.payload
         assert found.producer.review_id == running.review_id and found.producer.completeness == "partial"
         assert partial["completeness"] == "partial" and {"response", "final_result"} <= set(partial["unrecorded"])
-        assert partial["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(_issue_body(1))
+        assert partial["input"]["adopted_specification"]["document"]["sha256"] == _sha(_issue_body(1))
         assert partial["responses"][0]["prompt"]["sha256"] == _sha(reviewer.prompts[0])
         assert partial["responses"][0]["response_state"] == "pending" and partial["responses"][0]["response"]["state"] == "unavailable"
         assert "final" not in partial
@@ -621,7 +623,7 @@ def _scenario_outcome(tmp_path, monkeypatch, store, *, kind: str):
         scenario.manager.get_current_backend_identity.side_effect = AssertionError("no backend")
         _wire_backend(monkeypatch, scenario.manager)
     actions = scenario.run()
-    evaluation = scenario.evaluation()
+    evaluation = None if kind == "refusal" else scenario.evaluation()
     github_calls = [call[0] for call in scenario.client.method_calls]
     # Normalize presentation-only invocation IDs; retain all context fingerprints.
     normalized_actions = [action.replace(scenario.head_sha[:8], "<head>") for action in actions]
@@ -633,7 +635,7 @@ def _scenario_outcome(tmp_path, monkeypatch, store, *, kind: str):
         )
         for prompt in scenario.reviewer.prompts
     ]
-    return scenario, (normalized_actions, prompts, list(scenario.reviewer.calls), evaluation.native_verdict, evaluation.native_report["diagnostic_category"], evaluation.execution_mode, github_calls)
+    return scenario, (normalized_actions, prompts, list(scenario.reviewer.calls), evaluation.native_verdict if evaluation else None, evaluation.native_report["diagnostic_category"] if evaluation else None, evaluation.execution_mode if evaluation else None, github_calls)
 
 
 @pytest.mark.parametrize("kind", ["pass", "unknown", "exception", "refusal"])
@@ -646,6 +648,13 @@ def test_recorder_health_never_changes_validation_behavior(tmp_path, monkeypatch
     heads = set()
     for mode in ("healthy", "write_failure", "unavailable", "size_limited"):
         with pytest.MonkeyPatch.context() as mp:
+            # Each mode is an independent recorder-health experiment. A
+            # pending semantic decision from the preceding mode would turn
+            # the next run into a durable resumption test instead.
+            from tests.fixtures.review_specification import ReviewSpecifications
+
+            mp.setattr("tests.test_pr_adversarial_review_audit._audit_specifications", ReviewSpecifications(mp, tmp_path / mode))
+            EffectiveDecisionStore(REPO_NAME).storage_path.unlink(missing_ok=True)
             store = ReviewAuditStore(audit_root=tmp_path / mode / "audit")
             mp.setattr("auto_coder.review_capture.recorder._global_audit_store", store)
             if mode == "write_failure":
@@ -658,7 +667,9 @@ def test_recorder_health_never_changes_validation_behavior(tmp_path, monkeypatch
             scenario, outcome = _scenario_outcome(tmp_path / mode, mp, store, kind=kind)
             outcomes[mode] = outcome
             heads.add(scenario.head_sha)
-            if mode in ("healthy", "size_limited"):
+            if kind == "refusal":
+                assert store.get_recent_history(REPO_NAME, limit=10).records == []
+            elif mode in ("healthy", "size_limited"):
                 record = scenario.evaluation()
                 found = ReviewAuditStore(audit_root=store._audit_root).get_validation_evidence(REPO_NAME, str(PR_NUMBER), attempt_id=record.native_report["attempt_id"])
                 payload = found.producer.payload
@@ -911,6 +922,60 @@ def test_nonzero_verification_keeps_semantic_decision_separate_in_production_vie
     assert scenario.reviewer.calls == ["fresh", "continue"]
 
 
+@pytest.mark.parametrize("readiness_exit", [0, 7])
+def test_native_preparation_evidence_reaches_audit_report_and_dashboard_separately(tmp_path, monkeypatch, audit_store, readiness_exit):
+    import sys
+    from dataclasses import replace
+
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="test", exit_code=1, final="not valid JSON")
+    prepare = "from pathlib import Path; Path('.agent-tmp').mkdir(exist_ok=True); Path('.agent-tmp/prepared').write_text('prepared')"
+    readiness = "from pathlib import Path; import sys; assert Path('.agent-tmp/prepared').read_text() == 'prepared'; print('private-' + 'readiness-output'); sys.exit(" + str(readiness_exit) + ")"
+    scenario.config.VALIDATION_RUNNER_PROFILES = (replace(scenario.config.VALIDATION_RUNNER_PROFILES[0], prepare_argv=(sys.executable, "-B", "-c", prepare), readiness_argv=(sys.executable, "-B", "-c", readiness)),)
+
+    _actions, events, rows = _verification_trace(scenario, "preparation_status")
+
+    record, payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    preparation = receipt["preparation"]
+    assert record.native_verdict != "PASS"
+    assert preparation["profile_name"] == "python-contract" and preparation["expected_sha"] == scenario.head_sha
+    assert preparation["requested_target"] == preparation["translated_target"] == "tests/test_verification.py"
+    assert len(preparation["profile_digest"]) == len(preparation["configuration_digest"]) == len(preparation["request_digest"]) == 64
+    assert [(stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["outcome"], stage["fences_intact"]) for stage in preparation["observations"] if stage["command"]] == [
+        ("prepare", True, True, 0, "completed", True),
+        ("readiness", True, True, readiness_exit, "completed", True),
+    ]
+    expected_checks = ["prerequisites"] if readiness_exit else ["prerequisites", "runner"]
+    assert [(stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["fences_intact"]) for stage in preparation["observations"] if not stage["command"]] == [(stage, False, False, None, True) for stage in expected_checks]
+    saved = payload["verification_execution"]["preparation"]
+    for field in ("profile_digest", "configuration_digest", "request_digest", "source_digest", "status", "stage", "expected_sha", "requested_target", "translated_target"):
+        assert saved[field] == preparation[field]
+    assert [(stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["outcome"], stage["fences_intact"]) for stage in saved["observations"]] == [
+        (stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["outcome"], stage["fences_intact"]) for stage in preparation["observations"]
+    ]
+    assert record.native_report["findings"] == [] and record.native_report["test_oracle_gaps"] == []
+    assert scenario.publication_reports and "Native test environment preparation" in scenario.publication_reports[-1]
+    assert "readiness process: started=true; completed=true; exit=" + str(readiness_exit) in scenario.publication_reports[-1]
+    assert events and any("preparation_readiness_exit_code: " + str(readiness_exit) in row["facts"] for row in rows)
+    assert "private-readiness-output" not in json.dumps(record.native_report) + json.dumps(payload)
+
+    if readiness_exit:
+        assert preparation["status"] == "unavailable" and preparation["stage"] == "readiness"
+        assert receipt["started"] is False and receipt["completed"] is False and receipt["returncode"] is None
+        assert receipt["execution_outcome"] == "not_started" and receipt["verification_phase"] == "preparation"
+        assert record.native_report["diagnostic_category"] == "dynamic_check_preparation_unavailable"
+        assert not (scenario.repo / ".agent-tmp/native-invocations").exists()
+        assert scenario.reviewer.calls == ["fresh"]
+        assert any("verification_started: false" in row["facts"] and "preparation_status: unavailable" in row["facts"] for row in rows)
+    else:
+        assert preparation["status"] == "ready"
+        assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 1
+        assert receipt["execution_outcome"] == "completed" and receipt["adjudication_status"] == "failed"
+        assert (scenario.repo / ".agent-tmp/native-invocations").read_text().splitlines() == ["run"]
+        assert scenario.reviewer.calls == ["fresh", "continue"]
+        assert any("verification_exit_code: 1" in row["facts"] and "preparation_status: ready" in row["facts"] for row in rows)
+
+
 def test_refused_native_target_is_visible_without_invented_execution_or_defect(tmp_path, monkeypatch, audit_store):
     invalid = json.loads(_verified_payload(["#99/REQ-001"]))
     invalid["dynamic_check_requested"] = "scripts/unconfigured.spec.ts"
@@ -935,7 +1000,14 @@ def test_actual_source_rejection_keeps_completed_receipt_in_processor_and_view(t
     assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
     assert receipt["verification_phase"] == "evidence_verification"
     assert scenario.reviewer.calls == ["fresh"]
-    assert not scenario.published_results
+    assert len(scenario.published_results) == 1
+    published = scenario.published_results[0]
+    assert published.result == "INCONCLUSIVE" and not published.allows_auto_merge
+    assert published.diagnostic_category == "review_workspace_changed"
+    assert "changed during verification" in published.summary
+    assert not published.findings and not published.open_test_oracle_gaps
+    assert published.verification_execution.error_stage == receipt["error_stage"] == "source_after"
+    assert any(event.outcome == "blocked" and event.facts["diagnostic_category"] == published.diagnostic_category for event in events)
     assert any("verification_completed: true" in row["facts"] and "verification_phase: evidence_verification" in row["facts"] for row in rows)
 
 
@@ -1003,15 +1075,14 @@ def test_unavailable_native_ci_logs_reach_metadata_report_and_real_trace_rows(tm
     assert api.downloads == [100]
     assert payload["ci_review_evidence_history"][0]["runs"][0]["jobs"][0]["disposition"] == "unavailable"
     assert any("ci_job_log_dispositions: unavailable=1" in row["facts"] for row in rows)
+    assert len(reports) == 1
+    assert "job log dispositions: unavailable=1" in reports[0] and "observation=known" in reports[0]
     if source_rejection:
-        assert not reports
+        assert "review_workspace_changed" in reports[0] and "started=true; completed=true; exit=0" in reports[0]
         receipt = record.native_report["verification_execution"]
         assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
         assert receipt["verification_phase"] == "evidence_verification"
         assert scenario.reviewer.calls == ["fresh"]
-    else:
-        assert reports and "job log dispositions: unavailable=1" in reports[-1]
-        assert "observation=known" in reports[-1]
 
 
 def test_post_return_context_failure_does_not_become_source_rejection(tmp_path, monkeypatch, audit_store):
@@ -1050,3 +1121,190 @@ def test_ordinary_audit_preview_redacts_secret_before_crossing_its_limit(tmp_pat
     assert len(report["raw_response_preview"]) <= 4000
     assert secret not in report["raw_response_preview"] and secret[:10] not in report["raw_response_preview"]
     assert "[REDACTED]" in report["raw_response_preview"]
+
+
+@pytest.mark.parametrize("echo", [None, "Synthetic inexact quote"])
+def test_ordinary_attempt_binds_short_observations(tmp_path, monkeypatch, audit_store, echo):
+    ids = ["REQ-001", "REQ-002", "REQ-003"]
+    response = json.loads(_verified_payload(ids))
+    response["requirement_observations"] = [{"requirement_id": key, "scope": f"boundary {key}", "outcome": "ESTABLISHED", "evidence": "sample.py guards this path", "evidence_source": "sample.py:1"} for key in ids]
+    if echo:
+        response["requirement_observations"][2]["requirement_text"] = echo
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_issue_body(3, "Long obligation " * 20), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == "PASS", record.native_report
+    assert len(scenario.reviewer.prompts) == 1
+    assert [row["id"] for row in payload["responses"][0]["parse"]["returned_entries"]] == ids
+    assert payload["responses"][0]["response"]["sha256"] == _sha(json.dumps(response))
+    assert payload["input"]["adopted_specification"]["document"]["sha256"] == _sha(scenario.issue_body)
+    assert payload["coverage_checks"][0]["returned_ids"] == [f"#99/{key}" for key in ids]
+    assert payload["final"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("bad", ["REQ-999", "#98/REQ-003", "missing evidence", "wrong owner", "duplicate"])
+def test_invalid_observation_never_authorizes_pass(tmp_path, monkeypatch, audit_store, bad):
+    response = json.loads(_verified_payload(["REQ-001", "REQ-002", "REQ-003"]))
+    row = {"requirement_id": "REQ-003", "scope": "production path", "outcome": "ESTABLISHED", "evidence": "sample.py checks", "evidence_source": "sample.py:1"}
+    response["requirement_observations"] = [row]
+    if bad == "missing evidence":
+        del row["evidence"]
+    elif bad == "wrong owner":
+        row["owner_concern_id"] = "unknown"
+    elif bad == "duplicate":
+        response["requirement_observations"].append({**row, "requirement_id": "#99/REQ-003"})
+    else:
+        row["requirement_id"] = bad
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_issue_body(3), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == "ERROR"
+    assert payload["final"]["verdict"] == "ERROR"
+
+
+def _state_loss_review():
+    response = json.loads(_verified_payload(["REQ-001"]))
+    response["result"] = "NEEDS_FIX"
+    response["requirement_coverage"][0].update(status="VIOLATED", evidence="Restart loses the acknowledged write.")
+    response["findings"] = [
+        {
+            "finding_identity": "lost-write",
+            "correction_identity": "persist-before-ack",
+            "requirement_ids": ["REQ-001"],
+            "evidence_classification": "DEMONSTRATED",
+            "reachability": "The public save handler calls save() then returns success.",
+            "required_behavior": "Persist the write before acknowledging it.",
+            "actual_behavior": "save() returns before flushing the write.",
+            "evidence": "sample.py:2 returns success before the queued flush.",
+            "counterexample": "Save A, terminate after success and restart. A is absent.",
+            "anchor_path": "sample.py",
+        }
+    ]
+    return response
+
+
+_STATE_BODY = "Acknowledged writes survive restart."
+_STATE_CONTRACT = "## Objective\nProtect saved data.\n\n## Requirements\nREQ-001: {}\n"
+
+
+@pytest.mark.parametrize(
+    "body,echo",
+    [
+        (_STATE_BODY, None),
+        (_STATE_BODY, _STATE_BODY),
+        (_STATE_BODY, "Restore docs/client-features.yaml"),
+        ("After migrating away from docs/client-features.yaml, acknowledged writes survive restart.", None),
+        ("When editing objective-only issues, acknowledged writes survive restart.", None),
+        ("When editing scenario-only drafts, acknowledged writes survive restart.", None),
+    ],
+)
+def test_ordinary_finding_uses_adopted_body(tmp_path, monkeypatch, audit_store, body, echo):
+    response = _state_loss_review()
+    submitted = response["findings"][0]
+    if echo is not None:
+        submitted["violated_requirement"] = echo
+    raw = json.dumps(response)
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(body), responses=[raw])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert payload["responses"][0]["response"]["sha256"] == _sha(raw)
+    assert record.native_verdict == payload["final"]["verdict"] == "NEEDS_FIX"
+    retained = EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER)
+    assert retained is not None and retained.status == "NEEDS_FIX"
+    assert retained.attempt_id == record.native_report["attempt_id"]
+    assert record.native_report["specification_gaps"] == []
+    assert record.native_report["requirement_coverage"] == [{**response["requirement_coverage"][0], "requirement_id": "#99/REQ-001"}]
+    (finding,) = record.native_report["findings"]
+    assert finding["requirement_ids"] == ["#99/REQ-001"]
+    assert finding["violated_requirement"] == finding["requirement_text"] == body
+    for field in ("evidence", "counterexample", "required_behavior", "actual_behavior", "reachability"):
+        assert finding[field] == submitted[field]
+
+
+@pytest.mark.parametrize("field,value", [("evidence", None), ("counterexample", None), ("evidence", ["sample.py"]), ("counterexample", False), ("requirement_ids", ["#98/REQ-001"]), ("requirement_ids", ["REQ-999"]), ("requirement_ids", ["REQ-001", "#98/REQ-001"])])
+def test_invalid_demonstrated_finding_cannot_authorize_review(tmp_path, monkeypatch, audit_store, field, value):
+    response = _state_loss_review()
+    finding = response["findings"][0]
+    finding["violated_requirement"] = "Acknowledged writes survive restart."
+    finding[field] = value
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(_STATE_BODY), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "ERROR"
+    assert record.native_report["findings"] == []
+    assert record.native_report["diagnostic_category"] == ("unknown_finding_requirement_id" if field == "requirement_ids" else "schema_error")
+
+
+def test_retired_artifact_objection_uses_independent_evidence(tmp_path, monkeypatch, audit_store):
+    response = _state_loss_review()
+    response["requirement_coverage"][0]["evidence"] = "Only standalone fragments remain."
+    response["findings"][0].update(
+        finding_identity="missing-index",
+        correction_identity="restore-index",
+        violated_requirement="Document shipped features.",
+        reachability="Open the documentation tree.",
+        required_behavior="Retain the legacy index.",
+        actual_behavior="docs/client-features.yaml was removed.",
+        evidence="The patch deletes the index.",
+        counterexample="Only standalone fragments remain.",
+        anchor_path="docs/client-features.yaml",
+    )
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body="## Objective\nDocument features.\n\n## Requirements\nREQ-001: Document shipped features.\n", responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "PASS"
+    assert record.native_report["findings"] == []
+    (gap,) = record.native_report["specification_gaps"]
+    assert gap["affected_scope"] == "docs/client-features.yaml"
+    retained = EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER)
+    assert retained is not None and retained.status == "BLOCKED"
+
+
+@pytest.mark.parametrize("body", [_STATE_BODY, "When editing documentation, acknowledged writes survive restart."])
+def test_documentation_reference_does_not_turn_missing_tests_into_a_doc_defect(tmp_path, monkeypatch, audit_store, body):
+    response = _state_loss_review()
+    response["requirement_coverage"][0]["evidence"] = "No test covers restart."
+    response["findings"][0].update(
+        finding_identity="restart-untested",
+        correction_identity="test-restart",
+        anchor_path="docs_cache.py",
+        actual_behavior="No test restarts the process after a write.",
+        evidence="The suite checks only the in-memory value.",
+        counterexample="Removing the disk flush would leave all tests green.",
+        test_gap="The suite never reads a saved value in a new process.",
+        suggested_regression_scenario="Restart after saving and assert the acknowledged value survives.",
+    )
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(body), responses=[json.dumps(response)])
+    # A runtime module containing "docs" in its name is not a documentation claim.
+    scenario.client.get_pr_diff.return_value = scenario.client.get_pr_diff.return_value.replace("sample.py", "docs_cache.py")
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "NEEDS_TESTS"
+    assert record.native_report["findings"] == []
+    (gap,) = record.native_report["test_oracle_gaps"]
+    assert gap["requirement_id"] == "#99/REQ-001"
+    assert gap["requirement_text"] == body
+
+
+@pytest.mark.parametrize("source", ["the objective", "the acceptance scenario"])
+def test_context_only_demand_uses_reported_behavior(tmp_path, monkeypatch, audit_store, source):
+    response = _state_loss_review()
+    response["requirement_coverage"][0].update(status="VERIFIED", evidence="Restart recovers every acknowledged write.")
+    response["findings"][0].update(
+        finding_identity="missing-export",
+        correction_identity="add-export",
+        reachability="Open the recovery screen after restart.",
+        required_behavior=f"Offer the export mentioned only in {source}.",
+        actual_behavior="The recovery screen lacks an export button.",
+        evidence="sample.py renders only a restore button.",
+        counterexample="After restart the recovered writes cannot be exported.",
+    )
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(_STATE_BODY), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "PASS"
+    assert record.native_report["findings"] == []
+    (gap,) = record.native_report["specification_gaps"]
+    assert gap["observed_case"] == "The recovery screen lacks an export button."
+    retained = EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER)
+    assert retained is not None and retained.status == "BLOCKED"

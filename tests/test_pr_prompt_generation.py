@@ -2,13 +2,16 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from src.auto_coder.automation_config import AutomationConfig
-from src.auto_coder.pr_processor import _create_pr_analysis_prompt
+from auto_coder.automation_config import AutomationConfig
+from auto_coder.pr_processor import _create_pr_analysis_prompt
 
 
 class TestPRPromptGeneration:
-    @patch("src.auto_coder.pr_processor.get_commit_log")
-    def test_link_issue_context_injection(self, mock_get_commit_log):
+    @patch("auto_coder.pr_processor.get_commit_log")
+    def test_adopted_contract_drives_pr_prompt(self, mock_get_commit_log, tmp_path, monkeypatch):
+        from tests.fixtures.review_specification import ReviewSpecifications
+
+        ReviewSpecifications(monkeypatch, tmp_path).adopt("test/repo", 100, 123, "## Requirements\nREQ-001: Successful logins return the expected account.")
         # Setup
         config = AutomationConfig()
         repo_name = "test/repo"
@@ -42,14 +45,12 @@ class TestPRPromptGeneration:
         prompt = _create_pr_analysis_prompt(repo_name, pr_data, pr_diff, config, mock_client)
 
         # Assert
-        assert "Linked Issues Context:" in prompt
-        assert "Linked Issue #123: Bug in login" in prompt
-        assert "Issue Description:\nLogin fails with 500 error" in prompt
-        assert "Parent Issue #456 (CONTEXT ONLY - Parent of #123): Epic: Auth Refactor" in prompt
-        assert "SCOPE BOUNDARY NOTICE" in prompt
-        assert "Parent Issue Description:\nRefactor the entire auth system" in prompt
+        assert "REQ-001: Successful logins return the expected account." in prompt
+        assert "changes/123.md" in prompt
+        assert "Login fails with 500 error" not in prompt
+        assert "Refactor the entire auth system" not in prompt
 
-    @patch("src.auto_coder.pr_processor.get_commit_log")
+    @patch("auto_coder.pr_processor.get_commit_log")
     def test_no_linked_issues(self, mock_get_commit_log):
         # Setup
         config = AutomationConfig()

@@ -175,7 +175,8 @@ fi
 # Always sync dependencies with uv when available
 # Skip sync in CI to avoid conflicts with pre-synced environment
 if [ "$USE_UV" -eq 1 ] && [ "${GITHUB_ACTIONS:-}" != "true" ] && [ "${CI:-}" != "true" ]; then
-  uv sync -q --extra test
+  echo "Synchronizing test dependencies with uv..."
+  uv sync --extra test
   # Install test dependencies including pytest-timeout
   # Note: We need to ensure pytest-timeout is installed in the environment that uv uses
   if ! uv run python -c "import pytest_timeout" 2>/dev/null; then

@@ -1,7 +1,7 @@
 """
 Integration tests for all LLM backends with configured CLI options.
 
-This test suite verifies that all 7 backends (Codex, Claude, Gemini, Qwen, Auggie, Jules, Codex-MCP)
+This test suite verifies that supported CLI backends
 correctly use configured CLI options from llm_config.toml in their command construction.
 """
 
@@ -16,7 +16,6 @@ from src.auto_coder.claude_client import ClaudeClient
 from src.auto_coder.codex_client import CodexClient
 from src.auto_coder.codex_mcp_client import CodexMCPClient
 from src.auto_coder.gemini_client import GeminiClient
-from src.auto_coder.jules_client import JulesClient
 from src.auto_coder.qwen_client import QwenClient
 from src.auto_coder.utils import CommandResult
 

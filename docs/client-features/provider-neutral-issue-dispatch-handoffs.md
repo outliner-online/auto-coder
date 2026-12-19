@@ -63,8 +63,7 @@ structured result alongside presentation actions and distinguishes synchronous
 local completion from a provider-accepted remote handoff. Difficult/high-score
 and explicitly owned retry routes remain on their dedicated continuations.
 
-Jules aliases construct their transport from the selected alias rather than the
-default `jules` configuration. Jules and Claude Routine publish their genuine
+Claude Routine publishes its genuine
 provider reference to the dispatch adapter before secondary CloudManager
 tracking; a binding failure therefore remains `REMOTE_ACCEPTED` with
 `tracking_complete=false` across restart. Local workflow exceptions propagate

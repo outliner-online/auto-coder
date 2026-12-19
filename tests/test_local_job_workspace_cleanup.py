@@ -29,9 +29,16 @@ from auto_coder.local_job_workspace_cleanup import (
 from auto_coder.muse_background_observation import MuseBackgroundObservation, MuseContinuationReadiness, MuseObservationBinding, persist_muse_observation
 from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition
 from auto_coder.runtime_locks import ensure_lock_directory, file_lock
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 from auto_coder.workspace_ownership import MARKER, verify_ownership
+from tests.issue_execution_support import adopt_issue
 
-from .test_issue_job_finalizer import _completed_job, claim, git, repository
+from .test_issue_job_finalizer import _completed_job, admitted_job, claim, git, repository
 from .test_pr_repair_finalizer import completed_job as completed_pr_job
 from .test_pr_repair_finalizer import observer
 from .test_pr_repair_finalizer import repository as pr_repository
@@ -39,8 +46,19 @@ from .test_pr_repair_finalizer import repository as pr_repository
 
 def _published(tmp_path: Path, number: int = 2583):
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, number)
-    existing = {"number": 91, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
-    finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
+    existing = {
+        "number": number + 1000,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": f"Closes #{number}",
+    }
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    finalizer = IssueJobFinalizer(store, slots, lambda *_: observed, create, github=admitted_job("owner/repo", number).github)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, finalizer
 
@@ -51,10 +69,29 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
     source_root.mkdir()
     source, _ = repository(source_root)
     attempt = f"attempt-{number}"
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, repository_name, number, attempt, "codex", f"prompt-{number}")
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity(repository_name, 1, "main"),
+        ResolvedRepositoryIdentity(f"{owner}/specifications", 2, "main"),
+        f"{owner}/specifications",
+    )
+    admitted = adopt_issue(repository_name, number, pair=pair)
+    SpecificationPairStore().bind(number, attempt, pair)
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        repository_name,
+        number,
+        attempt,
+        "codex",
+        f"prompt-{number}",
+        specification_repository=f"{owner}/specifications",
+        specification_branch="main",
+        specification_pair_identity=specification_pair_identity(pair),
+        adopted_specification_id=admitted.adoption.adoption_id,
+    )
     identity = IssueAttemptIdentity(owner, name, number, attempt)
-    guard = IssueDispatchGuard(tmp_path / f"dispatch-{owner}-{name}.sqlite3")
+    guard = IssueDispatchGuard()
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
+    admitted.provider(attempt)
     assert store.offer_issue(offer, identity, guard) is not None
     acquired = store.claim(offer.job_id)
     assert acquired is not None and acquired.acquired
@@ -72,8 +109,19 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
         IssueJobSource(repository_name, source, "main", f"issue-{number}"),
         edit,
     )
-    existing = {"number": number + 1000, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
-    result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    existing = {
+        "number": number + 1000,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": repository_name}},
+        "base": {"ref": "main", "repo": {"full_name": repository_name}},
+        "body": f"Closes #{number}",
+    }
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    result = IssueJobFinalizer(store, slots, lambda *_: observed, create, github=admitted.github).finalize(checkpoint.job_id)
     assert result.disposition == "published"
     return checkpoint
 
@@ -88,13 +136,13 @@ def _record_settled_observation(store, record, workspace: Path, executor: str) -
     assert persist_muse_observation(store, record.job_id, executor, observation)
 
 
-def test_startup_reclamation_failure_does_not_block_reconciliation(monkeypatch) -> None:
+def test_startup_reclamation_failure_does_not_block_reconciliation(tmp_path: Path, monkeypatch) -> None:
     engine = AutomationEngine(MagicMock(), AutomationConfig())
     engine._pr_local_job_runner = None
     slots = MagicMock()
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
     monkeypatch.setattr(engine, "_resume_local_issue_publications", lambda *_: None)
-    monkeypatch.setattr(engine, "_get_local_job_store", lambda: object())
+    engine.local_job_store = LocalJobStore(tmp_path / "jobs.sqlite3")
     monkeypatch.setattr(engine, "_reconcile_open_github_entities", AsyncMock())
     monkeypatch.setattr(engine, "_recover_issue_review_reruns", MagicMock())
     recover = MagicMock()
@@ -113,7 +161,7 @@ def test_startup_reclamation_failure_does_not_block_reconciliation(monkeypatch) 
 
     recover.assert_called_once_with(slots)
     engine._reconcile_open_github_entities.assert_awaited_once_with("owner/repo")
-    engine._recover_issue_review_reruns.assert_called_once_with("owner/repo")
+    engine._recover_issue_review_reruns.assert_not_called()
     assert any("Startup local job workspace reclamation failed" in message and "cleanup unavailable" in message for message in errors)
 
 
@@ -382,7 +430,14 @@ def _hold_workspace_lock(store_path: str, job_id: str, entered: Event, release: 
 def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = False):
     source, _head = repository(tmp_path)
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, number)
+    admitted = adopt_issue("owner/repo", number)
+    acquired = claim(
+        store,
+        number,
+        admitted_issue=admitted,
+        specification_repository="owner/specifications",
+        specification_branch="main",
+    )
     with store._connect() as connection:
         connection.execute("UPDATE local_jobs SET runner_owner='executor' WHERE job_id=?", (acquired.record.job_id,))
     record = store.get(acquired.record.job_id)
@@ -412,8 +467,19 @@ def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = Fals
     artifact = store.persist_result_artifact(acquired, InvocationOutcome.COMPLETED, checkpoint.result_reference, executor_token="executor")
     assert artifact is not None
     assert store.record_result(acquired, InvocationOutcome.COMPLETED, artifact.artifact_id, executor_token="executor")
-    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
-    finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
+    existing = {
+        "number": 92,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": f"Closes #{number}",
+    }
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    finalizer = IssueJobFinalizer(store, slots, lambda *_: observed, create, github=admitted.github)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, process
 
@@ -536,6 +602,7 @@ def test_retention_configuration(monkeypatch) -> None:
     assert workspace_retention_seconds() == DEFAULT_RETENTION_SECONDS
 
 
+@pytest.mark.usefixtures("repair_controller_identity")
 def test_pr_positive_cleanup_and_receipt_only_replay(tmp_path: Path, _use_real_commands) -> None:
     source, remote, head, base = pr_repository(tmp_path)
     store, claim_record, prepared, _artifact = completed_pr_job(tmp_path, source, head, base)
@@ -767,7 +834,12 @@ def test_every_cleanup_decision_is_logged_once_with_exact_context(tmp_path: Path
 
 def test_issue_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 2701)
-    existing = {"number": 101, "head": {"ref": checkpoint.work_branch}, "body": "Closes #2701"}
+    existing = {
+        "number": 101,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": "Closes #2701",
+    }
     stale_store = LocalJobStore(store.path)
     initial_read = ThreadEvent()
     resume = ThreadEvent()
@@ -788,13 +860,20 @@ def test_issue_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_pat
     def forbidden(*_args, **_kwargs):
         raise AssertionError("settled replay must not repeat publication")
 
-    replay_finalizer = IssueJobFinalizer(stale_store, slots, forbidden, forbidden)
+    native = admitted_job("owner/repo", 2701).github
+    replay_finalizer = IssueJobFinalizer(stale_store, slots, forbidden, forbidden, github=native)
     replay_results = []
     replay = Thread(target=lambda: replay_results.append(replay_finalizer.finalize(checkpoint.job_id)))
     replay.start()
     assert initial_read.wait(5)
 
-    published = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    published = IssueJobFinalizer(store, slots, lambda *_: observed, create, github=native).finalize(checkpoint.job_id)
     assert published.disposition == "published"
     assert reclaim_finalized_workspaces(store, retention_seconds=0, issue_root=tmp_path / "workspaces")[0].decision == "reclaimed"
     with patch("auto_coder.issue_job_finalizer.checkout_lock", side_effect=AssertionError("deleted checkout accessed")):
@@ -806,37 +885,28 @@ def test_issue_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_pat
     assert replay_results[0].pr_number == published.pr_number
 
 
-def test_issue_no_change_replay_rejects_missing_or_contradictory_commit_receipt(tmp_path: Path, _use_real_commands) -> None:
-    for index, commit_state in enumerate((None, "completed"), start=1):
-        case_root = tmp_path / f"case-{index}"
-        case_root.mkdir()
-        _source, _remote, store, slots, checkpoint = _completed_job(case_root, 2750 + index, change=False)
+@pytest.mark.parametrize("commit_state", [None, "completed"])
+def test_issue_no_change_replay_rejects_missing_or_contradictory_commit_receipt(tmp_path, monkeypatch, _use_real_commands, commit_state):
+    from tests.test_managed_no_change import Scenario
 
-        def forbidden(*_args, **_kwargs):
-            raise AssertionError("invalid receipt replay must not perform publication work")
-
-        finalizer = IssueJobFinalizer(store, slots, forbidden, forbidden)
-        assert finalizer.finalize(checkpoint.job_id).disposition == "no_change"
-        assert reclaim_finalized_workspaces(store, retention_seconds=0, issue_root=case_root / "workspaces")[0].decision == "reclaimed"
-        with store._connect() as connection:
-            if commit_state is None:
-                connection.execute(
-                    "DELETE FROM local_job_effects WHERE job_id=? AND execution_incarnation=? AND name='commit'",
-                    (checkpoint.job_id, checkpoint.execution_incarnation),
-                )
-            else:
-                connection.execute(
-                    "UPDATE local_job_effects SET state=? WHERE job_id=? AND execution_incarnation=? AND name='commit'",
-                    (commit_state, checkpoint.job_id, checkpoint.execution_incarnation),
-                )
-
-        with patch("auto_coder.issue_job_finalizer.checkout_lock", side_effect=AssertionError("deleted checkout accessed")):
-            replay = IssueJobFinalizer(LocalJobStore(store.path), slots, forbidden, forbidden).finalize(checkpoint.job_id)
-
-        assert replay.disposition == "pending"
-        assert "confirmed publication receipt" in replay.diagnostic
+    env = Scenario(tmp_path, monkeypatch)
+    env.accept_job(monkeypatch)
+    finalizer = env.finalizer()
+    delivered = finalizer.finalize(env.job.job_id)
+    assert delivered.disposition == "no_change" and delivered.verification_id
+    assert reclaim_finalized_workspaces(env.jobs, retention_seconds=0, issue_root=tmp_path / "workspaces")[0].decision == "reclaimed"
+    with env.jobs._connect() as connection:
+        identity = (env.job.job_id, env.job.execution_incarnation)
+        if commit_state is None:
+            connection.execute("DELETE FROM local_job_effects WHERE job_id=? AND execution_incarnation=? AND name='commit'", identity)
+        else:
+            connection.execute("UPDATE local_job_effects SET state=? WHERE job_id=? AND execution_incarnation=? AND name='commit'", (commit_state, *identity))
+    with patch("auto_coder.issue_job_finalizer.checkout_lock", side_effect=AssertionError("Deleted workspace accessed")):
+        replay = env.finalizer().finalize(env.job.job_id)
+    assert replay.disposition == "pending" and "receipt" in replay.diagnostic
 
 
+@pytest.mark.usefixtures("repair_controller_identity")
 def test_pr_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_path: Path, _use_real_commands) -> None:
     source, remote, head, base = pr_repository(tmp_path)
     slots = ImplementationSlotRepository("owner/repo", 3, tmp_path / "slots.json", tmp_path / "retired.json")

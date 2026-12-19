@@ -16,6 +16,7 @@ from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobContinu
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
 from .local_llm_observability import bind_local_llm_start_callback, reset_local_llm_start_callback
 from .muse_background_observation import bind_muse_job_observation
+from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
 
@@ -81,6 +82,22 @@ class IssueLocalJobAdapter:
     def authorize_provider_entry(self, job: LocalJobRecord) -> bool:
         if job.repository != self._repository:
             return False
+        if not job.implementation_target_branch:
+            return False
+        try:
+            specification_pair = SpecificationPairStore().read(
+                job.repository,
+                job.target_number,
+                job.upstream_attempt,
+            )
+        except ValueError as exc:
+            raise RuntimeError(f"recorded specification repository pair conflicts with active work: {exc}") from exc
+        if specification_pair is None:
+            raise RuntimeError(f"recorded specification repository pair is missing for " f"{job.repository}#{job.target_number}; provider entry is deferred")
+        if not job.specification_pair_identity or specification_pair_identity(specification_pair) != job.specification_pair_identity:
+            raise RuntimeError("recorded specification repository pair conflicts with the exact pair admitted for the durable job; provider entry is deferred")
+        if specification_pair.implementation.canonical_name.casefold() != job.repository.casefold() or specification_pair.implementation.target_branch != job.implementation_target_branch:
+            raise RuntimeError("recorded specification repository pair conflicts with the " "durable implementation target; provider entry is deferred")
         # Ordinary attempts use the numeric attempt projection. Explicit retry
         # attempts use their own opaque durable authority and are fenced by the
         # dispatch incarnation below rather than the unrelated numeric counter.
@@ -100,6 +117,9 @@ class IssueLocalJobAdapter:
         if not job.implementation_execution_id or job.implementation_execution_id not in self._slots.active_execution_ids(owner):
             return False
         try:
+            from .managed_implementation_handoff import current_job_contract
+
+            current_job_contract(self._ports.github, job)
             snapshot = self._ports.github.get_issue_dispatch_snapshot_strict(job.repository, job.target_number)
             if not isinstance(snapshot, Mapping) or not self._ports.author_allowed(snapshot):
                 return False
@@ -223,7 +243,7 @@ class IssueLocalJobAdapter:
         source = IssueJobSource(
             job.repository,
             self._repository_path,
-            self._ports.main_branch,
+            job.implementation_target_branch,
             f"issue-{job.target_number}-attempt-{job.upstream_attempt}",
         )
         producer = IssueJobWorkspaceProducer(self._store, implementation_slots=self._slots)
@@ -252,8 +272,13 @@ class IssueLocalJobAdapter:
                 reset_local_llm_start_callback(notification_token)
                 reset_command_execution_cwd(token)
 
+        # The runner thread does not inherit the dispatcher's repository context.
+        # Keep the manager and client on the same repository as the selected alias.
+        from .llm_backend_config import active_repo_context
+
         try:
-            checkpoint = producer.execute(claim, source, run, checkpoint_result=False)
+            with active_repo_context(job.repository):
+                checkpoint = producer.execute(claim, source, run, checkpoint_result=False)
         except IssueJobCannotFix:
             return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
         return LocalJobExecutionResult(InvocationOutcome.COMPLETED, checkpoint.result_reference)

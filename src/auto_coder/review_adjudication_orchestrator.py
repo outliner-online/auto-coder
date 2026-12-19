@@ -288,7 +288,9 @@ def plan_adjudication_effects(snapshots: Sequence[AdjudicationSnapshot], effect_
                 )
             )
 
-        if applicable and result.verdict == "UPHOLD":
+        # Pair verdicts authorize no repair effect or rationale forwarding.
+        # The ordinary controller consumes them only at its existing fence.
+        if applicable and result.verdict == "UPHOLD" and decision_record is not None and decision_record.decision.repair_separation is None:
             if is_new or prior is None or prior.status != "delivered":
                 upholds.append(
                     UpholdEffect(

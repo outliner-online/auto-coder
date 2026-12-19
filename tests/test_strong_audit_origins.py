@@ -88,6 +88,10 @@ class OriginScenario:
             "additions": 1,
         }
         self.issue = {"number": 99, "state": "open", "title": "Contract", "updated_at": "2026-11-01T00:00:00Z", "body": "## Requirements\nREQ-001: Preserve the gate.", "labels": []}
+        from tests.fixtures.review_specification import ReviewSpecifications
+
+        self.specifications = ReviewSpecifications(monkeypatch, root)
+        self.specifications.adopt("owner/repo", 100, 99, "## Requirements\nREQ-001: Preserve the gate.")
         self.github = GitHubClient("test-token")
         install_pr_history(self.github, lambda _repo, _number: self.head)
         monkeypatch.setattr(GitHubClient, "_instance", self.github)
@@ -810,13 +814,13 @@ def test_explicit_origin_preserves_accepted_unpublished_effect(scenario, monkeyp
     monkeypatch.setattr(GitHubAppReviewer, "find_exact_pr_review", reconcile)
     s.explicit()
     s.configure("burst")
-    s.explicit(force=True)
+    first_attempt = s.explicit(force=True)
     accepted = s.snapshot()
     assert len(s.reviews) == 1
     assert accepted.pending_effect == "STRONG_PUBLICATION"
-    s.explicit(force=True)
+    second_attempt = s.explicit(force=True)
     recovered = s.snapshot()
-    assert len(sends) == 1
+    assert len(sends) == 1, (first_attempt, second_attempt, accepted)
     assert reconciliations and all(receipt == sends[0] for receipt in reconciliations)
     effects = json.loads((s.root / ".auto-coder" / "owner/repo" / "pr_review_effects.json").read_text())
     assert len(effects["operations"]) == 1

@@ -175,12 +175,12 @@ blocks validation rather than silently falling back to generic
 `[backend_adversarial_validation]`.
 
 **Role-selected execution mode.** Controller-designated ordinary PR reviews and
-Strong Audit use editable options, allowing source fixes and focused verification
-inside the invocation's private workspace. Source changes produce a correction
-candidate for controller publication and require independent new-head review and
-CI; they cannot turn the editing review into approval. Issue/specification
-reviews and explicit no-edit verification retain the policy below. See
-[Editable PR reviewers](editable-pr-reviewers.md).
+Strong Audit use editable options. OpenCode may perform focused verification,
+including temporary source changes in the private workspace. Experimental
+files are discarded. The controller routes the findings about the admitted
+commit to the implementation owner. Issue/specification reviews and explicit
+no-edit verification use the policy below. See
+[Editable PR review workspaces](editable-pr-reviewers.md).
 
 **Strict no-edit enforcement.** Explicit no-edit review invocations run with
 `is_noedit=True` (`use_noedit_options=True`), enforcing the generated

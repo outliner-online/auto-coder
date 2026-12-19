@@ -125,12 +125,23 @@ class IssueInputObservation:
     retrieval_mode: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class AdoptedSpecificationInput:
+    repository: str
+    path: str
+    commit: str
+    pr_number: int
+    adoption_id: str
+    document: Fingerprint
+
+
 @dataclass
 class InputObservation:
     captured_at: str = ""
     pr_body: Fingerprint = field(default_factory=Fingerprint)
     pr_source_updated_at: Optional[str] = None  # observed in the supplied PR metadata; None means unknown
     resolved_issues: List[IssueInputObservation] = field(default_factory=list)
+    adopted_specification: Optional[AdoptedSpecificationInput] = None
     linked_issue_context: Fingerprint = field(default_factory=Fingerprint)
     rendered_pr_body: Optional[Fingerprint] = None  # only when the supplied form differs from the consumed body
 
@@ -535,6 +546,16 @@ class AttemptEvidenceRecorder:
                 ],
                 "resolved_issue_count": len(observed.resolved_issues),
             }
+            if observed.adopted_specification is not None:
+                source = observed.adopted_specification
+                payload["input"]["adopted_specification"] = {
+                    "repository": limits.identity(source.repository),
+                    "path": limits.identity(source.path),
+                    "commit": limits.identity(source.commit),
+                    "pr_number": source.pr_number,
+                    "adoption_id": limits.identity(source.adoption_id),
+                    "document": _fp(source.document),
+                }
         payload["manifests"] = [self._render_manifest(m, limits) for m in limits.cap("manifests", self._manifests)]
         payload["responses"] = [self._render_response(r, limits) for r in limits.cap("responses", self._responses)]
         payload["coverage_checks"] = [self._render_check(c, limits) for c in limits.cap("coverage_checks", self._checks)]
@@ -786,9 +807,16 @@ def observe_context_inputs(repository: str, pr_body: str, resolution: Any, issue
     if recorder is None:
         return
     with _safe("inputs"):
-        issues = [IssueInputObservation(repository=repository, number=int(issue.number), body=fingerprint_text(issue.body), source_updated_at=getattr(issue, "updated_at", None), retrieval_mode=getattr(issue, "retrieval_mode", None)) for issue in getattr(resolution, "issues", ())]
+        managed = getattr(resolution, "managed_contract", None)
+        source = None
+        issues = []
+        if managed is not None:
+            ref = managed.artifact.reference
+            source = AdoptedSpecificationInput(ref.specification_repository, ref.path, ref.commit, managed.adoption.pr_number, managed.adoption.adoption_id, fingerprint_text(managed.artifact.text))
+        else:
+            issues = [IssueInputObservation(repository=repository, number=int(issue.number), body=fingerprint_text(issue.body), source_updated_at=getattr(issue, "updated_at", None), retrieval_mode=getattr(issue, "retrieval_mode", None)) for issue in getattr(resolution, "issues", ())]
         source_updated_at = pr_updated_at if isinstance(pr_updated_at, str) and pr_updated_at else None
-        recorder.observe_inputs(InputObservation(captured_at=_now_iso(), pr_body=fingerprint_text(pr_body), pr_source_updated_at=source_updated_at, resolved_issues=issues, linked_issue_context=fingerprint_text(issue_context)))
+        recorder.observe_inputs(InputObservation(captured_at=_now_iso(), pr_body=fingerprint_text(pr_body), pr_source_updated_at=source_updated_at, resolved_issues=issues, adopted_specification=source, linked_issue_context=fingerprint_text(issue_context)))
 
 
 def observe_prompt(stage: str, prompt: str, manifest: Optional[ManifestInput], rendered_pr_body: Optional[str] = None) -> None:

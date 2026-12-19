@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
 from ghapi.all import GhApi
@@ -227,6 +228,36 @@ class PartialPRChangedFilesError(RuntimeError):
         self.original_error = original_error
 
 
+_UNRESOLVE_REVIEW_THREAD_MUTATION = """
+    mutation($threadId: ID!) {
+      unresolveReviewThread(input: {threadId: $threadId}) {
+        thread { id isResolved }
+      }
+    }
+"""
+
+_RESOLVE_REVIEW_THREAD_MUTATION = """
+    mutation($threadId: ID!) {
+      resolveReviewThread(input: {threadId: $threadId}) {
+        thread { id isResolved }
+      }
+    }
+"""
+
+
+class ReviewThreadMutationUncertain(RuntimeError):
+    """An unresolve transport outcome requires native readback before retry."""
+
+
+class ReviewThreadAuthorizationRefusal(ValueError):
+    """Positive structured refusal of one exact review-thread effect."""
+
+    def __init__(self, thread_id: str, mutation_field: str = "unresolveReviewThread") -> None:
+        self.thread_id = thread_id
+        self.mutation_field = mutation_field
+        super().__init__(f"GitHub refused {mutation_field} (FORBIDDEN); retry requires a verified sender change")
+
+
 @dataclass
 class ReviewThreadComment:
     """One comment within a PR review thread, in chronological order."""
@@ -251,6 +282,18 @@ class ReviewThread:
 
 
 @dataclass(frozen=True)
+class PullRequestMergeRoutes:
+    """Native closing and asynchronous merge routes on one observed product or planning PR."""
+
+    repository: str
+    pr_number: int
+    head_sha: str
+    closing_issues: tuple[tuple[str, int], ...]
+    auto_merge: bool
+    queued: bool
+
+
+@dataclass(frozen=True)
 class PullRequestRepairMetadata:
     """Authoritative live branch metadata needed to repair an existing PR."""
 
@@ -271,6 +314,7 @@ class PullRequestRoutingMetadata:
     head_repository: str
     head_ref: str
     head_sha: str
+    author_login: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -450,7 +494,7 @@ def _finalize_caching_failure(observation_hook: ObservationHook | None, failure:
                 pass
 
 
-def _caching_request(client: httpx.Client, method: str, url: str, *, path_template: str, subsystem: str = "ghapi", **kwargs: Any) -> httpx.Response:
+def _caching_request(client: httpx.Client, method: str, url: str, *, path_template: str, subsystem: str = "ghapi", preserve_read_throttle: bool = False, **kwargs: Any) -> httpx.Response:
     """Perform one direct ``get_caching_client()`` request and resolve its reservation.
 
     ``get_ghapi_client()`` finalizes every request it sends through the shared
@@ -472,7 +516,12 @@ def _caching_request(client: httpx.Client, method: str, url: str, *, path_templa
     except BaseException as exc:
         _finalize_caching_failure(observation_hook, exc)
         raise
-    _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    outcome = _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    # Parent reconciliation needs the actual classified response, rather than
+    # a raw HTTPStatusError or an invented definitely-unsent refusal. Other
+    # HTTP errors retain their existing caller-specific handling (notably 404).
+    if preserve_read_throttle and method.upper() == "GET" and outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
+        raise GitHubRequestError(outcome)
     return resp
 
 
@@ -1064,6 +1113,8 @@ class GitHubClient:
         *,
         repo_name: str | None = None,
         required_permissions: Mapping[str, str] | None = None,
+        stale_rollback: bool = False,
+        definitive_resolve: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes a GraphQL query against the GitHub API using a caching client.
@@ -1072,6 +1123,8 @@ class GitHubClient:
             query: The GraphQL query string.
             variables: A dictionary of variables for the query.
             extra_headers: Optional extra headers to include in the request.
+            stale_rollback: Preserve exact stale unresolve refusal/uncertainty for
+                the durable recovery owner instead of retrying transport here.
 
         Returns:
             The JSON response from the API as a dictionary.
@@ -1107,6 +1160,24 @@ class GitHubClient:
             data = response.json()
 
             if "errors" in data:
+                # Preserve only positive, exact mutation refusal evidence. HTTP
+                # failures, mixed errors and message text are not authorization.
+                errors = data["errors"]
+                mutation_field = "unresolveReviewThread" if stale_rollback else "resolveReviewThread" if definitive_resolve else ""
+                expected_mutation = _UNRESOLVE_REVIEW_THREAD_MUTATION if stale_rollback else _RESOLVE_REVIEW_THREAD_MUTATION
+                if (
+                    mutation_field
+                    and "".join(query.split()) == "".join(expected_mutation.split())
+                    and variables
+                    and isinstance(variables.get("threadId"), str)
+                    and response.status_code == 200
+                    and not getattr(response, "from_cache", False)
+                    and isinstance(errors, list)
+                    and errors
+                    and all(isinstance(error, dict) and error.get("type") == "FORBIDDEN" and error.get("path") == [mutation_field] for error in errors)
+                    and (data.get("data") is None or data.get("data") == {mutation_field: None})
+                ):
+                    raise ReviewThreadAuthorizationRefusal(variables["threadId"], mutation_field)
                 error_messages = [err.get("message", "Unknown error") for err in data["errors"]]
                 logger.error(f"GraphQL query failed with errors: {', '.join(error_messages)}")
                 # For cache debugging, log if the response was from cache
@@ -1116,6 +1187,11 @@ class GitHubClient:
 
             return data
 
+        except (httpx.RequestError, httpx.StreamError) as exc:
+            if stale_rollback and "".join(query.split()) == "".join(_UNRESOLVE_REVIEW_THREAD_MUTATION.split()):
+                raise ReviewThreadMutationUncertain("Unresolve transport outcome is unknown; reconcile the exact native thread before retry") from exc
+            logger.error(f"An unexpected error occurred during GraphQL query: {exc}")
+            raise
         except httpx.HTTPStatusError as e:
             logger.error(f"GraphQL query failed with HTTP status {e.response.status_code}: {e.response.text}")
             raise
@@ -1142,10 +1218,20 @@ class GitHubClient:
         """
         try:
             owner, repo = repo_name.split("/")
-            api = get_ghapi_client(self.token)
+            api = self.api_for(repo_name, required_permissions={"metadata": "read"}, extra_headers={"Cache-Control": "no-cache"}) if self._auth_provider is not None else get_ghapi_client(self.token)
             return api.repos.get(owner, repo)
         except Exception as e:
             logger.error(f"Failed to get repository {repo_name}: {e}")
+            raise
+
+    def get_repository_branch(self, repo_name: str, branch_name: str) -> Any:
+        """Read branch metadata from the named repository without guessing."""
+        try:
+            owner, repo = repo_name.split("/", 1)
+            api = self.api_for(repo_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"}) if self._auth_provider is not None else get_ghapi_client(self.token)
+            return api.repos.get_branch(owner, repo, branch_name)
+        except Exception as e:
+            logger.error(f"Failed to get branch {repo_name}:{branch_name}: {e}")
             raise
 
     @retry_with_backoff()
@@ -1378,6 +1464,10 @@ class GitHubClient:
 
         Returns an object compatible with dot usage (AttrDict).
         """
+        from ..development_pr_admission import admitted_pr_read
+
+        if admitted_pr_read(repo_name, pr_number):
+            return self.get_pull_request_metadata_strict(repo_name, pr_number)
         try:
             owner, repo = repo_name.split("/")
             client = get_caching_client()
@@ -1398,27 +1488,55 @@ class GitHubClient:
     def get_pull_request_numbers_for_commit(self, repo_name: str, commit_sha: str) -> List[int]:
         """Return PR numbers associated with a commit using GitHub's REST API."""
         owner, repo = repo_name.split("/")
-        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        url: Optional[str] = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_sha}/pulls?per_page=100"
+        resource = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/commits/{quote(commit_sha, safe='')}/pulls"
+        # GitHub documents numeric repository aliases in Link headers. No
+        # repository ID is locally bound here; the alias supplies only pagination
+        # controls, never the resource to which credentials or requests are sent.
+        numeric_resource = r"https://api\.github\.com/repositories/[1-9][0-9]*" + re.escape(f"/commits/{quote(commit_sha, safe='')}/pulls")
+        url: Optional[str] = f"{resource}?per_page=100"
         numbers: set[int] = set()
         visited_urls: set[str] = set()
         while url:
             if url in visited_urls or len(visited_urls) >= 1000:
                 raise RuntimeError("GitHub associated-PR pagination did not terminate safely")
             visited_urls.add(url)
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            credential = self._credential_for(repo_name, {"pull_requests": "read"})
+            if credential.token:
+                headers["Authorization"] = f"Bearer {credential.token}"
             response = _strict_request("GET", url, headers=headers, follow_redirects=False, timeout=30)
             response.raise_for_status()
             payload = response.json()
             if not isinstance(payload, list):
                 raise RuntimeError(f"GitHub did not return associated PRs for commit {commit_sha}")
-            numbers.update(number for item in payload if isinstance(item, dict) and isinstance((number := item.get("number")), int))
-            next_link = response.links.get("next", {})
-            next_url = next_link.get("url") if isinstance(next_link, dict) else None
-            if next_url is not None and not isinstance(next_url, str):
-                raise RuntimeError("GitHub associated-PR pagination link was invalid")
-            url = next_url
+            for item in payload:
+                number = item.get("number") if isinstance(item, dict) else None
+                if type(number) is not int or number <= 0:
+                    raise RuntimeError("GitHub associated-PR response contained an invalid PR number")
+                numbers.add(number)
+            # httpx's permissive Link parser can silently discard malformed
+            # entries. Validate every target before selecting another credential.
+            links: dict[str, str] = {}
+            if "link" in response.headers:
+                for entry in response.headers["link"].split(","):
+                    match = re.fullmatch(r'\s*<([^<>\s]+)>;\s*rel="(next|prev|first|last)"\s*', entry)
+                    if match is None or match[2] in links:
+                        raise RuntimeError("GitHub associated-PR pagination link was invalid")
+                    target, relation = match.groups()
+                    parsed = urlsplit(target)
+                    query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+                    target_resource = target.split("?", 1)[0]
+                    if (
+                        (target_resource != resource and re.fullmatch(numeric_resource, target_resource) is None)
+                        or parsed.fragment
+                        or "#" in target
+                        or not query
+                        or len({key for key, _ in query}) != len(query)
+                        or any(key not in {"page", "per_page"} or re.fullmatch(r"[1-9][0-9]*", value) is None for key, value in query)
+                    ):
+                        raise RuntimeError("GitHub associated-PR pagination escaped its resource")
+                    links[relation] = f"{resource}?{urlencode(query)}"
+            url = links.get("next")
         return sorted(numbers)
 
     @retry_with_backoff()
@@ -1444,6 +1562,9 @@ class GitHubClient:
         )
         response.raise_for_status()
         payload = response.json()
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         if not isinstance(payload, dict) or payload.get("number") != pr_number:
             raise RuntimeError(f"GitHub did not return PR metadata for PR #{pr_number} in {repo_name}")
         return payload
@@ -1469,6 +1590,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         head_sha = head.get("sha") if isinstance(head, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         if not isinstance(head_sha, str) or not head_sha:
             raise RuntimeError(f"GitHub did not return a current head SHA for PR #{pr_number} in {repo_name}")
         return head_sha
@@ -1493,6 +1617,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         base = payload.get("base") if isinstance(payload, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         head_ref = head.get("ref") if isinstance(head, dict) else None
         head_sha = head.get("sha") if isinstance(head, dict) else None
         base_ref = base.get("ref") if isinstance(base, dict) else None
@@ -1524,6 +1651,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         head_repo = head.get("repo") if isinstance(head, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         raw_body = payload.get("body") if isinstance(payload, dict) else None
         values = {
             "state": payload.get("state") if isinstance(payload, dict) else None,
@@ -1536,7 +1666,20 @@ class GitHubClient:
         }
         if not all(isinstance(value, str) for value in values.values()) or not all(values[key] for key in ("state", "head_repository", "head_ref", "head_sha")):
             raise RuntimeError(f"GitHub did not return complete current routing metadata for PR #{pr_number} in {repo_name}")
-        return PullRequestRoutingMetadata(api_origin, repo_name, pr_number, cast(str, values["state"]), cast(str, values["body"]), cast(str, values["head_repository"]), cast(str, values["head_ref"]), cast(str, values["head_sha"]))
+        # Author-based authority requires the same numbered payload as a full strict read.
+        user = payload.get("user") if payload.get("number") == pr_number else None
+        login = user.get("login") if isinstance(user, dict) else None
+        return PullRequestRoutingMetadata(
+            api_origin,
+            repo_name,
+            pr_number,
+            cast(str, values["state"]),
+            cast(str, values["body"]),
+            cast(str, values["head_repository"]),
+            cast(str, values["head_ref"]),
+            cast(str, values["head_sha"]),
+            author_login=login if isinstance(login, str) else None,
+        )
 
     @retry_with_backoff()
     def get_open_prs_json(self, repo_name: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -1866,7 +2009,7 @@ class GitHubClient:
         return "pr" if "pull_request" in item else "issue"
 
     @retry_with_backoff()
-    def get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int) -> Dict[str, Any]:
+    def get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int, *, fresh: bool = False) -> Dict[str, Any]:
         """Return a validated, cache-aware Issue API snapshot for dispatch gates.
 
         Fresh HTTP responses are reused; expired responses are revalidated using
@@ -1874,14 +2017,14 @@ class GitHubClient:
         Keeping type and body together also prevents them from being observed from
         different Issue revisions between separate requests.
         """
-        return self._get_issue_dispatch_snapshot_strict(repo_name, item_number)
+        return self._get_issue_dispatch_snapshot_strict(repo_name, item_number, fresh=fresh)
 
     def invalidate_issue_reads_for_adjudication(self, repo_name: str) -> None:
         """Force the next contributing-Issue reads to revalidate with GitHub."""
         self._invalidate_issue_reads(repo_name)
 
-    def _get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int) -> Dict[str, Any]:
-        item = self._read_issue_resource(repo_name, item_number)
+    def _get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int, *, fresh: bool = False) -> Dict[str, Any]:
+        item = self._read_issue_resource(repo_name, item_number, fresh=fresh)
         if not isinstance(item, dict) or item.get("number") != item_number:
             raise ValueError(f"GitHub returned an ambiguous item for {repo_name}#{item_number}")
         return item
@@ -1900,18 +2043,19 @@ class GitHubClient:
         finally:
             self._invalidate_issue_reads(repo_name)
 
-    def _read_issue_resource(self, repo_name: str, issue_number: int, relation: str = "", *, paginated: bool = False, absent_on_404: bool = False) -> Any:
+    def _read_issue_resource(self, repo_name: str, issue_number: int, relation: str = "", *, paginated: bool = False, absent_on_404: bool = False, fresh: bool = False) -> Any:
         """Reuse fresh HTTP evidence; revalidate expired or locally changed data.
 
         Strict readers preserve errors and payload validation. Strictness does
         not require sending the same GET again while its HTTP cache is fresh.
-        A mutation invalidates every page, including reverse dependency edges.
+        Fresh reads revalidate each requested page independently of the repository
+        generation. A mutation invalidates every page, including reverse dependency edges.
         """
         owner, repo = repo_name.split("/")
         key = (repo_name, issue_number, relation)
         with self._issue_read_lock:
             generation = self._issue_read_generation.get(repo_name, 0)
-            revalidate = self._issue_read_observed.get(key, 0) != generation
+            revalidate = fresh or self._issue_read_observed.get(key, 0) != generation
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -1938,6 +2082,7 @@ class GitHubClient:
                     params={"per_page": 100, "page": page} if paginated else None,
                     timeout=30,
                     subsystem="controller-issue-read",
+                    preserve_read_throttle=relation == "parent",
                     path_template="/repos/{owner}/{repo}/issues/{issue_number}" + (f"/{relation}" if relation else ""),
                     extensions={"auto_coder_invalidate_issue_read": revalidate},
                 )
@@ -2057,10 +2202,12 @@ class GitHubClient:
             "head": {
                 "ref": get(head, "ref"),
                 "sha": get(head, "sha"),
+                "repo": {"full_name": get(get(head, "repo"), "full_name")},
             },
             "base": {
                 "ref": get(base, "ref"),
                 "sha": get(base, "sha"),
+                "repo": {"full_name": get(get(base, "repo"), "full_name")},
             },
             "head_branch": get(head, "ref"),
             "head_sha": get(head, "sha"),
@@ -2118,6 +2265,63 @@ class GitHubClient:
             if len(prs) < 100:
                 return None
             page += 1
+
+    def issue_publication_operator_strict(self, repo_name: str) -> str:
+        """Authenticate a personal operator with current repository push permission.
+
+        Installation credentials are controller authority, not an operator grant.
+        No cached identity or permission can authorize manual adoption.
+        """
+        if self._auth_provider is not None:
+            raise ValueError("Manual publication recovery requires personal operator authentication")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        user = api.users.get_authenticated()
+        repository = api.repos.get(owner, repo)
+        login = user.get("login")
+        permissions = repository.get("permissions")
+        if not isinstance(login, str) or not login or user.get("type") != "User" or repository.get("full_name") != repo_name or not isinstance(permissions, Mapping) or permissions.get("push") is not True:
+            raise ValueError("Authenticated operator lacks current repository push permission")
+        return login
+
+    def get_issue_publication_pr_strict(self, repo_name: str, branch_name: str, pr_number: int) -> Mapping[str, object]:
+        """Read exactly one open native PR for recovery, rejecting ambiguity."""
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        matches = []
+        page = 1
+        while True:
+            prs = api.pulls.list(owner, repo, state="open", head=f"{owner}:{branch_name}", per_page=100, page=page)
+            matches.extend(prs)
+            if len(prs) < 100:
+                break
+            page += 1
+        if len(matches) != 1 or matches[0].get("number") != pr_number:
+            raise ValueError("Recovery requires one unambiguous existing open PR")
+        return self.get_pr_details(api.pulls.get(owner, repo, pr_number))
+
+    def require_pr_publication_descendant_strict(self, repo_name: str, original: str, head: str) -> None:
+        """Prove a continued managed PR head without relabeling its publication."""
+        if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (original, head)):
+            raise ValueError("Publication lineage requires exact native commits")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+        comparison = api.repos.compare_commits(owner, repo, f"{original}...{head}")
+        base, merge_base, commits = comparison.get("base_commit"), comparison.get("merge_base_commit"), comparison.get("commits")
+        if (
+            comparison.get("status") != "ahead"
+            or comparison.get("behind_by") != 0
+            or type(comparison.get("ahead_by")) is not int
+            or comparison["ahead_by"] <= 0
+            or not isinstance(base, Mapping)
+            or base.get("sha") != original
+            or not isinstance(merge_base, Mapping)
+            or merge_base.get("sha") != original
+            or not isinstance(commits, list)
+            or not commits
+            or commits[-1].get("sha") != head
+        ):
+            raise ValueError("Current head has no verified native lineage from the recovered publication")
 
     def find_pr_by_head_branch_strict(self, repo_name: str, branch_name: str) -> Optional[Dict[str, Any]]:
         """Find an open or closed head-branch PR, propagating lookup failures."""
@@ -2299,19 +2503,101 @@ class GitHubClient:
         repo_name = f"{variables['owner']}/{variables['name']}"
         if not strict:
             return self.graphql_query(self._CONNECTED_PRS_QUERY, variables, repo_name=repo_name, required_permissions={"issues": "read", "pull_requests": "read"})
+        return self._issue_pr_graphql_request_strict(repo_name, self._CONNECTED_PRS_QUERY, variables)
+
+    def _issue_pr_graphql_request_strict(self, repo_name: str, query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
         credential = self._credential_for(repo_name, {"issues": "read", "pull_requests": "read"})
         headers = {
             "Authorization": f"bearer {credential.token}",
             "Content-Type": "application/json",
         }
-        payload = {"query": self._CONNECTED_PRS_QUERY, "variables": variables}
+        payload = {"query": query, "variables": variables}
         with github_http_client(subsystem="controller-strict") as client:
             response = client.post("https://api.github.com/graphql", headers=headers, json=payload, timeout=30)
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict):
-            raise RuntimeError("Connected-PR lookup returned a non-object GraphQL response")
+            raise RuntimeError("Expected a complete GraphQL response object")
         return data
+
+    _PR_MERGE_ROUTES_QUERY = """
+    query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+      repository(owner: $owner, name: $name) {
+        nameWithOwner
+        pullRequest(number: $number) {
+          number repository { nameWithOwner } headRefOid updatedAt
+          autoMergeRequest(includeStack: true) { __typename }
+          mergeQueueEntry { __typename }
+          closingIssuesReferences(first: 100, after: $cursor) {
+            totalCount pageInfo { hasNextPage endCursor }
+            nodes { number repository { nameWithOwner } }
+          }
+        }
+      }
+    }
+    """
+
+    def get_pr_merge_routes_strict(self, repo_name: str, pr_number: int) -> PullRequestMergeRoutes:
+        """Read all repository-qualified closers and pending merge routes from fresh native PR pages."""
+        repo_pattern = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+        if not re.fullmatch(repo_pattern, repo_name) or type(pr_number) is not int or pr_number <= 0:
+            raise ValueError("Invalid repository or pull request identity for merge routes")
+        owner, name = repo_name.split("/")
+        cursor = None
+        cursors: set[str] = set()
+        issues: dict[tuple[str, int], tuple[str, int]] = {}
+        snapshot: tuple[str, str, str, bool, bool, int] | None = None
+        for _ in range(TIMELINE_MAX_PAGES):
+            variables = {"owner": owner, "name": name, "number": pr_number, "cursor": cursor}
+            page = self._issue_pr_graphql_request_strict(repo_name, self._PR_MERGE_ROUTES_QUERY, variables)
+            if page.get("errors") or not isinstance(page.get("data"), dict):
+                raise RuntimeError("GitHub returned incomplete PR merge routes")
+            repository = page["data"].get("repository")
+            pr = repository.get("pullRequest") if isinstance(repository, dict) else None
+            if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] != pr_number:
+                raise RuntimeError("GitHub returned a different or unavailable PR for merge routes")
+            native_repo = repository.get("nameWithOwner")
+            pr_repo = pr.get("repository")
+            if not isinstance(native_repo, str) or native_repo.casefold() != repo_name.casefold() or not isinstance(pr_repo, dict) or pr_repo.get("nameWithOwner") != native_repo:
+                raise RuntimeError("GitHub returned a different repository for PR merge routes")
+            head, updated = pr.get("headRefOid"), pr.get("updatedAt")
+            if not isinstance(head, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", head) or not isinstance(updated, str) or not updated:
+                raise RuntimeError("GitHub returned an invalid PR merge route revision")
+            if "autoMergeRequest" not in pr or "mergeQueueEntry" not in pr:
+                raise RuntimeError("GitHub omitted asynchronous merge routes")
+            auto_merge, queued = pr["autoMergeRequest"], pr["mergeQueueEntry"]
+            if auto_merge not in (None, {"__typename": "AutoMergeRequest"}) or queued not in (None, {"__typename": "MergeQueueEntry"}):
+                raise RuntimeError("GitHub returned ambiguous asynchronous merge routes")
+            connection = pr.get("closingIssuesReferences")
+            if not isinstance(connection, dict):
+                raise RuntimeError("GitHub omitted the closing issue connection")
+            total, nodes, page_info = connection.get("totalCount"), connection.get("nodes"), connection.get("pageInfo")
+            if type(total) is not int or total < 0 or not isinstance(nodes, list) or not isinstance(page_info, dict) or type(page_info.get("hasNextPage")) is not bool:
+                raise RuntimeError("GitHub returned incomplete closing issue pagination")
+            current = (native_repo, head, updated, auto_merge is not None, queued is not None, total)
+            if snapshot is not None and snapshot != current:
+                raise RuntimeError("PR merge routes changed during pagination")
+            snapshot = current
+            for node in nodes:
+                if not isinstance(node, dict) or not isinstance(node.get("repository"), dict):
+                    raise RuntimeError("GitHub omitted the repository-qualified closing issue")
+                number = node.get("number")
+                issue_repo = node["repository"].get("nameWithOwner")
+                if type(number) is not int or number <= 0 or not isinstance(issue_repo, str) or not re.fullmatch(repo_pattern, issue_repo):
+                    raise RuntimeError("GitHub returned an invalid closing issue identity")
+                key = (issue_repo.casefold(), number)
+                if key in issues:
+                    raise RuntimeError("GitHub returned overlapping closing issue pages")
+                issues[key] = (issue_repo, number)
+            if not page_info["hasNextPage"]:
+                if len(issues) != total:
+                    raise RuntimeError("GitHub returned an incomplete closing issue set")
+                return PullRequestMergeRoutes(native_repo, pr_number, head, tuple(issues[key] for key in sorted(issues)), auto_merge is not None, queued is not None)
+            cursor = page_info.get("endCursor")
+            if not nodes or not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise RuntimeError("GitHub returned a missing or repeated closing issue cursor")
+            cursors.add(cursor)
+        raise RuntimeError("GitHub closing issue pagination exceeded its limit")
 
     def get_pr_closing_issues(self, repo_name: str, pr_number: int) -> List[int]:
         """Get issues that will be closed by this PR via GraphQL.
@@ -2740,49 +3026,44 @@ class GitHubClient:
         ``isResolved``, so a caller cannot treat an unresolved thread as
         resolved (fail-closed for automatic thread resolution).
         """
-        mutation = """
-            mutation($threadId: ID!) {
-              resolveReviewThread(input: {threadId: $threadId}) {
-                thread {
-                  id
-                  isResolved
-                }
-              }
-            }
-        """
-        response = self.graphql_query(
-            mutation,
-            {"threadId": thread_id},
-            repo_name=repo_name or self._auth_repository,
-            required_permissions={"pull_requests": "write"},
-        )
+        mutation = _RESOLVE_REVIEW_THREAD_MUTATION
+        from ..github_controller_auth import ControllerAuthError
+
+        try:
+            # GitHub requires Contents write for this mutation even though
+            # neighboring review-comment writes only need Pull requests write.
+            response = self.graphql_query(
+                mutation,
+                {"threadId": thread_id},
+                repo_name=repo_name or self._auth_repository,
+                required_permissions={"pull_requests": "write", "contents": "write"},
+                definitive_resolve=True,
+            )
+        except ControllerAuthError as exc:
+            raise RuntimeError(f"Could not obtain resolveReviewThread credential requiring pull_requests:write and contents:write from the existing repository-bound Controller provider ({exc.stage}/{exc.category})") from None
         thread = (((response or {}).get("data") or {}).get("resolveReviewThread") or {}).get("thread") or {}
         if thread.get("id") != thread_id or thread.get("isResolved") is not True:
             raise RuntimeError(f"GitHub did not confirm review thread {thread_id} as resolved")
 
-    def unresolve_review_thread(self, thread_id: str, *, repo_name: str | None = None) -> None:
+    def unresolve_review_thread(self, thread_id: str, *, repo_name: str | None = None, stale_rollback: bool = False) -> None:
         """Revert a GitHub PR review thread to unresolved via ``unresolveReviewThread``.
 
         Used to undo a resolution performed against a PR head that turned out
         to be stale by the time the mutation completed. Raises on any failure,
         including a response that does not confirm the thread is no longer
         resolved, so a caller cannot mistake a failed revert for success.
+
+        Only stale rollback owners opt in to typed refusal/uncertainty handling;
+        they must durably retain the outcome and reconcile before retrying.
+        Ordinary reopen callers retain the existing GraphQL retry/error contract.
         """
-        mutation = """
-            mutation($threadId: ID!) {
-              unresolveReviewThread(input: {threadId: $threadId}) {
-                thread {
-                  id
-                  isResolved
-                }
-              }
-            }
-        """
+        mutation = _UNRESOLVE_REVIEW_THREAD_MUTATION
         response = self.graphql_query(
             mutation,
             {"threadId": thread_id},
             repo_name=repo_name or self._auth_repository,
             required_permissions={"pull_requests": "write"},
+            **({"stale_rollback": True} if stale_rollback else {}),
         )
         thread = (((response or {}).get("data") or {}).get("unresolveReviewThread") or {}).get("thread") or {}
         # Fail closed on an ambiguous confirmation: a missing/empty payload or
@@ -3256,6 +3537,8 @@ class GitHubClient:
                     headers={"Cache-Control": "no-cache"},
                     query={"per_page": per_page, "page": page},
                 )
+                if not isinstance(comments, list):
+                    raise RuntimeError(f"Invalid Issue comment page {page} for {repo_name}#{issue_number}")
             else:
                 comments = api.issues.list_comments(owner, repo, issue_number, per_page=per_page, page=page)
             if not comments:
@@ -3267,7 +3550,16 @@ class GitHubClient:
                 if hasattr(created_at, "isoformat"):
                     created_at = created_at.isoformat()
 
-                result.append({"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")})
+                entry = {"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")}
+                if fresh:
+                    # Check optional REST links before projecting away native fields.
+                    # Returning a partial conversation would hide conflicting scope.
+                    issue_url = f"https://api.github.com/repos/{repo_name}/issues/{issue_number}"
+                    comment_url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment.get('id')}"
+                    if str(comment.get("issue_url", issue_url)).casefold() != issue_url.casefold() or str(comment.get("url", comment_url)).casefold() != comment_url.casefold():
+                        raise RuntimeError(f"Conflicting Issue comment scope on page {page} for {repo_name}#{issue_number}")
+                    entry["html_url"] = comment.get("html_url")
+                result.append(entry)
 
             if len(comments) < per_page:
                 break
@@ -3380,16 +3672,33 @@ class GitHubClient:
 
         return _paginate_pr_changed_files(pr_number, _fetch_page)
 
-    def get_pr_automation_history_strict(self, repo_name: str, pr_number: int):
+    def get_pr_commit_messages_strict(self, repo_name: str, pr_number: int, expected_head: str, expected_count: int) -> tuple[str, ...]:
+        """Read complete immutable messages of the exact PR for merge-time closing directives."""
+        if type(expected_count) is not int or not 1 <= expected_count <= 250 or not isinstance(expected_head, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", expected_head):
+            raise ValueError("Expected a full product head and a natively enumerable PR commit count")
+        history = self.get_pr_automation_history_strict(repo_name, pr_number, require_repository=True)
+        if not history.complete or history.head_sha != expected_head or history.commit_count != expected_count:
+            raise ValueError("The exact PR commit messages could not be confirmed")
+        return tuple(commit.message for commit in history.commits)
+
+    def get_pr_automation_history_strict(self, repo_name: str, pr_number: int, *, require_repository: bool = False):
         """Read stable, uncached PR history for the automation stop boundary.
 
         GitHub's PR commit endpoint exposes at most 250 commits. The total
         count remains authoritative above that limit, sufficient to stop an
         oversized PR, but an incomplete list never permits processing/resume.
         """
-        from ..pr_automation_guard import PRCommit, PRCommitHistory
+        from ..pr_automation_guard import PRCommit, PRCommitHistory, has_pending_pr_label
 
-        before = self.get_pull_request_metadata_strict(repo_name, pr_number)
+        def current_pr() -> Any:
+            pr = self.get_pull_request_metadata_strict(repo_name, pr_number)
+            if require_repository:
+                native = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
+                if not isinstance(native, str) or native.casefold() != repo_name.casefold():
+                    raise ValueError("PR commit history belongs to a different or unavailable repository")
+            return pr
+
+        before = current_pr()
         head = (before.get("head") or {}).get("sha")
         count = before.get("commits")
         if not isinstance(head, str) or not head or type(count) is not int or count < 0:
@@ -3400,7 +3709,8 @@ class GitHubClient:
         key = (repo_name.casefold(), pr_number, head, count, base)
         cache = getattr(self, "_pr_automation_history_cache", None)
         if isinstance(cache, dict) and key in cache:
-            return cache[key]
+            # Commit identities are immutable at this key; labels can change at the same head.
+            return PRCommitHistory(head, count, cache[key], pending=has_pending_pr_label(before.get("labels")))
         commits = []
         for page in range(1, 4):
             credential = self._credential_for(repo_name, {"pull_requests": "read"})
@@ -3416,10 +3726,10 @@ class GitHubClient:
                 commits.append(PRCommit(item["sha"], item["commit"]["message"]))
             if len(payload) < 100:
                 break
-        after = self.get_pull_request_metadata_strict(repo_name, pr_number)
+        after = current_pr()
         if ((after.get("head") or {}).get("sha"), after.get("commits"), (after.get("base") or {}).get("sha")) != (head, count, base):
             raise ValueError("PR history changed during observation")
-        history = PRCommitHistory(head, count, tuple(commits), len(commits) == count)
+        history = PRCommitHistory(head, count, tuple(commits), complete=len(commits) == count, pending=has_pending_pr_label(after.get("labels")))
         history.validate()
         if not history.complete and count <= 250:
             raise ValueError("PR commit history could not be completely enumerated")
@@ -3429,7 +3739,7 @@ class GitHubClient:
                 self._pr_automation_history_cache = cache
             if len(cache) >= 128:
                 cache.pop(next(iter(cache)), None)
-            cache[key] = history
+            cache[key] = history.commits
         return history
 
     def get_pr_commits(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
@@ -3462,24 +3772,78 @@ class GitHubClient:
             logger.error(f"Failed to get reviews for PR #{pr_number}: {e}")
             return []
 
-    def get_pr_reviews_strict(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def get_pr_reviews_strict(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         """Get PR reviews while preserving REST lookup failures.
 
         Used for merge-critical persisted state lookups (e.g. adversarial
         validation) that must fail closed instead of treating an API error
-        as "no reviews".
+        as "no reviews". ``require_complete`` also rejects a listing that
+        reaches the pagination bound without an observed terminal page.
         """
-        return self._get_pr_reviews(repo_name, pr_number)
+        return self._get_pr_reviews(repo_name, pr_number, require_complete=require_complete)
 
-    def _get_pr_reviews(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def get_pr_review_strict(self, repo_name: str, pr_number: int, review_id: int) -> dict:
+        """Read one exact native publication, without cached or listing fallback."""
+        credential = self._credential_for(repo_name, {"pull_requests": "read"})
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if credential.token:
+            headers["Authorization"] = f"Bearer {credential.token}"
+        response = _strict_request("GET", f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews/{review_id}", headers=headers, follow_redirects=False, timeout=30)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("id") != review_id:
+            raise RuntimeError("Native review identity is missing or changed")
+        return payload
+
+    def get_check_runs_for_ref_strict(self, repo_name: str, head_sha: str) -> List[Dict[str, Any]]:
+        """Fetch every native check run for an exact head without cache fallback."""
         owner, repo = repo_name.split("/")
-        api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
+        credential = self._credential_for(repo_name, {"checks": "read"})
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if credential.token:
+            headers["Authorization"] = f"Bearer {credential.token}"
+        result: List[Dict[str, Any]] = []
+        page = 1
+        while True:
+            response = _strict_request(
+                "GET",
+                f"https://api.github.com/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100&page={page}",
+                headers=headers,
+                follow_redirects=False,
+                timeout=30,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            entries = payload.get("check_runs") if isinstance(payload, dict) else None
+            if not isinstance(entries, list) or any(not isinstance(item, dict) or item.get("head_sha") != head_sha for item in entries):
+                raise RuntimeError("GitHub returned malformed or mismatched native check state")
+            result.extend(entries)
+            if len(entries) < 100:
+                return result
+            page += 1
+
+    def _get_pr_reviews(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
+        owner, repo = repo_name.split("/")
+        if require_complete:
+            credential = self._credential_for(repo_name, {"pull_requests": "read"})
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            if credential.token:
+                headers["Authorization"] = f"Bearer {credential.token}"
+        else:
+            api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
 
         per_page = 100
         result: List[Dict[str, Any]] = []
         page = 1
         while page <= COMMENTS_MAX_PAGES:
-            reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
+            if require_complete:
+                response = _strict_request("GET", f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/reviews?per_page={per_page}&page={page}", headers=headers, follow_redirects=False, timeout=30)
+                response.raise_for_status()
+                reviews = response.json()
+                if not isinstance(reviews, list) or any(not isinstance(review, dict) for review in reviews):
+                    raise RuntimeError("GitHub returned malformed native review state")
+            else:
+                reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
             if not reviews:
                 break
 
@@ -3492,6 +3856,7 @@ class GitHubClient:
                 result.append(
                     {
                         "id": r.get("id"),
+                        "commit_id": r.get("commit_id"),
                         "state": r.get("state"),
                         "body": r.get("body"),
                         "submitted_at": submitted_at,
@@ -3503,7 +3868,10 @@ class GitHubClient:
                 break
             page += 1
         else:
-            logger.warning(f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages")
+            message = f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages"
+            if require_complete:
+                raise RuntimeError(message)
+            logger.warning(message)
 
         return result
 
@@ -3597,13 +3965,13 @@ class GitHubClient:
             logger.error(f"Failed to get all sub-issues for issue #{issue_number}: {e}")
             return []
 
-    def get_direct_sub_issues_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
+    def get_direct_sub_issues_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> List[Dict[str, Any]]:
         """Return complete direct-child membership using valid HTTP cache entries.
 
         Closed children are deliberately retained because execution state is not
         part of a submitted specification generation.
         """
-        items = self._read_issue_resource(repo_name, issue_number, "sub_issues", paginated=True)
+        items = self._read_issue_resource(repo_name, issue_number, "sub_issues", paginated=True, fresh=fresh)
         for item in items:
             if not isinstance(item, dict) or isinstance(item.get("number"), bool) or not isinstance(item.get("number"), int):
                 raise ValueError(f"GitHub returned an invalid direct child for {repo_name}#{issue_number}")
@@ -3611,9 +3979,9 @@ class GitHubClient:
                 raise ValueError(f"GitHub returned self-referential direct-child membership for {repo_name}#{issue_number}")
         return items
 
-    def get_parent_issue_details_strict(self, repo_name: str, issue_number: int) -> Optional[Dict[str, Any]]:
+    def get_parent_issue_details_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> Optional[Dict[str, Any]]:
         """Return the native parent relationship using valid HTTP cache entries."""
-        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True)
+        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True, fresh=fresh)
         if payload is None:
             return None
         if isinstance(payload, dict) and isinstance(payload.get("parent"), dict):
@@ -3622,25 +3990,24 @@ class GitHubClient:
             raise ValueError(f"GitHub returned an ambiguous parent for {repo_name}#{issue_number}")
         return payload
 
-    def _get_issue_dependencies_strict(self, repo_name: str, issue_number: int, relation: str) -> List[Dict[str, Any]]:
+    def _get_issue_dependencies_strict(self, repo_name: str, issue_number: int, relation: str, *, fresh: bool = False) -> List[Dict[str, Any]]:
         """Return one complete native Issue dependency relation through the HTTP cache."""
         if relation not in {"blocked_by", "blocking"}:
             raise ValueError("unsupported Issue dependency relation")
-        items = self._read_issue_resource(repo_name, issue_number, f"dependencies/{relation}", paginated=True)
+        items = self._read_issue_resource(repo_name, issue_number, f"dependencies/{relation}", paginated=True, fresh=fresh)
         for item in items:
             if not isinstance(item, dict) or isinstance(item.get("number"), bool) or not isinstance(item.get("number"), int) or isinstance(item.get("id"), bool) or not isinstance(item.get("id"), int):
                 raise ValueError("GitHub returned a malformed Issue dependency")
         return items
 
-    def get_blocked_by_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
-        return self._get_issue_dependencies_strict(repo_name, issue_number, "blocked_by")
+    def get_blocked_by_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> List[Dict[str, Any]]:
+        return self._get_issue_dependencies_strict(repo_name, issue_number, "blocked_by", fresh=fresh)
 
     def get_blocking_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
         return self._get_issue_dependencies_strict(repo_name, issue_number, "blocking")
 
-    @retry_with_backoff()
     def mutate_blocked_by_strict(self, repo_name: str, issue_number: int, dependency_id: int, *, add: bool) -> None:
-        """Add/remove an incoming dependency using its stable GitHub Issue ID."""
+        """Send once by stable Issue ID. A lost reply requires a fresh graph before another write."""
         owner, repo = repo_name.split("/")
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         base = f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by"

@@ -22,7 +22,7 @@ def test_adversarial_initial_review_retains_broad_falsification_policy():
     prompt = get_prompt_template("pr.adversarial_validation_initial_review")
 
     assert "Your mission: Falsify the implementation" in prompt
-    assert "against every Issue requirement" in prompt
+    assert "against each applicable adopted requirement" in prompt
 
 
 def test_adversarial_initial_review_rejects_synthetic_selector_oracles():
@@ -40,12 +40,7 @@ def test_adversarial_initial_review_rejects_synthetic_selector_oracles():
 @pytest.mark.parametrize(
     "prompt_key",
     [
-        "issue.action",
-        "issue.breaking_change",
-        "issue.urgent",
-        "issue.bug",
-        "issue.enhancement",
-        "jules.issue.action",
+        "issue.adopted_implementation",
         "pr.adversarial_validation_fix",
     ],
 )
@@ -60,29 +55,6 @@ def test_implementation_prompts_require_production_path_regression_oracles(promp
     assert "do not present the synthetic test as the requirement's regression oracle" in prompt
 
 
-def test_jules_issue_dispatch_renders_production_path_regression_policy():
-    prompt = render_prompt(
-        "issue.action",
-        is_jules=True,
-        repo_name="owner/repository",
-        issue_number=1656,
-        issue_title="Preserve cross-boundary representation",
-        issue_body="The production path must preserve equal-priority groups.",
-        issue_labels="difficult",
-        issue_state="open",
-        issue_author="author",
-        commit_log="(No commit history)",
-    )
-
-    assert "Implement the following GitHub issue" in prompt
-    assert "PRODUCTION-PATH REGRESSION POLICY" in prompt
-    assert "starts at its supported production origin" in prompt
-    assert "detect loss, flattening, reinterpretation, or bypass" in prompt
-    assert "Lower-level unit tests may supplement, but cannot replace" in prompt
-    assert "directly constructs an internal state" in prompt
-    assert "separately prove in a regression test" in prompt
-
-
 def test_adversarial_rereview_uses_material_convergence_policy():
     prompt = render_prompt(
         "pr.adversarial_validation_rereview",
@@ -95,7 +67,7 @@ def test_adversarial_rereview_uses_material_convergence_policy():
     assert "reject workaround-only or symptom-masking" in prompt
     assert "Do NOT restart unrestricted broad adversarial exploration" in prompt
     assert "both demonstrated/reachable" in prompt
-    assert "material to an explicit Issue Requirement" in prompt
+    assert "material to an explicit adopted requirement" in prompt
     assert "count never excuses a material violation" in prompt
     assert "allow the rereview to PASS" in prompt
     assert "Your mission: Falsify the implementation" not in prompt

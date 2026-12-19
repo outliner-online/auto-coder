@@ -70,12 +70,9 @@ def test_get_linked_issues_context():
 
     context = get_linked_issues_context(mock_client, repo_name, pr_body)
 
-    assert "Linked Issue #100: Bug Fix" in context
-    assert "Issue Description:\nFixing a bug." in context
-    assert "Parent Issue #99 (CONTEXT ONLY - Parent of #100): Epic Feature" in context
-    assert "SCOPE BOUNDARY NOTICE" in context
-    assert "Parent Issue Description:\nThis is a big feature." in context
-    assert context.startswith("Linked Issues Context:")
+    assert context == ""
+    mock_client.get_issue.assert_not_called()
+    mock_client.get_parent_issue_body.assert_not_called()
 
 
 def test_get_linked_issues_context_no_issues():
@@ -92,7 +89,7 @@ def test_get_linked_issues_context_fetch_error():
     assert context == ""  # Should handle exception gracefully and return empty or partial
 
 
-def test_title_inferred_issue_is_shared_by_resolution_and_context():
+def test_independent_pr_title_cannot_promote_an_issue_to_a_contract():
     mock_client = MagicMock()
     mock_client.get_issue.return_value = {"number": 42, "title": "Behavioral contract", "body": "Required behavior"}
     mock_client.get_parent_issue_details.return_value = None
@@ -102,6 +99,6 @@ def test_title_inferred_issue_is_shared_by_resolution_and_context():
     context = get_linked_issues_context(mock_client, "owner/repo", pr_data=pr_data)
 
     assert resolution.error is None
-    assert tuple(issue.number for issue in resolution.issues) == (42,)
-    assert "Linked Issue #42: Behavioral contract" in context
-    assert "Issue Description:\nRequired behavior" in context
+    assert resolution.issues == () and not resolution.managed_unavailable
+    assert context == ""
+    mock_client.get_issue.assert_not_called()

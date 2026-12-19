@@ -15,6 +15,7 @@ from auto_coder.issue_retry_admission import IssueRetryAdmissionService, IssueRe
 from auto_coder.local_job_handoff import ContinuationState, InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import current_runner_owner, process_owner, runner_owner_alive, writer_group_settled
 from auto_coder.local_job_workspace_cleanup import reclaim_finalized_workspaces
+from tests.issue_execution_support import use_adopted_engine_issue
 
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_implementation_slots import execution_process
@@ -39,8 +40,9 @@ def stopped_issue(tmp_path, _use_real_commands):
     assert writer_group_settled(dead_owner)
 
     engine, candidate = engine_with_gate(tmp_path, GitHubFlow([snapshot()]), lifecycle(tmp_path, "READY"))
+    use_adopted_engine_issue(engine, candidate)
     slots = engine.implementation_slots
-    generation = engine._compute_implementation_generation(REPOSITORY, snapshot(), None)
+    generation = engine._compute_implementation_generation(REPOSITORY, candidate.data, None)
     execution = slots.start_execution(OWNER, generation=generation)
     assert execution is not None
     engine.issue_stage_routing.record_implementation_owned(REPOSITORY, NUMBER, generation)
@@ -111,10 +113,11 @@ def test_stopped_predecessor_retry_reaches_new_attempt_and_mounted_detail(mock_u
     assert retirement.execution_id == authorization.execution_id
     assert retirement.sequence < authorization.sequence
     assert retirement.facts == {"request_id": authority.request_id, "job_id": old.job_id, "execution_id": old.implementation_execution_id, "reason": "explicit retry after runner and writer settlement"}
-    _mounted_detail(mock_ui, "issue", NUMBER)
-    older = next(call.kwargs["on_click"] for call in mock_ui.button.call_args_list if call.kwargs.get("icon") == "arrow_downward")
-    older()
-    diagram = mock_ui.mermaid.return_value.classes.return_value.set_content.call_args[0][0]
+    diagram = _mounted_detail(mock_ui, "issue", NUMBER)
+    if "stopped retry predecessor" not in diagram:
+        older = next(call.kwargs["on_click"] for call in mock_ui.button.call_args_list if call.kwargs.get("icon") == "arrow_downward")
+        older()
+        diagram = mock_ui.mermaid.return_value.classes.return_value.set_content.call_args[0][0]
     _assert_required_stage_visible(diagram, "stopped retry predecessor")
     assert "outcome: superseded" in diagram
 
@@ -151,12 +154,12 @@ def test_retry_preserves_live_unknown_completed_and_unsubmitted_work(stopped_iss
             )
         old = store.get(old.job_id)
     else:
-        engine.github = GitHubFlow([snapshot(ready=False)])
+        engine.github.issues[NUMBER]["state"] = "closed"
 
     result = engine._process_single_candidate_unified(REPOSITORY, candidate, engine.config, explicit_only=True, force=True, retry=retry, retry_request_id="refused-retry" if retry else None)
 
     assert result.success is False
-    assert result.target_outcome is (ExplicitTargetOutcome.SKIPPED if protection == "readiness" and retry else ExplicitTargetOutcome.DEFERRED)
+    assert result.target_outcome is (ExplicitTargetOutcome.DEFERRED)
     engine._process_single_candidate_reserved.assert_not_called()
     assert store.get(old.job_id) == old
     assert engine.implementation_slots.active_execution_ids(OWNER) == (old.implementation_execution_id,)
@@ -214,10 +217,11 @@ def test_reopened_retry_completes_crash_interrupted_retirement(stopped_issue, mo
 
 def test_retry_without_transferred_job_reclaims_dead_execution(tmp_path, _use_real_commands):
     engine, candidate = engine_with_gate(tmp_path, GitHubFlow([snapshot()]), lifecycle(tmp_path, "READY"))
+    use_adopted_engine_issue(engine, candidate)
     slots = engine.implementation_slots
     process, execution = execution_process(slots.storage_path, owner_number=NUMBER, lifetime=0)
     process.wait(timeout=5)
-    generation = engine._compute_implementation_generation(REPOSITORY, snapshot(), None)
+    generation = engine._compute_implementation_generation(REPOSITORY, candidate.data, None)
     engine.issue_stage_routing.record_implementation_owned(REPOSITORY, NUMBER, generation)
 
     result = _retry(engine, candidate)

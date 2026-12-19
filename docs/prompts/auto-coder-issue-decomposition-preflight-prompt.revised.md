@@ -1,6 +1,8 @@
 # Auto-Coder Issue Decomposition Preflight Prompt
 
-Use this prompt before creating any non-trivial GitHub Issue.
+Use this prompt before creating a non-trivial product Issue, decomposing a family or reviewing its registered specification PR.
+
+Use the product repository for fixed intent, native Issue relationships, the implementation PR and permanent tests. Use the distinct configured specification repository for one `changes/<product Issue number>.md` per implementation member. Throughout this preflight, the child's contract, Requirements, scenarios and detailed first-attempt guidance refer to that versioned document. Propose them in the preflight and submit them through the registered specification PR. The implementation agent consumes its adopted commit and path. A missing configuration, unreadable candidate or unavailable adoption has a distinct deferred outcome. Preserve prior Issue bodies, recorded approvals and history.
 
 ---
 
@@ -255,6 +257,56 @@ When Requirements both reverse a local action and preserve another actor's accep
 
 Put the selected semantics in Requirements and derive tests from them. If materially different user-visible policies remain possible and the user has not selected or delegated that choice, present the alternatives and ask before publishing a policy as authoritative. If completing these tables reveals independent correctness boundaries, revisit decomposition instead of continuously enlarging one Issue.
 
+### 5c. Bound external reads by the decision
+
+External reads must be scoped to evidence that can still change the pending
+decision. Avoid repository-wide reconciliation and irrelevant API calls; shared
+quota and independently eligible work continuing are acceptance dimensions even
+when the target outcome is correct. Preserve necessary current-authority checks
+immediately before a write, authorization and merge/review gates. This policy
+applies to external services generally, not only GitHub.
+
+- **Author:** map each material read to its target scope, decision it can change,
+  authoritative evidence producer, ordering, justified call/page bound and early
+  exit, and the effect of unavailable or stale evidence. Put required observable
+  limits and isolation in explicit Requirements. Define runnable acceptance and
+  regression oracles at the production boundary counting actual API calls,
+  pagination and side effects, and proving independently eligible work continues.
+- **Specification reviewer:** check that map and its oracles against fixed intent
+  and the submitted contract. Identify a missing API-efficiency rule as an
+  Issue/specification defect with a concrete quota or work-blocking consequence;
+  use the existing clarification/repair/owner-decision path, not a new classifier
+  or an invented implementation obligation.
+- **PR reviewer:** trace concrete native reads and pagination from the production
+  entry point; identify which can still change the decision. Derive and check a
+  meaningful path-specific bound or zero-read assertion. Exercise a common
+  short-circuit and a stale/unavailable response or concurrent relevant change;
+  count calls/effects and independently eligible work. Record observed evidence
+  and limitations, not speculation. Apply existing finding and material
+  test-oracle-gap criteria only to explicit applicable requirements; report a
+  missing policy separately as a specification gap. No global numeric budget or
+  blanket permission to skip a necessary last-write check follows from this policy.
+
+Owner-confirmed policy/regression examples below describe desired future work,
+not behavior claimed to be live or instructions to change runtime now:
+
+- **Managed-specification adoption (future #3224 work):** no startup or background
+  all-family dependency sweep. A webhook invalidates affected known work. Reread
+  only the candidate's current authoritative evidence
+  immediately before adopting, including after a missed webhook; a change
+  reevaluates only that adoption and unavailable evidence defers that one only.
+  Preserve atomic grouping, existing independent worker/ownership/initial-identity
+  recovery and verified product dependency gates. Do not assume webhook-only
+  recovery of missed initial events or weaken final guards. Oracles count zero
+  unrelated-family reads, targeted final reads and continued independent work
+  with missed events, unavailable evidence and a concurrent relevant change.
+- **Cancellation recovery:** a current, exact-head, exact-latest-attempt workflow
+  already `completed`/`success` needs zero job inventory pages and zero rerun
+  requests. Use the already-fetched exact run summary when sufficient. Count both
+  at the native API boundary; also exercise a stale summary or a concurrent
+  head/attempt change. Retain final verification and existing authorization before
+  an actual eligible non-success retry, and prove unrelated jobs can continue.
+
 ### 6. Build the dependency graph before creating Issues
 
 Auto-Coder's implementation ordering is controlled through explicit sibling dependency declarations. Parent relationships define the family; Issue numbers and creation order do not imply implementation precedence.
@@ -272,7 +324,7 @@ Therefore, before creating Issues:
 - reject cyclic dependency graphs before creation;
 - never use Issue numbers, child creation order, or prose such as “depends on #123” as a substitute for `Blocked-By:`;
 - create dependency roots and prerequisites before their dependents so every child's initial body can contain its final `Blocked-By:` references at creation time;
-- ensure a dependent child cannot become implementation-eligible while any declared open prerequisite remains unsatisfied.
+- establish matching native sub-Issue relationships. For owner review, Auto-Coder synchronizes the declared sibling dependencies before drafting. For explicit `submit-work`, establish matching native blocked-by relationships first. A dependent child needs verified product delivery by each prerequisite. Closing a sibling or completing a planning PR alone does not establish delivery.
 
 Treat `Blocked-By:` as structural metadata, not as a merge-blocking Requirement. An explicitly empty declaration means the child has no declared incoming sibling dependency; omission is not equivalent and must not be used for generated children.
 
@@ -385,47 +437,364 @@ A test double returning a preselected READY/BLOCKED verdict proves orchestration
 
 For operation variants and delayed authority, use the 5a/5b tables to select semantically different cases rather than enumerating a Cartesian product. Relevant cases include Copy versus Cut through the actual clipboard origin; project write denial despite an editable-looking surface; authorized read-only Copy versus denied mutation; valid page-root/Text/Layout placement versus a childless-leaf destination; and capture followed by an affected occurrence move/removal before execution. For history, pair a conflict with an unrelated peer source edit that must survive, exercise both Undo and Redo, and observe state, identities, consumption, refusal side effects, and history position as required by the chosen contract. Do not make these examples new feature obligations.
 
+### 8a. Mandatory First-Attempt Implementation Prompt
+
+For each non-trivial implementation member, prepare a detailed,
+repository-grounded section of the specification document intended for
+the coding agent's FIRST implementation attempt.
+
+The Issue-authoring model is expected to perform as much of the
+architectural reasoning, implementation planning, and test design
+as reasonably possible BEFORE handing work to the coding agent.
+
+The purpose is to minimize the number of consequential design
+decisions that the coding agent must make independently.
+
+Do not merely describe what must be accomplished.
+Produce an actionable implementation plan explaining how to
+accomplish it in the inspected repository.
+
+#### Authority and scope
+
+Add the following section in each member's specification file on its registered PR:
+
+`## Initial Implementation Prompt`
+
+This section is implementation guidance, not a second normative
+contract.
+
+The explicit REQ-NNN entries remain the sole merge-blocking
+implementation requirements.
+
+Any architectural restriction essential for correctness must
+also be expressed in the applicable Requirement.
+
+The implementation prompt must not silently introduce additional
+functional requirements, change the fixed Objective, inherit
+parent requirements, or expand the approved threat model.
+
+#### 1. Verified Repository Baseline
+
+Identify the repository revision used for analysis.
+
+Document the existing production entry points, relevant files,
+classes, functions, interfaces, and regression tests.
+
+Distinguish:
+
+- Facts verified directly in production code.
+- Facts verified through tests or documentation.
+- Inferences that have not been independently verified.
+
+Do not present speculative interfaces, function names, state
+transitions, or test utilities as existing implementation facts.
+
+Include exact repository paths and function names whenever
+they have been verified.
+
+Where useful, include links to the inspected source revision.
+
+#### 2. Existing Architecture and Root Cause
+
+Explain the current execution path from the supported production
+entry point to the behavior that must change.
+
+Identify:
+
+- The authoritative producer of each relevant state.
+- Consumers that make decisions using that state.
+- Persistence and recovery boundaries.
+- Relevant concurrency or ordering constraints.
+- Existing failure propagation paths.
+- Existing tests and their coverage limitations.
+
+For bug fixes, identify the demonstrated root cause.
+
+For new capabilities, identify which necessary mechanisms
+already exist and which must be implemented.
+
+Do not confuse a consumer-side assumption with an authoritative
+producer.
+
+#### 3. Target Architecture
+
+Describe the intended architecture after implementation.
+
+Resolve material architectural choices during Issue authoring
+rather than delegating them to the coding agent.
+
+Specify:
+
+- Components that must be reused.
+- Components that require modification.
+- New components, if necessary.
+- Ownership of new state.
+- Interactions between components.
+- Compatibility requirements.
+- Boundaries that must remain unchanged.
+
+Explain the reasoning behind consequential design choices.
+
+Do not introduce architectural abstractions that are unnecessary
+for satisfying the explicit Requirements.
+
+#### 4. Authoritative State and Lifecycle Design
+
+Where applicable, define:
+
+- State representations.
+- Legal state transitions.
+- Transition triggers.
+- Durable versus transient state.
+- State ownership and synchronization.
+- Atomicity boundaries.
+- Retry and idempotency semantics.
+- Recovery after interruption.
+- Behavior when authoritative evidence is missing or stale.
+
+Provide state-transition tables or pseudocode when these clarify
+the required mechanism.
+
+Use the selected semantics from the Requirements.
+Do not invent lifecycle policies that the specification has
+not authorized.
+
+#### 5. File-by-File Implementation Plan
+
+Provide a concrete change plan for every anticipated production
+file.
+
+For each file, identify:
+
+- Exact path.
+- Existing class/function/module to modify.
+- New functions or types to introduce, if applicable.
+- Existing code to preserve.
+- Existing code to replace or remove.
+- Expected interactions with other modules.
+- Relevant Requirement IDs.
+
+Where a change is algorithmically complex, provide detailed
+pseudocode or a reference implementation sketch.
+
+Prefer adapting existing abstractions over introducing unrelated
+replacement architectures.
+
+Do not fabricate precise code modifications when the available
+repository evidence is insufficient.
+
+#### 6. Interfaces and Data Structures
+
+Specify consequential interface decisions.
+
+Where applicable, provide:
+
+- Function signatures.
+- Parameter meanings.
+- Return types.
+- Data structures.
+- Error and exception contracts.
+- Ownership semantics.
+- Serialization or persistence formats.
+- Compatibility and migration constraints.
+
+Clearly distinguish existing interfaces from proposed interfaces.
+
+Ensure that all proposed interfaces are compatible with the
+identified production callers and consumers.
+
+#### 7. Implementation Sequence
+
+Provide an ordered sequence of implementation steps.
+
+Each step should identify:
+
+- Its intended code changes.
+- Its prerequisites.
+- The Requirement IDs it contributes to.
+- The expected intermediate state.
+- How successful completion can be checked.
+
+Order steps to minimize the time spent in inconsistent or
+partially implemented states.
+
+Implement prerequisites before integrating consumers.
+
+Do not rely on another Issue's unstated implementation
+requirements.
+
+#### 8. Regression Test Implementation Plan
+
+For every applicable Requirement, identify at least one
+authoritative verification strategy.
+
+Specify:
+
+- Existing test files to extend.
+- New test files, if required.
+- Test functions or scenarios.
+- Existing fixtures or test utilities to reuse.
+- The supported production entry point.
+- The execution boundary being exercised.
+- The expected observable result.
+- The plausible incorrect implementation that the test rejects.
+
+Include normal, failure, recovery, and concurrency scenarios
+when materially relevant to the scoped capability.
+
+Do not use helper-only tests as substitutes for production-path
+regression tests.
+
+Do not introduce unrelated test requirements.
+
+#### 9. Verification Commands
+
+Identify the repository's supported commands for:
+
+- Focused regression tests.
+- Relevant integration tests.
+- Static analysis and type checking.
+- Formatting and linting.
+- Any other applicable validation.
+
+Use commands and environments actually supported by the target
+repository.
+
+Distinguish local verification from remote CI checks.
+
+Do not claim that an unexecuted command has passed.
+
+#### 10. Prohibited Shortcuts
+
+Identify plausible shortcuts that would create false success.
+
+Examples may include:
+
+- Returning success without authoritative evidence.
+- Treating an unknown state as a successful state.
+- Silently weakening a Requirement.
+- Replacing real production behavior with test-only behavior.
+- Swallowing errors that must propagate.
+- Disabling an affected capability instead of implementing it.
+- Replacing required durable behavior with process-local state.
+- Removing regression coverage to obtain a passing test result.
+
+Include only shortcuts relevant to the actual scoped Issue.
+
+Each prohibition that must be merge-blocking must be traceable
+to an explicit Requirement.
+
+#### 11. Allowed Deviations and Escalation
+
+The coding agent must verify that the proposed implementation
+plan still matches the checked-out repository before modifying
+code.
+
+Minor local adaptations are permitted when they preserve all
+explicit Requirements and the plan's essential architecture.
+
+Examples include relocated functions, renamed internal helpers,
+or equivalent existing utilities discovered in the current
+checkout.
+
+The agent should not independently redesign consequential
+architecture merely because another implementation appears
+more elegant or convenient.
+
+When the proposed plan is materially incompatible with the
+current repository, the agent must identify the discrepancy
+rather than silently implementing a different contract.
+
+If satisfying the Requirements requires an unresolved policy
+decision, missing independent prerequisite, or unauthorized
+scope expansion, use the controller-supported failure or
+clarification mechanism.
+
+Do not fabricate missing capabilities or weaken the contract.
+
+Existing controller and provider instructions governing Git,
+GitHub publication, final-response format, and execution
+lifecycle take precedence over this Issue-local plan.
+
+#### 12. Completion Checklist
+
+Map every REQ-NNN entry to:
+
+- The implementation component responsible for satisfying it.
+- The observable behavior proving satisfaction.
+- The relevant regression test.
+- The expected verification evidence.
+
+The implementation is complete only when the current explicit
+Requirements are satisfied and the required validation evidence
+has been obtained.
+
+Do not define completion solely by the existence of a code
+change, a new test, a commit, or a passing helper-level test.
+
+#### 13. Adversarial Handoff Audit
+
+Before publishing the Issue, simulate handing only this Issue
+to a competent but less capable coding agent.
+
+Ask:
+
+- Must the agent still invent a consequential architectural
+  decision?
+- Must the agent guess the authoritative source of state?
+- Must the agent choose an unspecified failure policy?
+- Must the agent invent an interface contract?
+- Must the agent determine essential implementation ordering?
+- Must the agent design the core regression oracle from scratch?
+- Could following the proposed plan violate a Requirement?
+- Could the plan become invalid because it relies on an
+  unverified repository assumption?
+- Does any implementation instruction conflict with the
+  controller's execution or publication responsibilities?
+
+For every material remaining ambiguity, either:
+
+1. Resolve it through verified repository evidence.
+2. Clarify the applicable Requirement.
+3. Assign a missing independent capability to a prerequisite
+   Issue and repeat decomposition.
+4. Record the unresolved decision and obtain user authorization
+   when required.
+
+Do not compensate for unresolved architecture by making the
+prompt longer.
+
+#### 14. Documentation Quality
+
+The implementation prompt must be specific to the Issue.
+
+Avoid generic coding advice, repeated Requirements, redundant
+background explanations, and speculative edge cases.
+
+Prefer concrete algorithms, interfaces, execution paths,
+state transitions, implementation steps, and test oracles.
+
+There is no fixed word-count target.
+
+A small, well-understood bug may need a short implementation
+plan. A complex stateful capability may require extensive
+technical detail.
+
+Optimize for reducing consequential implementation decisions,
+not for maximizing prompt length.
 ### 9. Issue authoring rules
 
-For each non-trivial child Issue, put structural metadata before the semantic contract:
+For each product Issue, write a single `## Objective` with the fixed one- or two-sentence purpose. Add `## Context` for informative evidence when helpful. A tracking parent also records child and dependency coordination. Generated children include `Parent-Issue: #<actual parent>` and exactly one `Blocked-By:` line, empty for a root or listing its actual prerequisite siblings. Keep native parent relationships in agreement and follow §10a for dependency synchronization. A standalone Issue has no parent or sibling prerequisites.
 
-`Parent-Issue: #<parent>`
+For each implementation member, author the following on its **registered specification PR** under `changes/<Issue number>.md`.
 
-`Blocked-By:`
+- **Objective** reproduces the member's confirmed fixed Objective.
+- **Requirements** contains stable, unique, single-line entries of the form `REQ-001: …`. State each essential observable outcome and preservation invariant explicitly. These entries in the adopted revision define the implementation and merge obligations.
+- **Acceptance Scenarios** gives observable Given / When / Then examples referencing specific REQs, including an outcome a plausible incorrect implementation could produce.
+- **Non-goals** bounds adjacent semantic responsibilities.
+- **Initial Implementation Prompt** gives the evidence, architecture, sequence, tests and handoff from §8a. This section guides the first attempt. Required restrictions belong in explicit Requirements.
 
-Use exactly one `Blocked-By:` line. Leave it empty for a dependency root; otherwise list every intended direct prerequisite sibling as comma-separated local references such as `Blocked-By: #123, #456`. Keep both structural metadata lines outside `## Requirements`.
-
-Then use:
-
-## Objective
-
-One or two short sentences stating this Issue's fixed outcome. No list, implementation plan, or hidden Requirements. The Objective anchors specification scope and is immutable during automated review/repair; it is not an additional merge-blocking implementation contract.
-
-## Context
-
-Informative only.
-
-## Requirements
-
-Only machine-parseable entries:
-
-`REQ-001: ...`
-
-Requirements are the only merge-blocking implementation contract. Every non-empty normative entry must be a single `REQ-NNN: ...` line; do not put inner headings, code fences, explanatory paragraphs, or continuation lines in this section. Keep stable IDs.
-
-State every implementation obligation explicitly here, including any essential outcome or preservation invariant identified through the Objective. Neither the Objective, parent prose, review comments, nor an Acceptance Scenario can supply an unstated merge-blocking Requirement.
-
-## Acceptance Scenarios
-
-Concrete Given / When / Then scenarios referencing Requirements.
-
-## Non-goals
-
-Explicitly exclude adjacent semantic layers.
-
-## Implementation Notes
-
-Optional, non-normative guidance only.
+A grouped PR owns a separate file per selected child. Do not create a specification file for the coordination parent. Historical inline contracts remain readable and do not authorize a new draft or revive old review decisions.
 
 Add `difficult` only when the child itself contains intrinsically difficult concurrency, persistence, external-operation ambiguity, runtime enforcement or architectural reasoning **within one bounded correctness responsibility**. Difficulty caused by combining multiple absent capabilities is evidence for decomposition, not a reason to keep one broad Issue and label it `difficult`.
 
@@ -454,22 +823,19 @@ If an unresolved decision is required for an implementable contract, stop and as
 
 Otherwise, create the tracking parent first, then create children in a topological order where every Issue named by a child's `Blocked-By:` already exists. Put the reported `Parent-Issue:` and final `Blocked-By:` metadata in each child's initial body at creation time; do not depend on Issue-number ordering or a later metadata repair. Preserve the reported Objectives verbatim in their bodies and do not silently rewrite them during creation or subsequent review response.
 
-### 10a. Submit the created Issue set for implementation
+### 10a. Submit the completed intent and native graph
 
-Treat `implementation-ready` as the final submission signal, not as ordinary metadata to attach while an Issue is being created.
+After completing the declarations and native parent links, the authorized owner can submit the standalone Issue or the tracking parent with a fresh `review-ready` label. For a new family, Auto-Coder validates the whole graph, synchronizes the declared dependencies and confirms a matching GitHub readback before drafting. This path needs no separate command.
 
-After Issue creation is fully complete:
+An operator can instead establish the matching native dependencies first and use the explicit submission:
 
-- for a standalone Issue, add the `implementation-ready` label to that Issue;
-- for a decomposed Issue family, create the tracking parent and every intended child first, establish all final `Parent-Issue:` and `Blocked-By:` metadata and any other required labels, then add `implementation-ready` to the tracking parent only;
-- do not add `implementation-ready` to generated children as part of normal decomposition submission; the parent submission governs validation and sequential child eligibility;
-- do not include `implementation-ready` in the initial Issue-creation request, because creation-time submission can expose an incomplete Issue or incomplete parent/child graph to Auto-Coder;
-- if Issue creation, parent/child establishment, dependency metadata, or any required pre-submission mutation fails, do not add `implementation-ready`;
-- if adding `implementation-ready` fails, report the failure and do not claim that the Issue or Issue family was submitted successfully.
+```sh
+auto-coder management submit-work --repo org/product --issue 17 --request-id owner-submission-17
+```
 
-For a decomposed family, the tracking parent's `implementation-ready` label is a submission of the completed specification set. It does not turn the coordination-only parent into an implementation target.
+Use a stable request ID for a retry of the same submission. An existing label and an old approval cannot establish a post-cutover request. Use the returned group details to locate the registered PR in the distinct specification repository. Review and repair requirements there. Never use this flow to publish implementation guidance into the product Issue. If a decision, repository access, or native graph is missing, report the actual status and obtain that evidence before advancing.
 
-Adding `implementation-ready` must therefore be the last GitHub mutation performed by this preflight-created submission, except for recovery of a failed readiness-label operation itself.
+The controller adopts the exact confirmed specification revision and supplies its immutable links to product implementation. The result may be a verified product PR merge or a verified no-change outcome. Specification cleanup proceeds separately, preserving the adopted file in Git history. For installation and bootstrap ordering, see the [operator cutover runbook](../client-features/specification-workflow-cutover.md).
 
 ---
 

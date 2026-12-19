@@ -76,8 +76,12 @@ class CodexRetirementObservation:
 
     @property
     def conclusive(self) -> bool:
+        return self.capacity_releasable and all(item.is_terminal for item in self.implementation_prs)
+
+    @property
+    def capacity_releasable(self) -> bool:
         terminal = {CodexEvidenceState.TERMINAL, CodexEvidenceState.TERMINAL_FAILED, CodexEvidenceState.TERMINAL_CANCELLED}
-        return bool(not self.incomplete_reasons and self.implementation_prs and self.task_evidence and all(item.is_terminal for item in self.implementation_prs) and all(item.state in terminal for item in self.task_evidence))
+        return bool(not self.incomplete_reasons and self.implementation_prs and self.task_evidence and all(item.is_terminal or item.pending for item in self.implementation_prs) and all(item.state in terminal for item in self.task_evidence))
 
 
 def _token(value: object) -> str:
@@ -245,7 +249,7 @@ def _pr_state(payload: dict[str, object], expected: int) -> ImplementationPRObse
     elif state == "closed":
         normalized = PRTerminalState.CLOSED
     elif state == "open":
-        normalized = PRTerminalState.OPEN
+        return ImplementationPRObservation.open(expected, payload.get("labels"))
     else:
         normalized = PRTerminalState.UNKNOWN
     return ImplementationPRObservation(expected, normalized, merged)

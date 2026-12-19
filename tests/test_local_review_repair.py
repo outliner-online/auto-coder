@@ -299,9 +299,8 @@ def test_not_started_readmission_respects_other_active_claim_and_fences_old_inca
 
 def test_candidate_selection_excludes_task_only_types_and_preserves_ranked_groups() -> None:
     config = MagicMock()
-    config.get_ordinary_priority_groups.return_value = [["jules-task", "local-b"], ["cloud-task", "local-a"]]
+    config.get_ordinary_priority_groups.return_value = [["cloud-task", "local-b"], ["local-a"]]
     config.resolve_backend_type.side_effect = {
-        "jules-task": "jules",
         "local-b": "codex",
         "cloud-task": "codex-cloud",
         "local-a": "claude",

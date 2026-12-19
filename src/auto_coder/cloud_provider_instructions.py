@@ -67,7 +67,7 @@ from .prompt_loader import load_prompts
 
 SCHEMA_VERSION = 1
 
-SUPPORTED_CLOUD_PROVIDERS = ("jules", "claude-routine", "codex-cloud")
+SUPPORTED_CLOUD_PROVIDERS = ("claude-routine", "codex-cloud")
 
 _CONFIG_ROOT_KEY = "cloud_provider_instructions"
 

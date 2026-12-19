@@ -1,6 +1,10 @@
 import contextlib
+import functools
+import http.server
 import os
+import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +14,7 @@ import pytest
 
 from src.auto_coder.backend_manager import BackendManager
 from src.auto_coder.exceptions import LocalWriterSettlementError, SessionWorkspaceCompatibilityError
-from src.auto_coder.invocation_process_supervisor import InvocationOutcome, SupervisedInvocationResult, WriterState
+from src.auto_coder.invocation_process_supervisor import InvocationOutcome, InvocationProcessSupervisor, SupervisedInvocationResult, WriterState
 from src.auto_coder.local_execution_boundary import (
     BackendOutcome,
     EvidenceStatus,
@@ -195,6 +199,113 @@ def test_supervised_command_uses_bound_root_and_removes_git_overrides(tmp_path: 
     )
 
 
+@pytest.mark.parametrize("cache_selection", ["home", "xdg", "explicit", "relative"])
+def test_editable_codex_cache_is_bound_to_real_supervised_launch(tmp_path: Path, cache_selection: str, _use_real_commands: None) -> None:
+    binding = _binding(tmp_path)
+    boundary = LocalExecutionBoundary(binding, "codex", editable=True)
+    original_home = tmp_path / "shared-home"
+    original_home.mkdir()
+    runtime_root = tmp_path / "runtime"
+    environment = {"PATH": os.environ["PATH"], "HOME": str(original_home), "AUTO_CODER_RUNTIME_ROOT": str(runtime_root)}
+    if cache_selection == "xdg":
+        environment["XDG_CACHE_HOME"] = str(tmp_path / "xdg")
+        cache = tmp_path / "xdg" / "uv"
+    elif cache_selection == "explicit":
+        environment["UV_CACHE_DIR"] = str(tmp_path / "explicit-uv")
+        environment["XDG_CACHE_HOME"] = str(tmp_path / "ignored-xdg")
+        cache = tmp_path / "explicit-uv"
+    elif cache_selection == "relative":
+        environment["UV_CACHE_DIR"] = "relative-cache"
+        cache = binding.workspace / "relative-cache"
+    else:
+        cache = original_home / ".cache" / "uv"
+    peer = tmp_path / "peer"
+    peer.mkdir()
+    sentinel = peer / "untouched"
+    sentinel.write_text("original")
+    uv = shutil.which("uv") or pytest.fail("uv is required for the supervised cache regression")
+    code = (
+        "import os, pathlib, subprocess, sys; "
+        "cache = pathlib.Path(subprocess.check_output([sys.argv[1], 'cache', 'dir'], text=True).strip()); "
+        "print(cache); print(os.environ['HOME']); print(os.environ['UV_LINK_MODE']); "
+        "(cache / 'cache-marker').write_text('persisted'); "
+        "\ntry: pathlib.Path(sys.argv[2]).write_text('wrong')\nexcept PermissionError: print('peer denied')\n"
+    )
+    with bind_supervised_command_execution(InvocationProcessSupervisor(), boundary):
+        result = CommandExecutor.run_command([sys.executable, "-c", code, uv, str(sentinel)], cwd=str(binding.workspace), env=environment, timeout=30)
+    private_home = runtime_root / "local-invocations" / binding.invocation_id / "home"
+    assert result.success, result
+    assert result.stdout.splitlines() == [str(cache), str(private_home), "copy", "peer denied"]
+    assert (cache / "cache-marker").read_text() == "persisted"
+    assert not private_home.exists()
+    assert sentinel.read_text() == "original"
+
+
+def test_editable_codex_reuses_locked_wheel_offline_in_fresh_workspace(tmp_path: Path, _use_real_commands: None) -> None:
+    from tests.test_worker_versions_integration import _QuietHandler, _write_dependency_wheel
+
+    uv = shutil.which("uv") or pytest.fail("uv is required for the supervised sync regression")
+    original_home = tmp_path / "shared-home"
+    original_home.mkdir()
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    wheel = _write_dependency_wheel(wheels)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_QuietHandler, directory=str(wheels)))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    first = _binding(tmp_path / "first")
+    second = _binding(tmp_path / "second")
+    url = f"http://127.0.0.1:{server.server_port}/{wheel.name}"
+    project = f'[project]\nname = "fixture-project"\nversion = "0.1.0"\nrequires-python = ">=3.12"\ndependencies = ["fixture-dependency @ {url}"]\n[tool.uv]\npackage = false\n'
+    for binding in (first, second):
+        (binding.workspace / "pyproject.toml").write_text(project)
+
+    def sync(binding: LocalWorkspaceBinding, *, offline: bool):
+        environment = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(original_home),
+            "AUTO_CODER_RUNTIME_ROOT": str(binding.workspace.parent / "runtime"),
+            "UV_PYTHON_DOWNLOADS": "never",
+            "UV_OFFLINE": "1" if offline else "0",
+        }
+        boundary = LocalExecutionBoundary(binding, "codex", editable=True)
+        command = [uv, "sync", "--python", sys.executable]
+        if offline:
+            command.append("--locked")
+        with bind_supervised_command_execution(InvocationProcessSupervisor(), boundary):
+            return CommandExecutor.run_command(command, cwd=str(binding.workspace), env=environment, timeout=45)
+
+    try:
+        initial = sync(first, offline=False)
+        assert initial.success, initial
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    # A new private HOME and repository must reuse the cached wheel even when
+    # the original download server is unavailable. Local edits cannot alter it.
+    (second.workspace / "uv.lock").write_bytes((first.workspace / "uv.lock").read_bytes())
+    first_package = next((first.workspace / ".venv").glob("lib/python*/site-packages/fixture_dependency/__init__.py"))
+    first_package.write_text("VERSION = 'modified'\n")
+    cached = sync(second, offline=True)
+    assert cached.success, cached
+    second_package = next((second.workspace / ".venv").glob("lib/python*/site-packages/fixture_dependency/__init__.py"))
+    assert second_package.read_text() == "VERSION = '1.0'\n"
+    assert first_package.read_text() == "VERSION = 'modified'\n"
+    assert not os.path.samefile(first_package, second_package)
+
+
+def test_editable_codex_cache_rejects_protected_caller_before_creation(tmp_path: Path, _use_real_commands: None) -> None:
+    binding = _binding(tmp_path)
+    boundary = LocalExecutionBoundary(binding, "codex", editable=True)
+    cache = binding.caller_root / "new-cache"
+    with bind_supervised_command_execution(InvocationProcessSupervisor(), boundary):
+        result = CommandExecutor.run_command([sys.executable, "-c", "raise AssertionError('must not start')"], cwd=str(binding.workspace), env={"HOME": str(tmp_path), "UV_CACHE_DIR": str(cache)})
+    assert not result.success
+    assert "uv cache overlaps protected caller data" in result.stderr
+    assert not cache.exists()
+
+
 def test_noedit_codex_receives_invocation_owned_home_and_temp(tmp_path: Path) -> None:
     boundary = LocalExecutionBoundary(_binding(tmp_path), "codex", editable=False)
     original_codex_home = tmp_path / "shared-codex-home"
@@ -222,13 +333,14 @@ def test_noedit_codex_receives_invocation_owned_home_and_temp(tmp_path: Path) ->
             )
 
     supervisor = RecordingSupervisor()
-    environment = {"PATH": "/bin", "HOME": str(tmp_path), "CODEX_HOME": str(original_codex_home), "AUTO_CODER_RUNTIME_ROOT": str(tmp_path)}
+    environment = {"PATH": "/bin", "HOME": str(tmp_path), "CODEX_HOME": str(original_codex_home), "AUTO_CODER_RUNTIME_ROOT": str(tmp_path), "UV_CACHE_DIR": str(tmp_path / "unused-cache")}
     with bind_supervised_command_execution(supervisor, boundary):  # type: ignore[arg-type]
         result = CommandExecutor.run_command(["provider"], cwd=str(boundary.binding.workspace), env=environment)
 
     assert result.success is True
     assert supervisor.request is not None
     assert len(supervisor.request.runtime_paths) == 1
+    assert not (tmp_path / "unused-cache").exists()
     runtime = supervisor.request.runtime_paths[0]
     assert supervisor.request.environment["HOME"] == str(runtime / "home")
     assert supervisor.request.environment["TMPDIR"] == str(runtime / "tmp")

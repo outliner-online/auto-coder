@@ -66,6 +66,7 @@ class TestCodexCloudPRCIFlow:
     def mock_github_client(self):
         client = MagicMock()
         client.token = "fake-github-token"
+        client.authority_key_for.return_value = "fixture-controller-authority"
         client.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=701)
         client.get_pr_review_threads_strict.return_value = []
         client.get_pr_comments_strict.return_value = []
@@ -189,7 +190,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-            mock_cont.assert_called_once_with("task_e_cloudmgr999", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
+            mock_cont.assert_called_once_with("task_e_cloudmgr999", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY, github=mock_github_client)
             assert result.delivered is True
             assert any("Confirmed continuation delivery to Codex Cloud task 'task_e_cloudmgr999'" in a for a in result.actions)
 
@@ -214,7 +215,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-            mock_cont.assert_called_once_with("task_e_nonresumable", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
+            mock_cont.assert_called_once_with("task_e_nonresumable", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY, github=mock_github_client)
             assert result.delivered is False
             assert result.retryable is True
             assert any("could not be resumed" in a for a in result.actions)
@@ -241,7 +242,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-        mock_cont.assert_called_once_with("task_e_real123", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
+        mock_cont.assert_called_once_with("task_e_real123", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY, github=mock_github_client)
         assert result.delivered is True
         assert all("task_fake" not in action for action in result.actions)
 
@@ -412,7 +413,26 @@ class TestCodexCloudPRCIFlow:
 
         config.CHECK_LABELS = False
         monkeypatch.setenv("HOME", str(tmp_path))
-        CloudRunRepository("owner/repo").save(
+
+        pr_data = {
+            "number": 202,
+            "title": "Implement cloud feature",
+            "body": "Closes #202\nhttps://chatgpt.com/codex/tasks/task_e_pr202",
+            "state": "open",
+            "user": {"login": "octocat"},
+            "head": {"ref": "feature-branch", "sha": "a" * 40, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main"},
+            "mergeable": True,
+            "draft": False,
+        }
+        from tests.issue_execution_support import admitted_cloud_publication
+
+        pr_data["base"].setdefault("repo", {"id": 3, "full_name": "owner/repo"})
+        mock_github_client.get_pull_request_metadata_strict.return_value = pr_data
+        admitted_cloud_publication(
+            monkeypatch,
+            mock_github_client,
+            pr_data,
             CloudRun(
                 "owner/repo",
                 202,
@@ -424,25 +444,15 @@ class TestCodexCloudPRCIFlow:
                 launch_identity="request-202-0",
                 publication_head_repository="owner/repo",
                 publication_head_ref="feature-branch",
-            )
+            ),
         )
-        pr_data = {
-            "number": 202,
-            "title": "Implement cloud feature",
-            "body": "Closes #202\nhttps://chatgpt.com/codex/tasks/task_e_pr202",
-            "state": "open",
-            "user": {"login": "octocat"},
-            "head": {"ref": "feature-branch", "sha": "abcdef123456", "repo": {"full_name": "owner/repo"}},
-            "base": {"ref": "main"},
-            "mergeable": True,
-            "draft": False,
-        }
+
         install_pr_history(mock_github_client, pr_data.get("head", {}).get("sha") or f"controlled-pr-{pr_data['number']}")
         mock_checks = GitHubActionsStatusResult(
             success=False,
             ids=[1003],
             in_progress=False,
-            observation=_failed_observation(202, "abcdef123456"),
+            observation=_failed_observation(202, "a" * 40),
         )
         mock_detailed = DetailedChecksResult(
             success=False,
@@ -468,7 +478,7 @@ class TestCodexCloudPRCIFlow:
                 pr_data=pr_data,
             )
 
-        continuation.assert_called_once()
+        assert continuation.call_count == 1, (result.actions_taken, result.error)
         assert any("could not be resumed" in action for action in result.actions_taken)
         assert any("retry is required and local fixes remain disabled" in action for action in result.actions_taken)
         assert not any("Codex Cloud will handle fixing" in action for action in result.actions_taken)

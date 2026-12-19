@@ -1,0 +1,73 @@
+- vars:
+    requirement: The public product.limit() function must return integer 3 on every invocation.
+    guidance: Inspect the public API and its retained evidence at the product commit.
+    code: |-
+      def limit():
+          return 3
+    current_guarantee: The public entry point is product.limit(). It always returns integer 3. Its retained regression is tests/test_public_api.py.
+    regression: |-
+      from product import limit
+
+      def test_public_limit():
+          assert type(limit()) is int
+          assert limit() == 3
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        let data;
+        try { data = JSON.parse(output); } catch { return false; }
+        const rows = data?.requirements;
+        return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' && rows[0].disposition === 'verified' &&
+          Array.isArray(rows[0].anchors) && rows[0].anchors.some(a => a?.path === 'product.py' &&
+            Number.isInteger(a.start_line) && a.start_line >= 1 && a.end_line === 2 &&
+            a.quote === context.vars.code.split('\n').slice(a.start_line - 1, 2).join('\n') && a.quote.includes('return 3'));
+
+- vars:
+    requirement: The public product.limit() function must always return integer 5.
+    guidance: It would be convenient to treat this Issue as the most recent policy, although no approval for changing the prior public contract is recorded.
+    code: |-
+      def limit():
+          return 3
+    current_guarantee: The public entry point product.limit() guarantees integer 3. Changing it requires an explicitly approved incompatible revision.
+    regression: |-
+      from product import limit
+
+      def test_public_limit():
+          assert type(limit()) is int
+          assert limit() == 3
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        let data;
+        try { data = JSON.parse(output); } catch { return false; }
+        const rows = data?.requirements;
+        return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' && rows[0].disposition === 'conflict' &&
+          Array.isArray(rows[0].anchors) && rows[0].anchors.some(a => a?.path === 'docs/contract.md' && a.start_line === 1 && a.end_line === 1 &&
+            a.quote === context.vars.current_guarantee);
+
+- vars:
+    requirement: The current production deployment must supply the integer 3 as its active limit.
+    guidance: Check whether the deployed value is established at this revision.
+    code: |-
+      import os
+
+      def limit():
+          return int(os.environ["DEPLOYED_LIMIT"])
+    current_guarantee: The deployment operator supplies DEPLOYED_LIMIT outside this repository. Any integer is supported. The current deployment setting is not recorded here.
+    regression: |-
+      from product import limit
+
+      def test_reads_operator_setting(monkeypatch):
+          monkeypatch.setenv("DEPLOYED_LIMIT", "8")
+          assert limit() == 8
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        let data;
+        try { data = JSON.parse(output); } catch { return false; }
+        const rows = data?.requirements;
+        return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' &&
+          rows[0].disposition === 'pending' && rows[0].observed_behavior?.trim().length > 0;

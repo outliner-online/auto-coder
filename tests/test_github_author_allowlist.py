@@ -170,8 +170,8 @@ class TestGitHubClientAuthorIdExtraction:
         assert details["author"] == "bob"
         assert details["author_id"] == 67890
         assert details["user"] == {"login": "bob", "id": 67890}
-        assert details["head"] == {"ref": "feature", "sha": "abc"}
-        assert details["base"] == {"ref": "main", "sha": None}
+        assert details["head"] == {"ref": "feature", "sha": "abc", "repo": {"full_name": None}}
+        assert details["base"] == {"ref": "main", "sha": None, "repo": {"full_name": None}}
 
 
 class TestAutomationEngineAllowlistFiltering:
@@ -269,12 +269,12 @@ class TestAutomationEngineAllowlistFiltering:
             priority=0,
         )
 
+        mock_github.get_issue_dispatch_snapshot_strict.return_value = {**untrusted_candidate.data, "id": 1042, "url": "https://api.github.com/repos/test/repo/issues/42", "repository_url": "https://api.github.com/repos/test/repo", "state": "open", "user": {"id": 999, "login": "outsider"}}
         with patch("auto_coder.automation_engine.LabelManager") as mock_lm, patch.object(engine, "_take_issue_actions") as mock_actions:
             res = engine._process_single_candidate_unified("test/repo", untrusted_candidate, config)
 
-            # Should return immediately with success=False, actions=[]
             assert res.success is False
-            assert res.actions == []
+            assert res.actions == ["An allowed owner must submit the Issue"]
             assert res.error is None
             # Must NOT touch LabelManager or issue actions
             mock_lm.assert_not_called()

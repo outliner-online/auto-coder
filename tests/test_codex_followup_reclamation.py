@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -22,6 +22,7 @@ from auto_coder.implementation_slots import ImplementationOwner, ImplementationS
 from auto_coder.pr_processor import _pr_automation_client_scope, _send_followup_with_quota_admission
 from auto_coder.pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
 from auto_coder.public_api import project_slots
+from tests.issue_execution_support import admitted_cloud_publication
 from tests.pr_automation_fakes import install_pr_history
 
 REPOSITORY = "owner/repo"
@@ -101,8 +102,18 @@ def actual_followup(tmp_path, monkeypatch, *, handoff=True, bounded_repair=True,
     assert slots.snapshot().owners[0].executions == ()
     incarnation = slots.owner_incarnation(owner)
     run = CloudRun(REPOSITORY, owner.number, 0, "codex-cloud", TASK, "codex-cloud", "environment-1", "main", launch_identity="initial-attempt", pull_request_numbers=[91])
+    github = MagicMock()
+    metadata = {
+        "number": 91,
+        "state": "open",
+        "head": {"ref": "fix/2725", "sha": "a" * 40, "repo": {"full_name": REPOSITORY}},
+        "base": {"ref": "main", "sha": "b" * 40, "repo": {"id": 1, "full_name": REPOSITORY}},
+    }
+    github.get_pull_request_metadata_strict.return_value = metadata
+    run.publication_head_repository = REPOSITORY
+    run.publication_head_ref = "fix/2725"
+    run = admitted_cloud_publication(monkeypatch, github, metadata, run)
     runs = CloudRunRepository(REPOSITORY)
-    runs.save(run)
     recovery = CodexPRRecoveryStore()
     assert recovery.save_observation(run, RecoveryOutcome.PR_OBSERVED, pr_number=91)
     if handoff:
@@ -118,7 +129,6 @@ def actual_followup(tmp_path, monkeypatch, *, handoff=True, bounded_repair=True,
     client.wham_client = wham
     client.active_tasks = {}
 
-    github = SimpleNamespace()
     install_pr_history(github, "a" * 40)
 
     def send():

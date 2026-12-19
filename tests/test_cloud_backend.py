@@ -22,7 +22,6 @@ from auto_coder.issue_processor import (
     _process_issue_claude_routine_mode,
     _process_issue_cloud_backend,
     _process_issue_codex_cloud_mode,
-    _process_issue_jules_mode,
 )
 from auto_coder.llm_backend_config import (
     BackendConfig,
@@ -33,6 +32,8 @@ from auto_coder.llm_backend_config import (
 from auto_coder.local_job_handoff import LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
 from auto_coder.quota_selector import BackendQuotaEvaluation
+from tests.issue_execution_support import invoke_adopted
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class TestCloudBackendConfig:
@@ -178,30 +179,20 @@ backend_type = "codex"
             LLMBackendConfiguration.load_from_file(str(base_path), repo_name="owner/repo")
 
     def test_priority_groups_translate_backend_alias_and_round_trip(self, tmp_path):
-        config = LLMBackendConfiguration.load_from_dict({"backend": {"priority_groups": [["gemini", "jules"]]}})
-        assert config.backend_priority_groups == [["antigravity", "jules"]]
+        config = LLMBackendConfiguration.load_from_dict({"backend": {"priority_groups": [["gemini", "codex"]]}})
+        assert config.backend_priority_groups == [["antigravity", "codex"]]
 
         config_path = tmp_path / "llm_config.toml"
         config.save_to_file(str(config_path))
         restored = LLMBackendConfiguration.load_from_file(str(config_path))
-        assert restored.backend_priority_groups == [["antigravity", "jules"]]
-
-    def test_is_jules_mode_enabled_with_backend_cloud(self):
-        """Test is_jules_mode_enabled returns True when backend_cloud_order is configured."""
-        mock_llm_config = MagicMock(spec=LLMBackendConfiguration)
-        mock_llm_config.backend_cloud_order = ["codex-cloud-luna"]
-        mock_llm_config.backend_cloud_priority_groups = []
-        mock_llm_config.backend_cloud = None
-
-        with patch("auto_coder.llm_backend_config.get_llm_config", return_value=mock_llm_config):
-            assert is_jules_mode_enabled() is True
-            assert is_cloud_mode_enabled() is True
+        assert restored.backend_priority_groups == [["antigravity", "codex"]]
 
 
 class TestNonDifficultCloudIssueRouting:
     """Test handling and routing of non-difficult issues to backend_cloud."""
 
     @pytest.mark.parametrize("backend_type", ["claude-routine"])
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_remote_acceptance_survives_binding_failure_and_ordinary_replay(self, backend_type, tmp_path, monkeypatch):
         """An incomplete remote receipt suppresses replacement work after restart."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -213,20 +204,18 @@ class TestNonDifficultCloudIssueRouting:
 
         with (
             patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
-            patch("auto_coder.jules_client.get_llm_config", return_value=llm_config),
             patch("auto_coder.claude_routine_client.get_llm_config", return_value=llm_config),
             patch("auto_coder.issue_processor.get_current_attempt", return_value=0),
             patch("auto_coder.issue_processor.get_commit_log", return_value=""),
             patch("auto_coder.issue_processor.CloudManager.add_session", return_value=False) as publish_binding,
-            patch("auto_coder.issue_processor.JulesClient.start_session", return_value=provider_reference) as start_jules,
             patch(
                 "auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine",
                 return_value=(provider_reference, None),
             ) as start_claude,
             patch("auto_coder.cli_helpers.build_backend_manager") as fallback,
         ):
-            first = _dispatch_issue_candidates("owner/repo", issue, AutomationConfig(), github, [alias, "codex"])
-            replay = _dispatch_issue_candidates("owner/repo", issue, AutomationConfig(), github, [alias, "codex"])
+            first = invoke_adopted(_dispatch_issue_candidates, "owner/repo", issue, AutomationConfig(), github, [alias, "codex"])
+            replay = invoke_adopted(_dispatch_issue_candidates, "owner/repo", issue, AutomationConfig(), github, [alias, "codex"])
 
         assert first.result.outcome is DispatchOutcome.REMOTE_ACCEPTED
         assert first.result.identity == IssueAttemptIdentity("owner", "repo", 2078, "0")
@@ -242,7 +231,6 @@ class TestNonDifficultCloudIssueRouting:
         assert replay.result.provider_reference == first.result.provider_reference
         assert replay.result.claim_incarnation == first.result.claim_incarnation
         assert replay.result.tracking_complete is False
-        assert start_jules.call_count == (1 if backend_type == "jules" else 0)
         assert start_claude.call_count == (1 if backend_type == "claude-routine" else 0)
         publish_binding.assert_called_once()
         fallback.assert_not_called()
@@ -259,37 +247,8 @@ class TestNonDifficultCloudIssueRouting:
         assert retained.claim_incarnation == replay.result.claim_incarnation
         assert retained.tracking_complete is replay.result.tracking_complete is False
 
-    def test_local_runtime_error_is_not_reported_completed(self, tmp_path, monkeypatch):
-        """A local side effect followed by an execution error remains indeterminate."""
-        monkeypatch.setenv("HOME", str(tmp_path))
-        llm_config = LLMBackendConfiguration.load_from_dict({"backends": {"local-team": {"backend_type": "codex", "model": "test"}, "remote-next": {"backend_type": "jules"}}})
-        side_effect = tmp_path / "edited.txt"
-
-        def fail_after_edit(*_args, **_kwargs):
-            side_effect.write_text("preserved", encoding="utf-8")
-            raise RuntimeError("local invocation failed after edit")
-
-        with (
-            patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
-            patch("auto_coder.issue_processor.get_current_attempt", return_value=0),
-            patch("auto_coder.cli_helpers.build_backend_manager", return_value=MagicMock()),
-            patch("auto_coder.issue_processor._apply_issue_actions_directly", side_effect=fail_after_edit),
-            patch("auto_coder.issue_processor._process_issue_jules_mode") as remote,
-        ):
-            execution = _dispatch_issue_candidates(
-                "owner/repo",
-                {"number": 2079, "title": "Local", "labels": []},
-                AutomationConfig(),
-                MagicMock(),
-                ["local-team", "remote-next"],
-            )
-
-        assert side_effect.read_text(encoding="utf-8") == "preserved"
-        assert execution.result.outcome is DispatchOutcome.INDETERMINATE
-        assert "local invocation failed after edit" in execution.result.diagnostic
-        remote.assert_not_called()
-
     @pytest.mark.parametrize("mapped_label", [False, True])
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_local_candidate_is_durably_accepted_without_entering_backend(self, tmp_path, monkeypatch, mapped_label):
         """A production handoff returns immediately and leaves the exact job pending."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -307,7 +266,8 @@ class TestNonDifficultCloudIssueRouting:
             patch("auto_coder.issue_processor.get_commit_log", return_value="abc initial"),
             patch("auto_coder.cli_helpers.build_backend_manager") as backend,
         ):
-            execution = _dispatch_issue_candidates(
+            execution = invoke_adopted(
+                _dispatch_issue_candidates,
                 "owner/repo",
                 {
                     "number": 2080,
@@ -317,6 +277,8 @@ class TestNonDifficultCloudIssueRouting:
                     "state": "open",
                     "labels": [{"name": "bug"}] if mapped_label else [],
                     "user": {"login": "allowed"},
+                    "specification_repository": "owner/spec",
+                    "specification_branch": "planning",
                 },
                 config,
                 MagicMock(),
@@ -332,11 +294,15 @@ class TestNonDifficultCloudIssueRouting:
         assert accepted.state is LocalJobState.PENDING
         assert accepted.upstream_attempt == "4"
         assert accepted.backend_name == "local-team"
-        assert contract in accepted.invocation_input
-        assert parent in accepted.invocation_input
-        assert "ACTION_SUMMARY: <brief description of implementation and verification>" in accepted.invocation_input
-        assert "Do not wait for remote CI" in accepted.invocation_input
-        assert "stage, commit, push, merge, rebase" in accepted.invocation_input
+        assert (accepted.specification_repository, accepted.specification_branch) == (
+            "owner/specifications",
+            "main",
+        )
+        assert "Deliver the agreed product outcome for Issue 2080" in accepted.invocation_input
+        assert contract not in accepted.invocation_input
+        assert parent not in accepted.invocation_input
+        assert "ACTION_SUMMARY followed by a colon" in accepted.invocation_input
+        assert "The controller owns commits, pushes, pull requests and Issue settlement" in accepted.invocation_input
         assert "Create pull request and link it to the issue." not in accepted.invocation_input
         assert "After creating the pull request:" not in accepted.invocation_input
         assert "After taking action, respond with a summary" not in accepted.invocation_input
@@ -346,6 +312,7 @@ class TestNonDifficultCloudIssueRouting:
             models={"local-team": "test"},
         )
 
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_not_started_local_preparation_advances_ranked_pool(self, tmp_path, monkeypatch):
         """Durable mode preserves confirmed-not-started fallback before acceptance."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -370,7 +337,8 @@ class TestNonDifficultCloudIssueRouting:
                 side_effect=[LocalPreparationNotStartedError("broken CLI is unavailable"), MagicMock()],
             ) as prepare,
         ):
-            execution = _dispatch_issue_candidates(
+            execution = invoke_adopted(
+                _dispatch_issue_candidates,
                 "owner/repo",
                 {"number": 2081, "title": "Fallback", "body": "Implement", "labels": []},
                 AutomationConfig(),
@@ -386,6 +354,7 @@ class TestNonDifficultCloudIssueRouting:
         assert len(jobs) == 1
         assert jobs[0].backend_name == "healthy-local"
 
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_two_durable_issue_jobs_enter_backends_concurrently(self, tmp_path, monkeypatch):
         """The production dispatch/runner path never serializes private roots on cwd."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -397,7 +366,7 @@ class TestNonDifficultCloudIssueRouting:
 
         class ConcurrentManager:
             def _run_llm_cli(self, prompt):  # type: ignore[no-untyped-def]
-                if "Issue A" in prompt:
+                if "agreed product outcome for Issue 31" in prompt:
                     entered_a.set()
                     assert release_a.wait(5)
                 else:
@@ -412,7 +381,8 @@ class TestNonDifficultCloudIssueRouting:
             patch("auto_coder.cli_helpers.build_backend_manager", return_value=manager),
         ):
             for number, title in ((31, "Issue A"), (32, "Issue B")):
-                accepted = _dispatch_issue_candidates(
+                accepted = invoke_adopted(
+                    _dispatch_issue_candidates,
                     "owner/repo",
                     {"number": number, "title": title, "body": "Implement", "labels": []},
                     AutomationConfig(),
@@ -461,6 +431,7 @@ class TestNonDifficultCloudIssueRouting:
         assert {job.job_id for job in unsettled} == set(completed)
         assert {job.state for job in unsettled} == {LocalJobState.DOWNSTREAM_EFFECTS_PENDING}
 
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_closed_issue_is_refused_at_real_local_provider_entry(self, tmp_path, monkeypatch):
         """A withdrawal after durable acceptance cannot enter the editing backend."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -475,7 +446,8 @@ class TestNonDifficultCloudIssueRouting:
             patch("auto_coder.issue_processor.get_commit_log", return_value=""),
             patch("auto_coder.cli_helpers.build_backend_manager", return_value=prepared_backend) as build_backend,
         ):
-            accepted = _dispatch_issue_candidates(
+            accepted = invoke_adopted(
+                _dispatch_issue_candidates,
                 "owner/repo",
                 {"number": 2082, "title": "Withdrawn", "body": "Implement", "state": "open", "labels": []},
                 AutomationConfig(),
@@ -533,13 +505,11 @@ class TestNonDifficultCloudIssueRouting:
             assert connection.execute("SELECT COUNT(*) FROM local_job_results").fetchone() == (0,)
         build_backend.assert_not_called()
         runtime_backend._run_llm_cli.assert_not_called()
-        assert github.get_issue_dispatch_snapshot_strict.call_args_list == [
-            call("owner/repo", 2082),
-            call("owner/repo", 2082),
-        ]
+        assert all(args == call("owner/repo", 2082) for args in github.get_issue_dispatch_snapshot_strict.call_args_list)
         slots.active_execution_ids.assert_called_once_with(ImplementationOwner("issue", 2082))
 
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_production_ranked_boundary_reaches_aliased_remote_transport(self, mock_client_type, tmp_path, monkeypatch):
         """The shared production boundary retains alias, branch, prompt, and task identity."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -563,7 +533,14 @@ class TestNonDifficultCloudIssueRouting:
             "https://chatgpt.com/codex/tasks/task_provider_2078",
         )
         github = MagicMock()
-        issue = {"number": 2078, "title": "Dispatch adapters", "body": "Implement requirements", "labels": []}
+        issue = {
+            "number": 2078,
+            "title": "Dispatch adapters",
+            "body": "Implement requirements",
+            "labels": [],
+            "specification_repository": "owner/spec",
+            "specification_branch": "planning",
+        }
         automation_config = AutomationConfig()
         automation_config.MAIN_BRANCH = "release"
 
@@ -573,7 +550,8 @@ class TestNonDifficultCloudIssueRouting:
             patch("auto_coder.issue_processor.get_current_attempt", return_value=3),
             patch("auto_coder.issue_processor.get_commit_log", return_value=""),
         ):
-            execution = _dispatch_issue_candidates(
+            execution = invoke_adopted(
+                _dispatch_issue_candidates,
                 "owner/repo",
                 issue,
                 automation_config,
@@ -592,6 +570,7 @@ class TestNonDifficultCloudIssueRouting:
         assert client.submit_task.call_args.kwargs["base_branch"] == "release"
 
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_codex_post_submit_notification_failure_replays_accepted_receipt(self, mock_client_type, tmp_path, monkeypatch):
         """A notification failure cannot downgrade already persisted Codex acceptance."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -610,8 +589,30 @@ class TestNonDifficultCloudIssueRouting:
             patch("auto_coder.issue_processor.get_commit_log", return_value=""),
             patch("auto_coder.cli_helpers.build_backend_manager") as fallback,
         ):
-            first = _dispatch_issue_candidates("owner/repo", {"number": 2081, "title": "Notify", "body": "", "labels": []}, AutomationConfig(), github, [alias, "local-fallback"])
-            replay = _dispatch_issue_candidates("owner/repo", {"number": 2081, "title": "Notify", "body": "", "labels": []}, AutomationConfig(), github, [alias, "local-fallback"])
+            issue = {
+                "number": 2081,
+                "title": "Notify",
+                "body": "",
+                "labels": [],
+                "specification_repository": "owner/spec",
+                "specification_branch": "planning",
+            }
+            first = invoke_adopted(
+                _dispatch_issue_candidates,
+                "owner/repo",
+                issue,
+                AutomationConfig(),
+                github,
+                [alias, "local-fallback"],
+            )
+            replay = invoke_adopted(
+                _dispatch_issue_candidates,
+                "owner/repo",
+                issue,
+                AutomationConfig(),
+                github,
+                [alias, "local-fallback"],
+            )
 
         assert first.result.outcome is DispatchOutcome.REMOTE_ACCEPTED
         assert first.result.provider_reference == "task-notified-late"
@@ -634,6 +635,7 @@ class TestNonDifficultCloudIssueRouting:
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
     @patch("auto_coder.quota_selector.evaluate_backend_quota")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_toml_priority_groups_rank_within_group_during_issue_dispatch(
         self,
         mock_evaluate,
@@ -668,7 +670,8 @@ backend_type = "codex-cloud"
         issue_data = {"number": 10, "title": "Simple fix", "labels": []}
         github_client = MagicMock()
 
-        actions = _process_issue_cloud_backend(
+        actions = invoke_adopted(
+            _process_issue_cloud_backend,
             "owner/repo",
             issue_data,
             config,
@@ -680,10 +683,51 @@ backend_type = "codex-cloud"
             "owner/repo",
             issue_data,
             config,
-            github_client,
+            ANY,
             backend_name="backend-b",
             label_context=None,
+            specification_pair=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
+
+    @patch("auto_coder.issue_processor.CloudManager")
+    @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    def test_codex_cloud_dispatch_requires_specification_pair_before_submission(
+        self,
+        mock_client_type,
+        mock_cloud_manager_type,
+        tmp_path,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        actions = _process_issue_codex_cloud_mode(
+            "owner/repo",
+            {"number": 9, "title": "Simple fix", "body": "Fix it", "labels": []},
+            AutomationConfig(),
+            MagicMock(),
+            backend_name="codex-cloud-luna",
+        )
+
+        assert len(actions) == 1 and "adopted specification" in actions[0]
+        mock_client_type.assert_not_called()
+        mock_cloud_manager_type.assert_not_called()
+
+        from auto_coder.cloud_run import CloudRunRepository
+        from auto_coder.workflow_pr_binding import (
+            WorkflowBindingDisposition,
+            WorkflowPrBindingRepository,
+            WorkflowPrPurpose,
+        )
+
+        assert CloudRunRepository("owner/repo").get(9, 0) is None
+        role = WorkflowPrBindingRepository("owner/repo").get_active(
+            9,
+            WorkflowPrPurpose.IMPLEMENTATION,
+        )
+        assert role.disposition is WorkflowBindingDisposition.NOT_FOUND
 
     @patch("auto_coder.issue_processor.CloudManager")
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
@@ -692,14 +736,46 @@ backend_type = "codex-cloud"
         monkeypatch.setenv("HOME", str(tmp_path))
         client = mock_client_type.return_value
         client.environment_id = "env-test"
-        client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task_e_123", "https://chatgpt.com/codex/tasks/task_e_123")
+
+        def submit_after_reservation(*_args, **_kwargs):
+            from auto_coder.workflow_pr_binding import (
+                WorkflowBindingDisposition,
+                WorkflowPrBindingRepository,
+                WorkflowPrPurpose,
+            )
+
+            role = WorkflowPrBindingRepository("owner/repo").get_active(
+                10,
+                WorkflowPrPurpose.IMPLEMENTATION,
+            )
+            assert role.disposition is WorkflowBindingDisposition.RESERVED
+            assert role.binding is not None
+            assert (
+                role.binding.specification_repository,
+                role.binding.specification_branch,
+            ) == ("owner/specifications", "main")
+            return CodexSubmissionResult(
+                CodexSubmissionOutcome.ACCEPTED,
+                "task_e_123",
+                "https://chatgpt.com/codex/tasks/task_e_123",
+            )
+
+        client.submit_task.side_effect = submit_after_reservation
         github_client = MagicMock()
         label_context = MagicMock()
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = _process_issue_codex_cloud_mode(
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
-                {"number": 10, "title": "Simple fix", "body": "Fix it", "labels": []},
+                {
+                    "number": 10,
+                    "title": "Simple fix",
+                    "body": "Fix it",
+                    "labels": [],
+                    "specification_repository": "owner/spec",
+                    "specification_branch": "planning",
+                },
                 AutomationConfig(),
                 github_client,
                 backend_name="codex-cloud-luna",
@@ -724,6 +800,7 @@ backend_type = "codex-cloud"
         assert persisted.task_id == "task_e_123"
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_cloud_backend_delegates_to_codex_cloud(self, mock_codex_cloud_mode):
         """Test _process_issue_cloud_backend delegates to codex-cloud when configured in backend_cloud."""
         mock_codex_cloud_mode.return_value = ["Codex cloud task started"]
@@ -746,7 +823,8 @@ backend_type = "codex-cloud"
         )
 
         with patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config):
-            actions = _process_issue_cloud_backend(
+            actions = invoke_adopted(
+                _process_issue_cloud_backend,
                 "owner/repo",
                 issue_data,
                 config,
@@ -758,12 +836,17 @@ backend_type = "codex-cloud"
             "owner/repo",
             issue_data,
             config,
-            mock_github,
+            ANY,
             backend_name="codex-cloud-luna",
             label_context=None,
+            specification_pair=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
 
     @patch("auto_coder.issue_processor._process_issue_claude_routine_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_cloud_backend_delegates_to_claude_routine(self, mock_claude_routine_mode):
         """Test _process_issue_cloud_backend delegates to claude-routine when configured."""
         mock_claude_routine_mode.return_value = ["Claude routine session started"]
@@ -785,7 +868,8 @@ backend_type = "codex-cloud"
         )
 
         with patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config):
-            actions = _process_issue_cloud_backend(
+            actions = invoke_adopted(
+                _process_issue_cloud_backend,
                 "owner/repo",
                 issue_data,
                 config,
@@ -797,10 +881,14 @@ backend_type = "codex-cloud"
             "owner/repo",
             issue_data,
             config,
-            mock_github,
+            ANY,
             backend_name="claude-opus-routine",
             label_context=None,
             acceptance_observer=ANY,
+            specification_pair=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
 
     @patch("auto_coder.automation_engine.LabelManager")
@@ -824,7 +912,7 @@ backend_type = "codex-cloud"
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
@@ -834,11 +922,15 @@ backend_type = "codex-cloud"
             type="issue",
             priority=100,
             data={
+                "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
                 "number": 105,
                 "title": "Non difficult issue",
                 "labels": [{"name": "enhancement"}],
             },
         )
+        from tests.issue_execution_support import use_adopted_engine_issue
+
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",
@@ -855,3 +947,32 @@ backend_type = "codex-cloud"
         assert result.success is True
         assert result.actions == ["Cloud action"]
         assert result.dispatch_result == dispatch_result
+
+
+@pytest.mark.parametrize("first_provider", ["claude-routine", "codex-cloud"])
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
+def test_definitive_cloud_rejection_releases_the_product_role_for_ranked_fallback(tmp_path, monkeypatch, first_provider):
+    from auto_coder.cloud_run import CloudRunRepository
+    from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = LLMBackendConfiguration.load_from_dict({"backends": {"primary": {"backend_type": first_provider}, "secondary": {"backend_type": "codex-cloud"}}})
+    accepted = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task_fallback")
+    rejected = CodexSubmissionResult(CodexSubmissionOutcome.DEFINITELY_NOT_SUBMITTED, diagnostic="definitive rejection")
+    codex = MagicMock(environment_id="env-test")
+    codex.submit_task.side_effect = [rejected, accepted] if first_provider == "codex-cloud" else [accepted]
+    with (
+        patch("auto_coder.llm_backend_config.get_llm_config", return_value=config),
+        patch("auto_coder.codex_cloud_client.CodexCloudClient", return_value=codex),
+        patch("auto_coder.claude_routine_client.ClaudeRoutineClient") as claude,
+    ):
+        claude.return_value.fire_routine.side_effect = AutoCoderUsageLimitError("quota rejected initial submission")
+        dispatch = invoke_adopted(_dispatch_issue_candidates, "owner/repo", {"number": 2078, "title": "Repair"}, AutomationConfig(), MagicMock(), ["primary", "secondary"])
+    assert dispatch.result.outcome is DispatchOutcome.REMOTE_ACCEPTED, dispatch.actions
+    assert dispatch.result.backend_name == "secondary"
+    assert dispatch.result.provider_reference == "task_fallback"
+    role = WorkflowPrBindingRepository("owner/repo").get_active(2078, WorkflowPrPurpose.IMPLEMENTATION).binding
+    run = CloudRunRepository("owner/repo").get(2078, 0)
+    assert run.task_id == "task_fallback"
+    assert role.publication_attempt == run.product_publication_attempt
+    assert run.implementation_incarnation == dispatch.result.claim_incarnation

@@ -225,8 +225,8 @@ def _run_base_update_operation(
         if decision.allowed:
             return True
         actions.append(decision.reason)
-        actions.retry_not_before = None if decision.stopped else time.time() + 60
-        record(RepairDisposition.REFUSED if decision.stopped else RepairDisposition.DEFERRED, reason=decision.reason, resulting_head=candidate_head)
+        actions.retry_not_before = None if decision.blocked else time.time() + 60
+        record(RepairDisposition.REFUSED if decision.blocked else RepairDisposition.DEFERRED, reason=decision.reason, resulting_head=candidate_head)
         if actions.repair_result is not None:
             actions.repair_result = replace(actions.repair_result, retry_not_before=actions.retry_not_before)
         return False

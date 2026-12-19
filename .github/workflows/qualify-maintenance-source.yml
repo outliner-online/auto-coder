@@ -1,0 +1,248 @@
+# Dedicated trusted-main launch; never dispatch this workflow on the candidate branch.
+name: Qualify Legacy Maintenance Source
+'on':
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact full landed SHA at refs/heads/release-maintenance
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  maintenance-launch:
+    name: Bind maintenance launch
+    if: github.repository == 'outliner-online/auto-coder' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      source-sha: ${{ steps.bind.outputs.source-sha }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.7.22
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - run: uv sync --locked
+    - name: Validate main workflow and exact maintenance tip before candidate execution
+      id: bind
+      env:
+        MAINTENANCE_SOURCE_SHA: ${{ inputs.source_sha }}
+      run: uv run python scripts/maintenance_source_ci.py launch --source-sha "$MAINTENANCE_SOURCE_SHA" --output "$RUNNER_TEMP/maintenance-launch"
+    - name: Retain immutable trusted launch binding
+      uses: actions/upload-artifact@v7
+      with:
+        name: maintenance-launch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/maintenance-launch/
+        if-no-files-found: error
+  source-quality:
+    name: Source identity and quality
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        ref: ${{ needs.maintenance-launch.outputs.source-sha }}
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.7.22
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - name: Install dependencies
+      run: uv sync --locked --dev --extra test
+    - name: Establish exact clean source identity
+      run: |
+        uv run python -c 'from auto_coder.build_identity import resolve_build_identity; r=resolve_build_identity("."); assert r.state == "clean" and r.source_revision == "${{ needs.maintenance-launch.outputs.source-sha }}"'
+    - name: Check repository hygiene
+      run: scripts/check_repository_hygiene.py --source head --repo .
+    - name: Black (check)
+      run: uv run black --check src/ tests/
+    - name: isort (check)
+      run: uv run isort --check-only src/ tests/
+    - name: Flake8
+      run: uv run flake8 src/ tests/
+    - name: Mypy
+      run: uv run mypy --config-file pyproject.toml -p auto_coder
+    - name: Test CLI entry point
+      run: |
+        output="$(uv run auto-coder --help 2>&1)"
+        printf '%s\n' "$output"
+        [[ "$output" == *"Usage:"* && "$output" == *"Auto-Coder"* ]]
+    needs:
+    - maintenance-launch
+  source-plan:
+    name: Plan complete source tests
+    runs-on: ubuntu-latest
+    env:
+      AUTO_CODER_REQUIRE_BROWSER: '1'
+      AUTO_CODER_IMMEDIATE_TEST_FAILURES: '1'
+      PYTEST_ADDOPTS: -o faulthandler_timeout=60 -o faulthandler_exit_on_timeout=false
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      count: ${{ steps.matrix.outputs.count }}
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: maintenance-launch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/maintenance-launch
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        ref: ${{ needs.maintenance-launch.outputs.source-sha }}
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.7.22
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - run: uv sync --locked --dev --extra test
+    - name: Collect complete current source tests and immutable shard plan
+      env:
+        COVERAGE_FILE: ${{ runner.temp }}/source-plan-coverage/coverage.db
+      run: uv run python scripts/plan_ci_shards.py --context "$RUNNER_TEMP/maintenance-launch/context.json" --duration-policy source-required-v1 --bootstrap-duration-snapshot tests/data/pr-test-durations.json --bootstrap-duration-provenance tests/data/pr-test-durations.provenance.json --output "$RUNNER_TEMP/source-plan/plan.json" --log-dir "$RUNNER_TEMP/source-plan/logs" -- -m 'not opencode_live' --cov=src/auto_coder --cov-report=
+    - name: Export exact dynamic matrix
+      id: matrix
+      run: uv run python scripts/source_ci_runtime.py --log-dir "$RUNNER_TEMP/source-plan/logs" matrix --plan "$RUNNER_TEMP/source-plan/plan.json" --github-output "$GITHUB_OUTPUT"
+    - name: Retain immutable source plan even on failure
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/source-plan/
+        if-no-files-found: warn
+    needs:
+    - maintenance-launch
+  complete-source-shard:
+    name: Complete source tests (${{ matrix.shard }}/${{ needs.source-plan.outputs.count }})
+    needs:
+    - maintenance-launch
+    - source-plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.source-plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /tmp/auto-coder-playwright-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+      AUTO_CODER_REQUIRE_BROWSER: '1'
+      AUTO_CODER_IMMEDIATE_TEST_FAILURES: '1'
+      AUTO_CODER_CI_TIMING_INVOCATION: source-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+      PYTEST_ADDOPTS: -o faulthandler_timeout=60 -o faulthandler_exit_on_timeout=false
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: maintenance-launch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/maintenance-launch
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        ref: ${{ needs.maintenance-launch.outputs.source-sha }}
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.7.22
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - run: uv sync --locked --dev --extra test
+    - name: Download this attempt's immutable complete-source plan
+      uses: actions/download-artifact@v8
+      with:
+        name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/source-plan
+    - name: Prepare Python-only management test fixture
+      run: uv run python scripts/prepare_management_test_image.py
+    - name: Install Chromium
+      run: |
+        # Keep the full browser and its hard preflight; install OS packages
+        # only when the real runner cannot already launch Chromium.
+        uv run playwright install chromium
+        if ! uv run python scripts/browser_preflight.py; then
+          uv run playwright install-deps chromium
+        fi
+    - name: Verify real headless Chromium
+      run: uv run python scripts/browser_preflight.py
+    - name: Run complete required source selection
+      env:
+        COVERAGE_FILE: ${{ runner.temp }}/source-shard/coverage/coverage.db
+        AUTO_CODER_CI_TIMING_DIR: ${{ runner.temp }}/source-shard/timing
+        PYTHONPATH: ${{ github.workspace }}
+      run: uv run python "$RUNNER_TEMP/maintenance-launch/maintenance_shard.py" -p scripts.ci_shard_plugin -p scripts.source_ci_receipt_plugin --ci-plan="$RUNNER_TEMP/source-plan/plan.json" --ci-shard=${{ matrix.shard }} --source-ci-receipt="$RUNNER_TEMP/source-shard/receipt.json" -m 'not opencode_live' --cov=src/auto_coder --cov-report= -vv --junitxml "$RUNNER_TEMP/source-shard/results.xml"
+    - name: Summarize shard timing
+      if: always()
+      continue-on-error: true
+      run: uv run python scripts/summarize_ci_timing.py "$RUNNER_TEMP/source-shard/timing" --output "$RUNNER_TEMP/source-shard/timing/summary.json"
+    - name: Retain shard diagnostics
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: source-test-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+        path: ${{ runner.temp }}/source-shard/
+        if-no-files-found: warn
+  complete-source-tests:
+    name: Complete source tests with Chromium
+    if: always()
+    needs:
+    - maintenance-launch
+    - source-quality
+    - source-plan
+    - complete-source-shard
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: maintenance-launch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/maintenance-launch
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        path: trusted-tool
+    - name: Keep trusted tool source outside candidate checkout
+      run: mv "$GITHUB_WORKSPACE/trusted-tool" "$RUNNER_TEMP/maintenance-tool"
+    - uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.7.22
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - run: uv sync --locked --extra test
+      working-directory: ${{ runner.temp }}/maintenance-tool
+    - name: Read exact candidate source for coverage reports only
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        ref: ${{ needs.maintenance-launch.outputs.source-sha }}
+        persist-credentials: false
+    - name: Download current-attempt immutable source plan
+      uses: actions/download-artifact@v8
+      with:
+        name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/source-plan
+    - name: Download current-attempt native shard receipts and timing
+      uses: actions/download-artifact@v8
+      with:
+        pattern: source-test-shard-${{ github.run_id }}-${{ github.run_attempt }}-*
+        path: ${{ runner.temp }}/source-artifacts
+    - name: Reject an unsuccessful matrix dependency
+      if: needs.maintenance-launch.result != 'success' || needs.source-quality.result != 'success' || needs.source-plan.result != 'success' || needs.complete-source-shard.result != 'success'
+      run: exit 1
+    - name: Verify exact current-attempt shard evidence
+      run: '"$RUNNER_TEMP/maintenance-tool/.venv/bin/python" -I "$RUNNER_TEMP/maintenance-tool/scripts/maintenance_source_ci.py" check --binding "$RUNNER_TEMP/maintenance-launch/binding.json" --plan "$RUNNER_TEMP/source-plan/plan.json" --artifacts "$RUNNER_TEMP/source-artifacts"'
+    - name: Combine complete-source coverage
+      run: '"$RUNNER_TEMP/maintenance-tool/.venv/bin/python" -I "$RUNNER_TEMP/maintenance-tool/scripts/combine_source_coverage.py" --plan "$RUNNER_TEMP/source-plan/plan.json" --artifacts "$RUNNER_TEMP/source-artifacts" --output "$RUNNER_TEMP/source-coverage"'
+    - name: Upload combined source coverage
+      uses: actions/upload-artifact@v7
+      with:
+        name: source-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/source-coverage/
+        if-no-files-found: error

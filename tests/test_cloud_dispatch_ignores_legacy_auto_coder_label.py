@@ -6,23 +6,27 @@ that differ only by the presence of the exact retired "@auto-coder" label
 This closes the material test-oracle gap raised on PR #1804 (TOG-dc8c3f6458b3):
 the local `_apply_issue_actions_directly` path already had this invariance
 test, but the three cloud dispatch call sites in issue_processor.py --
-_process_issue_jules_mode, _process_issue_claude_routine_mode, and
+_process_issue_claude_routine_mode, and
 _process_issue_codex_cloud_mode -- did not have a regression proving the
 *real* renderer (not a mock) produces identical prompts for their raw,
 GitHub-API-shaped label dicts.
 """
 
+from shutil import copytree
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.codex_cloud_client import CodexSubmissionOutcome, CodexSubmissionResult
-from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_codex_cloud_mode, _process_issue_jules_mode
+from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_codex_cloud_mode
+from tests.issue_execution_support import adopt_issue, invoke_adopted
 
 
 def _issue_data(issue_number: int, raw_labels: list) -> dict:
     return {
+        "specification_repository": "owner/spec",
+        "specification_branch": "planning",
         "number": issue_number,
         "title": "Cloud dispatch legacy label regression",
         "body": "Verifying the retired legacy processing-lock label stays inert in cloud dispatch prompts.",
@@ -30,37 +34,6 @@ def _issue_data(issue_number: int, raw_labels: list) -> dict:
         "user": {"login": "reporter"},
         "labels": raw_labels,
     }
-
-
-class TestJulesDispatchIgnoresLegacyAutoCoderLabel:
-    @patch("auto_coder.issue_processor.get_commit_log", return_value="(No commit history)")
-    @patch("auto_coder.issue_processor.CloudManager")
-    @patch("auto_coder.issue_processor.JulesClient")
-    def _dispatch(self, issue_number, raw_labels, mock_jules_client_cls, mock_cloud_manager_cls, mock_get_commit_log):
-        mock_jules_client = MagicMock()
-        mock_jules_client.start_session.return_value = f"session-{issue_number}"
-        mock_jules_client_cls.return_value = mock_jules_client
-        mock_cloud_manager_cls.return_value.add_session.return_value = True
-
-        github_client = MagicMock()
-        github_client.get_parent_issue_details.return_value = None
-
-        _process_issue_jules_mode(
-            repo_name="owner/repo",
-            issue_data=_issue_data(issue_number, raw_labels),
-            config=AutomationConfig(),
-            github_client=github_client,
-        )
-
-        mock_jules_client.start_session.assert_called_once()
-        return mock_jules_client.start_session.call_args[0][0]
-
-    def test_prompt_identical_with_and_without_legacy_label(self):
-        without_legacy = self._dispatch(201, [{"name": "bug"}, {"name": "urgent"}])
-        with_legacy = self._dispatch(201, [{"name": "bug"}, {"name": "urgent"}, {"name": "@auto-coder"}])
-        assert with_legacy == without_legacy
-        assert "@auto-coder" not in with_legacy
-        assert "bug" in with_legacy and "urgent" in with_legacy
 
 
 class TestClaudeRoutineDispatchIgnoresLegacyAutoCoderLabel:
@@ -76,7 +49,8 @@ class TestClaudeRoutineDispatchIgnoresLegacyAutoCoderLabel:
         github_client = MagicMock()
         github_client.get_parent_issue_details.return_value = None
 
-        _process_issue_claude_routine_mode(
+        invoke_adopted(
+            _process_issue_claude_routine_mode,
             "owner/repo",
             _issue_data(issue_number, raw_labels),
             AutomationConfig(),
@@ -92,7 +66,7 @@ class TestClaudeRoutineDispatchIgnoresLegacyAutoCoderLabel:
         with_legacy = self._dispatch(301, [{"name": "bug"}, {"name": "urgent"}, {"name": "@auto-coder"}])
         assert with_legacy == without_legacy
         assert "@auto-coder" not in with_legacy
-        assert "bug" in with_legacy and "urgent" in with_legacy
+        assert "Deliver the agreed product outcome for Issue 301." in with_legacy
 
 
 class TestCodexCloudDispatchIgnoresLegacyAutoCoderLabel:
@@ -110,7 +84,8 @@ class TestCodexCloudDispatchIgnoresLegacyAutoCoderLabel:
 
         github_client = MagicMock()
 
-        _process_issue_codex_cloud_mode(
+        invoke_adopted(
+            _process_issue_codex_cloud_mode,
             "owner/repo",
             _issue_data(issue_number, raw_labels),
             AutomationConfig(),
@@ -122,11 +97,16 @@ class TestCodexCloudDispatchIgnoresLegacyAutoCoderLabel:
         return mock_client.submit_task.call_args[0][0]
 
     def test_prompt_identical_with_and_without_legacy_label(self, tmp_path_factory, monkeypatch):
-        # Each call gets its own isolated $HOME so the durable CloudRunRepository
-        # (keyed by issue_number + attempt) never treats the second call as a
-        # duplicate dispatch of the first, letting both use the same issue number.
-        without_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}], home_dir=tmp_path_factory.mktemp("without-legacy"), monkeypatch=monkeypatch)
-        with_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}, {"name": "@auto-coder"}], home_dir=tmp_path_factory.mktemp("with-legacy"), monkeypatch=monkeypatch)
+        # Reuse the exact adoption, while keeping each provider delivery independent.
+        adopted_home = tmp_path_factory.mktemp("adopted")
+        monkeypatch.setenv("HOME", str(adopted_home))
+        adopt_issue("owner/repo", 401)
+        without_home = tmp_path_factory.mktemp("without-legacy")
+        with_home = tmp_path_factory.mktemp("with-legacy")
+        copytree(adopted_home, without_home, dirs_exist_ok=True)
+        copytree(adopted_home, with_home, dirs_exist_ok=True)
+        without_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}], home_dir=without_home, monkeypatch=monkeypatch)
+        with_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}, {"name": "@auto-coder"}], home_dir=with_home, monkeypatch=monkeypatch)
         assert with_legacy == without_legacy
         assert "@auto-coder" not in with_legacy
-        assert "bug" in with_legacy and "urgent" in with_legacy
+        assert "Deliver the agreed product outcome for Issue 401." in with_legacy

@@ -17,6 +17,7 @@ from auto_coder.decomposition_validation_lifecycle import DecompositionValidatio
 from auto_coder.specification_analyzer import SpecificationAnalysisResult
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.validation_scheduler import ValidationScheduler
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class Activity:
@@ -40,7 +41,7 @@ class Activity:
 
 def issue(number: int, state: str = "open") -> dict[str, object]:
     labels = [{"name": "implementation-ready"}] if number == 10 else []
-    return {"id": 1000 + number, "number": number, "title": f"Issue {number}", "body": f"## Requirements\n- REQ-001: Validate {number}.", "state": state, "labels": labels}
+    return {"id": 1000 + number, "number": number, "title": f"Issue {number}", "body": f"## Objective\n\nValidate issue {number}.\n\n## Requirements\n- REQ-001: Validate {number}.", "state": state, "labels": labels}
 
 
 def configured_engine(tmp_path: Path, activity: Activity) -> AutomationEngine:
@@ -65,6 +66,11 @@ def configured_engine(tmp_path: Path, activity: Activity) -> AutomationEngine:
 
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "individual.json", individual)
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", decomposition)
+    record_owner_submission(
+        "owner/repo",
+        *snapshots.values(),
+        store=engine._specification_validators["owner/repo"].objective_store,
+    )
     return engine
 
 
@@ -190,6 +196,11 @@ def test_executor_preserves_repository_context_through_real_analyzer_factories(t
         policy = configured_provider_identity()
         engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", policy, tmp_path / "sets.json")
         engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", policy, tmp_path / "individual.json")
+        record_owner_submission(
+            "owner/repo",
+            *snapshots.values(),
+            store=engine._specification_validators["owner/repo"].objective_store,
+        )
         authoritative = engine._fetch_authoritative_decomposition_set("owner/repo", 10)
         assert authoritative is not None
         set_job, child_jobs = engine._schedule_parent_validations("owner/repo", authoritative)
@@ -209,36 +220,44 @@ def test_executor_preserves_repository_context_through_real_analyzer_factories(t
     engine.validation_scheduler.shutdown()
 
 
-def test_all_closed_parent_processing_uses_shared_validation_capacity(tmp_path: Path) -> None:
-    """Review proceeds on its independent lane while shared validation capacity is full.
+@pytest.mark.parametrize("submitted", [False, True], ids=["historical", "submitted"])
+def test_parent_with_closed_children_waits_for_receipts_while_validation_is_busy(tmp_path: Path, submitted: bool) -> None:
+    """Closing native children cannot settle a tracking parent or authorize inline review."""
+    from auto_coder.managed_family import ManagedFamilyAuthority
+    from auto_coder.managed_issue_intake import SUBMIT_AGAIN
+    from tests.test_managed_family import PAIR, PRODUCT, FamilyNative
 
-    Issue #2054 REQ-009/AS-001: the Review lane runs on its own scheduler,
-    so saturating the shared validation scheduler must not starve semantic
-    review. Implementation dispatch still follows durable review decisions.
-    """
     release = threading.Event()
     occupied = threading.Event()
     decomposition_started = threading.Event()
-    parent, child = issue(10), issue(20, state="closed")
-    github = Mock()
-    snapshots = {10: parent, 20: child}
-    github.get_direct_sub_issues_strict.side_effect = lambda _repo, number: [dict(child)] if number == 10 else []
-    github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: dict(snapshots[number])
-    github.close_issue.side_effect = lambda _repo, number: snapshots[number].update(state="closed")
+    github = FamilyNative(PAIR, 10, (20,))
+    snapshots = github.issues
+    parent, child = snapshots[10], snapshots[20]
+    parent.update(labels=[{"name": "implementation-ready"}], created_at="2020-01-01T00:00:00Z")
+    github.get_issue_timeline_strict = lambda *_: []
+    github.close_issue = Mock()
+    if submitted:
+        ManagedFamilyAuthority(github).submit(PRODUCT, 10, "owner-submission", pair=PAIR, capture_submission=True)
+    child["state"] = "closed"
     engine = AutomationEngine(github, AutomationConfig(env_override=False))
     engine.validation_scheduler.shutdown()
     engine.validation_scheduler = ValidationScheduler(1)
-    engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle(
-        "owner/repo",
+    engine._decomposition_validators[PRODUCT] = DecompositionValidationLifecycle(
+        PRODUCT,
         "provider/model",
         tmp_path / "sets.json",
         lambda *_args: decomposition_started.set() or DecompositionAnalysisResult("READY"),
     )
-    engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle(
-        "owner/repo",
+    engine._specification_validators[PRODUCT] = SpecificationValidationLifecycle(
+        PRODUCT,
         "provider/model",
         tmp_path / "individual.json",
         lambda *_args: SpecificationAnalysisResult("READY"),
+    )
+    record_owner_submission(
+        PRODUCT,
+        *snapshots.values(),
+        store=engine._specification_validators[PRODUCT].objective_store,
     )
 
     blocker = engine.validation_scheduler.submit(
@@ -247,13 +266,20 @@ def test_all_closed_parent_processing_uses_shared_validation_capacity(tmp_path: 
     )
     assert occupied.wait(2)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        processing = pool.submit(engine._process_single_candidate_unified, "owner/repo", Candidate("issue", parent, 0, issue_number=10), engine.config)
-        assert decomposition_started.wait(5)
-        release.set()
+        processing = pool.submit(engine._process_single_candidate_unified, PRODUCT, Candidate("issue", parent, 0, issue_number=10), engine.config)
+        try:
+            result = processing.result(timeout=2)
+        finally:
+            release.set()
         assert blocker.result() is True
-        result = processing.result(timeout=10)
 
-    assert decomposition_started.is_set()
-    assert result.actions == ["Deferred - container parent completion requires retry"]
+    assert not decomposition_started.is_set()
+    assert not result.success
+    assert result.target_outcome.value == "deferred"
+    if submitted:
+        assert "deliver" in result.target_reason.lower()
+    else:
+        assert result.target_reason == SUBMIT_AGAIN
+    github.close_issue.assert_not_called()
     engine.validation_scheduler.shutdown()
     engine.review_scheduler.shutdown()

@@ -8,7 +8,7 @@ import zipfile
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from .ci_observation import CIObservationSnapshot, ObservationAvailability, WorkflowObservation
+from .ci_observation import CheckObservation, CIObservationSnapshot, ObservationAvailability, WorkflowObservation
 from .github_ci_observer import is_current_ci_observation
 from .logger_config import get_logger
 from .security_utils import redact_string
@@ -324,7 +324,21 @@ def collect_ci_review_evidence(
             if prior is None or (fact.execution.attempt or 0) > (prior.execution.attempt or 0):
                 latest[key] = fact
     hints = _hint_tokens(retrieval_hints, limits)
-    facts = sorted(latest.values(), key=lambda fact: (-_retrieval_priority(fact.workflow_path, hints), fact.workflow_path, fact.execution.run_id))
+    # Only explicit current native execution associations may give a check's
+    # name retrieval weight. Display-name similarity cannot supply identity,
+    # and unresolved/older attempts must retain deterministic path fallback.
+    check_priorities: dict[tuple[str, str, int | None], int] = {}
+    retrieval = dict(observation.retrieval_executions)
+    for check in observation.facts:
+        if not isinstance(check, CheckObservation):
+            continue
+        execution = retrieval.get(check.execution) or check.execution
+        workflow = latest.get((execution.workflow_id or "", execution.run_id or ""))
+        if workflow is None or execution.attempt is None or execution.attempt != workflow.execution.attempt:
+            continue
+        execution_key = (workflow.execution.workflow_id, workflow.execution.run_id, execution.attempt)
+        check_priorities[execution_key] = max(check_priorities.get(execution_key, 0), _retrieval_priority(check.display_name, hints))
+    facts = sorted(latest.values(), key=lambda fact: (-check_priorities.get((fact.execution.workflow_id, fact.execution.run_id, fact.execution.attempt), 0), -_retrieval_priority(fact.workflow_path, hints), fact.workflow_path, fact.execution.run_id))
     if not facts:
         return replace(evidence, diagnostic="No native workflow executions in the current CI observation")
     omitted_count = max(0, len(facts) - limits.max_runs)
@@ -371,7 +385,9 @@ def collect_ci_review_evidence(
     # Read every admitted catalog before choosing logs, so early guard jobs do
     # not consume the budget before a later relevant verification job is known.
     candidates = [(run_index, job_index) for run_index, run in enumerate(runs) for job_index, job in enumerate(run.jobs) if job.disposition == "omitted"]
-    candidates.sort(key=lambda position: (-_retrieval_priority(runs[position[0]].jobs[position[1]].name + " " + runs[position[0]].workflow_path, hints), *position))
+    # Every candidate already passed native job/run/attempt/head checks. Prefer
+    # execution-name relevance before broad workflow-path tokens globally.
+    candidates.sort(key=lambda position: (-_retrieval_priority(runs[position[0]].jobs[position[1]].name, hints), -_retrieval_priority(runs[position[0]].jobs[position[1]].name + " " + runs[position[0]].workflow_path, hints), *position))
     downloaded = 0
     remaining_characters = limits.max_total_log_characters
     owner, repo = repository.split("/", 1)

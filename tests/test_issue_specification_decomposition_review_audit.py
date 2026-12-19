@@ -42,6 +42,7 @@ from auto_coder.review_audit import EvaluationLifecycle, ExecutionMode, ReviewAu
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, SpecificationFinding, parse_specification_analysis_response
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.validation_scheduler import ValidationScheduler
+from tests.objective_submission_fakes import record_owner_submission
 
 REPO = "owner/repo"
 
@@ -421,6 +422,7 @@ class TestAS003DistinctNonReadyCases:
         config.issue_decomposition_validation = False
         config.issue_specification_validation = False
         engine = AutomationEngine(MagicMock(), config=config)
+        record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
 
         set_job, child_jobs = engine._schedule_parent_validations(REPO, (parent, children), config)
         assert set_job is None
@@ -569,6 +571,7 @@ class TestAuditFailuresAreNonAuthorizing:
         config = AutomationConfig(repo_name=REPO)
         config.issue_decomposition_validation = False
         engine = AutomationEngine(MagicMock(), config=config)
+        record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
         engine._schedule_parent_validations(REPO, (parent, children), config)
 
         bypassed_before = temp_audit_db.get_related_evaluations(REPO, "issue", "1000", review_kind="issue_decomposition").records
@@ -721,7 +724,7 @@ class TestRequiredFailureAndOrderingRegressions:
         assert reused.source_review_id == producer.review_id
         assert len([row for row in rows if row.execution_mode == ExecutionMode.EXECUTED]) == 1
 
-    def test_pending_publication_handler_appends_effect_to_original_review(self, temp_audit_db, tmp_path, mock_llm_config, monkeypatch):
+    def test_pending_legacy_publication_preserves_original_audit_without_replay(self, temp_audit_db, tmp_path, mock_llm_config, monkeypatch):
         from auto_coder.automation_engine import _ValidationPublicationStageHandler
         from auto_coder.github_pending_work import PendingObligation, PendingReason, WorkIdentity
 
@@ -763,12 +766,18 @@ class TestRequiredFailureAndOrderingRegressions:
             0,
             ("diagnostic",),
         )
-        outcome = _ValidationPublicationStageHandler(engine, REPO)._run_impl(obligation, 1103)
-        assert outcome.completed_effects == ("diagnostic",)
+        before = temp_audit_db.get_evaluation(REPO, producer.review_id).record
+        handler = _ValidationPublicationStageHandler(engine, REPO)
+        for invocation in (handler.dispatch, handler.recover):
+            outcome = invocation(obligation)
+            assert outcome.blocked_reason is PendingReason.EVALUATION_FAILED
+            assert "retired" in outcome.blocked_error
+            assert not outcome.completed_effects
+        lifecycle.apply_blocked.assert_not_called()
 
         full = temp_audit_db.get_evaluation(REPO, producer.review_id).record
         assert full is not None
-        assert [(effect.disposition, effect.details) for effect in full.effects] == [("unknown", {"recovery": True, "error": None})]
+        assert full == before
 
     def test_recovery_effect_uses_source_unavailable_observation_for_legacy_decision(self, temp_audit_db):
         from auto_coder.review_capture.issue_review_audit import record_effect

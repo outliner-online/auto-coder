@@ -89,3 +89,51 @@ def test_every_registered_corpus_case_renders_without_missing_inputs(target):
                 assert isinstance(prompt, str) and prompt.strip()
                 rendered_cases += 1
     assert rendered_cases > 0
+
+
+PRODUCT_TARGET = ROOT / "prompt-evals/targets/specification-product-verification"
+PRODUCT_CASES = yaml.safe_load((PRODUCT_TARGET / "cases/no-change.yaml").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", PRODUCT_CASES, ids=["static-return", "contract-conflict", "deployment-unknown"])
+def test_no_change_renderer_uses_the_production_snapshot_and_real_regression(case, tmp_path):
+    from runpy import run_path
+
+    from auto_coder.specification_candidate_assessment import _source_preview
+
+    fixture = run_path(str(PRODUCT_TARGET / "prompt.py"))
+    data = fixture["evidence_for"](case["vars"], tmp_path)
+    checkout = tmp_path / "product"
+    sha = data["product"]["sha"]
+    assert data["product_files"] == _source_preview(checkout, sha)
+    assert {"AGENTS.md", "product.py", "docs/contract.md", "tests/test_public_api.py"} == set(data["product_files"])
+    assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=checkout).returncode == 1
+    guidance = data["specification"]
+    assert data["specification_document"] == subprocess.check_output(["git", "show", f"{guidance['commit']}:{guidance['path']}"], cwd=tmp_path / "planning", text=True)
+    assert fixture["render"]({"vars": case["vars"]}) == render_prompt("specification_product_verification.no_change", evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_public_api.py"], cwd=checkout, capture_output=True, check=True)
+
+
+@pytest.mark.parametrize("unrepresentable", ["large", "binary", "symlink", "many"])
+def test_no_change_preview_never_returns_a_partial_tree(unrepresentable, tmp_path):
+    from runpy import run_path
+
+    from auto_coder.specification_candidate_assessment import _source_preview
+
+    fixture = run_path(str(PRODUCT_TARGET / "prompt.py"))
+    data = fixture["evidence_for"](PRODUCT_CASES[0]["vars"], tmp_path)
+    checkout = tmp_path / "product"
+    if unrepresentable == "large":
+        (checkout / "additional.txt").write_bytes(b"x" * 2049)
+    elif unrepresentable == "binary":
+        (checkout / "additional.bin").write_bytes(b"x\x00y")
+    elif unrepresentable == "symlink":
+        (checkout / "additional-link").symlink_to("product.py")
+    else:
+        for number in range(5):
+            (checkout / f"file-{number}").write_text(str(number))
+    git = fixture["git"]
+    git(checkout, "add", ".")
+    git(checkout, "commit", "--quiet", "-m", "Unrepresentable as a complete preview")
+    assert _source_preview(checkout, git(checkout, "rev-parse", "HEAD").strip()) == {}
+    assert _source_preview(checkout, data["product"]["sha"]) == data["product_files"]

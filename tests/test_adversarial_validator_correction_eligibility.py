@@ -1,4 +1,4 @@
-"""Ordinary review edits require current, explicit pre-edit blocker evidence."""
+"""An experimental reviewer can report only demonstrated input-head blockers."""
 
 import json
 import subprocess
@@ -185,6 +185,7 @@ def test_noncorrective_raw_decisions_cannot_publish_edits_even_with_findings(rev
     changed = _edited_response(review_environment, monkeypatch, _response(verdict, findings=[_finding()]), followup=followup)
     assert changed.correction_basis is None
     assert "pre-edit NEEDS_FIX or NEEDS_TESTS" in changed.refusal_reason
+    assert changed.ordinary_blockers is None
 
 
 @pytest.mark.parametrize("response", [_response("PASS"), "The tests look good.", '{"result":"NEEDS_FIX","findings":[{}]}'])
@@ -210,6 +211,13 @@ def test_demonstrated_requirement_fix_retains_current_input_evidence(review_envi
     assert blocker.counterexample == _finding()["counterexample"]
     assert blocker.kind == "IMPLEMENTATION"
     assert validate_review_correction_basis_json(basis.to_json(), review_environment.head) == ""
+
+    negative = changed.ordinary_blockers
+    assert negative.needs_fix
+    assert [finding.counterexample for finding in negative.findings] == [_finding()["counterexample"]]
+    assert [entry.requirement_id for entry in negative.requirement_coverage] == [REQUIREMENT_ID]
+    assert not negative.thread_dispositions and negative.closure_assessment is None
+    assert negative.reviewer_session_checkpoint is None and not negative.is_pass
 
 
 def test_unknown_requirement_does_not_authorize_correction(review_environment, monkeypatch):
@@ -251,6 +259,11 @@ def test_current_material_gap_and_explicit_test_deliverable_remain_correctable(r
     assert basis.blockers[0].kind == ("IMPLEMENTATION" if required_deliverable else "TEST_ORACLE")
     assert basis.blockers[0].regression == _gap()["focused_regression_scenario"]
     assert validate_review_correction_basis_json(basis.to_json(), review_environment.head) == ""
+    assert changed.ordinary_blockers is not None
+    if required_deliverable:
+        assert changed.ordinary_blockers.needs_fix
+    else:
+        assert changed.ordinary_blockers.needs_tests
 
 
 def test_generic_missing_test_finding_is_not_material_gap_authority(review_environment, monkeypatch):
@@ -330,6 +343,6 @@ def test_dynamic_wrapper_edits_have_no_reviewer_correction_authority(review_envi
     monkeypatch.setattr(validator, "run_llm_prompt", prompt)
     with pytest.raises(ReviewChangesProduced) as captured:
         _run(review_environment)
-    assert captured.value.correction_basis is None
+    assert captured.value.correction_basis is None and captured.value.ordinary_blockers is None
     assert _git(review_environment.root, "rev-parse", "HEAD") == review_environment.head
     review_environment.manager.continue_session.assert_not_called()

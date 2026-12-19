@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, Optional
 
 from .implementation_retirement import RetirementStatus, retire_implementation_slot
 from .implementation_retirement_observer import collect_retirement_observation
-from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotSnapshot, ImplementationSlotUnavailable
 from .logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -250,10 +250,10 @@ def schedule_reevaluation(
     never blocks on capacity, so it remains callable while capacity is full
     or over limit.
 
-    Returns False (a no-op) when *owner* is not currently an active
-    Issue-owned reservation -- there is nothing to schedule.
+    A pending-label wake may also check a standalone PR owner for idle capacity.
+    An absent reservation has nothing to schedule.
     """
-    if owner.kind != "issue":
+    if owner.kind != "issue" and not (owner.kind == "pr" and reason == "pending-label"):
         return False
     store = store or ReclamationObligationStore.for_slots(slots)
     incarnation = slots.owner_incarnation(owner)
@@ -418,7 +418,7 @@ def _collect_settle_and_retire_codex(
     )
     shared = _with_local_retirement_evidence(_codex_observation_for_retirement(observed), slots)
     preliminary = evaluate_retirement_predicate(shared)
-    if preliminary.status is not RetirementStatus.RELEASED:
+    if preliminary.status not in {RetirementStatus.RELEASED, RetirementStatus.PARKED}:
         return preliminary
 
     operations = {operation.logical_operation_id: operation for operation in snapshot.operations}
@@ -462,9 +462,9 @@ def _collect_settle_and_retire_codex(
             responsible_members=pending,
             diagnostic="Codex work accounting is not completely settled",
         )
-    if not refreshed.conclusive:
+    if not refreshed.capacity_releasable:
         outcome = evaluate_retirement_predicate(converted)
-        if outcome.status is not RetirementStatus.RELEASED:
+        if outcome.status not in {RetirementStatus.RELEASED, RetirementStatus.PARKED}:
             return outcome
         return RetirementResult(
             RetirementStatus.RETAINED_UNKNOWN,
@@ -487,7 +487,7 @@ def _collect_settle_and_retire_codex(
             github_client,
             wham=wham_client,
         )
-        return latest == refreshed and latest.conclusive and latest_accounting.releasable
+        return latest == refreshed and latest.capacity_releasable and latest_accounting.releasable
 
     return retire_implementation_slot(slots, converted, routing, guarded_validation=_guarded_validation)
 
@@ -558,6 +558,7 @@ def run_due_reclamation_checks(
                         cloud_manager,
                         cloud_run_store,
                         cloud_provider_stores_available,
+                        check_standalone_pause=owner.kind == "pr",
                     )
                     result = retire_implementation_slot(slots, observation, routing) if observation is not None else None
             except Exception as exc:
@@ -577,8 +578,11 @@ def run_due_reclamation_checks(
                 continue
 
             assert result is not None
-            if result.status is RetirementStatus.RELEASED:
-                logger.info(f"Reclaimed terminal implementation slot {owner.key} " f"(incarnation={obligation.incarnation}, reason={result.diagnostic})")
+            if result.status is RetirementStatus.ALREADY_PARKED:
+                store.clear(owner, obligation.incarnation)
+                continue
+            if result.status in {RetirementStatus.RELEASED, RetirementStatus.PARKED}:
+                logger.info(f"Freed implementation capacity for {owner.key} (incarnation={obligation.incarnation}, status={result.status.value})")
                 store.clear(owner, obligation.incarnation)
                 released += 1
                 if on_capacity_freed is not None:
@@ -659,14 +663,29 @@ def schedule_reevaluation_for_pr_owner(
     processing) that only have the closed/merged PR's data on hand, not
     already-resolved owner identity. Resolving a PR to a non-Issue owner (a
     standalone PR, an unrecognized/foreign PR, or resolution failure) is a
-    no-op: only ordinary Issue-owned reservations are in scope for this
-    reclamation path (REQ-009).
+    no-op for terminal retirement. Pending-label wakes also cover idle
+    standalone PRs and prioritize recorded membership over current PR prose.
     """
+    if reason == "pending-label":
+        snapshot = slots.snapshot()
+        if not isinstance(snapshot, ImplementationSlotSnapshot):
+            raise ImplementationSlotUnavailable(snapshot.diagnostic)
+        number = pr_data.get("number")
+        if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+            return False
+        # Prefer exact, durable memberships even when PR prose has changed.
+        members = [item for item in snapshot.owners if number in item.implementation_prs or item.owner == ImplementationOwner("pr", number)]
+        if members:
+            scheduled = False
+            for member in members:
+                if not member.capacity_parked:
+                    scheduled |= schedule_reevaluation(member.owner, slots, store, reason=reason)
+            return scheduled
+        if not snapshot.owners:
+            return False
     try:
         owner = slots.resolve_owner("pr", pr_data, github_client)
     except Exception as exc:
         logger.debug(f"Cannot resolve PR owner for reclamation scheduling: {exc}")
-        return False
-    if owner.kind != "issue":
         return False
     return schedule_reevaluation(owner, slots, store, reason=reason)

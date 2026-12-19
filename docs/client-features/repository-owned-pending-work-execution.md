@@ -62,6 +62,16 @@ the normal Loguru sinks. An unbound scheduler may exist during engine constructi
 but cannot enter its serving loop; production installs the immutable binding and all
 handlers before starting recovery.
 
+The scheduler carries the admitted obligation in the handler's execution context
+after claiming it. Common Issue intake recognizes that unchanged claim instead
+of re-evaluating its deadline against a different clock. Only the running-status
+transition is ignored when matching: another repository, Issue, revision or
+new deferral remains outside the claim. Handler completion, failure and
+cancellation restore the caller's context; no durable schema or new replay
+authority is introduced. Received-parent throttle intake waits are distinguished
+by their unfinished parent-reconciliation effect, so ordinary throttle scheduling
+and repository-specific adoption retain their existing behavior.
+
 An unexpected failure of the strict Issue refresh or subsequent candidate evaluation retains the unfinished
 obligation as an evaluation-failed operational block. Polling and generic wakes do
 not retry it; an operator can rearm the selected obligation using pending-work retry.

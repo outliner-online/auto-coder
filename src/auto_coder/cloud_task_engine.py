@@ -14,16 +14,12 @@ class CloudTaskEngine:
     def get_client_for_provider(self, provider: str, repo_name: Optional[str] = None, backend_name: Optional[str] = None) -> Optional[CloudTaskClientBase]:
         """Resolve a configured transport by its durable provider identifier."""
         if self.clients:
-            provider_types = {"jules": "JulesClient", "claude-routine": "ClaudeRoutineClient", "codex-cloud": "CodexCloudClient"}
+            provider_types = {"claude-routine": "ClaudeRoutineClient", "codex-cloud": "CodexCloudClient"}
             expected_type = provider_types.get(provider)
             candidates = (client for client in self.clients if type(client).__name__ == expected_type)
             if provider == "claude-routine" and backend_name:
                 return next((client for client in candidates if getattr(client, "backend_name", None) == backend_name), None)
             return next(candidates, None)
-        if provider == "jules":
-            from .jules_client import JulesClient
-
-            return JulesClient()
         if provider == "claude-routine":
             from .claude_routine_client import ClaudeRoutineClient
 

@@ -78,6 +78,8 @@ def test_harness_command_is_accepted_by_real_process_issues_parser(tmp_path):
     command = smoke.production_command(args, tmp_path / "result.json")
 
     assert "--backend" not in command
+    assert "--jules-mode" not in command
+    assert "--no-jules-mode" not in command
     assert "--skip-codex-auth-secret-sync" not in command
     with process_issues.make_context("process-issues", command[2:]) as context:
         assert context.params["repo"] == args.repository

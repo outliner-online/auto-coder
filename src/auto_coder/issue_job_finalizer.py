@@ -7,15 +7,17 @@ import json
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Mapping, Optional
 
 from .checkout_lock import checkout_lock
 from .git_branch import git_commit_with_retry
 from .git_commit import git_push
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_job_workspace import IssueJobWorkspaceProducer
+from .issue_publication_recovery import IssuePublicationRecovery, recovery_evidence, retained_recovery, validate_publication_receipts, validate_recovery, validate_request
 from .local_job_handoff import (
     InvocationOutcome,
     LocalJobClaim,
@@ -23,7 +25,18 @@ from .local_job_handoff import (
     LocalJobRecord,
     LocalJobState,
     LocalJobStore,
+    default_local_job_db_path,
 )
+from .specification_repository import SpecificationPairStore, specification_pair_identity
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+if TYPE_CHECKING:
+    from .managed_implementation_contract import ManagedImplementationContract
+
+
+class PublicationPendingReason(str, Enum):
+    REMOTE_HEAD_CONFLICT = "remote_head_conflict"
+    RECOVERY_UNAVAILABLE = "recovery_unavailable"
 
 
 @dataclass(frozen=True)
@@ -32,6 +45,27 @@ class IssuePublicationResult:
     disposition: str
     pr_number: Optional[int] = None
     diagnostic: str = ""
+    verification_id: str = ""
+    pending_reason: Optional[PublicationPendingReason] = None
+
+
+class PrCreationDefinitelyUnsent(RuntimeError):
+    """The publisher failed before entering the GitHub create operation."""
+
+
+@dataclass(frozen=True)
+class PrCreationEvidence:
+    """Attempt-specific evidence returned by the production publisher."""
+
+    disposition: str
+    diagnostic: str = ""
+    pr_number: Optional[int] = None
+
+
+def publication_attempt_marker(publication_attempt: str) -> str:
+    """Return the opaque marker that binds a create payload to its reservation."""
+    digest = hashlib.sha256(publication_attempt.encode("utf-8")).hexdigest()
+    return f"<!-- auto-coder-publication-attempt:v1:{digest} -->"
 
 
 class IssueJobFinalizer:
@@ -43,11 +77,18 @@ class IssueJobFinalizer:
         slots: ImplementationSlotRepository,
         lookup_pr: Callable[[str, str], Optional[Mapping[str, object]]],
         create_pr: Callable[[LocalJobRecord, str], object],
+        *,
+        specification_repository: str = "",
+        specification_branch: str = "",
+        github=None,
     ) -> None:
+        self._github = github
         self._store = store
         self._slots = slots
         self._lookup_pr = lookup_pr
         self._create_pr = create_pr
+        self._specification_repository = specification_repository
+        self._specification_branch = specification_branch
 
     @staticmethod
     def _git(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -58,6 +99,22 @@ class IssueJobFinalizer:
         # Downstream ownership retains the runner incarnation; it is not a new
         # execution claim and therefore must never mint a replacement identity.
         return LocalJobClaim(record, True)
+
+    def _binding_store(self, repository: str) -> WorkflowPrBindingRepository:
+        """Keep an injected/local job store's effects inside its state root.
+
+        Production uses the repository-scoped default ledger.  Tests and
+        isolated controller instances commonly provide a non-default SQLite
+        store; coupling that job envelope to the process user's global ledger
+        leaks PR identities between otherwise independent operational stores.
+        """
+        return self.publication_ledger(repository, self._store)
+
+    @staticmethod
+    def publication_ledger(repository: str, store: LocalJobStore) -> WorkflowPrBindingRepository:
+        if store.path == default_local_job_db_path():
+            return WorkflowPrBindingRepository(repository)
+        return WorkflowPrBindingRepository(repository, store.path.parent / "workflow-pr-bindings" / repository / "workflow_pr_bindings.json")
 
     def resume_all(self, repository: str) -> tuple[IssuePublicationResult, ...]:
         results = []
@@ -72,10 +129,31 @@ class IssueJobFinalizer:
                 }
             ):
                 results.append(self.finalize(record.job_id))
+        for retained in self._store.settled_no_change_handoffs(repository):
+            results.append(self.finalize(retained.job_id))
         return tuple(results)
 
+    def recover_manual_publication(self, request: IssuePublicationRecovery) -> IssuePublicationResult:
+        """Authorize one exact recovery through the authenticated operator route."""
+        try:
+            operator = self._github.issue_publication_operator_strict(request.repository)
+            if not isinstance(operator, str) or not operator:
+                raise ValueError("Authenticated operator identity is unavailable")
+            result = self._finalize(request.job_id, _recovery=request, _operator=operator)
+            return replace(result, pending_reason=PublicationPendingReason.RECOVERY_UNAVAILABLE) if result.disposition != "published" and result.pending_reason is None else result
+        except Exception as exc:
+            return IssuePublicationResult(request.job_id, "pending", diagnostic=f"Manual publication recovery refused: {exc}", pending_reason=PublicationPendingReason.RECOVERY_UNAVAILABLE)
+
     def finalize(self, job_id: str) -> IssuePublicationResult:
+        try:
+            return self._finalize(job_id)
+        except Exception as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=f"Publication evidence unavailable: {exc}", pending_reason=PublicationPendingReason.RECOVERY_UNAVAILABLE)
+
+    def _finalize(self, job_id: str, *, _recovery: Optional[IssuePublicationRecovery] = None, _operator: str = "") -> IssuePublicationResult:
         record = self._store.get(job_id)
+        if record is not None and record.kind is LocalJobKind.ISSUE_IMPLEMENTATION and (not record.adopted_specification_id or not record.specification_pair_identity):
+            return IssuePublicationResult(job_id, "pending", diagnostic="Historical Issue job has no admitted specification and repository pair")
         if record is not None and record.workspace_path:
             from .local_job_workspace_cleanup import workspace_reclamation_lock
             from .runtime_locks import ensure_lock_directory, file_lock
@@ -86,18 +164,85 @@ class IssueJobFinalizer:
                 current = self._store.get(job_id)
                 if current is None or current.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or current.execution_incarnation != record.execution_incarnation:
                     return IssuePublicationResult(job_id, "rejected", diagnostic="job authority changed before finalization")
+                if current.adopted_specification_id and _recovery is None:
+                    resumed = self._managed_no_change(current)
+                    if resumed is not None:
+                        return resumed
                 if current.state is not LocalJobState.SETTLED:
                     with checkout_lock(current.workspace_path):
-                        return self._finalize_locked(job_id)
-                return self._finalize_locked(job_id)
-        return self._finalize_locked(job_id)
+                        return self._finalize_locked(job_id, recovery=_recovery, operator=_operator)
+                return self._finalize_locked(job_id, recovery=_recovery, operator=_operator)
+        if record is not None and record.adopted_specification_id and _recovery is None:
+            resumed = self._managed_no_change(record)
+            if resumed is not None:
+                return resumed
+        return self._finalize_locked(job_id, recovery=_recovery, operator=_operator)
 
-    def _finalize_locked(self, job_id: str) -> IssuePublicationResult:
+    def _managed_no_change(self, record: LocalJobRecord, *, authenticated: bool = False) -> IssuePublicationResult | None:
+        from .managed_no_change import managed_no_change, no_change_identity
+
+        if record.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or record.invocation_outcome is not InvocationOutcome.COMPLETED or record.state not in {LocalJobState.RESULT_RECORDED, LocalJobState.DOWNSTREAM_EFFECTS_PENDING, LocalJobState.SETTLED}:
+            return None
+        try:
+            occurrence = ("local-job", record.job_id, record.execution_incarnation)
+            key = no_change_identity(record.repository, record.target_number, record.adopted_specification_id, occurrence)
+            service = managed_no_change(self._github, Path(record.workspace_path) if record.workspace_path else None)
+            row = service.get(key)
+            historic = ""
+            if row is not None and record.state is LocalJobState.SETTLED and record.diagnostic == "no_change":
+                for name in ("commit", "publication"):
+                    effect = self._store.get_effect_strict(record.job_id, record.execution_incarnation, name)
+                    if effect is None or effect.state != "skipped":
+                        raise ValueError("Settled no-change job lacks its skipped publication receipts")
+            if not authenticated and row is None:
+                historic = self._completed_evidence(record, "product_verification")
+                if not historic and record.state is not LocalJobState.SETTLED:
+                    return None
+                if record.state is LocalJobState.SETTLED and record.diagnostic != "no_change":
+                    return None
+                effects = [self._store.get_effect_strict(record.job_id, record.execution_incarnation, name) for name in ("commit", "publication")]
+                if record.state is LocalJobState.SETTLED and not all(effect and effect.state == "skipped" for effect in effects):
+                    raise ValueError("Historical no-change job lacks its skipped publication receipts")
+                if any(effect and effect.state not in {"pending", "skipped"} for effect in effects) or not service.verifier.historical_no_change(historic, record.repository, record.target_number, record.adopted_specification_id, record.source_commit):
+                    raise ValueError("Historical no-change job has no matching authenticated verification")
+            artifact = self._store.get_result_artifact(record.result_reference)
+            if not artifact or (artifact.job_id, artifact.execution_incarnation, artifact.outcome) != (record.job_id, record.execution_incarnation, InvocationOutcome.COMPLETED):
+                raise ValueError("The exact no-change result artifact is unavailable")
+            row = service.begin(record.repository, record.target_number, record.adopted_specification_id, record.specification_pair_identity, record.source_commit, occurrence, historical_verification=historic)
+            result = service.advance(row.id)
+            if result.status not in {"delivered", "superseded"}:
+                return IssuePublicationResult(record.job_id, "pending", diagnostic=result.reason)
+            delivered = result.status == "delivered"
+            if record.state is LocalJobState.SETTLED:
+                if record.diagnostic == "no_change" and not self._store.acknowledge_settled_no_change(record, row.id):
+                    raise ValueError("Cannot checkpoint the reconciled historical no-change disposition")
+            else:
+                claim = self._claim(record)
+                if record.state is LocalJobState.RESULT_RECORDED and not self._store.mark_downstream_pending(claim, executor_token=record.runner_owner):
+                    raise ValueError("Cannot retain the ordered no-change handoff")
+                if delivered and not self._store.record_effect(claim, "product_verification", "completed", result.verification_id):
+                    raise ValueError("No-change verification checkpoint failed")
+                for name in ("commit", "publication"):
+                    if not self._store.record_effect(claim, name, "skipped", "Authenticated no-change result"):
+                        raise ValueError(f"No-change {name} checkpoint failed")
+                if not self._store.record_effect(claim, "no_change_order", "completed", row.id) or not self._store.settle(claim, "no_change" if delivered else "superseded_no_change"):
+                    raise ValueError("Cannot settle the ordered no-change job")
+            self._finish_execution(record)
+            return IssuePublicationResult(record.job_id, "no_change" if delivered else "superseded", verification_id=result.verification_id if delivered else "", diagnostic=result.reason)
+        except Exception as exc:
+            return IssuePublicationResult(record.job_id, "pending", diagnostic=f"No-change delivery is pending: {exc}")
+
+    def _finalize_locked(self, job_id: str, *, recovery: Optional[IssuePublicationRecovery] = None, operator: str = "") -> IssuePublicationResult:
         """Finalize while excluding concurrent consumers of the job workspace."""
         record = self._store.get(job_id)
         if record is None or record.kind is not LocalJobKind.ISSUE_IMPLEMENTATION:
             return IssuePublicationResult(job_id, "rejected", diagnostic="missing or non-Issue job")
         claim = self._claim(record)
+        if recovery is not None:
+            if record.invocation_outcome is not InvocationOutcome.COMPLETED:
+                return IssuePublicationResult(job_id, "pending", diagnostic="Recovery requires a completed implementation result")
+            commit_receipt = self._store.get_effect_strict(job_id, record.execution_incarnation, "commit")
+            validate_request(record, commit_receipt.evidence if commit_receipt is not None and commit_receipt.state == "completed" else "", recovery)
         if record.state not in {LocalJobState.RESULT_RECORDED, LocalJobState.DOWNSTREAM_EFFECTS_PENDING, LocalJobState.SETTLED}:
             return IssuePublicationResult(job_id, "pending", diagnostic=f"job state is {record.state.value}")
         artifact = self._store.get_result_artifact(record.result_reference)
@@ -110,10 +255,22 @@ class IssueJobFinalizer:
             publication = self._store.get_effect(job_id, record.execution_incarnation, "publication")
             commit_receipt = self._store.get_effect(job_id, record.execution_incarnation, "commit")
             if record.diagnostic == "no_change" and publication is not None and publication.state == "skipped" and commit_receipt is not None and commit_receipt.state == "skipped":
-                return IssuePublicationResult(job_id, "no_change")
+                verification_id = self._completed_evidence(record, "product_verification")
+                if record.adopted_specification_id and not verification_id:
+                    return IssuePublicationResult(job_id, "pending", diagnostic="No-change job has no retained adopted requirement verification")
+                return IssuePublicationResult(job_id, "no_change", verification_id=verification_id)
             pr_reference = self._completed_evidence(record, "pr")
             commit = self._completed_evidence(record, "commit")
-            if pr_reference.isdigit() and int(pr_reference) > 0 and record.diagnostic == f"pr:{pr_reference}" and self._completed_evidence(record, "association") == pr_reference and commit and self._completed_evidence(record, "push") == commit:
+            recovery_receipt = self._store.get_effect_strict(job_id, record.execution_incarnation, "operator_recovery")
+            recovered = recovery_receipt is not None and recovery_receipt.state == "completed"
+            if recovery_receipt is not None:
+                saved_request, _ = retained_recovery(record, commit, recovery_receipt.evidence)
+                validate_publication_receipts(self._store, record, saved_request.pr_number)
+                if str(saved_request.pr_number) != pr_reference or (recovery is not None and recovery != saved_request):
+                    return IssuePublicationResult(job_id, "pending", diagnostic="Settled recovery contradicts exact authorization")
+            elif recovery is not None:
+                return IssuePublicationResult(job_id, "pending", diagnostic="Settled job has no manual recovery authorization")
+            if pr_reference.isdigit() and int(pr_reference) > 0 and record.diagnostic == f"pr:{pr_reference}" and self._completed_evidence(record, "association") == pr_reference and commit and (self._completed_evidence(record, "push") == commit or recovered):
                 return IssuePublicationResult(job_id, "published", pr_number=int(pr_reference))
             return IssuePublicationResult(job_id, "pending", diagnostic="settled job has no confirmed publication receipt")
 
@@ -128,6 +285,40 @@ class IssueJobFinalizer:
                 return IssuePublicationResult(job_id, "pending", diagnostic="could not settle unsuccessful result")
             self._finish_execution(refreshed)
             return IssuePublicationResult(job_id, record.invocation_outcome.value)
+
+        try:
+            specification_pair = SpecificationPairStore().read(
+                record.repository,
+                record.target_number,
+                record.upstream_attempt,
+            )
+        except ValueError as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=f"recorded specification repository pair conflicts with active work: {exc}")
+        if specification_pair is None:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic=f"recorded specification repository pair is missing for {record.repository}#{record.target_number}; publication is deferred",
+            )
+        if not record.specification_pair_identity or specification_pair_identity(specification_pair) != record.specification_pair_identity:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic="recorded specification repository pair conflicts with the exact pair admitted for the durable job; publication is deferred",
+            )
+        if specification_pair.implementation.canonical_name.casefold() != record.repository.casefold() or specification_pair.implementation.target_branch != record.implementation_target_branch:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic="recorded specification repository pair conflicts with the durable implementation target; publication is deferred",
+            )
+
+        from .managed_implementation_handoff import current_job_contract
+
+        try:
+            managed_contract = current_job_contract(self._github, record)
+        except Exception as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=f"Cannot verify this job's adopted specification: {exc}")
 
         owner = ImplementationOwner("issue", record.target_number)
         if not record.owner_incarnation or self._slots.owner_incarnation(owner) != record.owner_incarnation or self._slots.implementation_generation(owner) != record.owner_generation:
@@ -179,10 +370,14 @@ class IssueJobFinalizer:
             record = self._store.get(job_id) or record
             claim = self._claim(record)
 
-        commit_sha = self._completed_evidence(record, "commit")
+        recovery_receipt = self._store.get_effect_strict(job_id, record.execution_incarnation, "operator_recovery")
+        commit_effect = self._store.get_effect_strict(job_id, record.execution_incarnation, "commit")
+        commit_sha = commit_effect.evidence if commit_effect is not None and commit_effect.state == "completed" else ""
         if commit_sha and head.stdout.strip() != commit_sha:
             return IssuePublicationResult(job_id, "pending", diagnostic="checkpointed commit is no longer the workspace HEAD")
         if not commit_sha:
+            if recovery is not None or recovery_receipt is not None:
+                return IssuePublicationResult(job_id, "pending", diagnostic="Recovery requires the retained completed commit checkpoint")
             # Publish tracked paths and ordinary untracked source only. Cache
             # output excluded from result verification cannot enter the commit.
             tracked = self._git(workspace, "ls-files", "--cached", "-z")
@@ -200,6 +395,10 @@ class IssueJobFinalizer:
             if status.returncode:
                 return self._pending(claim, "commit", status.stderr or "git status failed")
             if not status.stdout.strip() and head.stdout.strip() == record.source_commit:
+                if managed_contract is not None:
+                    result = self._managed_no_change(record, authenticated=True)
+                    assert result is not None
+                    return result
                 if not self._store.record_effect(claim, "commit", "skipped", "authenticated no-change result"):
                     return IssuePublicationResult(job_id, "pending", diagnostic="no-change commit checkpoint failed")
                 if not self._store.record_effect(claim, "publication", "skipped", "no changes"):
@@ -207,7 +406,7 @@ class IssueJobFinalizer:
                 if not self._store.settle(claim, "no_change"):
                     return IssuePublicationResult(job_id, "pending", diagnostic="could not settle no-change result")
                 self._finish_execution(record)
-                return IssuePublicationResult(job_id, "no_change")
+                return IssuePublicationResult(job_id, "no_change", verification_id=self._completed_evidence(record, "product_verification"))
             if not status.stdout.strip() and head.stdout.strip() != record.source_commit:
                 parent = self._git(workspace, "rev-parse", "HEAD^")
                 if parent.returncode or parent.stdout.strip() != record.source_commit:
@@ -234,14 +433,52 @@ class IssueJobFinalizer:
                 if not self._store.record_effect(claim, "commit", "completed", commit_sha):
                     return IssuePublicationResult(job_id, "pending", diagnostic="commit checkpoint failed")
 
+        recovered_pr = None
+        try:
+            if recovery_receipt is not None:
+                if recovery_receipt.state not in {"pending", "completed"}:
+                    raise ValueError("Recovery receipt state is unavailable")
+                retained_request, retained_operator = retained_recovery(record, commit_sha, recovery_receipt.evidence)
+                if recovery is not None and recovery != retained_request:
+                    raise ValueError("Recovery conflicts with the durable exact authorization")
+                recovery, operator = retained_request, retained_operator
+            if recovery is not None:
+                validate_publication_receipts(self._store, record, recovery.pr_number)
+                recovered_pr, tree = validate_recovery(self._github, record, commit_sha, manifest, recovery)
+                evidence = recovery_evidence(record, recovery, operator, tree)
+                if recovery_receipt is not None and recovery_receipt.evidence != evidence:
+                    raise ValueError("Recovery receipt contradicts current job authority")
+                if recovery_receipt is None:
+                    if not operator or self._github.issue_publication_operator_strict(record.repository) != operator:
+                        raise ValueError("Recovery has no authenticated operator")
+                    validate_publication_receipts(self._store, record, recovery.pr_number)
+                    intent = self._store.claim_effect_intent_if_absent(claim, "operator_recovery", evidence)
+                    if intent.effect.evidence != evidence:
+                        raise ValueError("A conflicting recovery authorization already exists")
+                    recovery_receipt = intent.effect
+        except Exception as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=f"Manual publication recovery deferred: {exc}", pending_reason=PublicationPendingReason.RECOVERY_UNAVAILABLE)
+
+        if recovered_pr is None:
+            return self._publish_branch(claim, workspace, commit_sha, manifest, managed_contract, owner)
+        return self._associate_pr(claim, manifest, managed_contract, owner, recovered_pr, recovery)
+
+    def _publish_branch(self, claim: LocalJobClaim, workspace: Path, commit_sha: str, manifest: Mapping[str, object], managed_contract: Optional[ManagedImplementationContract], owner: ImplementationOwner) -> IssuePublicationResult:
+        record = claim.record
+        job_id = record.job_id
         remote = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
         remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.strip() else ""
         if remote.returncode != 0:
-            return self._pending(claim, "push", remote.stderr or "remote branch lookup unavailable", "indeterminate")
+            return self._pending(claim, "publication_head", remote.stderr or "remote branch lookup unavailable", "indeterminate")
+        if remote_sha and remote_sha != commit_sha:
+            return self._head_conflict(claim)
         if remote_sha != commit_sha:
             self._store.record_effect(claim, "push", "pending", commit_sha)
-            pushed = git_push(cwd=str(workspace), remote="origin", branch=record.work_branch, commit_message=f"Auto-Coder: Address issue #{record.target_number}")
+            pushed = git_push(cwd=str(workspace), remote="origin", branch=record.work_branch, commit_message=f"Auto-Coder: Address issue #{record.target_number}", recover_on_failure=False)
             if not pushed.success:
+                observed = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
+                if observed.returncode == 0 and observed.stdout.strip() and observed.stdout.split()[0] != commit_sha:
+                    return self._head_conflict(claim)
                 return self._pending(claim, "push", pushed.stderr or "push failed", "indeterminate")
             confirmed = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
             confirmed_sha = confirmed.stdout.split()[0] if confirmed.returncode == 0 and confirmed.stdout.strip() else ""
@@ -250,31 +487,200 @@ class IssueJobFinalizer:
         if not self._store.record_effect(claim, "push", "completed", commit_sha):
             return IssuePublicationResult(job_id, "pending", diagnostic="push checkpoint failed")
 
+        return self._associate_pr(claim, manifest, managed_contract, owner)
+
+    def _head_conflict(self, claim: LocalJobClaim) -> IssuePublicationResult:
+        diagnostic = "Remote work branch has a different exact head; explicit authenticated recovery is required"
+        self._store.record_effect(claim, "publication_head", "indeterminate", diagnostic)
+        return IssuePublicationResult(claim.record.job_id, "pending", diagnostic=diagnostic, pending_reason=PublicationPendingReason.REMOTE_HEAD_CONFLICT)
+
+    def _associate_pr(
+        self, claim: LocalJobClaim, manifest: Mapping[str, object], managed_contract: Optional[ManagedImplementationContract], owner: ImplementationOwner, recovered_pr: Optional[Mapping[str, object]] = None, recovery: Optional[IssuePublicationRecovery] = None
+    ) -> IssuePublicationResult:
+        from .managed_implementation_handoff import retain_product_role
+
+        record = claim.record
+        job_id = record.job_id
+
+        # Reserve the role before the GitHub effect.  The job identity is the
+        # immutable publication attempt, so replay and concurrent finalizers
+        # converge on this same reservation rather than creating another PR.
+        binding_store = self._binding_store(record.repository)
+        specification_repository = record.specification_repository or self._specification_repository
+        specification_branch = record.specification_branch or self._specification_branch
+        if not specification_repository or not specification_branch:
+            return self._pending(
+                claim,
+                "pr_binding",
+                "resolved specification repository pair is required before PR publication",
+                "indeterminate",
+            )
         try:
-            existing = self._lookup_pr(record.repository, record.work_branch)
+            reservation = binding_store.reserve(
+                target_branch=self._target_branch(record.source_ref),
+                head_repository=record.repository,
+                head_ref=record.work_branch,
+                purpose=WorkflowPrPurpose.IMPLEMENTATION,
+                members=(record.target_number,),
+                publication_attempt=record.job_id,
+                implementation_repository=record.repository,
+                specification_repository=specification_repository,
+                specification_branch=specification_branch,
+            )
+        except ValueError as exc:
+            return self._pending(claim, "pr_binding", str(exc), "indeterminate")
+        if reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or reservation.binding is None:
+            return self._pending(claim, "pr_binding", reservation.diagnostic or "implementation PR role could not be reserved", "indeterminate")
+
+        try:
+            existing = recovered_pr if recovery is not None else self._lookup_pr(record.repository, record.work_branch)
         except Exception as exc:
             return self._pending(claim, "pr_lookup", f"PR lookup unavailable: {exc}", "indeterminate")
-        pr_number = self._attributable_pr(existing, record)
+        base_diagnostic = self._base_diagnostic(existing, record)
+        if base_diagnostic:
+            return self._pending(claim, "pr", base_diagnostic, "indeterminate")
+        pr_number = recovery.pr_number if recovery is not None else self._attributable_pr(existing, record)
         if existing is not None and pr_number is None:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
+        prior_pr_effect = self._store.get_effect_strict(record.job_id, record.execution_incarnation, "pr")
+        dispatch_effect = self._store.get_effect_strict(record.job_id, record.execution_incarnation, "pr_dispatch")
+        precreate_candidate = self._store.get_effect_strict(record.job_id, record.execution_incarnation, "pr_precreate_candidate")
+        confirmed_replay = reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding.pr_number == pr_number
+        attributable_dispatch = dispatch_effect is not None and dispatch_effect.state == "completed"
+        attributable_unknown_dispatch = dispatch_effect is not None and dispatch_effect.state in {"pending", "indeterminate"} and existing is not None and publication_attempt_marker(record.job_id) in str(existing.get("body") or "")
+        if recovery is None and pr_number is not None and not attributable_dispatch and not attributable_unknown_dispatch and not confirmed_replay:
+            return self._pending(
+                claim,
+                "pr_candidate",
+                f"PR #{pr_number} predates durable publication-attempt evidence and cannot be claimed",
+                "indeterminate",
+            )
+        if recovery is None and pr_number is not None and prior_pr_effect is not None and prior_pr_effect.state in {"failed", "blocked"} and not confirmed_replay:
+            return self._pending(
+                claim,
+                "pr_candidate",
+                f"PR #{pr_number} cannot be attributed to an unsent publication attempt",
+                "indeterminate",
+            )
+        if recovery is None and pr_number is not None and precreate_candidate is not None and not confirmed_replay:
+            return self._pending(
+                claim,
+                "pr_candidate",
+                f"PR #{pr_number} was observed before this attempt sent a create request",
+                "indeterminate",
+            )
+        if recovery is None and pr_number is not None and attributable_unknown_dispatch and not confirmed_replay:
+            if not self._store.record_effect(claim, "pr_dispatch", "completed", f"reconciled:{pr_number}"):
+                return IssuePublicationResult(job_id, "pending", diagnostic="reconciled provider dispatch could not be checkpointed")
+            dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
         if pr_number is None:
-            prior_pr_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr")
-            if prior_pr_effect is not None:
+            if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
-            self._store.record_effect(claim, "pr", "pending", "create requested")
+            if not self._store.record_effect(claim, "pr", "pending", "create requested"):
+                return IssuePublicationResult(job_id, "pending", diagnostic="PR creation checkpoint failed before publisher entry")
+            if not self._store.record_effect(claim, "pr_dispatch", "pending", "publisher entered before provider disposition"):
+                # The publisher has not been entered, so this is authoritatively
+                # unsent. Make the earlier intent checkpoint retryable when the
+                # store is available; if this write also fails, its pending state
+                # remains a safe reconciliation fence.
+                self._store.record_effect(claim, "pr", "failed", "provider dispatch checkpoint failed before publisher entry")
+                return IssuePublicationResult(job_id, "pending", diagnostic="provider dispatch checkpoint failed before publisher entry")
             try:
-                self._create_pr(record, str(manifest.get("output", "")))
-            except Exception:
-                pass
+                create_result = self._create_pr(record, str(manifest.get("output", "")))
+                if isinstance(create_result, PrCreationEvidence):
+                    if create_result.disposition == "preexisting":
+                        self._store.record_effect(
+                            claim,
+                            "pr_precreate_candidate",
+                            "completed",
+                            create_result.diagnostic,
+                        )
+                        self._store.record_effect(claim, "pr_dispatch", "failed", "publisher observed a candidate before send")
+                        self._store.record_effect(claim, "pr", "indeterminate", create_result.diagnostic)
+                        return IssuePublicationResult(job_id, "pending", diagnostic=create_result.diagnostic)
+                    if create_result.disposition == "definitely_unsent":
+                        raise PrCreationDefinitelyUnsent(create_result.diagnostic)
+                    if create_result.disposition == "accepted":
+                        if not isinstance(create_result.pr_number, int) or isinstance(create_result.pr_number, bool) or create_result.pr_number <= 0:
+                            self._store.record_effect(claim, "pr_dispatch", "indeterminate", "provider acceptance omitted an attributable PR number")
+                            return IssuePublicationResult(job_id, "pending", diagnostic="provider acceptance omitted an attributable PR number")
+                        self._store.record_effect(claim, "pr_dispatch", "completed", f"accepted:{create_result.pr_number}")
+                        self._store.record_effect(
+                            claim,
+                            "pr",
+                            "pending",
+                            f"provider accepted create for PR #{create_result.pr_number}",
+                        )
+                    elif create_result.disposition == "unknown":
+                        self._store.record_effect(claim, "pr_dispatch", "indeterminate", create_result.diagnostic or "provider send outcome is unknown")
+                else:
+                    # Lightweight adapters that return normally have crossed
+                    # their create boundary. Production adapters return the
+                    # structured provider disposition above.
+                    self._store.record_effect(claim, "pr_dispatch", "completed", "publisher returned after create boundary")
+                if isinstance(create_result, str) and create_result.startswith("Validation failed for issue PR:"):
+                    raise PrCreationDefinitelyUnsent(create_result)
+            except PrCreationDefinitelyUnsent as exc:
+                self._store.record_effect(claim, "pr_dispatch", "failed", str(exc))
+                self._store.record_effect(claim, "pr", "failed", str(exc))
+                return IssuePublicationResult(job_id, "pending", diagnostic=f"PR creation was definitely unsent: {exc}")
+            except Exception as exc:
+                self._store.record_effect(claim, "pr_dispatch", "indeterminate", f"publisher outcome unknown: {type(exc).__name__}")
             try:
                 existing = self._lookup_pr(record.repository, record.work_branch)
             except Exception as exc:
                 return self._pending(claim, "pr", f"PR create result is unknown and reconciliation failed: {exc}", "indeterminate")
+            base_diagnostic = self._base_diagnostic(existing, record)
+            if base_diagnostic:
+                return self._pending(claim, "pr", base_diagnostic, "indeterminate")
             pr_number = self._attributable_pr(existing, record)
             if pr_number is None:
                 return self._pending(claim, "pr", "PR creation is not authoritatively confirmed", "indeterminate")
+            dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
+            if dispatch_effect is not None and dispatch_effect.state == "indeterminate" and existing is not None and publication_attempt_marker(record.job_id) in str(existing.get("body") or ""):
+                if not self._store.record_effect(claim, "pr_dispatch", "completed", f"reconciled:{pr_number}"):
+                    return IssuePublicationResult(job_id, "pending", diagnostic="reconciled provider dispatch could not be checkpointed")
+                dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
+            if dispatch_effect is None or dispatch_effect.state != "completed":
+                return self._pending(claim, "pr_candidate", f"PR #{pr_number} has no attributable provider dispatch evidence", "indeterminate")
+        if dispatch_effect is not None and dispatch_effect.state == "completed" and dispatch_effect.evidence.startswith("accepted:") and dispatch_effect.evidence != f"accepted:{pr_number}":
+            return self._pending(claim, "pr_candidate", f"PR #{pr_number} contradicts the accepted provider receipt", "indeterminate")
+        observed_identity = self._observed_pr_identity(existing)
+        if observed_identity is None:
+            return self._pending(claim, "pr_binding", f"PR #{pr_number} identity is incomplete", "indeterminate")
+        if recovery is not None:
+            try:
+                from .managed_implementation_handoff import current_job_contract
+
+                current_job_contract(self._github, record)
+                validate_publication_receipts(self._store, record, recovery.pr_number)
+                if self._slots.owner_incarnation(owner) != record.owner_incarnation or self._slots.implementation_generation(owner) != record.owner_generation:
+                    raise ValueError("Recovery implementation owner changed")
+                validate_recovery(self._github, record, self._completed_evidence(record, "commit"), manifest, recovery)
+                validate_publication_receipts(self._store, record, recovery.pr_number)
+            except Exception as exc:
+                return IssuePublicationResult(job_id, "pending", diagnostic=f"Recovery changed before association: {exc}", pending_reason=PublicationPendingReason.RECOVERY_UNAVAILABLE)
+        confirmed_binding = binding_store.confirm(
+            reservation.binding.binding_id,
+            pr_number,
+            repository=observed_identity[0],
+            target_branch=observed_identity[1],
+            head_repository=observed_identity[2],
+            head_ref=observed_identity[3],
+        )
+        if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
+            return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
+        if managed_contract is not None:
+            try:
+                retain_product_role(confirmed_binding)
+            except Exception as exc:
+                return self._pending(claim, "pr_binding", f"Retaining the product PR's managed role failed: {exc}")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
+        if recovery is not None:
+            receipt = self._store.get_effect_strict(job_id, record.execution_incarnation, "operator_recovery")
+            if receipt is None or not self._store.record_effect(claim, "operator_recovery", "completed", receipt.evidence):
+                return IssuePublicationResult(job_id, "pending", diagnostic="Recovery completion checkpoint failed")
         self._store.record_effect(claim, "pr", "completed", str(pr_number))
         if not self._store.record_effect(claim, "association", "completed", str(pr_number)) or not self._store.settle(claim, f"pr:{pr_number}"):
             return IssuePublicationResult(job_id, "pending", pr_number, "final association checkpoint failed")
@@ -310,8 +716,40 @@ class IssueJobFinalizer:
         number = pr.get("number")
         head = pr.get("head")
         head_ref = head.get("ref") if isinstance(head, Mapping) else pr.get("head_ref")
+        base = pr.get("base")
+        base_ref = base.get("ref") if isinstance(base, Mapping) else pr.get("base_ref")
         body = str(pr.get("body") or "")
         closes_target = re.search(rf"(?:^|\W)Closes\s+#{record.target_number}(?!\d)", body) is not None
-        if isinstance(number, int) and head_ref == record.work_branch and closes_target:
+        if isinstance(number, int) and head_ref == record.work_branch and base_ref == record.implementation_target_branch and closes_target:
             return number
         return None
+
+    @staticmethod
+    def _observed_pr_identity(pr: Optional[Mapping[str, object]]) -> Optional[tuple[str, str, str, str]]:
+        if pr is None:
+            return None
+        base, head = pr.get("base"), pr.get("head")
+        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+            return None
+        base_repo, head_repo = base.get("repo"), head.get("repo")
+        if not isinstance(base_repo, Mapping) or not isinstance(head_repo, Mapping):
+            return None
+        values = (base_repo.get("full_name"), base.get("ref"), head_repo.get("full_name"), head.get("ref"))
+        return tuple(values) if all(isinstance(value, str) and value for value in values) else None  # type: ignore[return-value]
+
+    @staticmethod
+    def _target_branch(source_ref: str) -> str:
+        prefix = "refs/remotes/origin/"
+        return source_ref[len(prefix) :] if source_ref.startswith(prefix) else source_ref
+
+    @staticmethod
+    def _base_diagnostic(pr: Optional[Mapping[str, object]], record: LocalJobRecord) -> str:
+        if pr is None:
+            return ""
+        base = pr.get("base")
+        base_ref = base.get("ref") if isinstance(base, Mapping) else pr.get("base_ref")
+        if not isinstance(base_ref, str) or not base_ref:
+            return "PR base branch is unavailable; recorded implementation target cannot be verified"
+        if base_ref != record.implementation_target_branch:
+            return f"PR base branch {base_ref!r} conflicts with recorded implementation target {record.implementation_target_branch!r}"
+        return ""

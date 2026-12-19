@@ -443,3 +443,66 @@ def test_red_dependabot_with_auto_merge_disabled_enters_ordinary_capacity(flow):
     assert result.capacity_deferred is True
     assert flow.engine._get_local_job_store().get_dependabot_repair_participation_strict(REPOSITORY, NUMBER) is not None
     assert not any(request.method != "GET" for request in flow.requests)
+
+
+@pytest.mark.parametrize("case", ["disabled", "cancelled", "pending", "foreign", "ignore"])
+def test_non_actionable_dependabot_never_adopts(flow, case):
+    flow.ci = {"cancelled": "cancelled", "pending": None}.get(case, "failure")
+    flow.config.automatic_test_fix = case != "disabled"
+    flow.config.IGNORE_DEPENDABOT_PRS = case == "ignore"
+    if case == "foreign":
+        flow.pr["head"]["repo"]["full_name"] = "fork/outliner"
+    result = flow.run()
+    assert result.target_outcome is not ExplicitTargetOutcome.SUCCESS
+    assert flow.engine._get_local_job_store().get_dependabot_repair_participation_strict(REPOSITORY, NUMBER) is None
+    assert flow.slots.storage_path.read_bytes() == flow.before
+    assert not any(request.method != "GET" for request in flow.requests)
+
+
+@patch("auto_coder.dashboard.ui")
+def test_adoption_reaches_detail_and_green_before_offer_keeps_capacity_gate(mock_ui, flow):
+    flow.ci = "failure"
+    assert flow.run().capacity_deferred is True
+    store = flow.engine._get_local_job_store()
+    record = store.get_dependabot_repair_participation_strict(REPOSITORY, NUMBER)
+    assert record is not None and record.admitted_head_sha == HEAD
+    events = TraceCollector().get_snapshot(repository=REPOSITORY, item_type="pr", item_number=NUMBER).events
+    stages = [event for event in events if event.stage_id == "pr.dependabot-repair-participation"]
+    assert len(stages) == 1
+    assert stages[0].facts["head_sha"] == HEAD
+    pages = {}
+    mock_ui.page.side_effect = lambda path: lambda function: pages.setdefault(path, function)
+    init_dashboard(FastAPI(), flow.engine, REPOSITORY)
+    pages["/detail/{item_type}/{item_number}"](item_type="pr", item_number=NUMBER)
+    diagram = mock_ui.mermaid.call_args[0][0]
+    assert "Dependabot compatibility repair participation" in diagram
+    assert "deferred" in diagram
+
+    flow.ci = "success"
+    flow.pr["head"]["sha"] = "b" * 40
+    flow.pr["base"]["sha"] = "c" * 40
+    assert flow.run().capacity_deferred is True
+    assert store.get_dependabot_repair_participation_strict(REPOSITORY, NUMBER) == record
+    assert store.discover_unsettled() == ()
+    assert not any(request.method != "GET" for request in flow.requests)
+
+
+@pytest.mark.parametrize("change", ["closed", "author", "storage"])
+def test_retained_dependabot_requires_fresh_authority(flow, monkeypatch, change):
+    flow.ci = "failure"
+    assert flow.run().capacity_deferred is True
+    flow.ci = "success"
+    if change == "storage":
+        with flow.engine._get_local_job_store()._connect() as connection:
+            connection.execute("UPDATE dependabot_repair_participation SET admitted_head_sha = '' WHERE repository = ? AND pr_number = ?", (REPOSITORY, NUMBER))
+    else:
+        live = copy.deepcopy(flow.pr)
+        if change == "closed":
+            live["state"] = "closed"
+        else:
+            live["user"]["login"] = "renovate[bot]"
+        monkeypatch.setattr(flow.engine.github, "get_pull_request_metadata_strict", lambda *_: live)
+    result = flow.run()
+    assert result.target_outcome is (ExplicitTargetOutcome.DEFERRED if change == "storage" else ExplicitTargetOutcome.SKIPPED)
+    assert not result.capacity_deferred
+    assert not any(request.method != "GET" for request in flow.requests)

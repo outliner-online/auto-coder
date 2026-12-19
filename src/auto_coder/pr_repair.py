@@ -11,10 +11,13 @@ cannot recreate weaker, provider-specific wording that omits it.
 """
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from .prompt_loader import render_prompt
+
+controller_feedback_client: ContextVar[Any] = ContextVar("controller_feedback_client", default=None)
 
 
 @dataclass
@@ -26,6 +29,7 @@ class ExistingPrRepairTarget:
     head_branch: str
     base_branch: str
     head_sha: str
+    adopted_specification_id: str = ""
 
 
 def observed_existing_pr_repair_target(message: str, repository: str, pr_number: int) -> Optional[ExistingPrRepairTarget]:
@@ -36,7 +40,7 @@ def observed_existing_pr_repair_target(message: str, repository: str, pr_number:
     still preserves the complete existing-PR invariant emitted by our builder.
     """
     seed = ExistingPrRepairTarget(repository, pr_number, "__AC_HEAD_BRANCH__", "__AC_BASE_BRANCH__", "__AC_HEAD_SHA__")
-    pattern = re.escape(build_existing_pr_repair_prompt(seed, "").rstrip())
+    pattern = re.escape(_render_existing_pr_repair(seed, "").rstrip())
     for sentinel, name, expression in (("__AC_HEAD_BRANCH__", "head", r"[^`\r\n]+"), ("__AC_BASE_BRANCH__", "base", r"[^`\r\n]+"), ("__AC_HEAD_SHA__", "sha", r"[0-9a-f]{40}")):
         pieces = pattern.split(re.escape(sentinel))
         if len(pieces) < 2:
@@ -71,6 +75,7 @@ def resolve_existing_pr_repair_target(repo_name: str, pr_data: Dict[str, Any]) -
         head_branch=head_branch,
         base_branch=base_branch,
         head_sha=head_sha,
+        adopted_specification_id=str(pr_data.get("adopted_specification_id") or ""),
     )
 
 
@@ -79,6 +84,7 @@ def build_existing_pr_repair_prompt(
     details: str,
     *,
     bundle: Optional[Any] = None,
+    github_client: Any = None,
 ) -> str:
     """Render a PR-repair follow-up prompt that enforces the same-PR invariant.
 
@@ -104,6 +110,22 @@ def build_existing_pr_repair_prompt(
                 f"Bundle target '{bundle.repo_name}#{bundle.pr_number}' does not match target '{target.repo_name}#{target.pr_number}'",
             )
 
+    from .issue_context import IssueOracleResolution
+    from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+
+    if github_client is None:
+        github_client = controller_feedback_client.get()
+    contract = ManagedImplementationContracts(github_client).resolve_pr(target.repo_name, target.pr_number, require_managed=bool(target.adopted_specification_id))
+    if target.adopted_specification_id and (contract is None or contract.adoption.adoption_id != target.adopted_specification_id):
+        raise ManagedContractUnavailable("The adopted specification changed after the repair was requested")
+    if contract is not None and bundle is not None and bundle.requirement_manifest_revision and bundle.requirement_manifest_revision != IssueOracleResolution(managed_contract=contract).adopted_identity:
+        raise ManagedContractUnavailable("The bounded repair belongs to a different adopted specification")
+    if contract is not None:
+        details = render_prompt("pr.adopted_repair_context", contract=contract.render(), details=details, include_header=False)
+    return _render_existing_pr_repair(target, details)
+
+
+def _render_existing_pr_repair(target: ExistingPrRepairTarget, details: str) -> str:
     return render_prompt(
         "pr.existing_pr_repair",
         repo_name=target.repo_name,

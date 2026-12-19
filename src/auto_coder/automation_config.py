@@ -7,6 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from .development_pr_admission import DevelopmentPRAdmission
 from .issue_dispatch import DispatchResult
 from .logger_config import get_logger
 from .pr_processing_evidence import FinalGateEvidence
@@ -84,6 +85,10 @@ class AutomationConfig:
     REPORTS_DIR: str = "reports"
     TEST_SCRIPT_PATH: str = "scripts/test.sh"
     repo_name: Optional[str] = None
+    SPECIFICATION_REPOSITORY: Optional[str] = None
+    SPECIFICATION_TARGET_BRANCH: Optional[str] = None
+    SPECIFICATION_REPOSITORY_CONFLICT: Optional[str] = None
+    SPECIFICATION_REPOSITORY_ASSIGNMENTS: tuple[tuple[str, str], ...] = ()
     jules_mode: Optional[bool] = None
     CI_CANCELLATION_RECOVERY: "tuple[RecoveryPolicy, ...]" = ()
     VALIDATION_RUNNER_PROFILES: "tuple[ValidationRunnerProfile, ...] | None" = None
@@ -253,11 +258,14 @@ class AutomationConfig:
             get_issue_allowlist_from_config,
             get_jules_issue_pr_timeout_hours_from_config,
             get_jules_pr_ci_timeout_hours_from_config,
-            get_jules_speculative_parallelism_from_config,
             get_jules_wait_timeout_hours_from_config,
             get_max_concurrent_implementations_from_config,
             get_pr_allowlist_from_config,
             get_pr_repair_max_failed_corrections,
+            get_specification_repository_assignments_from_config,
+            get_specification_repository_conflict_from_config,
+            get_specification_repository_from_config,
+            get_specification_target_branch_from_config,
             get_validation_concurrency_from_config,
             get_validation_runner_profiles_from_config,
             get_verification_probe_configuration_from_config,
@@ -265,6 +273,10 @@ class AutomationConfig:
 
         effective_repo = repo_name if repo_name is not None else get_active_repo_name()
         object.__setattr__(self, "repo_name", effective_repo)
+        object.__setattr__(self, "SPECIFICATION_REPOSITORY", get_specification_repository_from_config(repo_name=effective_repo))
+        object.__setattr__(self, "SPECIFICATION_TARGET_BRANCH", get_specification_target_branch_from_config(repo_name=effective_repo))
+        object.__setattr__(self, "SPECIFICATION_REPOSITORY_CONFLICT", get_specification_repository_conflict_from_config(repo_name=effective_repo))
+        object.__setattr__(self, "SPECIFICATION_REPOSITORY_ASSIGNMENTS", get_specification_repository_assignments_from_config())
         object.__setattr__(self, "CI_CANCELLATION_RECOVERY", get_ci_cancellation_recovery_from_config(repo_name=effective_repo))
         try:
             profiles = get_validation_runner_profiles_from_config(repo_name=effective_repo)
@@ -288,7 +300,6 @@ class AutomationConfig:
         object.__setattr__(self, "JULES_WAIT_TIMEOUT_HOURS", get_jules_wait_timeout_hours_from_config(repo_name=effective_repo))
         object.__setattr__(self, "JULES_PR_CI_TIMEOUT_HOURS", get_jules_pr_ci_timeout_hours_from_config(repo_name=effective_repo))
         object.__setattr__(self, "JULES_ISSUE_PR_TIMEOUT_HOURS", get_jules_issue_pr_timeout_hours_from_config(repo_name=effective_repo))
-        object.__setattr__(self, "JULES_SPECULATIVE_PARALLELISM", get_jules_speculative_parallelism_from_config(repo_name=effective_repo))
         object.__setattr__(self, "GITHUB_ACTION_LOG_MAX_LENGTH", get_github_action_log_max_length_from_config(repo_name=effective_repo))
         implementation_limit = get_max_concurrent_implementations_from_config(repo_name=effective_repo)
         object.__setattr__(self, "MAX_CONCURRENT_IMPLEMENTATIONS", implementation_limit)
@@ -728,9 +739,6 @@ class AutomationConfig:
     # backend_with_high_score backend instead.
     # Configurable via [jules].issue_pr_timeout_hours in config.toml
     JULES_ISSUE_PR_TIMEOUT_HOURS: int = 12
-    # Number of competing Jules sessions belonging to one logical Issue owner.
-    JULES_SPECULATIVE_PARALLELISM: int = 1
-
     # GitHub Action log max length (default: 50000)
     # Configurable via [github_action].max_log_length in config.toml
     GITHUB_ACTION_LOG_MAX_LENGTH: int = 50000
@@ -776,6 +784,12 @@ class AutomationConfig:
     # Default: True (auto-merge enabled)
     AUTO_MERGE: bool = True
 
+    # Invocation-only capability, never loaded from operator configuration.
+    review_without_merge_pr_url: Optional[str] = None
+    development_pr_admission: Optional[DevelopmentPRAdmission] = None
+    review_after_ci_recovery: Optional[str] = None
+    review_recovery_receipt: Optional[Path] = None
+
     # Pipeline feature switches (defaults to True)
     issue_specification_validation: bool = True
     issue_decomposition_validation: bool = True
@@ -796,14 +810,9 @@ class AutomationConfig:
     MAX_ADVERSARIAL_VALIDATION_ATTEMPTS: Optional[int] = None
     max_adversarial_validation_attempts: Optional[int] = None
 
-    # Enable/disable auto-merge for Dependabot PRs
-    # When IGNORE_DEPENDABOT_PRS is False and this is True:
-    # - Only process dependency-bot PRs with passing tests and mergeable state
-    # - These PRs will be auto-merged automatically
-    # - Non-ready PRs are skipped (do nothing)
-    # When this is False:
-    # - Process all dependency-bot PRs, attempting to fix failing ones
-    # Default: True (auto-merge for ready Dependabot PRs enabled)
+    # Gate dependency-only processing on green, mergeable PRs. With either
+    # value, actual Dependabot PRs can enter ordinary compatibility repair
+    # on actionable CI failure when automatic fixes are enabled. Ignore wins.
     AUTO_MERGE_DEPENDABOT_PRS: bool = True
 
     # PR label copying configuration
@@ -943,6 +952,8 @@ class Candidate:
     issue_number: Optional[int] = None
     invalidation_generation: Optional[int] = None
     urgent_admission: bool = False
+    implementation_generation: Optional[str] = None
+    approval_wait_key: Optional[str] = None
 
 
 class ExplicitTargetOutcome(str, Enum):

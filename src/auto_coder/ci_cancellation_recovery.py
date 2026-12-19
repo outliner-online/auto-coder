@@ -22,6 +22,7 @@ from .github_ci_observer import ci_effect_authority, end_ci_read_phase
 from .github_controller_auth import ControllerAuthError
 from .github_request_governor import GitHubRequestGovernor
 from .logger_config import get_logger
+from .pr_automation_guard import has_pending_pr_label
 from .util.gh_cache import get_ghapi_client
 from .util.github_request_outcome import DeliveryCertainty, GitHubRequestError, boundary_hooks
 
@@ -339,10 +340,12 @@ def _result(status: str, reason: str, run: CancellationRun | None = None, job: N
     return result
 
 
-def _final_identity_current(api: Any, repository: str, pr_number: int, expected_head: str, run: CancellationRun) -> bool:
+def _final_rerun_refusal(api: Any, repository: str, pr_number: int, expected_head: str, run: CancellationRun) -> str:
     """Fence changes that arrive during the final paginated job inventory."""
     try:
         metadata = _validate_pr(api, repository, pr_number, expected_head)
+        if has_pending_pr_label(metadata.get("labels")):
+            return "pending_label"
         items = _pages(api, f"/repos/{repository}/actions/runs", "workflow_runs", head_sha=expected_head)
         applicable = []
         for item in items:
@@ -352,17 +355,19 @@ def _final_identity_current(api: Any, repository: str, pr_number: int, expected_
             _positive(item.get("run_number"))
             applicable.append(item)
         if not applicable:
-            return False
+            return "identity_changed_before_send"
         latest = max(applicable, key=lambda item: item["run_number"])
         if sum(item["run_number"] == latest["run_number"] for item in applicable) != 1:
-            return False
+            return "identity_changed_before_send"
         if latest.get("id") != run.run_id or latest.get("run_attempt") != run.attempt or latest.get("status") != "completed":
-            return False
+            return "identity_changed_before_send"
         current = _mapping(api(f"/repos/{repository}/actions/runs/{run.run_id}", verb="GET"))
         _validate_run(current, metadata, repository, pr_number, expected_head)
-        return current.get("id") == run.run_id and current.get("workflow_id") == run.workflow_id and current.get("run_attempt") == run.attempt and current.get("status") == "completed"
+        if (current.get("id"), current.get("workflow_id"), current.get("run_attempt"), current.get("status")) != (run.run_id, run.workflow_id, run.attempt, "completed"):
+            return "identity_changed_before_send"
+        return ""
     except Exception:
-        return False
+        return "identity_changed_before_send"
 
 
 def _selective_write_client(github_client: Any, repository: str, read_api: Any) -> Any:
@@ -421,9 +426,10 @@ def recover_cancelled_jobs(github_client: Any, repository: str, pr_number: int, 
                 if not fresh.available or current_run is None or current_run.status != "completed" or any(entry.status != "completed" for entry in current_run.jobs) or current_job is None:
                     claims.finish(claim.claim_id, "not_sent")
                     return _result("deferred", fresh.reason if not fresh.available else "identity_changed_before_send", run, job, claim.claim_id)
-                if not _final_identity_current(api, repository, pr_number, expected_head, current_run):
+                refusal = _final_rerun_refusal(api, repository, pr_number, expected_head, current_run)
+                if refusal:
                     claims.finish(claim.claim_id, "not_sent")
-                    return _result("deferred", "identity_changed_before_send", run, job, claim.claim_id)
+                    return _result("paused" if refusal == "pending_label" else "deferred", refusal, run, job, claim.claim_id)
                 end_ci_read_phase("cancelled-ci-selective-rerun")
                 try:
                     # GhApi's cached client routes this POST through the same

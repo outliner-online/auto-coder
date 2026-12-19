@@ -13,7 +13,8 @@ import re
 import sqlite3
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Protocol
@@ -77,6 +78,20 @@ class PendingObligation:
     @property
     def automatically_retryable(self) -> bool:
         return self.reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED}
+
+
+_ACTIVE_PENDING_CLAIM: ContextVar[PendingObligation | None] = ContextVar("active_pending_work_claim", default=None)
+
+
+def is_current_pending_work_claim(obligation: PendingObligation) -> bool:
+    """Recognize only the unchanged obligation admitted by the scheduler.
+
+    Due selection uses the scheduler's clock; consumers must not re-admit that
+    same work against a different clock. A later deferral or another identity
+    is not covered, and the running-status transition alone is not a new wait.
+    """
+    claim = _ACTIVE_PENDING_CLAIM.get()
+    return claim is not None and replace(claim, status=obligation.status) == obligation
 
 
 def default_pending_work_path() -> Path:
@@ -584,6 +599,12 @@ class PendingWorkStore:
         except Exception as exc:
             logger.error("Could not read interrupted GitHub pending obligations: {}", exc)
             raise PendingWorkPersistenceError("GitHub pending work could not be read") from exc
+
+    def has_pending_entity(self, entity: str) -> bool:
+        """Include running and blocked work without loading unrelated obligations."""
+        with _LOCK, self._connect() as connection:
+            rows = connection.execute("SELECT repository FROM github_pending_work WHERE entity = ?", (entity,))
+            return any(self._repository_key is None or repository_ownership_key(repository) == self._repository_key for (repository,) in rows)
 
     def all_pending(self) -> list[PendingObligation]:
         """Every retained obligation, for status/observability views."""
@@ -1298,7 +1319,11 @@ class PendingWorkScheduler:
                 logger.error("Could not claim GitHub pending obligation {} for dispatch: {}", key, exc)
                 return
             try:
-                outcome = await asyncio.to_thread(entry, obligation)
+                token = _ACTIVE_PENDING_CLAIM.set(obligation)
+                try:
+                    outcome = await asyncio.to_thread(entry, obligation)
+                finally:
+                    _ACTIVE_PENDING_CLAIM.reset(token)
             except Exception as exc:
                 logger.opt(exception=True).error("Stage handler {!r} raised while processing {}: {}", identity.stage, key, exc)
                 try:
@@ -1308,7 +1333,7 @@ class PendingWorkScheduler:
                 return
             try:
                 await asyncio.to_thread(self._apply_outcome, identity, outcome)
-                unchanged_issue = identity.stage == "issue-processing" and outcome == StageOutcome()
+                unchanged_issue = identity.stage == "specification-intake" and outcome == StageOutcome()
                 if unchanged_issue:
                     self._unchanged_waits[key] = (regular_expiry, generation)
                 else:

@@ -17,9 +17,12 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Union, cast
 
 import httpx
+
+if TYPE_CHECKING:
+    from .specification_product_merge import ProductMergeOutcome
 
 from . import fix_to_pass_tests_runner as fix_to_pass_tests_runner_module
 from .adversarial_validation_scheduler import AdversarialValidationScheduler
@@ -36,10 +39,16 @@ from .decomposition_validation_lifecycle import (
 )
 from .dependency_observation_cache import DEPENDENCY_OBSERVATION_TTL, DependencyObservationCache
 from .deployment_channel import repository_dispatch_authority
+from .development_pr_admission import REPOSITORY as DEVELOPMENT_REPOSITORY
+from .development_pr_admission import DevelopmentAdmissionRefused, development_pr_scope, require_admitted_pr_read
 from .entity_invalidation import (
+    EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS,
+    EXTERNAL_MERGE_APPROVAL_WAIT,
+    PROCESSING_FAILURE_BACKOFF_SECONDS,
     ClaimedInvalidation,
     CompletionOutcome,
     CompletionTransition,
+    DeferredInvalidation,
     DurableInvalidationQueue,
     EntityIdentity,
     InvalidationDisposition,
@@ -64,6 +73,7 @@ from .github_pending_work import (
     StageOutcome,
     WorkIdentity,
     get_pending_work_store,
+    is_current_pending_work_claim,
     repository_ownership_key,
 )
 from .github_request_governor import GitHubRequestDeferred, GitHubRequestGovernor, GovernorStateError
@@ -130,10 +140,15 @@ from .llm_backend_config import active_repo_context, get_pr_review_allowlist_fro
 from .local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore, LocalJobStoreUnavailable
 from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
+from .managed_family import FamilyDeferred
+from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .merge_operation_scheduler import get_merge_operation_scheduler
-from .merge_operation_state import MergeOperation
+from .merge_operation_state import EffectName, MergeOperation, OperationStatus
+from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
+from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver, PlanningPrRoleConsumer, PlanningPrRoleHandoffStore
+from .pr_automation_guard import PRAutomationRefused
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
 from .pr_processor import _create_pr_analysis_prompt as _engine_pr_prompt
 from .pr_processor import _get_pr_diff as _pr_get_diff
@@ -169,6 +184,7 @@ from .sibling_dependencies import (
     parse_blocked_by_declaration,
 )
 from .specification_analyzer import IndividualRelationshipContext
+from .specification_repository import SpecificationPairStore
 from .specification_validation_lifecycle import (
     DIAGNOSTIC_EFFECT,
     READINESS_WITHDRAWAL_EFFECT,
@@ -185,10 +201,11 @@ from .update_manager import check_for_updates_and_restart
 from .util.gh_cache import IMPLEMENTATION_READY_LABEL, GitHubClient, InvalidOpenEntitiesObservation, InvalidSubIssueRelationshipError, get_ghapi_client, is_implementation_ready, parse_parent_issue_number, parse_parent_issue_url_number, resolve_authoritative_item_type
 from .util.github_action import check_and_handle_closed_state, get_github_actions_logs_from_url, is_item_closed_on_github
 from .util.github_cache import get_github_cache
-from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read
+from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, RequestProvenance, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
+from .workflow_pr_binding import WorkflowPrBindingRepository
 
 logger = get_logger(__name__)
 
@@ -219,14 +236,14 @@ def _reconciliation_admission_deferral(error: BaseException) -> GitHubRequestDef
         # Only that explicit causal chain is authoritative: implicit or
         # suppressed ``__context__`` may belong to an unrelated programming
         # error raised while a prior deferral was being handled.
-        if not isinstance(current, ParentOperationalError):
+        if not isinstance(current, (ParentOperationalError, FamilyDeferred)):
             return None
         current = current.__cause__
     return None
 
 
 def _reconciliation_request_error(error: BaseException) -> GitHubRequestError | None:
-    """Preserve supported admission refusals and typed transport failures."""
+    """Preserve admission, transport, and received read-throttle evidence."""
     deferred = _reconciliation_admission_deferral(error)
     if deferred is not None:
         return deferred
@@ -236,7 +253,17 @@ def _reconciliation_request_error(error: BaseException) -> GitHubRequestError | 
         seen.add(id(current))
         if isinstance(current, GitHubRequestError) and current.outcome.classification is GitHubApiOutcome.TRANSPORT_FAILURE:
             return current
-        if not isinstance(current, ParentOperationalError):
+        if isinstance(current, GitHubRequestError):
+            outcome = current.outcome
+            if (
+                outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}
+                and outcome.context.method == "GET"
+                and outcome.context.kind == "read"
+                and outcome.delivery is DeliveryCertainty.HTTP_RESPONSE_RECEIVED
+                and outcome.provenance is RequestProvenance.NETWORK
+            ):
+                return current
+        if not isinstance(current, (ParentOperationalError, FamilyDeferred)):
             return None
         current = current.__cause__
     return None
@@ -253,10 +280,16 @@ STARTUP_RECONCILIATION_EFFECT = "startup-scan"
 # Pending-work stage for an Issue hierarchy/readiness evaluation interrupted by
 # a GitHub operational failure. See PR_PROCESSING_STAGE in pr_processor.py for
 # the equivalent PR-side stage.
-ISSUE_PROCESSING_STAGE = "issue-processing"
+ISSUE_PROCESSING_STAGE = "specification-intake"
 ISSUE_PROCESSING_REFRESH_EFFECT = "authoritative-refresh"
+ISSUE_PARENT_RECONCILIATION_EFFECT = "authoritative-parent-reconciliation"
 CODEX_RETRY_HANDOFF_STAGE = "codex-retry-handoff"
 CODEX_RETRY_HANDOFF_EFFECT = "joined-bookkeeping"
+
+
+def _is_issue_reconciliation_wait(obligation: PendingObligation) -> bool:
+    """Limit intake gating to admission waits and received-parent reconciliation."""
+    return obligation.reason is PendingReason.ADMISSION_DEFERRED or (obligation.reason is PendingReason.THROTTLED and ISSUE_PARENT_RECONCILIATION_EFFECT in obligation.unfinished_effects)
 
 
 def _issue_content_revision(issue_data: Dict[str, Any]) -> str:
@@ -494,7 +527,8 @@ class _PrProcessingStageHandler:
             return StageOutcome(error=exc), None
         pr_data = engine.github.get_pr_details(raw_pr)
         if pr_data.get("state") == "closed" or pr_data.get("merged") is True:
-            engine._reconcile_terminal_pr_resumption(self._repo_name, pr_data)
+            if engine._reconcile_terminal_pr_resumption(self._repo_name, pr_data) is False:
+                return StageOutcome(), None
             _record_pr_stage_result(pr_number, "pr.pending-work-resume-refresh", f"pr#{pr_number} pending-work resume refresh", Outcome.SUPERSEDED, {"reason": "PR is terminal", "state": pr_data.get("state"), "merged": pr_data.get("merged") is True})
             return StageOutcome(superseded=True), None
         current_head = str((pr_data.get("head") or {}).get("sha") or "")
@@ -580,10 +614,30 @@ class _MergeOperationResumeHandler:
             _record_pr_stage_result(pr_number, "pr.strict-refresh", f"pr#{pr_number} strict refresh", Outcome.DEFERRED, {"reason": str(exc), "phase": "merge-operation-resumption"})
             return Outcome.DEFERRED
         pr_data = engine.github.get_pr_details(raw_pr)
+        if operation.status is OperationStatus.MERGE_CONFIRMED:
+            # A closure retry never enters candidate, approval or merge dispatch.
+            from .linked_issue_closure import LinkedIssueClosureStore
+            from .pr_processor import _close_linked_issues, _confirmed_merge_commit_sha
+            from .specification_product_merge import product_merge_policy
+
+            repository = operation.identity.repository
+            receipt = operation.effect(EffectName.MERGE).receipt
+            sha = _confirmed_merge_commit_sha(repository, pr_number)
+            outcome = Outcome.DEFERRED
+            terminal = pr_data.get("number") == pr_number and pr_data.get("state") == "closed" and raw_pr.get("merged") is True
+            if terminal and sha and receipt and receipt.merge_commit_sha == sha == raw_pr.get("merge_commit_sha"):
+                policy = product_merge_policy(engine.github).reconcile(repository, pr_number)
+                if policy.permitted_to_finalize and policy.status == "unmanaged":
+                    _close_linked_issues(repository, pr_number, engine.github, confirmed_merge_commit_sha=sha, resume_only=True)
+                    if (pr_number, sha) not in LinkedIssueClosureStore().pending(repository):
+                        outcome = Outcome.COMPLETED
+            _record_pr_stage_result(pr_number, "pr.merge-operation-resume-refresh", f"pr#{pr_number} merge-operation resume refresh", outcome, {"reason": "Linked-Issue closure pending" if outcome is Outcome.DEFERRED else "Linked-Issue closure settled"})
+            return outcome
         if pr_data.get("state") == "closed" or pr_data.get("merged") is True:
             from .merge_operation_state import get_merge_operation_store
 
-            engine._reconcile_terminal_pr_resumption(operation.identity.repository, pr_data)
+            if engine._reconcile_terminal_pr_resumption(operation.identity.repository, pr_data) is False:
+                return Outcome.DEFERRED
             get_merge_operation_store().supersede(operation.identity)
             _record_pr_stage_result(pr_number, "pr.merge-operation-resume-refresh", f"pr#{pr_number} merge-operation resume refresh", Outcome.SUPERSEDED, {"reason": "PR is terminal", "state": pr_data.get("state"), "merged": pr_data.get("merged") is True})
             return Outcome.SUPERSEDED
@@ -591,12 +645,12 @@ class _MergeOperationResumeHandler:
 
         guard = _pr_automation_decision(engine.github, operation.identity.repository, pr_number)
         if not guard.allowed:
-            if guard.stopped:
+            if guard.blocked:
                 try:
                     _reconcile_guarded_merge(engine.github, operation.identity.repository, pr_number)
                 except Exception as exc:
                     logger.warning("Stopped PR merge receipt remains unresolved: {}", exc)
-            return Outcome.BLOCKED if guard.stopped else Outcome.DEFERRED
+            return Outcome.BLOCKED if guard.blocked else Outcome.DEFERRED
         current_head = str((pr_data.get("head") or {}).get("sha") or "")
         if current_head and current_head != operation.expected_head_sha:
             # A newer head invalidates this operation's own execution
@@ -604,7 +658,12 @@ class _MergeOperationResumeHandler:
             # new head on its own terms rather than this handler fabricating
             # a re-evaluation for it (REQ-006).
             from .merge_operation_state import get_merge_operation_store
+            from .specification_product_merge import product_merge_policy
 
+            observed = product_merge_policy(engine.github, operations=get_merge_operation_store()).reconcile(operation.identity.repository, pr_number)
+            if not observed.open_for_attempt and not observed.permitted_to_finalize:
+                _record_pr_stage_result(pr_number, "pr.merge-operation-resume-refresh", f"pr#{pr_number} merge-operation resume refresh", Outcome.DEFERRED, {"reason": observed.reason})
+                return Outcome.DEFERRED
             get_merge_operation_store().supersede(operation.identity)
             _record_pr_stage_result(
                 pr_number,
@@ -658,6 +717,10 @@ class _IssueProcessingStageHandler:
                 ISSUE_PROCESSING_STAGE,
             )
             return StageOutcome()
+        if engine._future_issue_provider_read_wait(self._repo_name, issue_number) is not None:
+            # Ordinary native invalidation custody already owns the next full
+            # evaluation. Do not spend another authority read on this wake.
+            return StageOutcome(completed_effects=obligation.unfinished_effects)
         try:
             fresh_issue = engine.github.get_issue_dispatch_snapshot_strict(self._repo_name, issue_number)
         except GitHubRequestError as exc:
@@ -680,6 +743,9 @@ class _IssueProcessingStageHandler:
         except Exception as exc:
             logger.opt(exception=True).warning("Issue pending-work evaluation failed repository={} issue={}", self._repo_name, issue_number)
             return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error=str(exc))
+        if result.dispatch_result is not None and result.dispatch_result.read_deferral is not None:
+            engine._retain_issue_provider_read_wait(result, obligation.not_before)
+            return StageOutcome(completed_effects=obligation.unfinished_effects)
         if result.target_outcome is ExplicitTargetOutcome.DEFERRED or result.error:
             if result.error:
                 logger.warning(
@@ -690,6 +756,17 @@ class _IssueProcessingStageHandler:
                     result.error,
                 )
             if isinstance(result.failure, GitHubRequestError):
+                if _reconciliation_admission_deferral(result.failure) is not None:
+                    retained = get_pending_work_store(self._repo_name).get(obligation.identity)
+                    if retained is not None and retained.reason is PendingReason.ADMISSION_DEFERRED and retained.not_before > obligation.not_before:
+                        return StageOutcome()
+                if result.failure.outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
+                    retained = get_pending_work_store(self._repo_name).get(obligation.identity)
+                    if retained is not None and retained.reason in {PendingReason.THROTTLED, PendingReason.RETRIES_EXHAUSTED} and retained.throttle_attempts > obligation.throttle_attempts:
+                        # Common admission already retained this received throttle.
+                        # Keep its deadline/budget instead of spending the same
+                        # response twice or overwriting it as evaluation_failed.
+                        return StageOutcome()
                 return StageOutcome(error=result.failure)
             if result.error:
                 return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error=result.error)
@@ -724,254 +801,20 @@ class _CodexRetryHandoffStageHandler:
 
 
 class _ValidationPublicationStageHandler:
-    """Resumes an Issue specification/decomposition BLOCKED publication.
-
-    This is the effect-level counterpart to ``_IssueProcessingStageHandler``:
-    it owns exactly the two independently-trackable effects a BLOCKED
-    decision requires (the diagnostic comment and, when applicable, the
-    parent readiness withdrawal), durably completed one at a time via
-    ``PendingWorkStore.complete_effect`` from inside
-    ``SpecificationValidationLifecycle.apply_blocked``/``apply_inherited_blocked``
-    (Issue #1923, REQ-001, REQ-002, REQ-007).
-
-    Recovery re-derives the current decision from scratch -- issue snapshot,
-    hierarchy, and the durably-saved decision keyed by a freshly recomputed
-    identity -- exactly as a fresh evaluation would (REQ-005). A revision
-    mismatch (edited title/body, changed hierarchy, or a new readiness
-    submission) supersedes the retained obligation rather than authorizing
-    stale effects (REQ-003).
-    """
+    """History-only adapter for callers inspecting retired publication stages."""
 
     def __init__(self, engine: "AutomationEngine", repo_name: str) -> None:
-        self._engine = engine
         self._repo_name = repo_name
 
     def dispatch(self, obligation: PendingObligation) -> StageOutcome:
         _require_handler_repository(self._repo_name, obligation)
-        return self._run(obligation)
+        return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error="Issue-body review publication is retired; submit work to its specification repository")
 
-    def recover(self, obligation: PendingObligation) -> StageOutcome:
-        _require_handler_repository(self._repo_name, obligation)
-        return self._run(obligation)
-
-    def _run(self, obligation: PendingObligation) -> StageOutcome:
-        repo_name = self._repo_name
-        entity = obligation.identity.entity
-        issue_number: Optional[int] = None
-        if entity.startswith("issue:"):
-            try:
-                issue_number = int(entity.split(":", 1)[1])
-            except ValueError:
-                issue_number = None
-        if issue_number is None:
-            logger.warning("Malformed validation-publication pending-work identity {!r}; discarding obligation", entity)
-            return StageOutcome(superseded=True)
-        try:
-            handle_cm = get_trace_collector().start_execution(
-                repository=repo_name,
-                item_type="issue",
-                item_number=issue_number,
-                origin="validation-publication-resumption",
-                stage_id="issue.validation-publication-resume",
-                label=f"issue#{issue_number} validation-publication resumption",
-            )
-        except Exception:
-            logger.opt(exception=True).debug("Diagnostic trace recording failed opening execution scope for issue#{}; continuing untraced", issue_number)
-            return self._run_impl(obligation, issue_number)
-        with handle_cm as handle:
-            outcome = self._run_impl(obligation, issue_number)
-            try:
-                if outcome.error is not None:
-                    handle.set_outcome(Outcome.DEFERRED)
-                elif outcome.superseded:
-                    handle.set_outcome(Outcome.SUPERSEDED)
-                elif outcome.completed_effects:
-                    handle.set_outcome(Outcome.COMPLETED)
-                else:
-                    handle.set_outcome(Outcome.DEFERRED)
-            except Exception:
-                logger.opt(exception=True).debug("Diagnostic trace recording failed finishing execution scope for issue#{}; continuing", issue_number)
-            return outcome
-
-    def _run_impl(self, obligation: PendingObligation, issue_number: int) -> StageOutcome:
-        engine = self._engine
-        repo_name = self._repo_name
-        try:
-            fresh_issue = engine.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-        except GitHubRequestError as exc:
-            return StageOutcome(error=exc)
-        if not isinstance(fresh_issue, dict) or fresh_issue.get("number") != issue_number or "pull_request" in fresh_issue:
-            return StageOutcome(superseded=True)
-        if not engine._is_authoritatively_open_issue(fresh_issue):
-            # Closure withdraws undelivered individual effects. Confirmed
-            # receipts already completed in PendingWorkStore remain intact.
-            return StageOutcome(superseded=True)
-        title = str(fresh_issue.get("title") or "")
-        body = str(fresh_issue.get("body") or "")
-        validator = engine._get_specification_validator(repo_name)
-        parent_number = engine._get_authoritative_parent_number(repo_name, issue_number, fresh_issue)
-        relationship_context = None
-        authoritative_set: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]] = None
-        if parent_number is not None:
-            try:
-                authoritative_set = engine._fetch_authoritative_decomposition_set(repo_name, parent_number)
-            except GitHubRequestError as exc:
-                return StageOutcome(error=exc)
-            if authoritative_set is not None:
-                relationship_context = engine._child_review_context(*authoritative_set, issue_number)
-        fresh_identity = validator.identity(issue_number, title, body, relationship_context)
-        if fresh_identity.key != obligation.identity.revision:
-            # An edited Issue, a changed hierarchy, or a new readiness
-            # submission produces a different identity; the retained
-            # obligation described a now-obsolete result (REQ-003, REQ-005).
-            return StageOutcome(superseded=True)
-        decision = validator.store.get(fresh_identity)
-        if decision is None or decision.verdict != "BLOCKED":
-            return StageOutcome(superseded=True)
-        try:
-            if parent_number is not None:
-
-                def _set_is_current() -> bool:
-                    latest = engine._fetch_authoritative_decomposition_set(repo_name, parent_number)
-                    if latest is None or not engine._is_open_issue(latest[0]) or not is_implementation_ready(latest[0]) or issue_number not in {child.get("number") for child in latest[1]}:
-                        return False
-                    relationship = engine._child_review_context(*latest, issue_number)
-                    return validator.identity(issue_number, title, body, relationship) == decision.identity
-
-                side_effect_error = validator.apply_inherited_blocked(engine.github, decision, _set_is_current)
-            else:
-                side_effect_error = validator.apply_blocked(engine.github, decision, lambda: engine._standalone_validation_is_current(repo_name, decision))
-        except GitHubRequestError as exc:
-            issue_review_audit.record_effect(
-                repository=repo_name,
-                target_number=issue_number,
-                review_kind=issue_review_audit.REVIEW_KIND_ISSUE_SPECIFICATION,
-                generation_key=decision.identity.key,
-                policy_identity=decision.identity.policy_identity,
-                disposition="failed",
-                details={"recovery": True, "error": str(exc)},
-            )
-            return StageOutcome(error=exc)
-        issue_review_audit.record_effect(
-            repository=repo_name,
-            target_number=issue_number,
-            review_kind=issue_review_audit.REVIEW_KIND_ISSUE_SPECIFICATION,
-            generation_key=decision.identity.key,
-            policy_identity=decision.identity.policy_identity,
-            disposition="failed" if side_effect_error else "unknown",
-            details={"recovery": True, "error": side_effect_error},
-        )
-        if side_effect_error:
-            logger.warning("Validation publication effects remain incomplete for Issue #{}: {}", issue_number, side_effect_error)
-            return StageOutcome()
-        current = get_pending_work_store(repo_name).get(obligation.identity)
-        if current is None:
-            # Every effect this obligation named has been durably completed
-            # via complete_effect() from inside apply_blocked/apply_inherited_blocked.
-            return StageOutcome(completed_effects=obligation.unfinished_effects)
-        return StageOutcome()
+    recover = dispatch
 
 
-class _DecompositionPublicationStageHandler:
-    """Resumes a decomposition (parent-set) BLOCKED publication.
-
-    Mirrors ``_ValidationPublicationStageHandler`` but reconstructs a fresh
-    ``DecompositionIdentity`` from the authoritative parent/direct-child set
-    rather than an individual ``ValidationIdentity`` (Issue #2026, REQ-007):
-    the inspected specification-only resumption handler never reached
-    decomposition decisions, so their publication effects had no recovery
-    path at all before this handler existed.
-    """
-
-    def __init__(self, engine: "AutomationEngine", repo_name: str) -> None:
-        self._engine = engine
-        self._repo_name = repo_name
-
-    def dispatch(self, obligation: PendingObligation) -> StageOutcome:
-        _require_handler_repository(self._repo_name, obligation)
-        return self._run(obligation)
-
-    def recover(self, obligation: PendingObligation) -> StageOutcome:
-        _require_handler_repository(self._repo_name, obligation)
-        return self._run(obligation)
-
-    def _run(self, obligation: PendingObligation) -> StageOutcome:
-        repo_name = self._repo_name
-        entity = obligation.identity.entity
-        parent_number: Optional[int] = None
-        if entity.startswith("issue:"):
-            try:
-                parent_number = int(entity.split(":", 1)[1])
-            except ValueError:
-                parent_number = None
-        if parent_number is None:
-            logger.warning("Malformed decomposition-publication pending-work identity {!r}; discarding obligation", entity)
-            return StageOutcome(superseded=True)
-        try:
-            handle_cm = get_trace_collector().start_execution(
-                repository=repo_name,
-                item_type="issue",
-                item_number=parent_number,
-                origin="decomposition-publication-resumption",
-                stage_id="issue.decomposition-publication-resume",
-                label=f"issue#{parent_number} decomposition-publication resumption",
-            )
-        except Exception:
-            logger.opt(exception=True).debug("Diagnostic trace recording failed opening execution scope for issue#{}; continuing untraced", parent_number)
-            return self._run_impl(obligation, parent_number)
-        with handle_cm as handle:
-            outcome = self._run_impl(obligation, parent_number)
-            try:
-                if outcome.error is not None:
-                    handle.set_outcome(Outcome.DEFERRED)
-                elif outcome.superseded:
-                    handle.set_outcome(Outcome.SUPERSEDED)
-                elif outcome.completed_effects:
-                    handle.set_outcome(Outcome.COMPLETED)
-                else:
-                    handle.set_outcome(Outcome.DEFERRED)
-            except Exception:
-                logger.opt(exception=True).debug("Diagnostic trace recording failed finishing execution scope for issue#{}; continuing", parent_number)
-            return outcome
-
-    def _run_impl(self, obligation: PendingObligation, parent_number: int) -> StageOutcome:
-        repo_name = self._repo_name
-        engine = self._engine
-        try:
-            authoritative_set = engine._fetch_authoritative_decomposition_set(repo_name, parent_number)
-        except GitHubRequestError as exc:
-            return StageOutcome(error=exc)
-        if authoritative_set is None or not engine._is_open_issue(authoritative_set[0]):
-            return StageOutcome(superseded=True)
-        validator = engine._get_decomposition_validator(repo_name)
-        fresh_identity = validator.identity(*authoritative_set)
-        if fresh_identity.key != obligation.identity.revision:
-            # An edited parent/child, a changed membership, or a new
-            # readiness submission produces a different identity; the
-            # retained obligation described a now-obsolete result.
-            return StageOutcome(superseded=True)
-        decision = validator.store.get(fresh_identity)
-        if decision is None or decision.verdict != "BLOCKED":
-            return StageOutcome(superseded=True)
-        side_effect_error = validator.apply_blocked(engine.github, decision, lambda number: engine._fetch_authoritative_decomposition_set(repo_name, number))
-        issue_review_audit.record_effect(
-            repository=repo_name,
-            target_number=parent_number,
-            review_kind=issue_review_audit.REVIEW_KIND_ISSUE_DECOMPOSITION,
-            generation_key=decision.identity.key,
-            policy_identity=decision.identity.policy_identity,
-            disposition="failed" if side_effect_error else "unknown",
-            details={"recovery": True, "error": side_effect_error},
-        )
-        if side_effect_error:
-            logger.warning("Decomposition publication effects remain incomplete for parent Issue #{}: {}", parent_number, side_effect_error)
-            return StageOutcome()
-        current = get_pending_work_store(repo_name).get(obligation.identity)
-        if current is None:
-            # Every effect this obligation named has been durably completed
-            # via complete_effect() from inside apply_blocked.
-            return StageOutcome(completed_effects=obligation.unfinished_effects)
-        return StageOutcome()
+class _DecompositionPublicationStageHandler(_ValidationPublicationStageHandler):
+    """Historical decomposition publications have the same disposition."""
 
 
 class EngineLifecycle(str, Enum):
@@ -1100,6 +943,8 @@ class AutomationEngine:
         # Claiming advances the deadline before store access so a broken store
         # cannot turn the producer into a cleanup retry hot loop.
         self._next_local_job_workspace_reclamation = time.monotonic() + LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS
+        self.planning_pr_observation_consumer: Optional[Callable[[PlanningPrObservation], bool]] = None
+        self._planning_pr_role_consumers: Dict[str, PlanningPrRoleConsumer] = {}
 
         # Note: Report directories are created per repository,
         # so we do not create one here (created in _save_report)
@@ -1425,6 +1270,10 @@ class AutomationEngine:
         current_identity: Optional[str] = None
 
         def snapshot_generation(snapshot: Dict[str, Any]) -> str:
+            from .managed_family_admission import has_family_role
+
+            if has_family_role(repo_name, issue_number, self.github):
+                return self._compute_implementation_generation(repo_name, snapshot, None)
             parent_number = self._get_authoritative_parent_number(repo_name, issue_number, snapshot)
             family_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number) if parent_number is not None else None
             return self._compute_implementation_generation(repo_name, snapshot, family_set)
@@ -1439,6 +1288,12 @@ class AutomationEngine:
             refreshed = self._authorize_stale_jules_dispatch(repo_name, issue_number, current_snapshot)
             if refreshed is None:
                 return None
+            from .managed_family_admission import has_family_role
+
+            if has_family_role(repo_name, issue_number, self.github):
+                current_snapshot = refreshed
+                current_identity = self._compute_implementation_generation(repo_name, refreshed, None)
+                return current_identity
             parent_number = self._get_authoritative_parent_number(repo_name, issue_number, refreshed)
             family_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number) if parent_number is not None else None
             relationship = self._child_review_context(*family_set, issue_number) if family_set is not None else None
@@ -1458,8 +1313,18 @@ class AutomationEngine:
         def dispatch(_retry: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
             from . import issue_processor
             from .cli_helpers import create_high_score_backend_manager
+            from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
             result = CandidateProcessingResult(type="issue", number=issue_number, success=True)
+            execution_id = slots.current_execution_id(owner) or ""
+            try:
+                managed = ManagedImplementationContracts(self.github).resolve_attempt(repo_name, issue_number, execution_id, incarnation=execution_id, slots=slots)
+            except ManagedContractUnavailable as exc:
+                result.success = False
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.cloud_submission_not_started = True
+                result.actions = [f"Deferred Jules replacement: {exc}"]
+                return result
             try:
                 attempt = issue_processor.increment_attempt(repo_name, issue_number)
                 result.actions.append(f"Incremented attempt for issue #{issue_number} to {attempt}")
@@ -1470,6 +1335,7 @@ class AutomationEngine:
             if backend_manager is None:
                 logger.warning("backend_with_high_score is not configured; using the default backend for the Jules fallback")
             issue_data.update(current_snapshot)
+            contract_args: dict[str, Any] = {"managed_contract": managed, "specification_pair": managed.adoption.pair, "implementation_attempt": execution_id, "implementation_incarnation": execution_id} if managed is not None else {}
             result.actions.extend(
                 issue_processor._take_issue_actions(
                     repo_name,
@@ -1478,6 +1344,7 @@ class AutomationEngine:
                     self.github,
                     backend_manager=backend_manager,
                     implementation_slots=slots,
+                    **contract_args,
                 )
             )
             return result
@@ -1740,6 +1607,11 @@ class AutomationEngine:
             return completed, reason
 
         try:
+            from .managed_family import ManagedFamilyStore
+            from .managed_family_admission import complete_managed_family
+
+            if ManagedFamilyStore().by_root(repo_name, parent_number) is not None:
+                return record(*complete_managed_family(self.github, repo_name, parent_number))
             current = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
             if current is None:
                 return record(False, "authoritative parent/direct-child state is unavailable")
@@ -1749,6 +1621,14 @@ class AutomationEngine:
             decomposition = self._get_decomposition_validator(repo_name)
             if decomposition_decision.verdict != "READY" or decomposition.identity(parent, children) != decomposition_decision.identity:
                 return record(False, "decomposition validation identity is stale or is not READY")
+            from .managed_work_settlement import ManagedWorkSettlementService
+
+            settlements = ManagedWorkSettlementService(self.github)
+            family = [settlements.read(repo_name, int(child["number"])) for child in children]
+            if any(child.managed for child in family):
+                for child_result in family:
+                    if not child_result.verified_product_delivery or not child_result.cleanup_settled:
+                        return record(False, f"Child #{child_result.issue_number} awaits verified product delivery and specification cleanup")
             individual = self._get_specification_validator(repo_name)
             for child in children:
                 number = child.get("number")
@@ -1804,8 +1684,8 @@ class AutomationEngine:
 
         Native-parent discovery occurs more than once during common Issue
         admission, including after the per-Issue generation lock is acquired.
-        Keep this narrow boundary shared so every lookup converts only the
-        explicitly supported, definitely-unsent refusal while all other
+        Keep this narrow boundary shared so every lookup preserves supported
+        admission, transport, and received read-throttle evidence while other
         failures retain their normal error behavior.
         """
         try:
@@ -1951,6 +1831,15 @@ class AutomationEngine:
 
     def _reconcile_sibling_dependencies(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> DependencySatisfaction:
         """Materialize and gate a complete sibling dependency family from live REST evidence."""
+        from .managed_family_admission import managed_family_gate
+
+        admission = managed_family_gate(self.github, repo_name, issue_number)
+        if admission is not None:
+            if admission.eligible:
+                return DependencySatisfaction.SATISFIED
+            if admission.status == "blocked":
+                return DependencySatisfaction.INVALID
+            return DependencySatisfaction.UNAVAILABLE if admission.status == "deferred" else DependencySatisfaction.WAITING
         parent_decl = parse_parent_declaration(snapshot.get("body"))
         if parent_decl.status is ParentDeclarationStatus.SUPPORTED:
             snapshot = self._reconcile_parent_issue(repo_name, issue_number, snapshot)
@@ -2070,90 +1959,8 @@ class AutomationEngine:
             return graph.results.get(issue_number, next(iter(graph.results.values()))).satisfaction
 
     def _preflight_explicit_issue_relationships(self, repo_name: str, issue_number: int, *, refresh_all: bool = False) -> Dict[str, Any]:
-        """Complete the target hierarchy using cache-aware discovery at --only startup.
-
-        This deliberately performs no validation or implementation work.  The
-        repository-wide discovery only finds declarations which can
-        change the target's native direct-child set; all policy decisions happen
-        later, from a validated HTTP snapshot. Normal callers use cached discovery;
-        explicit startup honors discovery and related-Issue HTTP cache expiry.
-        """
-        enumerator = getattr(self.github, "get_open_issue_declarations", None)
-        if not callable(enumerator):
-            raise ParentOperationalError("open-Issue discovery is unavailable")
-        try:
-            discovery = enumerator(repo_name)
-            open_entities = discovery
-            if not isinstance(open_entities, list):
-                raise ParentOperationalError("open-Issue discovery was malformed")
-            declarations = {}
-            for entity in open_entities:
-                number = entity.get("number") if isinstance(entity, dict) else None
-                if not isinstance(number, int) or isinstance(number, bool) or number in declarations:
-                    raise ParentOperationalError("open-Issue discovery contained an invalid or duplicate Issue")
-                declarations[number] = parse_parent_declaration(entity.get("body"))
-
-            target = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-            if not isinstance(target, dict) or target.get("number") != issue_number or "pull_request" in target:
-                raise ParentOperationalError(f"explicit Issue #{issue_number} could not be confirmed")
-            declarations[issue_number] = parse_parent_declaration(target.get("body"))
-            if declarations[issue_number].status is ParentDeclarationStatus.INVALID:
-                raise ParentSpecificationError(f"Issue #{issue_number}: {declarations[issue_number].reason or 'invalid Parent-Issue declaration'}")
-            target_native = self.github.get_parent_issue_details_strict(repo_name, issue_number)
-            native_parent = target_native.get("number") if isinstance(target_native, dict) else None
-            target_declaration = declarations[issue_number]
-            declared_parent = target_declaration.parent_number if target_declaration.status is ParentDeclarationStatus.SUPPORTED else None
-            if isinstance(native_parent, int) and isinstance(declared_parent, int) and native_parent != declared_parent:
-                raise ParentSpecificationError(f"Parent-Issue declaration #{declared_parent} conflicts with native parent #{native_parent}")
-            affected_parent = declared_parent if isinstance(declared_parent, int) else native_parent
-
-            target_children = self.github.get_direct_sub_issues_strict(repo_name, issue_number)
-            if not isinstance(target_children, list):
-                raise ParentOperationalError(f"cannot establish direct-child membership for Issue #{issue_number}")
-            native_child_numbers: set[int] = set()
-            for child in target_children:
-                child_number = child.get("number") if isinstance(child, dict) else None
-                if isinstance(child_number, int) and not isinstance(child_number, bool):
-                    native_child_numbers.add(child_number)
-            if len(native_child_numbers) != len(target_children):
-                raise ParentOperationalError(f"direct-child membership for Issue #{issue_number} was malformed")
-            if affected_parent is None and (native_child_numbers or any(declaration.parent_number == issue_number for declaration in declarations.values())):
-                affected_parent = issue_number
-
-            if affected_parent is not None:
-                self._reconcile_parent_issue(repo_name, issue_number, target)
-                if refresh_all:
-                    # Materialize newly discovered declarations even when they
-                    # are absent from both the list cache and native membership.
-                    for number, declaration in sorted(declarations.items()):
-                        if number == issue_number or declaration.parent_number != affected_parent:
-                            continue
-                        snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, number)
-                        current_declaration = parse_parent_declaration(snapshot.get("body"))
-                        if self._is_open_issue(snapshot) and current_declaration.status is ParentDeclarationStatus.SUPPORTED and current_declaration.parent_number == affected_parent:
-                            self._reconcile_parent_issue(repo_name, number, snapshot)
-                authoritative_set = self._fetch_authoritative_decomposition_set(repo_name, affected_parent)
-                if authoritative_set is None:
-                    raise ParentOperationalError(f"cannot re-read reconciled hierarchy for parent #{affected_parent}")
-
-            refreshed = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-            if not isinstance(refreshed, dict) or refreshed.get("number") != issue_number or "pull_request" in refreshed:
-                raise ParentOperationalError("GitHub returned an ambiguous explicit target after relationship preflight")
-            if refresh_all:
-                _record_issue_stage_result(
-                    issue_number,
-                    "issue.explicit-relationship-discovery",
-                    f"issue#{issue_number} explicit relationship discovery",
-                    Outcome.COMPLETED,
-                    {"discovery_source": "cache-aware-open-issue-list", "discovery_payload": "issue-bodies", "relationship_reads": "http-cache-freshness", "live_scope": "target-and-related-family", "authorizes_execution": False},
-                )
-            return refreshed
-        except ParentSpecificationError:
-            raise
-        except ParentOperationalError:
-            raise
-        except Exception as exc:
-            raise ParentOperationalError(f"explicit relationship preflight failed: {exc}") from exc
+        """Read explicit Issue intent without synchronizing declarations into GitHub."""
+        return self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
 
     @staticmethod
     def _traced_validation_job(
@@ -2327,6 +2134,79 @@ class AutomationEngine:
         )
         return decision
 
+    def capture_confirmed_issue_objective(
+        self,
+        repo_name: str,
+        snapshot: Dict[str, Any],
+        submission_identity: str,
+    ) -> None:
+        """Capture the identified owner-approved revision at readiness intake."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        source = submission_source_identity(snapshot, submission_identity)
+        store = self._get_specification_validator(repo_name).objective_store
+        body = str(snapshot.get("body") or "")
+        # Readiness proves initial submission, not a fresh scope preflight.
+        # Conflicting wording waits for the explicit scope request/decision flow.
+        title = snapshot.get("title")
+        store.capture_submission(number, body, source, title=title if isinstance(title, str) else None)
+
+    def mark_issue_objective_submission_pending(self, repo_name: str, snapshot: Dict[str, Any], source_identity: str) -> None:
+        """Persist readiness intake without claiming that its actor approved text."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        self._get_specification_validator(repo_name).objective_store.mark_submission_pending(number, source_identity)
+
+    def require_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> None:
+        """Require intake evidence without treating a later dispatch read as submission."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        self._get_specification_validator(repo_name).objective_store.require_confirmed_submission(
+            number,
+            str(snapshot.get("body") or ""),
+        )
+
+    def has_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> bool:
+        """Return whether this Issue belongs to a captured readiness submission."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        return self._get_specification_validator(repo_name).objective_store.has_confirmed_submission(number)
+
+    def _requires_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> bool:
+        """Require attributable submission evidence, including for legacy work."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        return True
+
+    def _require_confirmed_issue_objectives(self, repo_name: str, members: Sequence[dict[str, object]]) -> None:
+        """Check durable intake before a review can establish baseline history."""
+        try:
+            for member in members:
+                if self._requires_confirmed_issue_objective(repo_name, member):
+                    self.require_confirmed_issue_objective(repo_name, member)
+        except (OSError, ValueError) as exc:
+            raise ObjectiveSubmissionUnavailable(str(exc)) from exc
+
+    def _review_objectives_available(self, repo_name: str, target_number: int, members: Sequence[dict[str, object]]) -> bool:
+        """Keep resumed review work pending without manufacturing legacy evidence."""
+        try:
+            self._require_confirmed_issue_objectives(repo_name, members)
+        except ObjectiveSubmissionUnavailable:
+            _record_issue_stage_result(
+                target_number,
+                "issue.readiness-admission",
+                f"issue#{target_number} readiness admission",
+                Outcome.DEFERRED,
+                {"reason": "Deferred - confirmed Objective submission requires owner decision"},
+            )
+            return False
+        return True
+
     def _schedule_parent_validations(
         self,
         repo_name: str,
@@ -2342,6 +2222,7 @@ class AutomationEngine:
         """
         parent, children = authoritative_set
         parent_number = int(parent["number"])
+        self._require_confirmed_issue_objectives(repo_name, (parent, *children))
         if isinstance(self.github, GitHubClient):
             waiting = False
             for member in [parent, *children]:
@@ -2619,245 +2500,14 @@ class AutomationEngine:
         target_only: bool = False,
         relationships_preflight_done: bool = False,
     ) -> None:
-        """Materialize validation evidence triggered by one authoritative child change.
-
-        Webhooks invalidate only the edited Issue.  Resolve its live relationship
-        before closed-state and implementation-owner filtering so those concerns
-        cannot consume the invalidation without validating the changed set.
-        """
-        declaration = parse_parent_declaration(snapshot.get("body"))
-        if isinstance(self.github, GitHubClient) and not relationships_preflight_done:
-            snapshot = self._preflight_explicit_issue_relationships(repo_name, issue_number)
-            declaration = parse_parent_declaration(snapshot.get("body"))
-        parent_number = self._get_authoritative_parent_number(repo_name, issue_number, snapshot)
-        # This eager hook exists to discover a submitted identity. An unrelated
-        # non-ready leaf has none, so leave its full reconciliation to the common
-        # dispatch path rather than adding redundant authoritative reads.
-        if parent_number is None and declaration.status is ParentDeclarationStatus.ABSENT:
-            return
-        snapshot = self._reconcile_parent_issue(repo_name, issue_number, snapshot)
-        parent_number = self._get_authoritative_parent_number(repo_name, issue_number, snapshot)
-        if parent_number is None:
-            return
-        authoritative_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
-        if authoritative_set is None or issue_number not in {child.get("number") for child in authoritative_set[1]}:
-            return
-        if not is_implementation_ready(authoritative_set[0]):
-            return
-        if self._defer_initial_issue_stabilization(repo_name, authoritative_set[0]):
-            return
-        if target_only:
-            decomposition_job, child_jobs = self._schedule_parent_validations(
-                repo_name,
-                authoritative_set,
-                selected_child_number=issue_number,
-                scheduler=self.review_scheduler,
-            )
-        else:
-            decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, authoritative_set, scheduler=self.review_scheduler)
-        # Do not acknowledge the durable invalidation until every missing
-        # identity has either persisted reusable evidence or returned ERROR.
-        failures: list[str] = []
-        try:
-            decomposition_decision, child_decisions = self._join_parent_validations(decomposition_job, child_jobs)
-            if decomposition_decision is not None and decomposition_decision.verdict == "ERROR":
-                reason = f": {decomposition_decision.remediation_reason}" if decomposition_decision.remediation_reason else ""
-                failures.append(f"decomposition validation failed{reason}")
-            failed_children: list[str] = []
-            for num, decision in sorted(child_decisions.items()):
-                if decision.verdict == "ERROR":
-                    reason = f": {decision.remediation_reason}" if decision.remediation_reason else ""
-                    failed_children.append(f"#{num}{reason}")
-            if failed_children:
-                failures.append(f"individual validation failed for {', '.join(failed_children)}")
-        except ValidationAdmissionDeferred:
-            failures.append("validation was deferred")
-        except Exception as exc:
-            logger.exception("Parent validations join failed: %s", exc)
-            failures.append(f"validation raised {type(exc).__name__}")
-        if failures:
-            raise RuntimeError(f"validation batch incomplete while processing child invalidation: {', '.join(failures)}")
+        """Submitted family verification is performed by the normal specification intake."""
+        return None
 
     def _authorize_stale_jules_dispatch(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Apply set, ordering, and Issue authorization to daemon replacement work."""
-        current = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-        if not isinstance(current, dict) or current.get("number") != issue_number or not self._is_open_issue(current):
-            return None
-        if isinstance(self.github, GitHubClient) and parse_parent_declaration(current.get("body")).status is not ParentDeclarationStatus.ABSENT:
-            try:
-                current = self._reconcile_parent_issue(repo_name, issue_number, current)
-            except (ParentSpecificationError, ParentOperationalError):
-                return None
+        from .managed_family_admission import managed_family_gate
 
-        direct_children = self.github.get_direct_sub_issues_strict(repo_name, issue_number)
-        if not isinstance(direct_children, list):
-            return None
-        # A stale parent session cannot be replaced as standalone work. Analyze
-        # the newly observed submission, but leave child selection to the normal
-        # sequential candidate workflow.
-        if direct_children:
-            if is_implementation_ready(current):
-                if self._get_decomposition_validator(repo_name).is_reissue_required(issue_number) is True:
-                    return None
-                if self._defer_initial_issue_stabilization(repo_name, current):
-                    return None
-                authoritative_set = self._fetch_authoritative_decomposition_set(repo_name, issue_number)
-                if authoritative_set is None:
-                    return None
-                if self._is_issue_decomposition_validation_enabled(repo_name):
-                    parent_validator = self._get_decomposition_validator(repo_name)
-                    decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, authoritative_set)
-                    parent_decision, _ = self._join_parent_validations(decomposition_job, child_jobs)
-                    if parent_decision is not None and parent_decision.verdict == "BLOCKED":
-                        self._authorize_and_apply_decomposition_blocked(
-                            parent_validator,
-                            self.github,
-                            parent_decision,
-                            lambda number: self._fetch_authoritative_decomposition_set(repo_name, number),
-                        )
-            return None
-
-        parent_number = self._get_authoritative_parent_number(repo_name, issue_number, current)
-        decomposition_validator: Optional[DecompositionValidationLifecycle] = None
-        decomposition_decision: Optional[DecompositionDecision] = None
-        joined_child_decisions: dict[int, ValidationDecision] = {}
-        decomposition_enabled = self._is_issue_decomposition_validation_enabled(repo_name)
-        if parent_number is not None:
-            authoritative_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
-            if authoritative_set is None or issue_number not in {child.get("number") for child in authoritative_set[1]}:
-                return None
-            # A native child is authorized only through a live submitted parent;
-            # its own label is never a fallback after the parent is withdrawn.
-            if not self._is_open_issue(authoritative_set[0]) or not is_implementation_ready(authoritative_set[0]):
-                return None
-            if self._defer_initial_issue_stabilization(repo_name, authoritative_set[0]):
-                return None
-            decomposition_validator = self._get_decomposition_validator(repo_name)
-            if decomposition_validator.is_reissue_required(parent_number) is True:
-                return None
-            # The Review lane owns semantic execution for the submitted
-            # family; this intake path observes durable decisions (REQ-010).
-            decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, authoritative_set, scheduler=self.review_scheduler)
-            decomposition_decision, joined_child_decisions = self._join_parent_validations(decomposition_job, child_jobs)
-            if decomposition_enabled and decomposition_decision is not None:
-                if decomposition_decision.verdict == "BLOCKED":
-                    self._authorize_and_apply_decomposition_blocked(
-                        decomposition_validator,
-                        self.github,
-                        decomposition_decision,
-                        lambda number: self._fetch_authoritative_decomposition_set(repo_name, number),
-                    )
-                    return None
-                if decomposition_decision.verdict != "READY":
-                    return None
-        if parent_number is None and not is_implementation_ready(current):
-            return None
-        if parent_number is None and self._defer_initial_issue_stabilization(repo_name, current):
-            return None
-        snapshot = current
-        title = str(snapshot.get("title") or "")
-        body = str(snapshot.get("body") or "")
-        manifest = build_normative_issue_manifest(issue_number, title, body)
-        if manifest.error:
-            return None
-        validator = self._get_specification_validator(repo_name)
-        if validator.is_reissue_required(issue_number) is True:
-            return None
-        relationship_context = self._child_review_context(*cast(tuple[dict, list[dict]], authoritative_set), issue_number) if parent_number is not None else None
-        individual_identity = validator.identity(issue_number, title, body, relationship_context)
-        spec_validation_enabled = self._is_issue_specification_validation_enabled(repo_name)
-        decision: Optional[ValidationDecision] = None
-        if spec_validation_enabled:
-            if parent_number is not None:
-                if any(child_decision.verdict == "ERROR" for child_decision in joined_child_decisions.values()):
-                    return None
-                blocked_children = [child_decision for child_decision in joined_child_decisions.values() if child_decision.verdict == "BLOCKED"]
-                if blocked_children:
-
-                    def _family_is_current() -> bool:
-                        latest = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
-                        return latest is not None and self._is_open_issue(latest[0]) and is_implementation_ready(latest[0]) and self._family_individual_identities_match(validator, latest, joined_child_decisions)
-
-                    for blocked_child in blocked_children:
-                        self._authorize_and_apply_inherited_blocked(validator, self.github, blocked_child, _family_is_current)
-                    return None
-            if parent_number is not None:
-                decision = joined_child_decisions[issue_number]
-            else:
-                # Semantic review is owned by the Review lane; this intake
-                # path observes the durable decision instead of submitting a
-                # new validation job (REQ-010).
-                decision, lane_applied = self._review_individual_via_lane(repo_name, issue_number, title, body, None, "standalone-intake", snapshot)
-            if decision is None:
-                return None
-            if decision.verdict == "BLOCKED":
-                if parent_number is not None:
-
-                    def _set_is_current() -> bool:
-                        latest = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
-                        if latest is None or not self._is_open_issue(latest[0]) or not is_implementation_ready(latest[0]) or issue_number not in {child.get("number") for child in latest[1]}:
-                            return False
-                        relationship = self._child_review_context(*latest, issue_number)
-                        if validator.identity(issue_number, title, body, relationship) != decision.identity:
-                            return False
-                        if decomposition_enabled and decomposition_decision is not None and decomposition_validator is not None:
-                            return decomposition_validator.identity(*latest) == decomposition_decision.identity
-                        return True
-
-                    self._authorize_and_apply_inherited_blocked(
-                        validator,
-                        self.github,
-                        decision,
-                        _set_is_current,
-                    )
-                else:
-                    self._authorize_and_apply_blocked(
-                        validator,
-                        self.github,
-                        decision,
-                        lambda: self._standalone_validation_is_current(repo_name, decision),
-                    )
-                return None
-            if decision.verdict != "READY":
-                return None
-        elif parent_number is None:
-            issue_review_audit.record_bypassed(
-                repository=repo_name,
-                target_number=issue_number,
-                review_kind=issue_review_audit.REVIEW_KIND_ISSUE_SPECIFICATION,
-                origin="automation_engine.standalone-intake:disabled",
-                policy_identity=individual_identity.policy_identity,
-                related_issue_membership=str(dataclasses.asdict(individual_identity)),
-            )
-        refreshed = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-        if not isinstance(refreshed, dict) or not self._is_open_issue(refreshed):
-            return None
-        refreshed_children = self.github.get_direct_sub_issues_strict(repo_name, issue_number)
-        refreshed_parent = self._get_authoritative_parent_number(repo_name, issue_number, refreshed)
-        if refreshed_children or refreshed_parent != parent_number:
-            return None
-        if parent_number is not None:
-            refreshed_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
-            if refreshed_set is None or not self._is_open_issue(refreshed_set[0]) or not is_implementation_ready(refreshed_set[0]) or issue_number not in {child.get("number") for child in refreshed_set[1]}:
-                return None
-            if decomposition_enabled and decomposition_decision is not None and decomposition_validator is not None:
-                if decomposition_validator.identity(*refreshed_set) != decomposition_decision.identity:
-                    return None
-        elif not is_implementation_ready(refreshed):
-            return None
-        refreshed_relationship = self._child_review_context(*cast(tuple[dict, list[dict]], refreshed_set), issue_number) if parent_number is not None else None
-        identity = validator.identity(issue_number, str(refreshed.get("title") or ""), str(refreshed.get("body") or ""), refreshed_relationship)
-        expected_identity = decision.identity if spec_validation_enabled and decision is not None else individual_identity
-        if identity != expected_identity:
-            return None
-        if isinstance(self.github, GitHubClient) and hasattr(self.github, "token"):
-            try:
-                dependency_satisfaction = self._reconcile_sibling_dependencies(repo_name, issue_number, refreshed)
-            except Exception:
-                return None
-            if dependency_satisfaction is not DependencySatisfaction.SATISFIED:
-                return None
-        return refreshed
+        gate = managed_family_gate(self.github, repo_name, issue_number)
+        return self._managed_dispatch_snapshot(repo_name, issue_number, gate) if gate else None
 
     def _wake_pending_work(self) -> None:
         if self.pending_work_scheduler is not None:
@@ -2886,10 +2536,11 @@ class AutomationEngine:
                 PR_PROCESSING_STAGE: _PrProcessingStageHandler(self, repo_name),
                 ISSUE_PROCESSING_STAGE: _IssueProcessingStageHandler(self, repo_name),
                 CODEX_RETRY_HANDOFF_STAGE: _CodexRetryHandoffStageHandler(composition.retry_reconciler, repo_name),
-                VALIDATION_PUBLICATION_STAGE: _ValidationPublicationStageHandler(self, repo_name),
-                DECOMPOSITION_PUBLICATION_STAGE: _DecompositionPublicationStageHandler(self, repo_name),
             }
         )
+        from .managed_readiness_projection import STAGE, ManagedReadinessHandler
+
+        self.pending_work_scheduler.register_handler(STAGE, ManagedReadinessHandler(self.github, repo_name))
         self._issue_runtime_composition = composition
 
     async def start_automation(self, repo_name: str, concurrency: Optional[int] = None) -> None:
@@ -2899,6 +2550,7 @@ class AutomationEngine:
         if automation_suspended():
             raise RuntimeError("Release automation is suspended for authorized maintenance")
         self._get_local_job_store()
+        self.activate_managed_intake(repo_name)
         self._bind_pending_work_scheduler(repo_name)
         if concurrency is None:
             concurrency = self.config.MAX_CONCURRENT_TASKS
@@ -2971,7 +2623,16 @@ class AutomationEngine:
         logger.info(f"Starting automation for repository: {repo_name} with {concurrency} Issue workers and {concurrency} PR workers")
 
         def recover_startup_stores() -> None:
-            self.issue_stage_routing.recover(repo_name)
+            from .managed_family import ManagedFamilyStore
+            from .managed_family_admission import adopted_implementation_generation
+
+            plans = ManagedFamilyStore()
+            for plan in plans.active(repo_name):
+                for member in plan.member_numbers:
+                    state = plans.work.work(repo_name, member)
+                    if state.adopted and not state.terminal:
+                        generation = adopted_implementation_generation(plan, member, state.adopted)
+                        self.issue_stage_routing.recover_implementation(repo_name, member, generation)
             recovered_identities = self.invalidations.recover(repo_name)
             self._record_recovered_dependency_work(repo_name, recovered_identities)
 
@@ -3045,6 +2706,7 @@ class AutomationEngine:
 
         # Maintenance and GitHub work have independent scheduling paths.
         producer_task = asyncio.create_task(self._producer_loop(repo_name), name="producer")
+        specification_task = asyncio.create_task(self._specification_progression_loop(repo_name), name="specification-progression")
         invalidation_task = asyncio.create_task(self._invalidation_loop(repo_name), name="github-invalidations")
         # Accepted Codex runs are durable and therefore need no webhook to
         # resume initial-PR recovery after registration or process restart.
@@ -3089,7 +2751,7 @@ class AutomationEngine:
         # Reserve worker capacity for each type so either lane can make progress.
         workers = [asyncio.create_task(self._worker_loop(repo_name, offset * concurrency + i, item_type), name=f"{item_type}-worker-{i}") for offset, item_type in enumerate(("issue", "pr")) for i in range(concurrency)]
 
-        all_loop_tasks = [producer_task, invalidation_task, pending_work_task, merge_operation_task, claude_followup_recovery_task, local_job_task, *workers]
+        all_loop_tasks = [producer_task, specification_task, invalidation_task, pending_work_task, merge_operation_task, claude_followup_recovery_task, local_job_task, *workers]
         if codex_recovery_task is not None:
             all_loop_tasks.append(codex_recovery_task)
         if capacity_task is not None:
@@ -3250,10 +2912,29 @@ class AutomationEngine:
         from .issue_processor import _create_pr_for_issue
 
         def create_pr(record: Any, summary: str) -> object:
+            from .issue_job_finalizer import IssueJobFinalizer
+            from .managed_implementation_handoff import current_job_contract
+
+            contract = current_job_contract(self.github, record)
             issue = self.github.get_issue(repo_name, record.target_number)
             if not isinstance(issue, dict):
                 issue = {"number": record.target_number, "title": getattr(issue, "title", "Unknown"), "body": getattr(issue, "body", "") or "", "labels": getattr(issue, "labels", []) or []}
-            return _create_pr_for_issue(repo_name, issue, record.work_branch, self.config.MAIN_BRANCH, summary, self.github, self.config, None)
+            return _create_pr_for_issue(
+                repo_name,
+                issue,
+                record.work_branch,
+                record.implementation_target_branch,
+                summary,
+                self.github,
+                self.config,
+                None,
+                return_publication_evidence=True,
+                publication_attempt=record.job_id,
+                publication_ledger=IssueJobFinalizer.publication_ledger(repo_name, store),
+                managed_contract=contract,
+                implementation_attempt=record.upstream_attempt,
+                implementation_incarnation=record.upstream_incarnation,
+            )
 
         def observe(result: IssuePublicationResult, origin: str, owner_restored: bool) -> None:
             outcome = Outcome.COMPLETED if result.disposition in {"published", "no_change"} else Outcome.FAILED if result.disposition in {"cannot_fix", "failed", "interrupted"} else Outcome.DEFERRED
@@ -3263,7 +2944,15 @@ class AutomationEngine:
                 origin=origin,
                 label=f"issue job {result.job_id} publication finalization",
                 outcome=outcome,
-                facts={"job_id": result.job_id, "disposition": result.disposition, "pr_number": result.pr_number, "diagnostic": result.diagnostic, "owner_restored": owner_restored},
+                facts={
+                    "job_id": result.job_id,
+                    "disposition": result.disposition,
+                    "pr_number": result.pr_number,
+                    "diagnostic": result.diagnostic,
+                    "owner_restored": owner_restored,
+                    "verification_id": result.verification_id,
+                    "pending_reason": result.pending_reason.value if result.pending_reason else "",
+                },
             )
 
         runtime = IssueJobRuntime(
@@ -3375,6 +3064,7 @@ class AutomationEngine:
         # may not have been recorded if the previous process stopped before
         # its first candidate scan.
         slots = self._get_implementation_slots(repo_name)
+        await asyncio.to_thread(self._recover_ci_releases, repo_name, slots)
         await asyncio.to_thread(slots.reconcile, self.github, True)
         await asyncio.to_thread(self._resume_local_issue_publications, repo_name, slots)
         from .local_job_workspace_cleanup import reclaim_finalized_workspaces
@@ -3393,10 +3083,9 @@ class AutomationEngine:
         # observation before retiring anything.
         await asyncio.to_thread(recover_obligations_at_startup, slots)
         await self._reconcile_open_github_entities(repo_name)
-        # Explicit rerun acceptance precedes its wake.  If the prior process
-        # stopped in that gap, the authority journal remains the durable
-        # source from which Review-only routing is reconstructed here.
-        await asyncio.to_thread(self._recover_issue_review_reruns, repo_name)
+        # Specification review and drafting resume in their own supervised
+        # loop. Slow model work must not hold the implementation startup barrier.
+        await self._reconcile_managed_families(repo_name)
 
     def _resume_local_issue_publications(self, repo_name: str, slots: ImplementationSlotRepository, *, job_id: Optional[str] = None, origin: str = "startup-recovery") -> tuple[IssuePublicationResult, ...]:
         """Resume exact job-owned publication effects without model re-entry."""
@@ -3416,9 +3105,10 @@ class AutomationEngine:
                     snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, job.target_number)
                     if snapshot.get("state", "").lower() != "open" or not self._is_issue_author_allowed(snapshot):
                         continue
-                    parent = self._get_authoritative_parent_number(repo_name, job.target_number, snapshot)
-                    family = self._fetch_authoritative_decomposition_set(repo_name, parent) if parent is not None else None
-                    generation = self._compute_implementation_generation(repo_name, snapshot, family)
+                    from .managed_implementation_handoff import current_job_contract
+
+                    current_job_contract(self.github, job)
+                    generation = self._compute_implementation_generation(repo_name, snapshot, None)
                     if slots.restore_local_issue_execution(job, generation):
                         restored_jobs.add(job.job_id)
             except Exception as exc:
@@ -3444,8 +3134,13 @@ class AutomationEngine:
                 if len(bound) != 1:
                     raise RuntimeError("No unambiguous retained local job exists for this Issue")
                 job = bound[0]
+                if not job.adopted_specification_id or not job.specification_pair_identity:
+                    raise RuntimeError("This retained Issue execution has no previously adopted specification and repository pair")
                 from .local_job_handoff import LocalJobState
+                from .managed_implementation_handoff import current_job_contract
 
+                if job.state in {LocalJobState.PENDING, LocalJobState.RUNNING}:
+                    current_job_contract(self.github, job)
                 if job.state is LocalJobState.PENDING or (job.state is LocalJobState.RUNNING and not job.provider_entered):
                     raise RuntimeError("Retained job has not entered a provider; use ordinary processing")
                 repo_owner, repo_name_part = repo_name.split("/", 1)
@@ -3505,6 +3200,103 @@ class AutomationEngine:
                 result.target_reason = f"Local implementation publication deferred: {publication.diagnostic}"
         result.actions.append(result.target_reason)
         result.error = None if result.success else result.target_reason
+
+    def _recover_ci_releases(self, repository: str, slots: ImplementationSlotRepository) -> None:
+        store = self._get_local_job_store()
+        for number in store.pending_ci_release_numbers(repository):
+            if not self._replay_ci_release(store, repository, number, slots):
+                logger.warning("Retaining conflicting CI execution for {}#{}", repository, number)
+
+    @staticmethod
+    def _replay_ci_release(store: LocalJobStore, repository: str, number: int, slots: ImplementationSlotRepository) -> bool:
+        release = store.pending_ci_release(repository, number)
+        if release is not None:
+            prior = ImplementationOwner(release["owner_kind"], release["owner_number"])
+            if not slots.release_superseded_ci_execution(prior, release["owner_incarnation"], number, release["execution_id"], release["job_id"]):
+                return False
+            store.confirm_ci_release(release["job_id"])
+        return True
+
+    def _reconcile_ci_retirement(self, repository: str, candidate: Candidate, slots: ImplementationSlotRepository, owner: ImplementationOwner, explicit_only: bool) -> bool:
+        """Recover an interrupted release before deciding whether ordinary PR work may proceed."""
+        from .local_job_handoff import LocalJobState
+
+        number = int(candidate.data["number"])
+        store = self._get_local_job_store()
+        if not self._replay_ci_release(store, repository, number, slots):
+            return False
+        if explicit_only:
+            return True
+        job = store.unsettled_pr_repair(repository, number)
+        if job is None or job.kind is not LocalJobKind.PR_CI_FAILURE:
+            return True
+        if job.provider_entered or job.state not in {LocalJobState.PENDING, LocalJobState.RUNNING}:
+            return False
+        claim = store.get_pr_repair_claim(job.job_id)
+        incarnation = slots.owner_incarnation(owner)
+        if not claim or not incarnation or job.implementation_execution_id not in slots.active_execution_ids(owner):
+            return False
+
+        def identity(metadata: Mapping[str, Any]) -> tuple[str, ...]:
+            return tuple(value for side in ("head", "base") for value in (metadata[side]["repo"]["full_name"], metadata[side]["ref"], metadata[side]["sha"]))
+
+        metadata = self.github.get_pull_request_metadata_strict(repository, number)
+        if metadata.get("number") != number or metadata.get("state") != "open" or metadata.get("merged") is not False or metadata.get("merged_at") is not None:
+            return False
+        current = identity(metadata)
+        previous = (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity)
+        if not all(isinstance(value, str) and value.strip() == value and value for value in current + previous):
+            return False
+        if current == previous or current != identity(candidate.data) or current[0] != repository or current[3] != repository or previous[0] != repository or previous[3] != repository:
+            return False
+        if slots.resolve_owner("pr", metadata, self.github) != owner:
+            return False
+
+        prior_state = job.state
+
+        def settle() -> bool:
+            nonlocal prior_state
+            generation = candidate.invalidation_generation
+            fence = self.invalidations.latest_processing_claim(ClaimedInvalidation(EntityIdentity(repository, "pr", number), generation)) if generation is not None else nullcontext(True)
+            with fence as latest:
+                if not latest:
+                    return False
+                if store.retire_ci_repair(job, claim, owner.kind, owner.number, incarnation, current[2], current[5]):
+                    return True
+                # A runner refusing entry returns its claim to PENDING without a
+                # completion wake. Reconcile once while both fences still hold.
+                if job.state is not LocalJobState.RUNNING or not job.execution_incarnation.strip() or not job.runner_owner.strip():
+                    return False
+                pending = store.unsettled_pr_repair(repository, number)
+                if pending is None or pending.state is not LocalJobState.PENDING or pending.job_id != job.job_id or pending.implementation_execution_id != job.implementation_execution_id:
+                    return False
+                prior_state = pending.state
+                return store.retire_ci_repair(pending, claim, owner.kind, owner.number, incarnation, current[2], current[5])
+
+        # The SQLite transition competes directly with mark_provider_entered.
+        # Never wait for a provider holding the CI observation barrier.
+        if not slots.release_superseded_ci_execution(owner, incarnation, number, job.implementation_execution_id, job.job_id, settle):
+            return False
+        store.confirm_ci_release(job.job_id)
+        _record_pr_stage_result(
+            number,
+            "pr.repair-delegation",
+            f"pr#{number} local repair admission",
+            Outcome.DEFERRED,
+            {
+                "effect": "local-pr-repair-admission",
+                "admission_status": "superseded",
+                "job_id": job.job_id,
+                "backend": job.backend_name,
+                "repair_kind": claim.repair_kind,
+                "reason": "Authoritative PR head/base changed before provider entry",
+                "provider_started": False,
+                "prior_state": prior_state.value,
+                "prior_head": claim.head_sha,
+                "current_head": current[2],
+            },
+        )
+        return True
 
     def _retire_superseded_pending_pr_repair(self, repo_name: str, job: LocalJobRecord, slots: ImplementationSlotRepository) -> bool:
         """Release only an unentered stale claim before normal PR re-evaluation."""
@@ -3655,6 +3447,16 @@ class AutomationEngine:
                     await self.invalidate_entity(repo_name, "issue", number)
             for number in entities.pull_requests:
                 await self.invalidate_entity(repo_name, "pr", number)
+            from .specification_work_state import WorkStateStore
+
+            product_bindings = await asyncio.to_thread(WorkflowPrBindingRepository(repo_name).registered_product_prs)
+            if product_bindings:
+                work = WorkStateStore()
+                for role in product_bindings:
+                    if role.pr_number is not None and role.pr_number not in entities.pull_requests and len(role.members) == 1:
+                        state = await asyncio.to_thread(work.work, repo_name, role.members[0])
+                        if state.terminal is None:
+                            await self.invalidate_entity(repo_name, "pr", role.pr_number)
             # A publication interrupted before confirmation remains a durable
             # targeted obligation even if an enumeration implementation omits
             # it. The subsequent PR worker always performs a fresh strict read.
@@ -3675,8 +3477,242 @@ class AutomationEngine:
                 self.startup_reconciled = True
         logger.info(f"Startup GitHub reconciliation completed for {repo_name}: " f"{len(entities.issues)} Issues and {len(entities.pull_requests)} PRs invalidated")
 
+    def _registered_planning_bindings(self, repo_name: str):
+        """Read retained pairs and exact confirmed roles, never repository listings."""
+        for pair in SpecificationPairStore().list_for_implementation(repo_name):
+            binding_store = WorkflowPrBindingRepository(pair.specification.canonical_name)
+            yield from binding_store.active_registered_planning_prs(repo_name)
+
+    def _planning_pr_role_consumer(self, repo_name: str, role_handoffs: Optional[PlanningPrRoleHandoffStore] = None) -> PlanningPrRoleConsumer:
+        consumer = self._planning_pr_role_consumers.get(repo_name.casefold())
+        if consumer is None:
+            consumer = PlanningPrRoleConsumer(role_handoffs or PlanningPrRoleHandoffStore(repo_name))
+            self._planning_pr_role_consumers[repo_name.casefold()] = consumer
+        return consumer
+
+    def current_planning_pr_observations(self, repo_name: str, role: str) -> tuple[PlanningPrObservation, ...]:
+        """Expose work already accepted by the production registered-role consumer."""
+        return self._planning_pr_role_consumer(repo_name).current(role)
+
+    async def next_planning_pr_observation(self, role: str, repo_name: Optional[str] = None) -> PlanningPrObservation:
+        """Receive the current durable observation for a registered role."""
+        selected = repo_name or self.config.repo_name
+        consumer = self._planning_pr_role_consumers.get(selected.casefold()) if selected else None
+        if consumer is None and repo_name is None and len(self._planning_pr_role_consumers) == 1:
+            consumer = next(iter(self._planning_pr_role_consumers.values()))
+        if consumer is None:
+            if not selected:
+                raise RuntimeError("planning PR consumer repository is unavailable")
+            consumer = self._planning_pr_role_consumer(selected)
+        return await consumer.receive(role)
+
+    def acknowledge_planning_pr_observation(self, observation: PlanningPrObservation) -> bool:
+        """Acknowledge only the exact revision accepted by its role consumer."""
+        return self._planning_pr_role_consumer(observation.implementation_repository).acknowledge(observation)
+
+    async def _reconcile_registered_planning_prs(self, repo_name: str, *, binding_id: str | None = None) -> None:
+        """Refresh registered planning PRs without admitting planning candidates."""
+        role_handoffs = PlanningPrRoleHandoffStore(repo_name)
+        role_consumer = self._planning_pr_role_consumer(repo_name, role_handoffs)
+        from .specification_repository import workflow_repository_client
+
+        observations = PlanningPrObservationStore(repo_name)
+        try:
+            bindings = await asyncio.to_thread(lambda: tuple(self._registered_planning_bindings(repo_name)))
+        except Exception as exc:
+            # Enumeration is part of the authoritative refresh.  Keep the
+            # durable handoff pending, but do not continue offering a snapshot
+            # from an earlier pass as current while the registered set is
+            # unavailable.
+            if self.planning_pr_observation_consumer is None:
+                role_consumer.refresh((), binding_id=binding_id)
+            logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
+            return
+        authoritative: list[PlanningPrObservation] = []
+        for binding in bindings:
+            if binding_id is not None and binding.binding_id != binding_id:
+                continue
+            try:
+                planning = await asyncio.to_thread(workflow_repository_client, self.github, binding.repository)
+                observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or role_handoffs.accept)
+                authoritative.append(await asyncio.to_thread(observer.observe, binding))
+            except Exception as exc:
+                # The last durable snapshot remains pending.  An unavailable
+                # read is never translated into a close/pass observation.
+                logger.opt(exception=True).warning(
+                    "Could not observe registered planning PR {}#{} ({}): {}",
+                    binding.repository,
+                    binding.pr_number,
+                    binding.binding_id,
+                    exc,
+                )
+        if self.planning_pr_observation_consumer is None:
+            role_consumer.refresh(tuple(authoritative), binding_id=binding_id)
+
+    async def _discover_changed_submissions(self, repository: str) -> None:
+        from .managed_issue_intake import ManagedIssueIntake
+
+        intake = await asyncio.to_thread(ManagedIssueIntake)
+        after, through = await asyncio.to_thread(intake.polling_window, repository, datetime.now(timezone.utc))
+        rows = await asyncio.to_thread(intake.changed, self.github, repository, after, through)
+        for number, native_id, stamp in rows:
+            await self.invalidate_entity(repository, "issue", number, delivery_id=f"specification-intake:{native_id}:{stamp}", event_type="specification-intake", action="observed")
+        await asyncio.to_thread(intake.polled, repository, through)
+
+    async def _advance_managed_specifications(self, repo_name: str) -> None:
+        """Resume durable accepted specification submissions, never product dispatch."""
+        from .managed_specification_workflow import ManagedSpecificationWorkflow
+
+        workflow = await asyncio.to_thread(ManagedSpecificationWorkflow, self.github, self.config)
+        plans = await asyncio.to_thread(workflow.plans.active, repo_name)
+        for plan in plans:
+            if self.is_draining:
+                return
+            try:
+                progress = await self._run_local_critical("accepted specification drafting", workflow.advance, plan, skip_unentered_on_drain=True)
+                if self.is_draining:
+                    return
+                for group in progress.groups:
+                    if group.status in {"blocked", "deferred", "decision_required"}:
+                        logger.info("Specification for {} members {} is {}: {}", repo_name, group.members, group.status, group.detail)
+            except Exception as exc:
+                logger.warning("Managed specification {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
+
+    async def _reconcile_managed_families(self, repo_name: str) -> set[int]:
+        """Reevaluate product lanes from durable family/adoption evidence without drafting."""
+        from .managed_family import ManagedFamilyStore
+        from .managed_family_admission import complete_managed_family
+        from .managed_specification_workflow import route_managed_family
+
+        routed_members: set[int] = set()
+        try:
+            plans = await asyncio.to_thread(lambda: ManagedFamilyStore().active(repo_name))
+        except Exception as exc:
+            logger.warning("Managed family enumeration for {} remains pending: {}", repo_name, exc)
+            return routed_members
+        routing_pass = self._family_routing_pass()
+        for plan in plans:
+            try:
+                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name, routing_pass=routing_pass)
+                routed_members.update(plan.member_numbers)
+                if terminal_family:
+                    await asyncio.to_thread(complete_managed_family, self.github, repo_name, plan.root.issue)
+            except Exception as exc:
+                logger.warning("Managed family {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
+        return routed_members
+
+    async def _advance_registered_specification_merges(self, repo_name: str) -> None:
+        """Drive confirmed S roles outside refresh, which is also used by the final authorizer."""
+        from .specification_adoption import SpecificationAdoptionService
+        from .specification_candidates import PublishedPass
+        from .specification_merge import SpecificationMergeService
+        from .specification_merge_runtime import specification_candidates_for_pair
+        from .specification_work_state import WorkStateStore
+
+        for observation in self.current_planning_pr_observations(repo_name, "specification"):
+            try:
+                work = WorkStateStore()
+                registered = await asyncio.to_thread(work.specification, observation.binding_id)
+                if registered is None or registered.pair.implementation.canonical_name.casefold() != repo_name.casefold():
+                    continue
+                candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
+                published = None
+                if registered.state not in {"adopted", "withdrawn", "rejected"} and observation.state == "open" and await asyncio.to_thread(work.possible_spec_merge, observation.binding_id) is None:
+                    from .managed_family import ManagedFamilyStore
+
+                    if await asyncio.to_thread(ManagedFamilyStore(work).for_issue, repo_name, registered.binding.members[0]):
+                        assessment = await candidates.assess_for_merge(self, observation)
+                        if isinstance(assessment, PublishedPass):
+                            published = assessment
+                        elif assessment.status != "ready" or assessment.ticket is None:
+                            logger.info("Specification review for {}#{} is {}: {}", observation.repository, observation.pr_number, assessment.status, assessment.detail)
+                            continue
+                service = SpecificationMergeService(SpecificationAdoptionService(candidates, work))
+                if published is None:
+                    result = await service.advance(self, observation)
+                else:
+                    result = await service.advance(self, observation, published=published)
+                    if result.status == "adopted":
+                        # Only acknowledge the exact occurrence authorized inside the sender.
+                        settled = await asyncio.to_thread(work.specification, observation.binding_id)
+                        if settled and settled.ticket:
+                            ticket = settled.ticket.identity
+                            observation = next(
+                                (seen for seen in self.current_planning_pr_observations(repo_name, "specification") if (seen.binding_id, seen.head_sha, seen.revision, seen.delivery_id) == (ticket.binding_id, ticket.head_sha, ticket.observation_revision, ticket.delivery_id)), observation
+                            )
+                if result.status in {"adopted", "withdrawn", "rejected"}:
+                    self.acknowledge_planning_pr_observation(observation)
+                    if result.status == "adopted" and registered.state != "adopted":
+                        self.notify_pr_merged_or_closed()
+                elif result.reason:
+                    logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
+            except Exception as exc:
+                logger.warning("Registered specification merge for {}#{} remains pending: {}", observation.repository, observation.pr_number, exc)
+
+    async def _reconcile_terminal_specification_cleanup(self, repo_name: str) -> None:
+        """Resume terminal effects even when the product Issue is already closed."""
+        from .managed_no_change import recover_managed_no_change
+        from .managed_work_settlement import ManagedWorkSettlementService
+        from .specification_cleanup import SpecificationCleanupService
+        from .specification_work_state import WorkStateStore
+        from .workflow_pr_binding import WorkflowPrPurpose
+
+        try:
+            await asyncio.to_thread(recover_managed_no_change, self.github, repo_name)
+        except Exception as exc:
+            logger.warning("Could not recover managed no-change verification for {}: {}", repo_name, exc)
+        try:
+            work = await asyncio.to_thread(WorkStateStore)
+            terminal = await asyncio.to_thread(work.terminal_work, repo_name)
+            if not terminal:
+                return
+            service = await asyncio.to_thread(SpecificationCleanupService, self.github)
+            coordinator = ManagedWorkSettlementService(self.github, cleanup=service)
+            observations = {item.binding_id: item for item in self.current_planning_pr_observations(repo_name, WorkflowPrPurpose.CANCELLATION_CLEANUP.value)}
+        except Exception as exc:
+            logger.warning("Could not enumerate terminal specification cleanup for {}: {}", repo_name, exc)
+            return
+        for item in terminal:
+            try:
+                progress = await asyncio.to_thread(service.store.by_work, repo_name, item.issue_number)
+                observation = observations.get(progress.binding_id) if progress else None
+                result = await asyncio.to_thread(coordinator.advance, repo_name, item.issue_number, observation)
+                cleanup = result.cleanup
+                if observation and cleanup and cleanup.settled and cleanup.record and cleanup.record.binding_id == observation.binding_id:
+                    self.acknowledge_planning_pr_observation(observation)
+                if not result.workflow_settled:
+                    logger.info("Managed terminal effects for {}#{} remain pending: {}", repo_name, item.issue_number, result.reason or (cleanup.reason if cleanup else "awaiting a terminal decision"))
+            except Exception as exc:
+                logger.warning("Specification cleanup for {}#{} remains pending: {}", repo_name, item.issue_number, exc)
+
+    async def _specification_progression_loop(self, repo_name: str) -> None:
+        """Drive registered specification work independently of product dispatch.
+
+        A dedicated periodic wait avoids consuming the product producer's wake.
+        The existing observation, ticket, and adoption stores remain the handoff;
+        a restart does not need an in-memory notification to recover either lane.
+        """
+        while not self.is_draining:
+            for operation in (
+                self._discover_changed_submissions,
+                self._reconcile_registered_planning_prs,
+                self._advance_registered_specification_merges,
+                self._advance_managed_specifications,
+            ):
+                if self.is_draining:
+                    return
+                try:
+                    await operation(repo_name)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.opt(exception=True).warning("Specification progression {} for {} awaits retry: {}", operation.__name__, repo_name, exc)
+            if self.is_draining:
+                return
+            await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
+
     async def _producer_loop(self, repo_name: str) -> None:
-        """Run time-based maintenance without polling GitHub for candidate work."""
+        """Run product dispatch and maintenance without awaiting specification review."""
         logger.info("Producer started")
         get_trace_logger().log("System", "Producer started", details={"repo_name": repo_name})
 
@@ -3709,6 +3745,17 @@ class AutomationEngine:
                         return
 
                 heartbeat("producer:check-updates", f"iteration {iteration}")
+                # Terminal settlement may recover product no-change verification.
+                # Keep that product work out of specification progression.
+                await self._reconcile_terminal_specification_cleanup(repo_name)
+                routed_members = await self._reconcile_managed_families(repo_name)
+                if routed_members:
+                    await self._run_local_critical(
+                        "adopted Issue implementation dispatch",
+                        partial(self.pump_issue_implementation_lane, managed_members=routed_members, max_items=len(routed_members)),
+                        repo_name,
+                        skip_unentered_on_drain=True,
+                    )
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
                 if self.is_draining:
@@ -3734,23 +3781,100 @@ class AutomationEngine:
     async def _invalidation_loop(self, repo_name: str) -> None:
         """Consume durable invalidations promptly, including delayed Issue work."""
         self._invalidation_wake_event = asyncio.Event()
-        while True:
-            # Clear first so an invalidation arriving during the drain remains
-            # observable instead of being erased by a later clear.
-            self._invalidation_wake_event.clear()
-            await self._drain_ci_webhooks(repo_name)
-            await self._enqueue_pending_invalidations(repo_name)
-            delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ready, repo_name)
-            ci_delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ci, repo_name)
-            if ci_delay is not None:
-                delay = ci_delay if delay is None else min(delay, ci_delay)
+        wake = self._invalidation_wake_event
+        stop_reader = threading.Event()
+        residual: Optional[asyncio.Task[None]] = None
+        watches: Optional[asyncio.Task[int]] = None
+        try:
+            while True:
+                # Clear first: arrivals and reader completion during this pass
+                # remain observable before the next wait.
+                wake.clear()
+                if residual is not None and residual.done():
+                    residual.result()
+                    residual = None
+                if residual is None:
+                    due = await asyncio.to_thread(self.invalidations.seconds_until_next_ci_correlation, repo_name)
+                    if due is not None and due <= 0:
+                        residual = asyncio.create_task(self._drain_ci_webhooks(repo_name, stop_reader), name="github-ci-correlations")
+                        residual.add_done_callback(lambda _task: wake.set())
+                # Known PRs, including arrivals during the network read, never
+                # wait for the residual task or its origin-wide governor permit.
+                await AutomationEngine._promote_ci_batches(self.invalidations, repo_name)
+                if watches is not None and watches.done():
+                    watches.result()
+                    watches = None
+                if watches is None and await asyncio.to_thread(self.invalidations.ci_watch_due, repo_name):
+                    watches = asyncio.create_task(asyncio.to_thread(self._promote_ci_watches, repo_name, stop_reader), name="github-ci-watches")
+                    watches.add_done_callback(lambda _task: wake.set())
+                await self._enqueue_pending_invalidations(repo_name)
+                delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ready, repo_name)
+                # A running reader owns the due watch clock until its completion
+                # wakes us. Webhook batches must still fire during the read.
+                deadline = self.invalidations.seconds_until_next_ci if watches is None else self.invalidations.seconds_until_next_ci_webhook
+                ci_delay = await asyncio.to_thread(deadline, repo_name, include_correlations=residual is None)
+                if ci_delay is not None:
+                    delay = ci_delay if delay is None else min(delay, ci_delay)
+                try:
+                    if delay is None:
+                        await wake.wait()
+                    else:
+                        await asyncio.wait_for(wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            # Cancelling asyncio.to_thread cannot stop a transmitted read.
+            # Keep the reader owned through its real return and settlement,
+            # refuse unsent reads, and do not claim another SHA during close.
+            stop_reader.set()
+            readers = [reader for reader in (residual, watches) if reader is not None]
+            finished = asyncio.gather(*readers, return_exceptions=True)
+            while not finished.done():
+                try:
+                    await asyncio.shield(finished)
+                except asyncio.CancelledError:
+                    continue
+            for result in finished.result():
+                if isinstance(result, BaseException):
+                    raise result
+
+    def _promote_ci_watches(self, repo_name: str, stop_reader: threading.Event) -> int:
+        """A timer can suppress admission, never authorize an effect."""
+        from .dispatch_claim_store import DispatchIdentity, get_dispatch_claim_store
+        from .github_ci_observer import ci_read_phase, is_current_ci_observation
+        from .pr_review_cycle import PrReviewCycleRepository
+        from .pr_review_effects import ReviewEffectRepository
+        from .util.github_action import _check_github_actions_status, ci_watch_fingerprint, ci_watch_pr_identity, settled_ci_dispatch
+
+        def needs_recovery(number: int) -> bool:
+            if get_pending_work_store(repo_name).has_pending_entity(f"pr:{number}") or ReviewEffectRepository(repo_name).has_unfinished_effect(number):
+                return True
+            cycle = PrReviewCycleRepository(repo_name).snapshot(number)
+            return bool(cycle.pending_effect or cycle.active_claim or cycle.retry_not_before)
+
+        def observe(number: int, head: str, paired: bool) -> Optional[str]:
             try:
-                if delay is None:
-                    await self._invalidation_wake_event.wait()
-                else:
-                    await asyncio.wait_for(self._invalidation_wake_event.wait(), timeout=delay)
-            except asyncio.TimeoutError:
-                pass
+                if paired and get_dispatch_claim_store().accepted_run_id(DispatchIdentity(repo_name, number, head, "ci.yml")) is None:
+                    return None
+                if needs_recovery(number):
+                    return None
+                with cancel_github_reads_when(lambda _context: stop_reader.is_set()), ci_read_phase("ci-watch"):
+                    pr = self.github.get_pull_request_metadata_strict(repo_name, number)
+                    if pr.get("number") != number or pr["head"]["sha"] != head or ci_watch_pr_identity(repo_name, pr) is None:
+                        return None
+                    checks = _check_github_actions_status(repo_name, pr, self.config, self.github)
+                    fingerprint = ci_watch_fingerprint(repo_name, pr, checks)
+                    if not fingerprint or needs_recovery(number) or (paired and not settled_ci_dispatch(checks)):
+                        return None
+                    if checks.observation is None or not is_current_ci_observation(checks.observation):
+                        return None
+                    return fingerprint
+            except Exception as exc:
+                # The ordinary worker owns authoritative retirement and retry policy.
+                logger.warning(f"CI watch needs reevaluation repository={repo_name} pr={number} error={type(exc).__name__}")
+                return None
+
+        return self.invalidations.promote_due_ci_watches(repo_name, observe=observe, stopping=stop_reader.is_set)
 
     async def _claude_followup_recovery_loop(self, repo_name: str) -> None:
         """Re-enter authoritative PR evaluation when retained quota waits mature."""
@@ -3787,11 +3911,18 @@ class AutomationEngine:
             except asyncio.TimeoutError:
                 pass
 
-    async def _drain_ci_webhooks(self, repo_name: str) -> None:
-        """Resolve due SHA obligations, then promote quiet CI batches."""
-        while sha := await asyncio.to_thread(self.invalidations.claim_ci_correlation, repo_name):
+    async def _drain_ci_webhooks(self, repo_name: str, stop_requested: Optional[threading.Event] = None) -> None:
+        """Drain residuals once; the daemon promotes known work independently."""
+        while stop_requested is None or not stop_requested.is_set():
+            sha = await asyncio.to_thread(self.invalidations.claim_ci_correlation, repo_name)
+            if sha is None:
+                break
+            if stop_requested is not None and stop_requested.is_set():
+                await asyncio.to_thread(self.invalidations.release_ci_correlation, repo_name, sha, retry_after=0)
+                break
             try:
-                numbers = await asyncio.to_thread(self.github.get_pull_request_numbers_for_commit, repo_name, sha)
+                with cancel_github_reads_when(lambda _context: stop_requested.is_set()) if stop_requested is not None else nullcontext():
+                    numbers = await asyncio.to_thread(self.github.get_pull_request_numbers_for_commit, repo_name, sha)
             except Exception as exc:
                 logger.warning(f"CI correlation pending repository={repo_name} sha={sha[:12]} error={type(exc).__name__}")
                 await asyncio.to_thread(self.invalidations.release_ci_correlation, repo_name, sha)
@@ -3799,13 +3930,21 @@ class AutomationEngine:
             completed = await asyncio.to_thread(self.invalidations.finish_ci_correlation, repo_name, sha, numbers)
             if completed:
                 logger.info(f"CI correlation complete repository={repo_name} sha={sha[:12]} targets={len(numbers)}")
+                # These targets are known now. Notify before the same reader
+                # can block on another SHA, not only when its whole drain ends.
+                if stop_requested is not None and self._invalidation_wake_event is not None:
+                    self._invalidation_wake_event.set()
             else:
                 logger.info(f"CI correlation superseded repository={repo_name} sha={sha[:12]}; retained for reevaluation")
                 # A sustained burst may already have exhausted the bounded
                 # quiet window. Service ready PRs before retrying this SHA.
                 break
-        promoted = await asyncio.to_thread(self.invalidations.promote_due_ci, repo_name)
-        promoted += await asyncio.to_thread(self.invalidations.promote_due_ci_watches, repo_name)
+        await AutomationEngine._promote_ci_batches(self.invalidations, repo_name)
+
+    @staticmethod
+    async def _promote_ci_batches(invalidations: DurableInvalidationQueue, repo_name: str) -> None:
+        """Promote known webhook batches independently of network readers."""
+        promoted = await asyncio.to_thread(invalidations.promote_due_ci, repo_name)
         if promoted:
             logger.info(f"Promoted coalesced CI batches repository={repo_name} count={promoted}")
 
@@ -3845,30 +3984,28 @@ class AutomationEngine:
         issue_id = stable_id if isinstance(stable_id, int) and not isinstance(stable_id, bool) else number
         return ContractIdentity(repo_name, number, issue_id, str(snapshot.get("title") or ""), str(snapshot.get("body") or ""), role)
 
+    def _managed_dispatch_snapshot(self, repository: str, number: int, admission: FamilyAdmission, *, check_author: bool = True) -> Optional[Dict[str, Any]]:
+        if not admission.eligible:
+            return None
+        snapshot = self.github.get_issue_dispatch_snapshot_strict(repository, number)
+        if not isinstance(snapshot, dict) or snapshot.get("number") != number or snapshot.get("id") != admission.native_id or "pull_request" in snapshot or not self._is_open_issue(snapshot) or (check_author and not self._is_issue_author_allowed(snapshot)):
+            return None
+        return snapshot
+
     def _compute_implementation_generation(
         self,
         repo_name: str,
         snapshot: Dict[str, Any],
         family_set: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]],
     ) -> str:
-        """Recompute the exact Implementation generation from freshly authoritative state.
+        """Resolve an implementation generation solely from the admitted family and adoption."""
+        from .managed_family_admission import managed_family_gate
 
-        Mirrors ``_route_standalone_issue``/``_route_issue_family`` exactly
-        (same ``ContractIdentity`` construction, same family-key set) so the
-        generation bound at production ownership-acquisition time (#2061)
-        always agrees with the generation the routing store itself would
-        compute for the same authoritative snapshot (#2053).
-        """
-        if family_set is None:
-            return implementation_generation(self._routing_contract(repo_name, snapshot, "standalone"))
-        parent, children = family_set
-        parent_contract = self._routing_contract(repo_name, parent, "parent")
-        child_contracts = {int(child["number"]): self._routing_contract(repo_name, child, "child") for child in children if isinstance(child.get("number"), int)}
-        family_keys = (parent_contract.key, *(contract.key for contract in child_contracts.values()))
-        target_number = snapshot.get("number")
-        if not isinstance(target_number, int) or target_number not in child_contracts:
-            raise ParentOperationalError("authoritative family snapshot omitted the target child")
-        return implementation_generation(child_contracts[target_number], family_keys)
+        number = snapshot.get("number")
+        gate = managed_family_gate(self.github, repo_name, number) if type(number) is int else None
+        if gate is None or not gate.eligible or gate.native_id != snapshot.get("id"):
+            raise ParentOperationalError(gate.reason if gate else "This Issue has no submitted and adopted specification")
+        return gate.generation
 
     def _start_issue_implementation_execution(
         self,
@@ -3930,91 +4067,64 @@ class AutomationEngine:
                 stable = False
         return stable
 
+    def activate_managed_intake(self, repository: str) -> datetime:
+        from .managed_issue_intake import ManagedIssueIntake
+
+        return ManagedIssueIntake().activate(repository)
+
+    def observe_managed_issue(self, repository: str, number: int, observation: Optional[dict[str, Any]] = None, *, fresh_invalidation: bool = False, routing_pass: Optional[FamilyRoutingPass] = None) -> FamilyAdmission:
+        """Route normal Issue-origin work using attributed native intent and adopted specification evidence."""
+        from .managed_issue_intake import ManagedIssueIntake
+        from .managed_specification_workflow import ManagedSpecificationWorkflow
+
+        intake = ManagedIssueIntake()
+        workflow = ManagedSpecificationWorkflow(self.github, self.config, intake.work)
+        if self.config.ISSUE_ALLOWLIST == [] and workflow.plans.for_issue(repository, number) is None:
+            admission = FamilyAdmission("blocked", "No Issue owner is currently allowed to submit new work")
+        else:
+            try:
+                invalidation_revision = self.invalidations.issue_change_revision(EntityIdentity(repository, "issue", number))
+            except sqlite3.Error:
+                # Optional negative reuse may lose acceleration, but cannot
+                # replace native admission when its fence cannot be read.
+                invalidation_revision = None
+            with repository_dispatch_authority(repository):
+                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed, observation=observation, invalidation_revision=invalidation_revision, fresh_invalidation=fresh_invalidation, routing_pass=routing_pass)
+        if admission.failure is not None:
+            native_deferral = _reconciliation_admission_deferral(admission.failure)
+            if native_deferral:
+                raise native_deferral
+        result = Outcome.COMPLETED if admission.eligible else Outcome.BLOCKED if admission.status == "blocked" else Outcome.DEFERRED
+        _record_issue_stage_result(number, "issue.specification-intake", f"issue#{number} specification intake", result, {"admission": admission.status, "reason": admission.reason, "plan_id": admission.plan_id})
+        return admission
+
+    def _family_routing_pass(self) -> FamilyRoutingPass:
+        def revision(repository: str, number: int) -> int:
+            names = {repository, repository.casefold()}
+            configured = self.config.repo_name
+            if configured and configured.casefold() == repository.casefold():
+                names.add(configured)
+            return sum(self.invalidations.issue_change_revision(EntityIdentity(name, "issue", number)) for name in names)
+
+        return FamilyRoutingPass(revision)
+
+    def _route_registered_issue(self, repo_name: str, number: int, *, routing_pass: Optional[FamilyRoutingPass] = None) -> FamilyAdmission:
+        from .managed_family import ManagedFamilyStore
+        from .managed_specification_workflow import route_managed_family
+
+        routing_pass = routing_pass if routing_pass is not None and routing_pass.current else self._family_routing_pass()
+        outcome = self.observe_managed_issue(repo_name, number, routing_pass=routing_pass)
+        if outcome.plan_id:
+            plan = ManagedFamilyStore().for_issue(repo_name, number)
+            if plan is not None:
+                route_managed_family(self, plan, repo_name, routing_pass=routing_pass, failure=outcome if outcome.failure is not None else None)
+        return outcome
+
     def _route_standalone_issue(self, repo_name: str, issue: Dict[str, Any]) -> None:
-        number = int(issue["number"])
-        contract = self._routing_contract(repo_name, issue, "standalone")
-        requirements: list[ReviewRequirement] = []
-        issue_is_open = self._is_authoritatively_open_issue(issue)
-        if not issue_is_open:
-            self._revoke_closed_issue_eligibility(repo_name, number)
-        if issue_is_open and self._is_issue_specification_validation_enabled(repo_name):
-            validator = self._get_specification_validator(repo_name)
-            identity = validator.identity(number, contract.title, contract.body)
-            decision = validator.store.get(identity)
-            requirements.append(ReviewRequirement("individual", number, identity.key, decision.verdict if decision is not None else None))
-        admitted = issue_is_open and is_implementation_ready(issue) and self._routing_members_are_stable(repo_name, [issue])
-        priority = self._issue_refill_priority(issue)
-        review_generation = standalone_review_generation(contract, requirements)
-        implementation_key = implementation_generation(contract)
-        self.issue_stage_routing.reconcile(review_classification(repo_name, number, review_generation, priority, admitted, requirements))
-        self.issue_stage_routing.reconcile(implementation_classification(repo_name, number, implementation_key, priority, admitted, requirements))
+        self._route_registered_issue(repo_name, int(issue["number"]))
 
     def _route_issue_family(self, repo_name: str, parent: Dict[str, Any], children: List[Dict[str, Any]]) -> None:
-        parent_number = int(parent["number"])
-        parent_contract = self._routing_contract(repo_name, parent, "parent")
-        child_contracts = [self._routing_contract(repo_name, child, "child") for child in children]
-        requirements: list[ReviewRequirement] = []
-        if self._is_issue_decomposition_validation_enabled(repo_name):
-            decomposition_validator = self._get_decomposition_validator(repo_name)
-            decomposition_identity = decomposition_validator.identity(parent, children)
-            decomposition_decision = decomposition_validator.store.get(decomposition_identity)
-            requirements.append(
-                ReviewRequirement(
-                    "decomposition",
-                    parent_number,
-                    decomposition_identity.key,
-                    decomposition_decision.verdict if decomposition_decision is not None else None,
-                )
-            )
-        for child in children:
-            if not self._is_authoritatively_open_issue(child):
-                self._revoke_closed_issue_eligibility(repo_name, int(child["number"]))
-        if self._is_issue_specification_validation_enabled(repo_name):
-            individual_validator = self._get_specification_validator(repo_name)
-            for child in children:
-                if not self._is_authoritatively_open_issue(child):
-                    continue
-                number = int(child["number"])
-                relationship = self._child_review_context(parent, children, number)
-                individual_identity = individual_validator.identity(number, str(child.get("title") or ""), str(child.get("body") or ""), relationship)
-                individual_decision = individual_validator.store.get(individual_identity)
-                requirements.append(
-                    ReviewRequirement(
-                        "individual",
-                        number,
-                        individual_identity.key,
-                        individual_decision.verdict if individual_decision is not None else None,
-                    )
-                )
-        stable = self._routing_members_are_stable(repo_name, [parent, *children])
-        admitted = self._is_open_issue(parent) and is_implementation_ready(parent) and stable
-        open_members = [member for member in [parent, *children] if self._is_open_issue(member)]
-        priority = max((self._issue_refill_priority(member) for member in open_members), default=0)
-        generation = family_review_generation(repo_name, parent_contract, child_contracts, requirements)
-        self.issue_stage_routing.reconcile(review_classification(repo_name, parent_number, generation, priority, admitted, requirements))
-        family_keys = (parent_contract.key, *(child.key for child in child_contracts))
-        current_child_numbers = tuple(int(child["number"]) for child in children)
-        self.issue_stage_routing.remove_departed_family_children(repo_name, parent_number, current_child_numbers)
-        for child, contract in zip(children, child_contracts):
-            number = int(child["number"])
-            # A child's own readiness label is intentionally not consulted.
-            child_admitted = admitted and self._is_open_issue(child)
-            child_priority = self._issue_refill_priority(child)
-            implementation_key = implementation_generation(contract, family_keys)
-            self.issue_stage_routing.reconcile(
-                implementation_classification(
-                    repo_name,
-                    number,
-                    implementation_key,
-                    child_priority,
-                    child_admitted,
-                    requirements,
-                    family_parent_number=parent_number,
-                )
-            )
-            self.issue_stage_routing.remove(repo_name, REVIEW_STAGE, number)
-        # Tracking parents never enter the Implementation lane.
-        self.issue_stage_routing.remove(repo_name, IMPLEMENTATION_STAGE, parent_number)
+        self._route_registered_issue(repo_name, int(parent["number"]))
 
     def _withdraw_closed_individual_authority(self, repo_name: str, issue_number: int, closed_period: int) -> None:
         """Durably fence work admitted before authoritative closure was observed."""
@@ -4031,51 +4141,20 @@ class AutomationEngine:
             return self._issue_routing_locks.setdefault(key, threading.RLock())
 
     def _revoke_closed_issue_eligibility(self, repo_name: str, issue_number: int) -> None:
-        """Persist every locally owned closure effect before hierarchy work.
+        """Only current submitted work has an active implementation lane."""
+        from .managed_family import ManagedFamilyStore
 
-        The authority withdrawal and lane cleanup are individually idempotent.
-        If either durable write fails, the invalidation remains incomplete and
-        a later retry finishes the outstanding effect without requiring parent
-        metadata to be readable or consistent.
-        """
-        with self._issue_routing_lock(repo_name, issue_number):
-            closed_period = self.issue_stage_routing.observe_lifecycle_state(repo_name, issue_number, "closed")
-            self._withdraw_closed_individual_authority(repo_name, issue_number, closed_period)
-            self.issue_stage_routing.revoke_closed_target(repo_name, issue_number)
+        if ManagedFamilyStore().for_issue(repo_name, issue_number) is not None:
+            self.issue_stage_routing.remove_target(repo_name, issue_number)
 
-    def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> None:
-        """Classify one invalidated Issue from current GitHub and decision stores."""
+    def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any], *, routing_pass: Optional[FamilyRoutingPass] = None) -> None:
         with self._issue_routing_lock(repo_name, issue_number):
-            state = snapshot.get("state")
-            if state == "open":
-                self.issue_stage_routing.observe_lifecycle_state(repo_name, issue_number, "open")
-            # Closure is authority from this exact strict snapshot. Revoke local
-            # eligibility before declaration reconciliation or hierarchy reads.
-            if state == "closed":
-                self._revoke_closed_issue_eligibility(repo_name, issue_number)
-            current = self._reconcile_validation_snapshot(repo_name, issue_number, snapshot)
-            parent_number = self._get_authoritative_parent_number(repo_name, issue_number, current)
-            if parent_number is not None:
-                family = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
-                if family is None or issue_number not in {child.get("number") for child in family[1]}:
-                    raise ParentOperationalError("authoritative child family is unavailable")
-                self._route_issue_family(repo_name, *family)
-                return
-            members = self._native_direct_children(repo_name, issue_number)
-            if members is None:
-                members = []
-            if not isinstance(members, list):
-                if isinstance(self.github, GitHubClient):
-                    raise ParentOperationalError("authoritative direct-child membership is unavailable")
-                members = []
-            if members:
-                family = self._fetch_authoritative_decomposition_set(repo_name, issue_number)
-                if family is None:
-                    raise ParentOperationalError("authoritative parent family is unavailable")
-                self._route_issue_family(repo_name, *family)
-                return
-            self.issue_stage_routing.remove_departed_family_children(repo_name, issue_number, ())
-            self._route_standalone_issue(repo_name, current)
+            if routing_pass is not None:
+                routing_pass.observe_issue(repo_name, issue_number, snapshot)
+            outcome = self._route_registered_issue(repo_name, issue_number, routing_pass=routing_pass)
+            # Closed candidates do not reach the ordinary processing retry path.
+            if snapshot.get("state") == "closed" and outcome.plan_id and outcome.retryable and outcome.failure is not None:
+                raise outcome.failure
 
     def _route_issue_stages_after_validation_if_admitted(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> bool:
         """Enter post-validation routing only while lifecycle admission is open."""
@@ -4085,19 +4164,23 @@ class AutomationEngine:
         self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot)
         return True
 
-    def _refresh_issue_stage_routing(self, repo_name: str, issue_number: int) -> None:
+    def _refresh_issue_stage_routing(self, repo_name: str, issue_number: int, *, routing_pass: Optional[FamilyRoutingPass] = None) -> None:
         """Reclassify after processing from a new strict GitHub snapshot."""
         with self._issue_routing_lock(repo_name, issue_number):
             try:
                 snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-            except httpx.HTTPStatusError as error:
-                if error.response.status_code == 404:
+            except Exception as error:
+                if routing_pass is not None:
+                    routing_pass.invalidate()
+                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404:
                     self.issue_stage_routing.remove_target(repo_name, issue_number)
                     return
                 raise
             if not isinstance(snapshot, dict) or snapshot.get("number") != issue_number or "pull_request" in snapshot:
+                if routing_pass is not None:
+                    routing_pass.invalidate()
                 raise ParentOperationalError(f"cannot refresh Issue #{issue_number} routing from ambiguous authority")
-            self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot)
+            self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot, routing_pass=routing_pass)
 
     def _create_and_prepare_closed_issue_candidate(self, repo_name: str, issue_number: int) -> tuple[Optional[Candidate], bool]:
         """Bind a worker's strict closed read to all closure/family effects."""
@@ -4115,73 +4198,45 @@ class AutomationEngine:
                 return candidate, False
             self.issue_admission_cache.observe(repo_name, candidate.data, authoritative=True)
             self._route_issue_stages_authoritatively(repo_name, issue_number, candidate.data)
-            if self._get_authoritative_parent_number(repo_name, issue_number, candidate.data) is not None:
-                try:
-                    self._validate_submitted_parent_generation_for_child(repo_name, issue_number, candidate.data)
-                finally:
-                    self._route_issue_stages_authoritatively(repo_name, issue_number, candidate.data)
             return candidate, True
 
     def _get_review_service(self, repo_name: str) -> IssueReviewService:
-        """Build the Review-lane execution owner for one repository.
-
-        Semantic Issue review runs only inside this service on the
-        independent review scheduler. Implementation-start paths observe
-        durable decisions through ``_review_individual_via_lane`` instead
-        of submitting new validation jobs themselves (REQ-010).
-        """
-        return IssueReviewService(
-            routing=self.issue_stage_routing,
-            scheduler=self.review_scheduler,
-            repository=repo_name,
-            specification_factory=lambda: self._get_specification_validator(repo_name),
-            decomposition_factory=lambda: self._get_decomposition_validator(repo_name),
-            reconcile=lambda number, snapshot=None: self._reconcile_review_target(repo_name, number, snapshot),
-            describe=lambda number: self._describe_current_review_identities(repo_name, number),
-            github_provider=lambda: self.github,
-            fetch_set=lambda number: self._fetch_authoritative_decomposition_set(repo_name, number),
-            trace_job=self._traced_validation_job,
-        )
+        raise RuntimeError("Issue-body review is retired. Review the registered specification pull request.")
 
     def pump_issue_review_lane(self, repo_name: str, origin: str = "review-lane-pump", max_items: int = 8) -> list[LaneItemOutcome]:
-        """Execute pending Review-lane work; startup, webhook, and recovery origins use this.
-
-        This is the production execution owner for semantic Issue review.
-        It never acquires implementation slots or dispatches implementation.
-        """
-        return self._get_review_service(repo_name).pump(origin, max_items)
+        """Legacy review queues are retained as history."""
+        return []
 
     def pump_issue_implementation_lane(
         self,
         repo_name: str,
         origin: str = "implementation-lane-pump",
         max_items: int = 8,
+        *,
+        managed_members: Optional[set[int]] = None,
     ) -> list[ImplementationLaneOutcome]:
-        """Consume durable implementation work in priority/FIFO order.
+        """Consume one priority/FIFO pass over pending implementations.
 
-        Routing refresh is deliberately the worker's only review-facing
-        operation: it reads durable decisions while semantic execution remains
-        exclusively owned by :meth:`pump_issue_review_lane`.
+        The producer considers only members of reconciled submissions. Historical
+        rows do not trigger intake. Each deferred target waits for the next pass
+        while independent targets may still acquire a free slot.
         """
         worker = IssueImplementationWorker(self.issue_stage_routing)
         outcomes: list[ImplementationLaneOutcome] = []
+        routing_pass = self._family_routing_pass()
 
         def refresh(item: PendingLaneItem) -> Optional[PendingLaneItem]:
-            self._refresh_issue_stage_routing(repo_name, item.target_number)
+            self._refresh_issue_stage_routing(repo_name, item.target_number, routing_pass=routing_pass)
             return self.issue_stage_routing.get(repo_name, IMPLEMENTATION_STAGE, item.target_number)
 
         def dispatch(item: PendingLaneItem) -> str:
             snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, item.target_number)
             if not isinstance(snapshot, dict) or snapshot.get("number") != item.target_number:
                 return "stale"
+            candidate = Candidate("issue", snapshot, item.priority, issue_number=item.target_number, implementation_generation=item.generation)
             self._lane_context.implementation = True
             try:
-                result = self._process_single_candidate_unified(
-                    repo_name,
-                    Candidate("issue", snapshot, item.priority),
-                    self.config,
-                    origin=origin,
-                )
+                result = self._process_single_candidate(repo_name, candidate, origin=origin)
             finally:
                 self._lane_context.implementation = False
             if self.issue_stage_routing.is_implementation_owned(repo_name, item.target_number, item.generation) and not self.issue_stage_routing.implementation_not_started(repo_name, item.target_number, item.generation):
@@ -4190,28 +4245,24 @@ class AutomationEngine:
                 return "stale"
             return "deferred"
 
-        for _ in range(max(0, max_items)):
-            outcome = worker.run_one(repo_name, refresh=refresh, dispatch=dispatch)
-            if outcome is None:
+        for item in self.issue_stage_routing.pending(repo_name, IMPLEMENTATION_STAGE):
+            if self.is_draining or len(outcomes) >= max_items:
                 break
-            outcomes.append(outcome)
+            if self._future_issue_provider_read_wait(repo_name, item.target_number) is not None:
+                continue
+            if managed_members is not None:
+                if item.target_number not in managed_members or self._refill_admission_paused(repo_name, item.target_number) or self._future_issue_admission_deferral(repo_name, item.target_number) is not None:
+                    continue
+                if not self._get_implementation_slots(repo_name).normal_capacity_snapshot()[0]:
+                    break
+            try:
+                outcomes.append(worker.run_item(item, refresh=refresh, dispatch=dispatch))
+            except Exception as exc:
+                logger.warning("Implementation lane {}#{} awaits retry: {}", repo_name, item.target_number, exc)
         return outcomes
 
     def accept_issue_review_rerun(self, request_id: str, subjects: Sequence[ReviewSubject]) -> tuple[SubjectRerunStatus, ...]:
-        """Accept a rerun and materialize its current Review-lane admission.
-
-        Acceptance itself is one durable transaction and never waits for a
-        reviewer invocation.  The following current-state pass either creates
-        durable Review-lane work or records why the subject is deferred.
-        """
-        if not subjects:
-            raise ValueError("at least one review subject is required")
-        repositories = {subject.repository.strip().lower() for subject in subjects}
-        if len(repositories) != 1:
-            raise ValueError("one rerun request must target exactly one repository")
-        repository = next(iter(repositories))
-        operation = IssueReviewRerunOperation(self._get_specification_validator(repository).reruns)
-        return operation.accept(request_id, subjects, lambda subject: self._admit_issue_review_rerun(subject))
+        raise ValueError("Issue-body review is retired. Review the registered specification pull request.")
 
     def _admit_issue_review_rerun(self, subject: ReviewSubject) -> Optional[str]:
         """Create reconstructible review-only work or explain its deferral."""
@@ -4233,9 +4284,7 @@ class AutomationEngine:
         return None
 
     def _recover_issue_review_reruns(self, repo_name: str) -> tuple[SubjectRerunStatus, ...]:
-        """Reconstruct accepted work after a crash between accept and wake."""
-        operation = IssueReviewRerunOperation(self._get_specification_validator(repo_name).reruns)
-        return operation.recover(repo_name, lambda subject: self._admit_issue_review_rerun(subject))
+        return ()
 
     def _reconcile_review_target(self, repo_name: str, issue_number: int, snapshot: Optional[Dict[str, Any]] = None) -> Optional[ReconciledReviewTarget]:
         """Refresh one Review target from authoritative state for one lane attempt."""
@@ -4379,6 +4428,8 @@ class AutomationEngine:
             return self._family_review_descriptors(repo_name, family)
         if not self._is_authoritatively_open_issue(snapshot) or not self._is_issue_specification_validation_enabled(repo_name):
             return ()
+        if not self._review_objectives_available(repo_name, issue_number, (snapshot,)):
+            return ()
         validator = self._get_specification_validator(repo_name)
         title = str(snapshot.get("title") or "")
         body = str(snapshot.get("body") or "")
@@ -4389,6 +4440,8 @@ class AutomationEngine:
         """Describe the decomposition identity plus every enabled child identity."""
         parent, children = authoritative_set
         parent_number = int(parent["number"])
+        if not self._review_objectives_available(repo_name, parent_number, (parent, *children)):
+            return ()
         descriptors: list[Any] = []
         if self._is_issue_decomposition_validation_enabled(repo_name):
             decomposition = self._get_decomposition_validator(repo_name)
@@ -4433,27 +4486,7 @@ class AutomationEngine:
         origin: str,
         snapshot: Optional[Dict[str, Any]] = None,
     ) -> tuple[Optional[ValidationDecision], bool]:
-        """Observe a durable individual decision; the Review lane owns execution.
-
-        Implementation-start paths call this instead of submitting a new
-        validation job. A reusable terminal decision is returned without a
-        new reviewer-backend invocation; otherwise the lane reviews the
-        exact-current identity and the caller observes the durable outcome.
-        The flag reports whether this pass already applied the decision's
-        BLOCKED effects, so gates never publish twice for one observation.
-        """
-        validator = self._get_specification_validator(repo_name)
-        identity = validator.identity(issue_number, title, body, relationship_context)
-        if getattr(self._lane_context, "implementation", False):
-            # This lane only consumes previously persisted authority. Missing
-            # evidence remains routed to Review by the authoritative refresh.
-            return validator.store.get(identity), False
-        outcome = self._get_review_service(repo_name).pump_target(issue_number, origin, snapshot)
-        if outcome is not None:
-            decision = outcome.decisions.get(identity.key)
-            if isinstance(decision, ValidationDecision):
-                return decision, identity.key in outcome.applied_identity_keys
-        return self._verify_stored_individual_decision(validator, issue_number, title, body, relationship_context, identity), False
+        return None, False
 
     @staticmethod
     def _verify_stored_individual_decision(
@@ -4500,7 +4533,7 @@ class AutomationEngine:
                 candidates: List[Candidate] = []
                 open_issue_snapshots: List[Dict[str, Any]] = []
                 for observed in entities.issues:
-                    if self._future_issue_admission_deferral(repo_name, observed.number) is not None:
+                    if self._future_issue_admission_deferral(repo_name, observed.number) is not None or self._future_issue_provider_read_wait(repo_name, observed.number) is not None:
                         blocked_issue_numbers.add(observed.number)
                         continue
                     try:
@@ -4527,62 +4560,16 @@ class AutomationEngine:
                         raise RuntimeError(f"GitHub returned an ambiguous Issue snapshot for #{observed.number}")
                     if "pull_request" in snapshot or not self._is_open_issue(snapshot):
                         continue
-                    pending_identity = WorkIdentity(repo_name, f"issue:{observed.number}", ISSUE_PROCESSING_STAGE, _issue_content_revision(snapshot))
-                    pending_reconciliation = get_pending_work_store(repo_name).get(pending_identity)
-                    if pending_reconciliation is not None and pending_reconciliation.reason is PendingReason.ADMISSION_DEFERRED:
-                        blocked_issue_numbers.add(observed.number)
-                        continue
-                    if isinstance(self.github, GitHubClient) and isinstance(snapshot.get("id"), int) and parse_parent_declaration(snapshot.get("body")).status is not ParentDeclarationStatus.ABSENT:
-                        declaration = parse_parent_declaration(snapshot.get("body"))
-                        try:
-                            snapshot = await asyncio.to_thread(self._reconcile_parent_issue, repo_name, observed.number, snapshot)
-                        except ParentSpecificationError as exc:
-                            blocked_issue_numbers.add(observed.number)
-                            if declaration.parent_number is not None:
-                                blocked_issue_numbers.add(declaration.parent_number)
-                            logger.warning("Blocked relationship reconciliation for {}/#{} during refill: {}", repo_name, observed.number, exc)
-                            continue
-                        except ParentOperationalError as exc:
-                            blocked_issue_numbers.add(observed.number)
-                            if declaration.parent_number is not None:
-                                blocked_issue_numbers.add(declaration.parent_number)
-                            deferred_result = self._defer_wrapped_reconciliation(
-                                repo_name,
-                                observed.number,
-                                snapshot,
-                                exc,
-                                CandidateProcessingResult(type="issue", number=observed.number, title=str(snapshot.get("title") or "")),
-                            )
-                            if deferred_result is not None:
-                                continue
-                            reconciliation_retry_required = True
-                            logger.warning("Deferred relationship reconciliation for {}/#{} during refill: {}", repo_name, observed.number, exc)
-                            continue
                     issue_data = self.github.get_issue_details(snapshot)
                     if not isinstance(issue_data, dict) or issue_data.get("number") != observed.number:
                         raise RuntimeError(f"GitHub returned invalid Issue details for #{observed.number}")
                     open_issue_snapshots.append(issue_data)
-                metadata_children: Dict[int, List[int]] = {}
-                for issue_data in open_issue_snapshots:
-                    if issue_data["number"] in blocked_issue_numbers:
-                        continue
-                    number = issue_data["number"]
-                    native_parent = await asyncio.to_thread(self.github.get_parent_issue_number_strict, repo_name, number) if isinstance(self.github, GitHubClient) else issue_data.get("parent_issue_number")
-                    parent = native_parent if isinstance(native_parent, int) else None
-                    # Minimal adapters and legacy synthetic fixtures do not
-                    # expose the database ID needed by GitHub's mutation API.
-                    # Production snapshots always do and were reconciled above.
-                    if parent is None and not isinstance(issue_data.get("id"), int):
-                        parent = parse_parent_issue_number(str(issue_data.get("body") or ""), current_issue_number=number)
-                    if parent is not None:
-                        metadata_children.setdefault(parent, []).append(number)
                 for issue_data in open_issue_snapshots:
                     if issue_data["number"] in blocked_issue_numbers:
                         continue
                     if not self._is_issue_author_allowed(issue_data):
                         continue
                     candidate = Candidate(type="issue", data=issue_data, priority=self._issue_refill_priority(issue_data), issue_number=issue_data["number"])
-                    candidate.data["refill_metadata_open_children"] = metadata_children
                     candidates.append(candidate)
                 candidates.sort(key=lambda value: (-value.priority, value.data.get("created_at", ""), value.issue_number or 0))
             except PendingWorkPersistenceError as exc:
@@ -4627,6 +4614,14 @@ class AutomationEngine:
                     self._record_candidate_refill_exception(repo_name, candidate.issue_number, exc)
                     # A target-scoped fault must not prevent an independent
                     # candidate from using remaining capacity in this pass.
+                    continue
+                if result.dispatch_result is not None and result.dispatch_result.read_deferral is not None:
+                    try:
+                        await asyncio.to_thread(self._retain_issue_provider_read_wait, result)
+                    except PendingWorkPersistenceError as exc:
+                        self._record_candidate_refill_exception(repo_name, candidate.issue_number, exc)
+                    # The exact target wake now belongs to the ordinary native
+                    # queue, not the repository's generic refill cadence.
                     continue
                 retry_required = retry_required or result.refill_retry_required
             return not retry_required
@@ -4866,6 +4861,19 @@ class AutomationEngine:
                         if not await asyncio.to_thread(self.invalidations.begin_processing, invalidation_claim):
                             continue
                         if candidate.type == "issue":
+                            provider_wait = await asyncio.to_thread(self._future_issue_provider_read_wait, repo_name, int(item_number))
+                            if provider_wait is not None:
+                                decision_completed = False
+                                try:
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, provider_wait.reason, provider_wait.retry_not_before)
+                                except Exception:
+                                    stop_after_persistence_failure = True
+                                    self._record_worker_failure_backoff(invalidation_claim, Outcome.FAILED, None)
+                                    raise
+                                deferral_committed = True
+                                if self._invalidation_wake_event is not None:
+                                    self._invalidation_wake_event.set()
+                                continue
                             pending_admission = await asyncio.to_thread(
                                 self._future_issue_admission_deferral,
                                 repo_name,
@@ -5014,6 +5022,21 @@ class AutomationEngine:
                     if is_closed:
                         logger.info(f"Worker {worker_id} skipping closed {candidate.type} #{item_number}")
                         if candidate.type == "pr":
+                            key = candidate.approval_wait_key
+                            if invalidation_claim is not None and key and await asyncio.to_thread(self._approval_wait_key, repo_name, int(item_number), previous=key) == key:
+                                await asyncio.to_thread(self.invalidations.defer, invalidation_claim, EXTERNAL_MERGE_APPROVAL_WAIT, time.time() + EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS, key)
+                                deferral_committed = True
+                                if self._invalidation_wake_event is not None:
+                                    self._invalidation_wake_event.set()
+                                continue
+                            merge_outcome = await asyncio.to_thread(self._reconcile_closed_product_merge_outcome, repo_name, int(item_number))
+                            terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
+                            if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
+                                if invalidation_claim is not None:
+                                    # Conflicting refresh and policy snapshots cannot establish a passive wait.
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
+                                    deferral_committed = True
+                                continue
                             # This state came from the validated HTTP snapshot above.
                             # A retirement failure leaves completion false, so
                             # the generation remains durable and retryable.
@@ -5023,6 +5046,13 @@ class AutomationEngine:
                             # ordinary mutating PR work) must still make the old
                             # owner eligible for reclamation.
                             await asyncio.to_thread(self._schedule_pr_owner_reclamation, repo_name, candidate.data)
+                            if terminal_nondelivery:
+                                try:
+                                    with get_trace_collector().start_execution(repository=repo_name, item_type="pr", item_number=int(item_number), origin="durable-invalidation-worker", stage_id="pr.closed-nondelivery", label=f"pr#{item_number} closed without delivery") as handle:
+                                        _record_pr_stage_result(int(item_number), "pr.closed-nondelivery", f"pr#{item_number} closed without delivery", Outcome.COMPLETED, {"reason": merge_outcome.reason, "work_settled": False})
+                                        handle.set_outcome(Outcome.COMPLETED)
+                                except Exception:
+                                    logger.opt(exception=True).debug("Closed PR non-delivery diagnostic failed; preserving retirement")
                             self.notify_pr_merged_or_closed()
                         decision_completed = True
                         continue
@@ -5070,6 +5100,23 @@ class AutomationEngine:
                         )
                         definitive_refusal_reason = result.error
                     decision_completed = (not bool(result.error) or result.blocked_cacheable or result.definitive_parent_refusal) and not (candidate.urgent_admission and result.capacity_deferred)
+                    read_wait = result.dispatch_result.read_deferral if result.dispatch_result is not None else None
+                    if invalidation_claim is not None and candidate.type == "issue" and read_wait is not None:
+                        decision_completed = False
+                        try:
+                            retained = await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "issue_provider_read_deferred", max(read_wait.retry_at, result.retry_not_before or 0))
+                        except Exception as persistence_error:
+                            stop_after_persistence_failure = True
+                            self._record_worker_failure_backoff(invalidation_claim, Outcome.FAILED, None)
+                            raise RuntimeError("Issue provider read-wait persistence failed") from persistence_error
+                        deferral_committed = True
+                        self._record_issue_provider_read_wait(result, retained.retry_not_before)
+                        if self._invalidation_wake_event is not None:
+                            self._invalidation_wake_event.set()
+                    elif invalidation_claim is not None and candidate.type == "issue" and result.refill_retry_required and result.retry_not_before is not None:
+                        await asyncio.to_thread(self.invalidations.defer, invalidation_claim, result.target_reason or "Specification intake awaits native evidence", result.retry_not_before, "specification-intake")
+                        decision_completed = False
+                        deferral_committed = True
                     retry_failed_processing = bool(result.error) and not decision_completed
 
                     if invalidation_claim is not None and candidate.type == "pr" and result.capacity_deferred and not result.error:
@@ -5220,7 +5267,7 @@ class AutomationEngine:
                                     self.invalidations.defer,
                                     invalidation_claim,
                                     "operational_processing_failure",
-                                    time.time() + 60,
+                                    time.time() + PROCESSING_FAILURE_BACKOFF_SECONDS,
                                 )
                             except Exception as persistence_error:
                                 stop_after_persistence_failure = True
@@ -5796,11 +5843,11 @@ class AutomationEngine:
         if (not reviewer_ids or not adjudicator_ids) and not self.review_adjudications.store.ledgers_for_pr(repo_name, number):
             return ()
         authoritative = self.github.get_pull_request_metadata_strict(repo_name, number)
+        require_admitted_pr_read(repo_name, number, authoritative)
         if not isinstance(authoritative, dict):
             raise RuntimeError(f"GitHub did not return authoritative PR metadata for PR #{number}")
         issue_numbers = extract_associated_issue_numbers(pr_data=authoritative)
-        if not issue_numbers:
-            raise ValueError("PR adjudication context requires complete explicit contributing Issue references")
+        # The adjudication service selects the bound sole member for managed PRs.
         return self.review_adjudications.refresh(repo_name, number, authoritative, issue_numbers, reviewer_ids or (), adjudicator_ids or ())
 
     def get_review_adjudication_snapshots(self, repo_name: str, pr_number: int) -> tuple[AdjudicationSnapshot, ...]:
@@ -5808,59 +5855,25 @@ class AutomationEngine:
         return self.review_adjudications.snapshots(repo_name, pr_number)
 
     def _defer_observed_dependency_wait(self, repo_name: str, number: int, claim: ClaimedInvalidation) -> bool:
-        """Avoid family validation for known waiting Issues, never authorize work."""
-        cache = self.dependency_observations
+        """Delivery receipts in the submitted family determine dependency readiness."""
+        return False
 
-        def observe_missing(target: int) -> None:
-            while cache.get(repo_name, target) is None:
-                version = cache.version(repo_name, target)
-                try:
-                    with cancel_github_reads_when(lambda context: is_issue_resource_read(context, repo_name, target) and cache.get(repo_name, target) is not None):
-                        snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, target)
-                except GitHubReadCancelled:
-                    # Recheck TTL, ambiguity, and notification fencing before
-                    # using the observation; otherwise retry the ordinary read.
-                    continue
-                except httpx.HTTPStatusError as error:
-                    if error.response.status_code != 404:
-                        raise
-                    # Absence is not waiting evidence. Let normal admission
-                    # classify deleted targets and invalid prerequisite refs.
-                    cache.invalidate(repo_name, target)
-                    return
-                if isinstance(snapshot, dict) and snapshot.get("number") == target:
-                    cache.observe(repo_name, snapshot, version=version)
-                return
+    def _approval_wait_key(self, repository: str, number: int, native: Mapping | None = None, *, previous: str = "") -> str | None:
+        from .specification_product_merge import product_merge_policy
 
-        observe_missing(number)
-        for dependency in sorted(cache.dependencies(repo_name, number)):
-            observe_missing(dependency)
-        waiting = cache.waiting_on(repo_name, number)
-        if not waiting:
-            return False
-        # Dependency waiting is operational Implementation state. It cannot
-        # conceal a contract/family edit from semantic Review routing.
-        routing_snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, number)
-        if not isinstance(routing_snapshot, dict) or routing_snapshot.get("number") != number or "pull_request" in routing_snapshot:
-            raise ParentOperationalError(f"cannot route dependency-waiting Issue #{number} from ambiguous authority")
-        self._route_issue_stages_authoritatively(repo_name, number, routing_snapshot)
-        retry_at = time.time() + DEPENDENCY_OBSERVATION_TTL
-        self.invalidations.defer(claim, "cached_dependency_wait", retry_at)
-        # A webhook may have woken waiters just before this wait was persisted.
-        # Recheck the negative evidence to avoid hiding that notification.
-        if cache.waiting_on(repo_name, number) != waiting:
-            self.invalidations.wake_dependency_waiters(repo_name)
-        logger.info(f"Deferring Issue #{number}: observed open dependencies {waiting}; recheck by {retry_at}")
-        with get_trace_collector().start_execution(repository=repo_name, item_type="issue", item_number=number, origin="durable-invalidation-worker", stage_id="issue.execution", label=f"issue#{number} execution") as handle:
-            _record_issue_stage_result(number, "issue.cached-dependency-wait", f"issue#{number} cached dependency wait", Outcome.DEFERRED, {"waiting_on": list(waiting), "retry_at": retry_at, "evidence_source": "local-issue-observation", "authorizes_execution": False})
-            handle.set_outcome(Outcome.DEFERRED)
-        return True
+        if self.config.review_without_merge_pr_url or self.config.development_pr_admission is not None:
+            return None
+        try:
+            return product_merge_policy(self.github).approval_wait_key(repository, number, native, previous=previous)
+        except Exception:
+            return None
 
     async def _enqueue_pending_invalidations(self, repo_name: str) -> None:
         """Claim durable identities, fetch authoritative state, and queue decisions."""
         if self.is_draining:
             return
         async with self._invalidation_drain_lock:
+            await asyncio.to_thread(self.invalidations.refresh_approval_waits, repo_name, lambda number, key: self._approval_wait_key(repo_name, number, previous=key) == key)
             while not self.is_draining and (claim := await asyncio.to_thread(self.invalidations.claim, repo_name)):
                 # Only stable identity crosses the durable-to-memory boundary.
                 # Authoritative state is fetched after a worker marks this claim
@@ -6135,7 +6148,10 @@ class AutomationEngine:
 
                 from .pr_processor import _pr_automation_decision
 
-                if not _pr_automation_decision(self.github, repo_name, pr_number).allowed:
+                guard = _pr_automation_decision(self.github, repo_name, pr_number)
+                if not guard.allowed:
+                    if guard.blocked:
+                        self._schedule_pending_pr_capacity_check(repo_name, pr_data, guard.paused)
                     guarded_open_pr_numbers.add(pr_number)
                     continue
 
@@ -6149,7 +6165,13 @@ class AutomationEngine:
                 # processing decision. Reject unsafe Codex Cloud heads before
                 # even preloading CI, or author/label/CI gates can defer them
                 # indefinitely.
-                unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, pr_data, self.config, refresh_metadata=False)
+                try:
+                    unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, pr_data, self.config, refresh_metadata=False)
+                except PRAutomationRefused as exc:
+                    if exc.decision.blocked:
+                        self._schedule_pending_pr_capacity_check(repo_name, pr_data, exc.decision.paused)
+                    guarded_open_pr_numbers.add(pr_number)
+                    continue
                 if unsafe_branch_result.closed or unsafe_branch_result.metadata_error:
                     for action in unsafe_branch_result.actions:
                         logger.info(f"PR #{pr_number}: {action}")
@@ -6174,7 +6196,13 @@ class AutomationEngine:
                 # Close PRs that have zero effective diff.
                 # Runs before label and stale checks so empty PRs are cleaned up and retried immediately.
                 end_ci_read_phase("empty-pr-policy")
-                empty_pr_result = _close_empty_pr(self.github, repo_name, pr_data, self.config)
+                try:
+                    empty_pr_result = _close_empty_pr(self.github, repo_name, pr_data, self.config)
+                except PRAutomationRefused as exc:
+                    if exc.decision.blocked:
+                        self._schedule_pending_pr_capacity_check(repo_name, pr_data, exc.decision.paused)
+                    guarded_open_pr_numbers.add(pr_number)
+                    continue
                 if empty_pr_result.closed:
                     for action in empty_pr_result.actions:
                         logger.info(f"PR #{pr_number}: {action}")
@@ -6381,19 +6409,6 @@ class AutomationEngine:
                         logger.debug(f"Skipping issue #{issue_data.get('number')} - created less than 5 minutes ago")
                         continue
 
-                # Dependency declarations are production intake, not candidate
-                # decoration.  Observe them even without a child readiness label.
-                blocked_by = parse_blocked_by_declaration(issue_data.get("body"), parse_parent_declaration(issue_data.get("body")).status)
-                if isinstance(self.github, GitHubClient) and hasattr(self.github, "token") and blocked_by.status is not BlockedByDeclarationStatus.ABSENT:
-                    try:
-                        dependency_snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, number)
-                        dependency_result = self._reconcile_sibling_dependencies(repo_name, number, dependency_snapshot)
-                    except Exception as exc:
-                        logger.warning(f"Deferring Issue #{number}; sibling dependency reconciliation is unresolved: {exc}")
-                        continue
-                    if dependency_result is DependencySatisfaction.INVALID:
-                        continue
-
                 # Skip if has sub-issues or linked PR
                 # Already queued by the stale-Jules-PR path above
                 if number in requeued_issue_numbers:
@@ -6410,21 +6425,6 @@ class AutomationEngine:
                 ) as should_process:
                     if not should_process:
                         continue
-
-                # Skip if issue has open sub-issues (it should be processed after sub-issues are resolved)
-                # Use pre-fetched data
-                if issue_data.get("has_open_sub_issues"):
-                    continue
-
-                # Skip only while an *open* PR covers the issue; the work happens on that
-                # PR. Closed or merged PRs stay in the issue timeline forever, so counting
-                # them here would permanently hide any issue that once had a PR - including
-                # issues whose stale Jules PR was just closed for a new attempt.
-                linked_pr_numbers = set(issue_data.get("linked_pr_numbers") or [])
-                open_linked_prs = linked_pr_numbers & open_pr_numbers
-                if open_linked_prs:
-                    logger.debug(f"Skipping issue #{number} - open PR(s) {sorted(open_linked_prs)} already cover it")
-                    continue
 
                 # Calculate priority
                 # Priority levels:
@@ -6520,30 +6520,8 @@ class AutomationEngine:
         return repr((config, self._is_issue_specification_validation_enabled(repo_name, config), self._is_issue_decomposition_validation_enabled(repo_name, config)))
 
     def _cached_issue_refusal(self, repo_name: str, number: int, config: AutomationConfig) -> Optional[CandidateProcessingResult]:
-        """Return only a refusal; missing or positive evidence always falls through."""
-        cached = self.issue_admission_cache.get(repo_name, number, self._issue_refusal_policy(repo_name, config))
-        if cached is not None:
-            return cached
-        specification_enabled = self._is_issue_specification_validation_enabled(repo_name, config)
-        decomposition_enabled = self._is_issue_decomposition_validation_enabled(repo_name, config)
-        reason: Optional[str] = None
-        # The stores share terminal Issue identities. With a disabled gate,
-        # defer role classification to the normal authoritative path.
-        specification = self._specification_validators.get(repo_name)
-        decomposition = self._decomposition_validators.get(repo_name)
-        specification_store = specification.reissue_store if specification is not None else ReissueRequiredStore(repo_name)
-        decomposition_store = decomposition.reissue_store if decomposition is not None else ReissueRequiredStore(repo_name)
-        if specification_enabled and decomposition_enabled and specification_store.contains(number) is True:
-            reason = "Specification requires a replacement Issue number"
-        observed = self.issue_admission_cache.snapshot(repo_name, number)
-        if reason is None and decomposition_enabled and observed is not None:
-            declaration = parse_parent_declaration(observed.get("body"))
-            parent_number = declaration.parent_number if declaration.status is ParentDeclarationStatus.SUPPORTED else observed.get("parent_issue_number")
-            if isinstance(parent_number, int) and not isinstance(parent_number, bool) and decomposition_store.contains(parent_number) is True:
-                reason = "Parent specification set requires a replacement Issue number"
-        if reason is None:
-            return None
-        return CandidateProcessingResult(type="issue", number=number, error=reason, actions=["Rejected - Issue or parent is durably reissue-required"], target_outcome=ExplicitTargetOutcome.BLOCKED, target_reason=reason, blocked_cacheable=True)
+        """Old Issue-body and readiness decisions cannot gate specification intake."""
+        return None
 
     def _record_cached_issue_refusal(self, repo_name: str, result: CandidateProcessingResult, origin: str) -> None:
         """Expose the negative-only boundary even when a worker skips refresh."""
@@ -6594,6 +6572,16 @@ class AutomationEngine:
         participating in the caller's execution instead (REQ-002).
         """
         item_number = candidate.data.get("number")
+        if config.development_pr_admission is not None:
+            try:
+                if candidate.type != "pr" or not explicit_only or force or retry or not config.AUTO_MERGE:
+                    raise DevelopmentAdmissionRefused("Development admission requires its explicit auto-merge PR")
+                config.development_pr_admission.require(repo_name, item_number, candidate.data)
+                config.development_pr_admission.require(repo_name, item_number, self.github.get_pull_request_metadata_strict(repo_name, item_number))
+            except (DevelopmentAdmissionRefused, OSError, RuntimeError, httpx.HTTPError) as exc:
+                return CandidateProcessingResult(type=candidate.type, number=item_number, target_outcome=ExplicitTargetOutcome.DEFERRED, outcome=PRProcessingOutcome.DEFERRED, target_reason=str(exc), actions=[str(exc)])
+        if config.review_without_merge_pr_url and (candidate.type != "pr" or config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{item_number}"):
+            return CandidateProcessingResult(type=candidate.type, number=item_number, error="Review-without-merge target mismatch", target_outcome=ExplicitTargetOutcome.BLOCKED)
         ambient = current_scope()
         already_scoped = ambient is not None and ambient.repository == repo_name and ambient.item_type == candidate.type and ambient.item_number == item_number
         impl_args = (
@@ -6627,6 +6615,19 @@ class AutomationEngine:
                 )
             cache_issue = candidate.type == "issue" and isinstance(item_number, int) and not isinstance(item_number, bool) and not continue_execution and not retry
             if cache_issue:
+                provider_wait = self._future_issue_provider_read_wait(repo_name, cast(int, item_number))
+                if provider_wait is not None:
+                    reason = f"Deferred Issue provider read wait for {repo_name}#{item_number}; retry_at={provider_wait.retry_not_before}"
+                    return CandidateProcessingResult(
+                        type="issue",
+                        number=cast(int, item_number),
+                        title=candidate.data.get("title"),
+                        error=reason,
+                        target_outcome=ExplicitTargetOutcome.DEFERRED,
+                        target_reason=reason,
+                        actions=[reason],
+                        retry_not_before=provider_wait.retry_not_before,
+                    )
                 retained = self._future_issue_admission_deferral(repo_name, cast(int, item_number))
                 if retained is not None:
                     reason = f"Deferred evaluation for {repo_name} issue #{item_number}: " f"stage={ISSUE_PROCESSING_STAGE}; reason={retained.reason.value}; " f"retry_at={retained.not_before}"
@@ -6641,13 +6642,6 @@ class AutomationEngine:
                         actions=[reason],
                         refill_retry_required=True,
                     )
-                observed = self.issue_admission_cache.observe(repo_name, candidate.data)
-                epoch = self.issue_admission_cache.epoch(repo_name)
-                policy = self._issue_refusal_policy(repo_name, config)
-                refusal = self._cached_issue_refusal(repo_name, cast(int, item_number), config)
-                if refusal is not None:
-                    self._record_cached_issue_refusal(repo_name, refusal, origin)
-                    return refusal
             try:
                 result = self._process_single_candidate_unified_impl(*impl_args)
             except GitHubRequestDeferred as exc:
@@ -6717,8 +6711,6 @@ class AutomationEngine:
                     if not hasattr(exc, "_auto_coder_fault_issue"):
                         setattr(exc, "_auto_coder_fault_issue", item_number)
                 raise
-            if cache_issue and observed:
-                self.issue_admission_cache.remember(repo_name, cast(int, item_number), policy, epoch, result)
             return result
 
         if not isinstance(item_number, int) or isinstance(item_number, bool) or already_scoped:
@@ -6805,11 +6797,13 @@ class AutomationEngine:
 
             guard = _pr_automation_decision(self.github, repo_name, item_number)
             if not guard.allowed:
-                result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.stopped else ExplicitTargetOutcome.DEFERRED
-                result.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
+                if guard.blocked:
+                    self._schedule_pending_pr_capacity_check(repo_name, candidate.data, guard.paused)
+                result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.blocked else ExplicitTargetOutcome.DEFERRED
+                result.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
                 result.target_reason = guard.reason
                 result.actions = [guard.reason]
-                if not guard.stopped:
+                if not guard.blocked:
                     result.retry_not_before = time.time() + 60
                 return result
 
@@ -6818,10 +6812,17 @@ class AutomationEngine:
                 result.outcome = PRProcessingOutcome.DEFERRED
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
                 result.target_reason = authority.reason
-                result.actions = [f"Speculative Jules {authority.classification.value.lower()} artifact fenced: {authority.reason}"]
+                result.retry_not_before = authority.retry_not_before
+                result.actions = [authority.fenced_action]
                 return result
             try:
                 self.refresh_review_adjudications(repo_name, candidate.data)
+            except DevelopmentAdmissionRefused as exc:
+                result.outcome = PRProcessingOutcome.DEFERRED
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.target_reason = str(exc)
+                result.actions = [str(exc)]
+                return result
             except Exception as exc:
                 # Configured adjudication is fail-closed: processing must not
                 # consume a stale positive decision after an incomplete read.
@@ -6859,838 +6860,56 @@ class AutomationEngine:
                         result.outcome = PRProcessingOutcome.DEFERRED
                         result.retry_not_before = time.time() + 60
                 return result
-        if candidate.type == "issue":
-            collected_candidate = candidate
-            if not self._is_issue_author_allowed(candidate.data):
-                logger.info(f"Skipping Issue #{item_number} - author not in Issue allowlist")
+        from .managed_family_admission import complete_managed_family, managed_family_gate
+
+        family_admission = self.observe_managed_issue(repo_name, item_number, candidate.data, fresh_invalidation=candidate.invalidation_generation is not None) if candidate.type == "issue" else None
+        if family_admission is not None:
+            facts = {"admission": family_admission.status, "plan_id": family_admission.plan_id}
+            if candidate.implementation_generation is not None and candidate.implementation_generation != family_admission.generation and not family_admission.retryable:
                 result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                result.target_reason = "Issue author is not in the allowlist"
-                _record_issue_stage_result(item_number, "issue.author-admission", f"issue#{item_number} author admission", Outcome.SKIPPED, {"reason": result.target_reason})
+                result.target_reason = "The queued implementation generation is no longer current"
+                result.actions = [result.target_reason]
+                _record_issue_stage_result(item_number, "issue.sibling-dependency-gate", f"issue#{item_number} sibling dependency gate", Outcome.SKIPPED, {**facts, "reason": result.target_reason})
                 return result
-            if isinstance(self.github, GitHubClient):
-                try:
-                    observed = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
-                    if not isinstance(observed, dict) or observed.get("number") != item_number or "pull_request" in observed:
-                        result.error = f"Refusing Issue dispatch for {repo_name}#{item_number}: GitHub returned an ambiguous item snapshot"
-                        return result
-                    if not continue_execution:
-                        self.issue_admission_cache.observe(repo_name, observed, authoritative=True)
-                        refusal = self._cached_issue_refusal(repo_name, item_number, config)
-                        if refusal is not None:
-                            self._record_cached_issue_refusal(repo_name, refusal, origin)
-                            return refusal
-                    refreshed = self._reconcile_parent_issue(repo_name, item_number, observed) if parse_parent_declaration(observed.get("body")).status is not ParentDeclarationStatus.ABSENT else observed
-                    refreshed_manifest = build_normative_issue_manifest(item_number, str(refreshed.get("title") or ""), str(refreshed.get("body") or ""))
-                    if refreshed_manifest.error is None:
-                        collected_candidate.data.update(refreshed)
-                    candidate = Candidate(
-                        type=candidate.type,
-                        data={**candidate.data, **refreshed},
-                        priority=candidate.priority,
-                        issue_number=candidate.issue_number,
-                        branch_name=candidate.branch_name,
-                        related_issues=candidate.related_issues,
-                        invalidation_generation=candidate.invalidation_generation,
-                        urgent_admission=candidate.urgent_admission,
-                    )
-                except GitHubRequestDeferred as exc:
-                    # This first current-state read is also used by refill and
-                    # pending-work dispatch.  A governor refusal is ordinary
-                    # scheduling pressure, not a worker/daemon failure, but
-                    # only the explicitly supported, definitely-unsent typed
-                    # outcomes are safe to retain for automatic resumption.
-                    deferred = _reconciliation_admission_deferral(exc)
-                    if deferred is not None:
-                        return self._defer_issue_evaluation(
-                            repo_name,
-                            item_number,
-                            candidate.data,
-                            deferred,
-                            result,
-                        )
-                    raise
-                except ParentSpecificationError as exc:
-                    result.error = f"Parent-Issue reconciliation blocked processing: {exc}"
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.definitive_parent_refusal = True
-                    result.actions = ["Blocked - invalid Parent-Issue relationship metadata"]
-                    _record_issue_stage_result(item_number, "issue.parent-reconciliation", f"issue#{item_number} parent reconciliation", Outcome.BLOCKED, {"reason": str(exc)})
-                    return result
-                except ParentOperationalError as exc:
-                    deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                    if deferred_result is not None:
-                        deferred_result.actions = ["Deferred - Parent-Issue reconciliation requires retry"]
-                        return deferred_result
-                    result.error = f"Parent-Issue reconciliation is temporarily unavailable: {exc}"
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = ["Deferred - Parent-Issue reconciliation requires retry"]
-                    result.refill_retry_required = True
-                    _record_issue_stage_result(item_number, "issue.parent-reconciliation", f"issue#{item_number} parent reconciliation", Outcome.DEFERRED, {"reason": str(exc)})
-                    return result
-            # A submitted parent represents its whole direct-child contract, not
-            # a standalone coding target. Numeric order is only a deterministic
-            # tie-breaker: dependency refusal must not strand another root.
-            try:
-                direct_child_reader = getattr(self.github, "get_direct_sub_issues_strict", None)
-                # Candidate hints can be stale and daemon normalization only
-                # describes open children. Complete authoritative membership is
-                # therefore consulted before any Issue can be treated standalone.
-                direct_children = direct_child_reader(repo_name, item_number) if callable(direct_child_reader) else []
-            except GitHubRequestError as exc:
-                return self._defer_issue_evaluation(repo_name, item_number, candidate.data, exc, result)
-            except Exception as exc:
-                result.error = f"Cannot determine authoritative direct-child membership: {exc}"
-                return result
-            if isinstance(direct_children, list) and direct_children:
-                if manual_retry:
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.actions = ["Rejected - retry target is a container Issue; select a direct child"]
-                    return result
-                try:
-                    parent_snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
-                except GitHubRequestError as exc:
-                    return self._defer_issue_evaluation(repo_name, item_number, candidate.data, exc, result)
-                except Exception as exc:
-                    result.error = f"Cannot confirm parent readiness submission: {exc}"
-                    return result
-                if not self._is_open_issue(parent_snapshot):
-                    result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                    result.actions = ["Skipped - parent issue is closed"]
-                    return result
-                if is_implementation_ready(parent_snapshot):
-                    if self._defer_initial_issue_stabilization(repo_name, parent_snapshot):
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - readiness submission is in its initial stabilization window"]
-                        return result
-                    try:
-                        parent_submission_set = self._fetch_authoritative_decomposition_set(repo_name, item_number)
-                    except ParentSpecificationError as exc:
-                        result.error = f"Parent-Issue reconciliation blocked processing: {exc}"
-                        result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                        result.definitive_parent_refusal = True
-                        result.actions = ["Blocked - invalid Parent-Issue relationship metadata"]
-                        return result
-                    except ParentOperationalError as exc:
-                        deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                        if deferred_result is not None:
-                            return deferred_result
-                        result.error = f"Parent-Issue reconciliation is temporarily unavailable: {exc}"
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - Parent-Issue reconciliation requires retry"]
-                        result.refill_retry_required = True
-                        return result
-                    if parent_submission_set is None:
-                        result.error = "Cannot fetch authoritative parent/child specification set"
-                        return result
-                    # Validation eligibility belongs to the submitted generation,
-                    # not to implementation eligibility. Submit the complete set
-                    # before closed-child filtering or retained-owner routing.
-                    decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, parent_submission_set, config, scheduler=self.review_scheduler)
-                    parent_decision, child_decisions = self._join_parent_validations(decomposition_job, child_jobs)
-                    _, authoritative_children = parent_submission_set
-                    open_children = sorted(
-                        (child for child in authoritative_children if child.get("state") == "open" and isinstance(child.get("number"), int)),
-                        key=lambda child: int(child["number"]),
-                    )
-                    if not open_children:
-                        parent_decomposition_validator = self._get_decomposition_validator(repo_name)
-                        decomposition_enabled = self._is_issue_decomposition_validation_enabled(repo_name, config)
-                        if decomposition_enabled and parent_decision is not None and parent_decision.verdict == "BLOCKED":
-                            side_effect_error = self._authorize_and_apply_decomposition_blocked(
-                                parent_decomposition_validator,
-                                self.github,
-                                parent_decision,
-                                lambda number: self._fetch_authoritative_decomposition_set(repo_name, number),
-                            )
-                            result.error = "Parent/child decomposition validation found material defects"
-                            if side_effect_error:
-                                result.error += f"; GitHub side effect failed: {side_effect_error}"
-                            result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                            result.actions = ["Rejected - blocked parent/child decomposition"]
-                            result.blocked_cacheable = not side_effect_error
-                            _record_issue_stage_result(item_number, "issue.decomposition-validation", f"issue#{item_number} decomposition validation", Outcome.BLOCKED, {"member_issue_numbers": sorted(child_decisions)})
-                        elif decomposition_enabled and parent_decision is not None and parent_decision.verdict == "ERROR":
-                            result.error = "Decomposition validation failed; parent readiness was preserved for retry"
-                            result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                            result.actions = ["Deferred - decomposition validation error"]
-                            _record_issue_stage_result(item_number, "issue.decomposition-validation", f"issue#{item_number} decomposition validation", Outcome.FAILED, {"member_issue_numbers": sorted(child_decisions)})
-                        elif any(decision.verdict == "ERROR" for decision in child_decisions.values()):
-                            failed_children = [f"#{num}: {decision.remediation_reason}" if decision.remediation_reason else f"#{num}" for num, decision in sorted(child_decisions.items()) if decision.verdict == "ERROR"]
-                            result.error = f"Individual validation failed for {', '.join(failed_children)}; parent readiness was preserved for retry"
-                            result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                            result.actions = ["Deferred - child specification validation error"]
-                            _record_issue_stage_result(item_number, "issue.individual-validation", f"issue#{item_number} individual validation", Outcome.FAILED, {"member_issue_numbers": sorted(child_decisions)})
-                        elif any(decision.verdict == "BLOCKED" for decision in child_decisions.values()):
-                            blocked = next(decision for decision in child_decisions.values() if decision.verdict == "BLOCKED")
-                            validator = self._get_specification_validator(repo_name)
-
-                            def set_is_current() -> bool:
-                                latest = self._fetch_authoritative_decomposition_set(repo_name, item_number)
-                                return latest is not None and self._is_open_issue(latest[0]) and is_implementation_ready(latest[0]) and parent_decision is not None and parent_decomposition_validator.identity(*latest) == parent_decision.identity
-
-                            side_effect_error = self._authorize_and_apply_inherited_blocked(validator, self.github, blocked, set_is_current)
-                            result.error = "Child specification validation found material defects"
-                            if side_effect_error:
-                                result.error += f"; GitHub side effect failed: {side_effect_error}"
-                            result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                            result.actions = ["Rejected - blocked child specification"]
-                            result.blocked_cacheable = not side_effect_error
-                            _record_issue_stage_result(item_number, "issue.individual-validation", f"issue#{item_number} individual validation", Outcome.BLOCKED, {"member_issue_numbers": sorted(child_decisions)})
-                        elif decomposition_enabled and parent_decision is not None:
-                            complete, message = self._complete_container_parent(repo_name, item_number, parent_decision, child_decisions)
-                            if complete:
-                                result.success = True
-                                result.target_outcome = ExplicitTargetOutcome.SUCCESS
-                                result.actions = [message]
-                            else:
-                                result.error = message
-                                result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                                result.actions = ["Deferred - container parent completion requires retry"]
-                                result.refill_retry_required = True
-                        else:
-                            result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                            result.actions = ["Deferred - container parent requires decomposition validation"]
-                        return result
-                    if not explicit_only and origin in {"durable-invalidation-worker", "capacity-refill-intake", "issue-pending-work-resumption"}:
-                        if self.is_draining:
-                            result.error = "Parent child handoff deferred during graceful shutdown"
-                            result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                            result.refill_retry_required = True
-                            _record_issue_stage_result(item_number, "issue.hierarchy-admission", f"issue#{item_number} hierarchy admission", Outcome.DEFERRED, {"reason": result.error, "authorizes_execution": False})
-                            return result
-                        # A tracking parent coordinates work; running its first
-                        # child inline occupies this worker (or refill pass) for
-                        # the child's entire implementation. Persist every child
-                        # independently so unrelated families can make progress.
-                        child_numbers = [int(child["number"]) for child in open_children]
-                        for child_number in child_numbers:
-                            self.invalidations.invalidate(EntityIdentity(repo_name, "issue", child_number))
-                        if self._invalidation_wake_event is not None and self._loop is not None:
-                            self._loop.call_soon_threadsafe(self._invalidation_wake_event.set)
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - submitted children queued for independent evaluation"]
-                        _record_issue_stage_result(item_number, "issue.hierarchy-admission", f"issue#{item_number} hierarchy admission", Outcome.DEFERRED, {"child_issue_numbers": child_numbers, "reason": result.actions[0], "authorizes_execution": False})
-                        return result
-                    last_refusal: Optional[CandidateProcessingResult] = None
-                    for open_child in open_children:
-                        child_number = int(open_child["number"])
-                        child = self.github.get_issue_dispatch_snapshot_strict(repo_name, child_number)
-                        child["parent_issue_number"] = item_number
-                        child_result = self._process_single_candidate_unified(
-                            repo_name,
-                            Candidate(type="issue", data=child, priority=candidate.priority, issue_number=child_number),
-                            config,
-                            jules_mode,
-                            explicit_only,
-                            force,
-                            continue_execution,
-                            advance_issue_attempt,
-                            authoritative_parent_number=item_number,
-                            origin=origin,
-                        )
-                        if child_result.success:
-                            return child_result
-                        last_refusal = child_result
-                        if child_result.target_outcome is ExplicitTargetOutcome.BLOCKED:
-                            return child_result
-                    if last_refusal is not None:
-                        return last_refusal
-                result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                result.actions = [f"Skipped - parent submission is missing {IMPLEMENTATION_READY_LABEL} label"]
-                _record_issue_stage_result(item_number, "issue.hierarchy-admission", f"issue#{item_number} hierarchy admission", Outcome.SKIPPED, {"reason": result.actions[0]})
-                return result
-
-            live_parent_number = authoritative_parent_number
-            if not live_parent_number:
-                live_parent_number, deferred_result = self._get_authoritative_parent_or_defer(repo_name, item_number, candidate.data, result)
-                if deferred_result is not None:
-                    return deferred_result
-            if isinstance(self.github, GitHubClient) and isinstance(live_parent_number, int):
-                try:
-                    live_parent_set = self._fetch_authoritative_decomposition_set(repo_name, live_parent_number)
-                except ParentSpecificationError as exc:
-                    result.error = f"Parent-Issue reconciliation blocked processing: {exc}"
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.definitive_parent_refusal = True
-                    result.actions = ["Blocked - invalid Parent-Issue relationship metadata"]
-                    _record_issue_stage_result(
-                        item_number,
-                        "issue.parent-reconciliation",
-                        f"issue#{item_number} parent reconciliation",
-                        Outcome.BLOCKED,
-                        {"reason": str(exc)},
-                    )
-                    return result
-                except Exception as exc:
-                    deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                    if deferred_result is not None:
-                        return deferred_result
-                    result.error = f"Cannot fetch authoritative parent/child specification set: {exc}"
-                    return result
-                if live_parent_set is None or item_number not in {child.get("number") for child in live_parent_set[1]}:
-                    result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                    result.actions = ["Skipped - child is no longer in the authoritative parent set"]
-                    return result
-                if not self._is_open_issue(live_parent_set[0]):
-                    result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                    result.actions = ["Skipped - authoritative parent is closed"]
-                    return result
-                if not is_implementation_ready(live_parent_set[0]):
-                    result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                    result.actions = [f"Skipped - authoritative parent is missing {IMPLEMENTATION_READY_LABEL} label"]
-                    return result
-                if self._defer_initial_issue_stabilization(repo_name, live_parent_set[0]):
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = ["Deferred - readiness submission is in its initial stabilization window"]
-                    return result
-            elif is_implementation_ready(candidate.data) and self._defer_initial_issue_stabilization(repo_name, candidate.data):
-                result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                result.actions = ["Deferred - readiness submission is in its initial stabilization window"]
-                return result
-            if not generation_serialized:
-                # One owner lock spans validation, final verification, admission,
-                # and implementation. A changed generation therefore waits for
-                # the preceding implementation to actually finish; validation
-                # never deletes or overlaps its capacity ownership.
-                owner = ImplementationOwner("issue", item_number)
-                slots = self._get_implementation_slots(repo_name)
-                retained_async_owner = slots.has_provider_sessions(owner)
-                if (slots.active_execution_ids(owner) or retained_async_owner) and not manual_retry and not continue_execution:
-                    try:
-                        owned_snapshot = self._reconcile_validation_snapshot(
-                            repo_name,
-                            item_number,
-                            self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number),
-                        )
-                    except ParentSpecificationError as exc:
-                        result.error = f"Parent-Issue reconciliation blocked processing: {exc}"
-                        result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                        result.definitive_parent_refusal = True
-                        result.actions = ["Blocked - invalid Parent-Issue relationship metadata"]
-                        return result
-                    except ParentOperationalError as exc:
-                        deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                        if deferred_result is not None:
-                            return deferred_result
-                        result.error = f"Parent-Issue reconciliation is temporarily unavailable: {exc}"
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - Parent-Issue reconciliation requires retry"]
-                        result.refill_retry_required = True
-                        return result
-                    owned_parent, deferred_result = self._get_authoritative_parent_or_defer(repo_name, item_number, owned_snapshot, result)
-                    if deferred_result is not None:
-                        return deferred_result
-                    if owned_parent is not None:
-                        try:
-                            self._validate_submitted_parent_generation_for_child(repo_name, item_number, owned_snapshot)
-                        except Exception as exc:
-                            deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                            if deferred_result is not None:
-                                return deferred_result
-                            raise
-                    owned_child_reader = getattr(self.github, "get_direct_sub_issues_strict", None)
-                    owned_children = owned_child_reader(repo_name, item_number) if callable(owned_child_reader) else []
-                    if is_implementation_ready(owned_snapshot) and owned_parent is None and isinstance(owned_children, list) and not owned_children:
-                        owned_title = str(owned_snapshot.get("title") or "")
-                        owned_body = str(owned_snapshot.get("body") or "")
-                        owned_manifest = build_normative_issue_manifest(item_number, owned_title, owned_body)
-                        if owned_manifest.error is None and self._is_issue_specification_validation_enabled(repo_name, config):
-                            owned_validator = self._get_specification_validator(repo_name)
-                            owned_identity = owned_validator.identity(item_number, owned_title, owned_body)
-                            # The Review lane owns semantic execution; this
-                            # retained-owner gate observes the durable decision
-                            # instead of submitting a new validation job (REQ-010).
-                            owned_decision, owned_lane_applied = self._review_individual_via_lane(repo_name, item_number, owned_title, owned_body, None, "retained-owner-reevaluation", owned_snapshot)
-                            if owned_decision is None or owned_decision.verdict == "ERROR":
-                                result.error = "Specification validation failed; implementation-ready was preserved for retry"
-                                result.refill_retry_required = True
-                                return result
-                            if owned_decision.verdict == "BLOCKED":
-                                if not owned_lane_applied:
-                                    self._authorize_and_apply_blocked(
-                                        owned_validator,
-                                        self.github,
-                                        owned_decision,
-                                        lambda: self._standalone_validation_is_current(repo_name, owned_decision),
-                                    )
-                                result.error = "Specification validation found material defects"
-                                result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                                result.actions = ["Rejected - blocked specification"]
-                                return result
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = [f"Deferred - implementation ownership already exists ({owner.key})"]
-                    return result
-                with slots.serialize(owner):
-                    if owner in slots.active_owners() and not continue_execution and not manual_retry:
-                        # A completed local launch can leave a bare owner while
-                        # its Issue stays open. It has no actual implementation
-                        # work to coordinate, so retire it before validation.
-                        # Owners with PR/provider/execution membership remain
-                        # protected and cannot be silently discarded.
-                        snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
-                        validator = self._get_specification_validator(repo_name)
-                        current_identity = validator.identity(
-                            item_number,
-                            str(snapshot.get("title") or ""),
-                            str(snapshot.get("body") or ""),
-                        ).key
-                        generation = slots.implementation_generation(owner)
-                        retryable_preparation = generation is not None and self.issue_stage_routing.implementation_not_started(repo_name, item_number, generation)
-                        if (not retryable_preparation and is_implementation_ready(snapshot) and slots.validation_identity(owner) == current_identity) or not slots.release_unbound_idle_owner(owner):
-                            result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                            result.actions = [f"Deferred - implementation ownership already exists ({owner.key})"]
-                            return result
-                    return self._process_single_candidate_unified(
-                        repo_name,
-                        candidate,
-                        config,
-                        jules_mode,
-                        explicit_only,
-                        force,
-                        continue_execution,
-                        advance_issue_attempt,
-                        generation_serialized=True,
-                        authoritative_parent_number=authoritative_parent_number,
-                        origin=origin,
-                        retry=retry,
-                        retry_request_id=retry_request_id,
-                    )
-            try:
-                current_issue = self._reconcile_validation_snapshot(
-                    repo_name,
+            if family_admission.status == "tracking":
+                result.success, result.target_reason = complete_managed_family(self.github, repo_name, item_number)
+                result.target_outcome = ExplicitTargetOutcome.SUCCESS if result.success else ExplicitTargetOutcome.DEFERRED
+                _record_issue_stage_result(
                     item_number,
-                    self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number),
+                    "issue.container-parent-completion",
+                    f"issue#{item_number} container-parent completion",
+                    Outcome.COMPLETED if result.success else Outcome.DEFERRED,
+                    {**facts, "parent_number": item_number, "reason": result.target_reason},
                 )
-            except GitHubRequestDeferred as exc:
-                deferred = _reconciliation_admission_deferral(exc)
-                if deferred is None:
-                    raise
-                return self._defer_issue_evaluation(repo_name, item_number, candidate.data, deferred, result)
-            except ParentSpecificationError as exc:
-                result.error = f"Parent-Issue reconciliation blocked processing: {exc}"
-                result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                result.definitive_parent_refusal = True
-                result.actions = ["Blocked - invalid Parent-Issue relationship metadata"]
+                result.actions = [result.target_reason]
                 return result
-            except ParentOperationalError as exc:
-                deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                if deferred_result is not None:
-                    return deferred_result
-                result.error = f"Parent-Issue reconciliation is temporarily unavailable: {exc}"
-                result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                result.actions = ["Deferred - Parent-Issue reconciliation requires retry"]
-                result.refill_retry_required = True
-                return result
-            except Exception as exc:
-                result.error = str(exc)
-                result.failure = exc
-                result.refill_retry_required = True
-                return result
-            if not isinstance(current_issue, dict) or current_issue.get("number") != item_number:
-                result.error = f"Refusing Issue dispatch for {repo_name}#{item_number}: GitHub returned an ambiguous item snapshot"
-                return result
-            if "pull_request" in current_issue:
-                result.error = f"Refusing Issue dispatch for {repo_name}#{item_number}: GitHub identifies the target as pr"
-                return result
-
-            inherited_parent_number: Optional[int] = None
-            decomposition_decision: Optional[DecompositionDecision] = None
-            decomposition_validator: Optional[DecompositionValidationLifecycle] = None
-            authoritative_set: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]] = None
-            independently_ready = is_implementation_ready(current_issue)
-            live_parent_number = authoritative_parent_number
-            if not live_parent_number:
-                live_parent_number, deferred_result = self._get_authoritative_parent_or_defer(repo_name, item_number, current_issue, result)
-                if deferred_result is not None:
-                    return deferred_result
-            # Current authoritative relationship data, never the collected
-            # candidate hint, decides whether set authorization is mandatory.
-            parent_details: Optional[Dict[str, Any]]
-            if isinstance(live_parent_number, int):
-                parent_details = {"number": live_parent_number}
-            else:
-                parent_details = None
-            if isinstance(parent_details, dict) and isinstance(parent_details.get("number"), int):
-                inherited_parent_number = int(parent_details["number"])
-                try:
-                    authoritative_set = self._fetch_authoritative_decomposition_set(repo_name, inherited_parent_number)
-                except ParentSpecificationError as exc:
-                    result.error = f"Parent-Issue reconciliation blocked processing: {exc}"
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.definitive_parent_refusal = True
-                    result.actions = ["Blocked - invalid Parent-Issue relationship metadata"]
-                    _record_issue_stage_result(
-                        item_number,
-                        "issue.parent-reconciliation",
-                        f"issue#{item_number} parent reconciliation",
-                        Outcome.BLOCKED,
-                        {"reason": str(exc)},
-                    )
-                    return result
-                except Exception as exc:
-                    deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                    if deferred_result is not None:
-                        return deferred_result
-                    result.error = f"Cannot fetch authoritative parent/child specification set: {exc}"
-                    return result
-                if authoritative_set is None or item_number not in {child.get("number") for child in authoritative_set[1]}:
-                    result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                    result.actions = ["Skipped - child is no longer in the authoritative parent set"]
-                    return result
-                if not self._is_open_issue(authoritative_set[0]):
-                    result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                    result.actions = ["Skipped - authoritative parent is closed"]
-                    return result
-                if not is_implementation_ready(authoritative_set[0]):
-                    result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                    result.actions = [f"Skipped - authoritative parent is missing {IMPLEMENTATION_READY_LABEL} label"]
-                    return result
-
-            inherited_ready = authoritative_set is not None and self._is_open_issue(authoritative_set[0]) and is_implementation_ready(authoritative_set[0])
-
-            # Readiness is intentionally decided from the same cache-bypassing
-            # snapshot as the dispatch type and requirement contract. Candidate
-            # data may have been collected earlier, so trusting its labels would
-            # allow a subsequently removed readiness label to start work. Keep
-            # this before slot resolution and every implementation ownership side
-            # effect; explicit/forced processing therefore cannot bypass it.
-            if not self._is_open_issue(current_issue) or (not independently_ready and not inherited_ready):
-                logger.info(f"Skipping Issue #{item_number} - missing {IMPLEMENTATION_READY_LABEL} label")
+            dispatch_snapshot = self._managed_dispatch_snapshot(repo_name, item_number, family_admission, check_author=False)
+            if dispatch_snapshot is not None and not self._is_issue_author_allowed(dispatch_snapshot):
+                result.target_reason = "Issue author is not in the allowlist"
+                result.actions = [result.target_reason]
                 result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                result.actions = [f"Skipped - missing {IMPLEMENTATION_READY_LABEL} label"]
-                _record_issue_stage_result(item_number, "issue.readiness-admission", f"issue#{item_number} readiness admission", Outcome.SKIPPED, {"reason": result.actions[0]})
+                _record_issue_stage_result(item_number, "issue.author-admission", f"issue#{item_number} author admission", Outcome.SKIPPED, {**facts, "reason": result.target_reason})
                 return result
-
-            if inherited_ready:
-                assert authoritative_set is not None
-                parent_snapshot, child_snapshots = authoritative_set
-                if self._defer_initial_issue_stabilization(repo_name, parent_snapshot):
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = ["Deferred - readiness submission is in its initial stabilization window"]
-                    return result
-                decomposition_validator = self._get_decomposition_validator(repo_name)
-                individual_validator = self._get_specification_validator(repo_name)
-                decomposition_enabled = self._is_issue_decomposition_validation_enabled(repo_name, config)
-                if decomposition_validator.is_reissue_required(inherited_parent_number or 0) is True:
-                    result.error = "Parent specification set requires a replacement Issue number"
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.actions = ["Rejected - parent set is durably reissue-required"]
-                    result.blocked_cacheable = True
-                    return result
-                spec_validation_enabled = self._is_issue_specification_validation_enabled(repo_name, config)
-                if individual_validator.is_reissue_required(item_number) is True:
-                    result.error = "Child specification requires a replacement Issue number"
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.actions = ["Rejected - child is durably reissue-required"]
-                    result.blocked_cacheable = True
-                    return result
-                if getattr(self._lane_context, "implementation", False):
-                    decomposition_decision = decomposition_validator.store.get(decomposition_validator.identity(*authoritative_set)) if decomposition_enabled else None
-                    eager_child_decisions = {}
-                    if spec_validation_enabled:
-                        for child in authoritative_set[1]:
-                            if not self._is_authoritatively_open_issue(child):
-                                continue
-                            child_number = int(child["number"])
-                            relationship = self._child_review_context(*authoritative_set, child_number)
-                            child_identity = individual_validator.identity(
-                                child_number,
-                                str(child.get("title") or ""),
-                                str(child.get("body") or ""),
-                                relationship,
-                            )
-                            stored = individual_validator.store.get(child_identity)
-                            if stored is not None:
-                                eager_child_decisions[child_number] = stored
-                    open_child_count = sum(self._is_authoritatively_open_issue(child) for child in authoritative_set[1])
-                    if (decomposition_enabled and decomposition_decision is None) or (spec_validation_enabled and len(eager_child_decisions) != open_child_count):
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - exact current review evidence is unavailable"]
-                        result.refill_retry_required = True
-                        return result
-                else:
-                    decomposition_job, eager_child_jobs = self._schedule_parent_validations(repo_name, authoritative_set, config, scheduler=self.review_scheduler)
-                    decomposition_decision, eager_child_decisions = self._join_parent_validations(decomposition_job, eager_child_jobs)
-                if decomposition_enabled and decomposition_decision is not None:
-                    if decomposition_decision.verdict == "ERROR":
-                        result.error = "Decomposition validation failed; parent readiness was preserved for retry"
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - decomposition validation error"]
-                        # This child observes the parent's decomposition-job gate
-                        # from its own execution scope; it did not run that job.
-                        _record_issue_stage_result(item_number, "issue.decomposition-gate-observed", f"issue#{item_number} decomposition gate observed", Outcome.FAILED, {"parent_number": inherited_parent_number})
-                        return result
-                    if decomposition_decision.verdict == "BLOCKED":
-                        try:
-                            side_effect_error = self._authorize_and_apply_decomposition_blocked(
-                                decomposition_validator,
-                                self.github,
-                                decomposition_decision,
-                                lambda number: self._fetch_authoritative_decomposition_set(repo_name, number),
-                            )
-                        except Exception as exc:
-                            side_effect_error = str(exc)
-                        result.error = "Parent/child decomposition validation found material defects"
-                        result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                        result.actions = ["Rejected - blocked parent/child decomposition"]
-                        if side_effect_error:
-                            result.error += f"; GitHub side effect failed: {side_effect_error}"
-                        _record_issue_stage_result(item_number, "issue.decomposition-gate-observed", f"issue#{item_number} decomposition gate observed", Outcome.BLOCKED, {"parent_number": inherited_parent_number})
-                        result.blocked_cacheable = not side_effect_error
-                        return result
-                if spec_validation_enabled:
-                    failed_eager_children = [f"#{num}: {eager_decision.remediation_reason}" if eager_decision.remediation_reason else f"#{num}" for num, eager_decision in sorted(eager_child_decisions.items()) if eager_decision.verdict == "ERROR"]
-                    if failed_eager_children:
-                        result.error = f"Individual validation failed for {', '.join(failed_eager_children)}; parent readiness was preserved for retry"
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - child specification validation error"]
-                        _record_issue_stage_result(item_number, "issue.individual-validation", f"issue#{item_number} individual validation", Outcome.FAILED, {"issue_number": item_number})
-                        return result
-                    blocked_children = [child_decision for child_decision in eager_child_decisions.values() if child_decision.verdict == "BLOCKED"]
-                    if blocked_children:
-                        assert authoritative_set is not None
-
-                        def _family_is_current() -> bool:
-                            latest = self._fetch_authoritative_decomposition_set(repo_name, inherited_parent_number or 0)
-                            return latest is not None and self._is_open_issue(latest[0]) and is_implementation_ready(latest[0]) and self._family_individual_identities_match(individual_validator, latest, eager_child_decisions)
-
-                        failures: list[str] = []
-                        for child_decision in blocked_children:
-                            failure = self._authorize_and_apply_inherited_blocked(individual_validator, self.github, child_decision, _family_is_current)
-                            if failure is not None:
-                                failures.append(failure)
-                        result.error = "A current child specification validation found material defects"
-                        if failures:
-                            result.error += f"; GitHub side effect failed: {'; '.join(failures)}"
-                        result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                        result.actions = ["Rejected - blocked specification" if eager_child_decisions[item_number].verdict == "BLOCKED" else "Rejected - blocked child specification prerequisite"]
-                        result.blocked_cacheable = not failures
-                        return result
-            current_body = str(current_issue.get("body") or "")
-            current_title = str(current_issue.get("title") or "")
-            contract = build_normative_issue_manifest(item_number, current_title, current_body)
-            if contract.error:
-                fingerprint = hashlib.sha256(f"{REQUIREMENT_CONTRACT_PARSER_VERSION}\0{current_body}\0{contract.error}".encode("utf-8")).hexdigest()
-                marker = f"<!-- {INVALID_REQUIREMENT_CONTRACT_MARKER_PREFIX}:{REQUIREMENT_CONTRACT_PARSER_VERSION}:{fingerprint} -->"
-                try:
-                    comments = self.github.get_issue_comments_strict(repo_name, item_number)
-                except Exception as exc:
-                    # An unavailable comment listing is not authoritative evidence
-                    # that the diagnostic is absent. Fail closed so a transient read
-                    # failure can never turn into a duplicate write.
-                    result.error = f"Cannot safely check requirement contract diagnostics: {exc}"
-                    logger.warning(f"Deferred invalid Issue #{item_number} because diagnostic lookup failed: {exc}")
-                    return result
-                already_reported = any(marker in str(comment.get("body") or "") for comment in comments if isinstance(comment, dict))
-                if not already_reported:
-                    diagnostic = (
-                        f"{marker}\n"
-                        "## Auto-Coder requirement contract validation\n\n"
-                        f"Implementation has not started because the Issue requirement contract is invalid: **{contract.error}**.\n\n"
-                        "Edit the `## Requirements` section so every non-empty entry uses a unique `REQ-NNN:` identifier "
-                        "(for example, `- REQ-001: Describe the required observable behavior.`). Auto-Coder will re-evaluate the edited Issue on a later scan."
-                    )
-                    self.github.add_comment_to_issue(repo_name, item_number, diagnostic)
-                logger.warning(f"Rejected Issue #{item_number} before implementation dispatch: {contract.error}")
-                result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                result.actions = [f"Rejected - invalid requirement contract: {contract.error}"]
-                result.error = contract.error
-                result.blocked_cacheable = True
-                _record_issue_stage_result(item_number, "issue.normative-contract-check", f"issue#{item_number} normative contract check", Outcome.BLOCKED, {"reason": contract.error})
-                return result
-
-            # Semantic readiness is a durable authorization for this exact title,
-            # body, repository, Issue and validator policy. It deliberately runs
-            # before implementation ownership/capacity is consulted.
-            validator = self._get_specification_validator(repo_name)
-            spec_validation_enabled = self._is_issue_specification_validation_enabled(repo_name, config)
-            decision: Optional[ValidationDecision] = None
-            relationship_context = self._child_review_context(*authoritative_set, item_number) if inherited_ready and authoritative_set is not None else None
-            individual_identity = validator.identity(item_number, current_title, current_body, relationship_context)
-            if validator.is_reissue_required(item_number) is True:
-                result.error = "Specification requires a replacement Issue number"
-                result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                result.actions = ["Rejected - Issue is durably reissue-required"]
-                result.blocked_cacheable = True
-                return result
-            if spec_validation_enabled:
-                if inherited_ready:
-                    decision = eager_child_decisions[item_number]
-                else:
-                    # The Review lane owns semantic execution; this gate
-                    # observes the durable decision instead of submitting a
-                    # new validation job (REQ-010).
-                    decision, lane_applied = self._review_individual_via_lane(repo_name, item_number, current_title, current_body, relationship_context, "normal-worker-processing", current_issue)
-                    if decision is None:
-                        result.error = "Specification validation failed; implementation-ready was preserved for retry"
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - specification validation error"]
-                        result.refill_retry_required = True
-                        return result
-                if decision.verdict == "ERROR":
-                    result.error = "Specification validation failed; implementation-ready was preserved for retry"
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = ["Deferred - specification validation error"]
+            reason = family_admission.reason
+            if dispatch_snapshot is None and family_admission.eligible:
+                reason = "Managed Issue is no longer open, identified, and author-allowed"
+            gate_outcome = Outcome.COMPLETED if dispatch_snapshot is not None else {"blocked": Outcome.BLOCKED, "terminal": Outcome.SKIPPED}.get(family_admission.status, Outcome.DEFERRED)
+            _record_issue_stage_result(item_number, "issue.sibling-dependency-gate", f"issue#{item_number} sibling dependency gate", gate_outcome, {**facts, "reason": reason})
+            if dispatch_snapshot is None:
+                if family_admission.failure is not None:
+                    retained_failure = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, family_admission.failure, result)
+                    if retained_failure is not None:
+                        return retained_failure
+                    result.failure = family_admission.failure
+                    result.error = family_admission.reason
+                if family_admission.retryable:
                     result.refill_retry_required = True
-                    return result
-                if decision.verdict == "BLOCKED":
-                    lane_already_applied = inherited_parent_number is None and lane_applied
-                    try:
-                        if lane_already_applied:
-                            side_effect_error = None
-                        elif inherited_parent_number is not None:
-                            decomposition_enabled = self._is_issue_decomposition_validation_enabled(repo_name, config)
-
-                            def _set_is_current() -> bool:
-                                latest = self._fetch_authoritative_decomposition_set(repo_name, inherited_parent_number)
-                                if latest is None or not self._is_open_issue(latest[0]) or not is_implementation_ready(latest[0]) or item_number not in {child.get("number") for child in latest[1]}:
-                                    return False
-                                relationship = self._child_review_context(*latest, item_number)
-                                if validator.identity(item_number, current_title, current_body, relationship) != decision.identity:
-                                    return False
-                                if decomposition_enabled and decomposition_decision is not None and decomposition_validator is not None:
-                                    return decomposition_validator.identity(*latest) == decomposition_decision.identity
-                                return True
-
-                            side_effect_error = self._authorize_and_apply_inherited_blocked(
-                                validator,
-                                self.github,
-                                decision,
-                                _set_is_current,
-                            )
-                        else:
-                            side_effect_error = self._authorize_and_apply_blocked(
-                                validator,
-                                self.github,
-                                decision,
-                                lambda: self._standalone_validation_is_current(repo_name, decision),
-                            )
-                    except GitHubRequestError as exc:
-                        return self._defer_validation_publication(repo_name, item_number, decision, exc, result)
-                    except Exception as exc:
-                        side_effect_error = str(exc)
-                    if side_effect_error:
-                        logger.error(f"Specification BLOCKED side effects failed for Issue #{item_number}: {side_effect_error}")
-                        result.error = f"Specification is blocked; GitHub side effect failed: {side_effect_error}"
-                        result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                        result.actions = ["Rejected - blocked specification (side effects incomplete)"]
-                        return result
-                    result.error = "Specification validation found material defects"
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.actions = ["Rejected - blocked specification"]
-                    result.blocked_cacheable = True
-                    return result
-
-            # This is the final cache-bypassing check immediately before slot and
-            # ownership handling. READY for an edited or withdrawn submission is
-            # not transferable.
-            try:
-                dispatch_snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
-            except GitHubRequestDeferred as exc:
-                deferred = _reconciliation_admission_deferral(exc)
-                if deferred is None:
-                    raise
-                return self._defer_issue_evaluation(repo_name, item_number, candidate.data, deferred, result)
-            except Exception as exc:
-                result.error = f"Cannot confirm validated Issue generation before dispatch: {exc}"
-                result.failure = exc
-                result.refill_retry_required = True
+                    result.retry_not_before = time.time() + REFILL_RETRY_INTERVAL_SECONDS
+                result.target_reason = reason
+                result.target_outcome = ExplicitTargetOutcome.BLOCKED if family_admission.status == "blocked" else ExplicitTargetOutcome.DEFERRED
+                result.actions = [result.target_reason]
                 return result
-            # Reconcile from the same cache-bypassing generation used for final
-            # admission, after all awaited validation. No earlier graph result
-            # or force/urgent path is authorization.
-            if isinstance(self.github, GitHubClient) and hasattr(self.github, "token"):
-                try:
-                    dependency_satisfaction = self._reconcile_sibling_dependencies(repo_name, item_number, dispatch_snapshot)
-                except Exception as exc:
-                    deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                    if deferred_result is not None:
-                        return deferred_result
-                    _record_issue_stage_result(item_number, "issue.sibling-dependency-gate", f"issue#{item_number} sibling dependency gate", Outcome.DEFERRED, {"reason": "relationship reconciliation unavailable"})
-                    result.error = f"Sibling dependency reconciliation is unresolved: {exc}"
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = ["Deferred - unresolved sibling dependency reconciliation"]
-                    return result
-                dependency_outcome = Outcome.COMPLETED if dependency_satisfaction is DependencySatisfaction.SATISFIED else Outcome.BLOCKED if dependency_satisfaction is DependencySatisfaction.INVALID else Outcome.DEFERRED
-                _record_issue_stage_result(item_number, "issue.sibling-dependency-gate", f"issue#{item_number} sibling dependency gate", dependency_outcome, {"satisfaction": dependency_satisfaction.value})
-                if dependency_satisfaction is DependencySatisfaction.INVALID:
-                    result.error = "Sibling dependency declaration is invalid"
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED
-                    result.actions = ["Rejected - invalid sibling dependency declaration"]
-                    return result
-                if dependency_satisfaction in {DependencySatisfaction.WAITING, DependencySatisfaction.UNAVAILABLE}:
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = ["Deferred - sibling prerequisite remains open or unavailable"]
-                    return result
-            dispatch_relationship: Optional[IndividualRelationshipContext] = None
-            submission_current = self._is_open_issue(dispatch_snapshot) and is_implementation_ready(dispatch_snapshot)
-            if validator.is_reissue_required(item_number) is True:
-                submission_current = False
-            decomposition_enabled = self._is_issue_decomposition_validation_enabled(repo_name, config)
-            if inherited_parent_number is not None:
-                try:
-                    latest_set = self._fetch_authoritative_decomposition_set(repo_name, inherited_parent_number)
-                except Exception as exc:
-                    deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                    if deferred_result is not None:
-                        return deferred_result
-                    raise
-                if latest_set is not None:
-                    dispatch_relationship = self._child_review_context(*latest_set, item_number)
-                submission_current = latest_set is not None and self._is_open_issue(latest_set[0]) and is_implementation_ready(latest_set[0]) and item_number in {child.get("number") for child in latest_set[1]}
-                if decomposition_validator is not None and decomposition_validator.is_reissue_required(inherited_parent_number) is True:
-                    submission_current = False
-                if decomposition_enabled and decomposition_decision is not None and decomposition_validator is not None:
-                    submission_current = submission_current and latest_set is not None and decomposition_validator.identity(*latest_set) == decomposition_decision.identity
-            elif submission_current:
-                # An Issue classified as standalone can become a parent without
-                # changing its own text or labels. Recheck membership before any
-                # ownership-facing operation and require a new set pass instead.
-                try:
-                    direct_child_reader = getattr(self.github, "get_direct_sub_issues_strict", None)
-                    latest_children = direct_child_reader(repo_name, item_number) if callable(direct_child_reader) else []
-                    submission_current = not (isinstance(latest_children, list) and latest_children) and self._standalone_relationship_is_current(repo_name, item_number, dispatch_snapshot)
-                except Exception as exc:
-                    deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                    if deferred_result is not None:
-                        return deferred_result
-                    raise
-            dispatch_identity = validator.identity(
-                item_number,
-                str(dispatch_snapshot.get("title") or ""),
-                str(dispatch_snapshot.get("body") or ""),
-                dispatch_relationship,
-            )
-            expected_identity = decision.identity if spec_validation_enabled and decision is not None else individual_identity
-            if spec_validation_enabled and decision is not None:
-                current_decision = validator.store.get(expected_identity)
-                submission_current = submission_current and current_decision is not None and current_decision.rerun_authority == decision.rerun_authority
-            if not submission_current or dispatch_identity != expected_identity:
-                result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                result.actions = ["Skipped - validated Issue generation is stale or no longer submitted"]
-                return result
-
-            # All subsequent admission checks must consume exactly the
-            # authoritative generation whose specification was authorized.
             candidate.data.update(dispatch_snapshot)
-            collected_candidate.data.update(dispatch_snapshot)
-
-            # Refill and direct dispatch share this last authoritative hierarchy
-            # gate. Candidate collection metadata is not sufficient because a
-            # child can open after enumeration and before slot admission.
-            try:
-                hierarchy_blocked = self._has_open_sub_issues(repo_name, candidate)
-            except Exception as exc:
-                deferred_result = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, exc, result)
-                if deferred_result is not None:
-                    return deferred_result
-                result.error = f"Cannot establish current Issue hierarchy before dispatch: {exc}"
-                result.refill_retry_required = True
-                return result
-            if hierarchy_blocked:
-                result.target_outcome = ExplicitTargetOutcome.SKIPPED
-                result.actions = ["Skipped - unresolved Issue hierarchy dependency"]
-                return result
 
         # Validation and other authorization work above belongs to the already
         # started critical operation and may publish its decision. A drain that
@@ -7758,64 +6977,40 @@ class AutomationEngine:
         def issue_generation_is_current() -> bool:
             if candidate.type != "issue":
                 return True
-            latest = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
-            latest_relationship: Optional[IndividualRelationshipContext] = None
-            current_set = None
-            if inherited_parent_number is not None:
-                current_set = self._fetch_authoritative_decomposition_set(repo_name, inherited_parent_number)
-                if current_set is not None:
-                    latest_relationship = self._child_review_context(*current_set, item_number)
-            # Captured unconditionally: the Implementation generation this
-            # freshest authoritative read would produce (#2061), used below
-            # only once this function's own freshness checks return True.
-            generation_context["snapshot"] = latest
-            generation_context["family_set"] = current_set
-            child_current = isinstance(latest, dict) and self._is_open_issue(latest) and validator.identity(item_number, str(latest.get("title") or ""), str(latest.get("body") or ""), latest_relationship) == expected_identity
-            if not child_current:
-                return False
-            latest_labels = latest.get("labels", [])
-            latest_is_urgent = isinstance(latest_labels, list) and any(label == "urgent" or (isinstance(label, dict) and label.get("name") == "urgent") for label in latest_labels)
-            if urgent_issue and not latest_is_urgent:
-                return False
-            if inherited_parent_number is not None:
-                if current_set is None or not self._is_open_issue(current_set[0]) or not is_implementation_ready(current_set[0]) or item_number not in {child.get("number") for child in current_set[1]}:
+            if family_admission is not None:
+                if candidate.implementation_generation is not None:
+                    # The service repeats this check under dispatch authority. A
+                    # competing start removes the claimed arrival on ownership.
+                    claim = self.issue_stage_routing.get(repo_name, IMPLEMENTATION_STAGE, item_number)
+                    if claim is None or claim.generation != candidate.implementation_generation or claim.state != "starting":
+                        return False
+                fresh = managed_family_gate(self.github, repo_name, item_number)
+                if fresh is not None and fresh.retryable and fresh.failure is not None:
+                    raise ParentOperationalError(fresh.reason) from fresh.failure
+                if fresh != family_admission:
                     return False
-                if decomposition_enabled and decomposition_decision is not None and decomposition_validator is not None:
-                    if decomposition_validator.identity(*current_set) != decomposition_decision.identity:
-                        return False
-                if isinstance(self.github, GitHubClient) and hasattr(self.github, "token"):
-                    try:
-                        return self._reconcile_sibling_dependencies(repo_name, item_number, latest) is DependencySatisfaction.SATISFIED
-                    except Exception as exc:
-                        if _reconciliation_admission_deferral(exc) is not None:
-                            raise
-                        return False
-                return True
-            direct_child_reader = getattr(self.github, "get_direct_sub_issues_strict", None)
-            latest_children = direct_child_reader(repo_name, item_number) if callable(direct_child_reader) else []
-            return is_implementation_ready(latest) and not (isinstance(latest_children, list) and latest_children) and self._standalone_relationship_is_current(repo_name, item_number, latest)
+                latest = self._managed_dispatch_snapshot(repo_name, item_number, fresh)
+                if latest is None:
+                    return False
+                generation_context["snapshot"] = latest
+                labels = latest.get("labels", [])
+                return not urgent_issue or any(label == "urgent" or isinstance(label, dict) and label.get("name") == "urgent" for label in labels)
+            return False
 
         if candidate.type == "issue":
             if not issue_generation_is_current():
                 result.target_outcome = ExplicitTargetOutcome.SKIPPED
                 result.actions = ["Skipped - validated Issue generation changed before ownership admission"]
                 return result
-            initial_implementation_generation = self._compute_implementation_generation(
-                repo_name,
-                generation_context["snapshot"],
-                generation_context.get("family_set"),
-            )
+            assert family_admission is not None
+            initial_implementation_generation = family_admission.generation
             slots = self._get_implementation_slots(repo_name)
             owner = ImplementationOwner("issue", item_number)
 
             def refresh_generation() -> Optional[str]:
                 if not issue_generation_is_current():
                     return None
-                return self._compute_implementation_generation(
-                    repo_name,
-                    generation_context["snapshot"],
-                    generation_context.get("family_set"),
-                )
+                return family_admission.generation
 
             def dispatch_issue(retry_authority: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
                 if retry_authority is not None:
@@ -7922,7 +7117,8 @@ class AutomationEngine:
                     Outcome.COMPLETED if released else Outcome.DEFERRED,
                     {"slot_released": released, "reason": "Cloud submission did not start"},
                 ),
-                bind_validation_identity=lambda _execution_id: slots.record_validation_identity(owner, expected_identity.key),
+                bind_validation_identity=lambda _execution_id: slots.record_validation_identity(owner, family_admission.generation),
+                reconcile_retry_receipt=lambda request_id: self._reconcile_recorded_codex_retry(repo_name, request_id),
             )
             try:
                 return service.execute(request, ports)
@@ -7957,6 +7153,20 @@ class AutomationEngine:
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
                 result.actions = ["Deferred - graceful shutdown began before implementation ownership admission"]
                 return result
+            if candidate.type == "pr":
+                try:
+                    ready = self._reconcile_ci_retirement(repo_name, candidate, slots, owner, explicit_only)
+                except Exception as exc:
+                    logger.warning("Could not reconcile CI repair for {}#{}: {}", repo_name, item_number, exc)
+                    result.error = "CI repair reconciliation unavailable"
+                    ready = False
+                if not ready:
+                    result.outcome = PRProcessingOutcome.DEFERRED
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.target_reason = result.error or "Retained CI repair requires reconciliation"
+                    result.actions = [result.target_reason]
+                    _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.DEFERRED, {"owner": owner.key, "reason": result.target_reason})
+                    return result
             if explicit_only and candidate.type == "pr":
                 retained = self._get_local_job_store().unsettled_pr_repair(repo_name, item_number)
                 if retained is not None and self._retire_superseded_pending_pr_repair(repo_name, retained, slots):
@@ -8157,12 +7367,6 @@ class AutomationEngine:
 
         if candidate.type == "pr":
             _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.COMPLETED, {"owner": owner.key, "reused_owner": owner_existed_before_admission})
-
-        if candidate.type == "issue" and not inherited_execution:
-            if not slots.record_validation_identity(owner, expected_identity.key):
-                slots.finish_execution(owner, execution_id)
-                result.error = "Could not bind implementation ownership to validated Issue generation"
-                return result
 
         try:
             # Issue force changes scheduling eligibility, not generation-level
@@ -8379,24 +7583,17 @@ class AutomationEngine:
                 previous_binding = CloudManager(repo_name).read_bindings_strict().get(str(item_number))
 
             if item_type == "pr":
-                from .pr_processor import _pr_automation_decision, _reject_unsafe_codex_cloud_pr, evaluate_retired_jules_ingress
+                from .pr_processor import _reject_unsafe_codex_cloud_pr, _require_pr_automation, evaluate_retired_jules_ingress
 
-                guard = _pr_automation_decision(self.github, repo_name, item_number)
-                if not guard.allowed:
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.stopped else ExplicitTargetOutcome.DEFERRED
-                    result.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
-                    result.target_reason = guard.reason
-                    result.actions = [guard.reason]
-                    if not guard.stopped:
-                        result.retry_not_before = time.time() + 60
-                    return result
+                _require_pr_automation(self.github, repo_name, item_number)
 
                 authority = evaluate_retired_jules_ingress(self.github, repo_name, candidate.data)
                 if not authority.allow_ordinary_processing:
                     result.outcome = PRProcessingOutcome.DEFERRED
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.target_reason = authority.reason
-                    result.actions = [f"Speculative Jules {authority.classification.value.lower()} artifact fenced: {authority.reason}"]
+                    result.retry_not_before = authority.retry_not_before
+                    result.actions = [authority.fenced_action]
                     return result
 
                 unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, candidate.data, config, refresh_metadata=False)
@@ -8408,6 +7605,10 @@ class AutomationEngine:
                 if unsafe_branch_result.metadata_error:
                     result.actions = list(unsafe_branch_result.actions)
                     result.error = unsafe_branch_result.metadata_error
+                    if config.development_pr_admission is not None:
+                        result.outcome = PRProcessingOutcome.DEFERRED
+                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        result.target_reason = unsafe_branch_result.metadata_error
                     return result
                 candidate.data = unsafe_branch_result.authoritative_pr_data or candidate.data
 
@@ -8538,7 +7739,10 @@ class AutomationEngine:
                         result.target_outcome = ExplicitTargetOutcome.DEFERRED
                         result.target_reason = result.dispatch_result.diagnostic
                         result.error = result.dispatch_result.diagnostic
-                        result.cloud_submission_not_started = result.dispatch_result.outcome is DispatchOutcome.DEFERRED and result.dispatch_result.tracking_complete and not result.dispatch_result.claim_incarnation
+                        read_deferral = result.dispatch_result.read_deferral
+                        result.cloud_submission_not_started = result.dispatch_result.outcome is DispatchOutcome.DEFERRED and result.dispatch_result.tracking_complete and (read_deferral is not None or not result.dispatch_result.claim_incarnation)
+                        if read_deferral is not None:
+                            result.retry_not_before = max(result.retry_not_before or 0, read_deferral.retry_at)
                         if not result.actions and result.dispatch_result.diagnostic:
                             result.actions = [result.dispatch_result.diagnostic]
                         return result
@@ -8549,11 +7753,9 @@ class AutomationEngine:
                         # receipt, never from action wording or whether an
                         # arbitrary CSV pointer happened to change.
                         assert retry_authority is not None
-                        from .retry_dispatch import RetryDispatchRepository
-
-                        retry_handoff = RetryDispatchRepository(repo_name).get(retry_authority.request_id)
-                        if retry_handoff is not None and retry_handoff.route == "codex-cloud":
-                            outcome, reason = self._codex_retry_reconciler(repo_name).reconcile(retry_authority.request_id)
+                        classification = self._reconcile_recorded_codex_retry(repo_name, retry_authority.request_id)
+                        if classification is not None:
+                            outcome, reason = classification
                             result.target_outcome = outcome
                             result.target_reason = reason
                             result.actions.append(reason)
@@ -8603,6 +7805,16 @@ class AutomationEngine:
                         PRProcessingOutcome.FAILED: ExplicitTargetOutcome.FAILED,
                     }[pr_result.outcome]
 
+        except PRAutomationRefused as exc:
+            guard = exc.decision
+            if guard.blocked:
+                self._schedule_pending_pr_capacity_check(repo_name, candidate.data, guard.paused)
+            result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.blocked else ExplicitTargetOutcome.DEFERRED
+            result.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
+            result.target_reason = guard.reason
+            result.actions = [guard.reason]
+            if not guard.blocked:
+                result.retry_not_before = time.time() + 60
         except CloudSubmissionNotStartedError as e:
             result.cloud_submission_not_started = True
             result.error = str(e)
@@ -8634,6 +7846,8 @@ class AutomationEngine:
         result: CandidateProcessingResult,
         *,
         revision_known: bool = True,
+        governor_deadline: float | None = None,
+        unfinished_effects: tuple[str, ...] = (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE),
     ) -> CandidateProcessingResult:
         """Retain an Issue hierarchy/readiness evaluation interrupted by GitHub.
 
@@ -8651,7 +7865,8 @@ class AutomationEngine:
         obligation = get_pending_work_store(repo_name).defer(
             identity,
             error,
-            (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE),
+            unfinished_effects,
+            governor_deadline=governor_deadline,
         )
         logger.warning(
             "Deferred GitHub reconciliation repository={} issue={} stage={} reason={} api_origin={} retry_at={} delivery={}",
@@ -8665,6 +7880,8 @@ class AutomationEngine:
         )
         self._wake_pending_work()
         result.error = str(error)
+        if isinstance(error, GitHubRequestDeferred):
+            result.failure = error
         result.target_outcome = ExplicitTargetOutcome.DEFERRED
         result.target_reason = (
             f"Deferred reconciliation for {repo_name} issue #{item_number}: "
@@ -8686,12 +7903,24 @@ class AutomationEngine:
         error: BaseException,
         result: CandidateProcessingResult,
     ) -> CandidateProcessingResult | None:
-        """Retain typed admission or transport failures without losing certainty."""
+        """Retain supported reconciliation failures without losing certainty."""
         deferred = _reconciliation_request_error(error)
         if deferred is None:
             return None
-        result = self._defer_issue_evaluation(repo_name, item_number, issue_data, deferred, result)
-        if deferred.outcome.classification is GitHubApiOutcome.TRANSPORT_FAILURE:
+        throttle_deadline = None
+        effects: tuple[str, ...] = (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE)
+        if deferred.outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
+            # Retain the server reset and a local floor even without Retry-After.
+            # Every resumed read still passes the shared governor, which can
+            # impose a later deadline after repeated or concurrent throttles.
+            metadata = deferred.outcome.metadata
+            reset = metadata.rate_limit_reset if metadata.rate_limit_remaining == 0 else None
+            throttle_deadline = max(time.time() + 60, reset or 0)
+            effects += (ISSUE_PARENT_RECONCILIATION_EFFECT,)
+        result = self._defer_issue_evaluation(repo_name, item_number, issue_data, deferred, result, governor_deadline=throttle_deadline, unfinished_effects=effects)
+        if isinstance(deferred, GitHubRequestDeferred) or deferred.outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
+            result.failure = deferred
+        if deferred.outcome.classification is not GitHubApiOutcome.REFUSED:
             _record_issue_stage_result(item_number, "issue.parent-reconciliation", f"issue#{item_number} parent reconciliation", Outcome.DEFERRED, {"reason": str(deferred), "delivery": deferred.outcome.delivery.value})
         return result
 
@@ -8733,7 +7962,7 @@ class AutomationEngine:
         result.actions = [f"Deferred BLOCKED publication: {obligation.reason.value}"]
         return result
 
-    def _reconcile_terminal_pr_resumption(self, repo_name: str, pr_data: dict[str, object]) -> None:
+    def _reconcile_terminal_pr_resumption(self, repo_name: str, pr_data: dict[str, object]) -> bool:
         """End stale resumption work without admitting another implementation.
 
         The caller has freshly observed terminal PR metadata. Ordinary slot
@@ -8743,10 +7972,52 @@ class AutomationEngine:
         pr_number = pr_data["number"]
         if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
             raise ValueError("Terminal PR resumption requires a positive PR number")
+        if not self._reconcile_closed_product_merge(repo_name, pr_number):
+            return False
         self.invalidations.retire_ci_watches(repo_name, pr_number)
         self._schedule_pr_owner_reclamation(repo_name, pr_data)
         self._get_implementation_slots(repo_name).reconcile(self.github)
         self.notify_pr_merged_or_closed()
+        return True
+
+    def _reconcile_closed_product_merge(self, repo_name: str, pr_number: int) -> bool:
+        # Finalization/resumption callers retain their settlement-only gate.
+        result = self._reconcile_closed_product_merge_outcome(repo_name, pr_number)
+        if result.closed_without_delivery:
+            _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
+        return result.permitted_to_finalize
+
+    def _reconcile_closed_product_merge_outcome(self, repo_name: str, pr_number: int) -> "ProductMergeOutcome":
+        """Keep affirmative PR non-delivery separate from work settlement permission."""
+        from .specification_product_merge import ProductMergeOutcome, product_merge_policy
+
+        if self.config.review_without_merge_pr_url:
+            return ProductMergeOutcome("pending", "Review without merge does not reconcile product delivery")
+
+        result = product_merge_policy(self.github).reconcile(repo_name, pr_number)
+        if result.permitted_to_finalize:
+            if result.decision is not None:
+                from .managed_work_settlement import reconcile_managed_delivery
+
+                reconcile_managed_delivery(self.github, result.decision)
+        elif not result.closed_without_delivery:
+            _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
+            logger.info("Product merge reconciliation for {}#{} remains {}: {}", repo_name, pr_number, result.status, result.reason)
+        return result
+
+    def _schedule_pending_pr_capacity_check(self, repo_name: str, pr_data: Dict[str, Any], observed_pause: bool) -> None:
+        """Wake capacity reconciliation without retiring PR checkpoints or starting work."""
+        from .pr_automation_guard import has_pending_pr_label
+
+        try:
+            # A latched intervention stop can precede label evaluation. Its list
+            # metadata is only a wake hint; the capacity producer reads GitHub fresh.
+            if not observed_pause and not has_pending_pr_label(pr_data.get("labels", [])):
+                return
+            slots = self._get_implementation_slots(repo_name)
+            schedule_reevaluation_for_pr_owner(pr_data, slots, self.github, reason="pending-label")
+        except Exception as exc:
+            logger.warning("Could not schedule pending PR capacity check in {}: {}", repo_name, exc)
 
     def _schedule_pr_owner_reclamation(self, repo_name: str, pr_data: Dict[str, Any], reason: str = "pr-closed") -> None:
         """Resolve a closed/merged PR's owner and schedule its reclamation check.
@@ -8768,6 +8039,9 @@ class AutomationEngine:
             logger.warning(f"Could not retire closed-PR checkpoint series in {repo_name}: {exc}")
         try:
             slots = self._get_implementation_slots(repo_name)
+            number = pr_data.get("number")
+            if type(number) is int and number > 0:
+                slots.reconcile_closed_parked_pr(number, self.github)
             schedule_reevaluation_for_pr_owner(pr_data, slots, self.github, reason=reason)
         except Exception as exc:
             logger.warning(f"Could not schedule reclamation reevaluation for PR reclamation in {repo_name}: {exc}")
@@ -8791,12 +8065,21 @@ class AutomationEngine:
             pending_store.schedule_reevaluation(identity, (CODEX_RETRY_HANDOFF_EFFECT,))
         self._wake_pending_work()
 
+    def _reconcile_recorded_codex_retry(self, repo_name: str, request_id: str) -> tuple[ExplicitTargetOutcome, str] | None:
+        from .retry_dispatch import RetryDispatchRepository
+
+        handoff = RetryDispatchRepository(repo_name).get(request_id)
+        if handoff is None or handoff.route != "codex-cloud":
+            return None
+        return self._codex_retry_reconciler(repo_name).reconcile(request_id)
+
     def _codex_retry_reconciler(self, repo_name: str) -> CodexRetryReconciler:
         """Wire accepted-retry reconciliation to this controller's stores."""
         return CodexRetryReconciler(
             repo_name,
             self._get_implementation_slots(repo_name),
             lambda request_id, issue_number: self._schedule_codex_retry_handoff(repo_name, request_id, issue_number),
+            self.github,
         )
 
     def get_implementation_slot_snapshot(self, repo_name: str) -> ImplementationSlotObservation:
@@ -8934,9 +8217,59 @@ class AutomationEngine:
         now = time.time()
         entity = f"issue:{issue_number}"
         for obligation in get_pending_work_store(repo_name).all_pending():
-            if obligation.identity.entity == entity and obligation.identity.stage == ISSUE_PROCESSING_STAGE and obligation.reason is PendingReason.ADMISSION_DEFERRED and obligation.not_before > now:
+            if obligation.identity.entity == entity and obligation.identity.stage == ISSUE_PROCESSING_STAGE and _is_issue_reconciliation_wait(obligation) and obligation.not_before > now and not is_current_pending_work_claim(obligation):
                 return obligation
         return None
+
+    def _future_issue_provider_read_wait(self, repo_name: str, issue_number: int) -> DeferredInvalidation | None:
+        retained = self.invalidations.get_deferred(EntityIdentity(repo_name, "issue", issue_number))
+        return retained if retained is not None and retained.reason == "issue_provider_read_deferred" and retained.retry_not_before > time.time() else None
+
+    def _retain_issue_provider_read_wait(self, result: CandidateProcessingResult, deadline_floor: float = 0) -> None:
+        """Hand a non-worker dispatch wait to the existing native queue."""
+        from .issue_dispatch import DispatchOutcome
+
+        dispatch = result.dispatch_result
+        if dispatch is None or dispatch.read_deferral is None:
+            raise ValueError("A structured Issue provider read wait is required")
+        evidence = dispatch.read_deferral
+        if (
+            dispatch.outcome is not DispatchOutcome.DEFERRED
+            or not dispatch.tracking_complete
+            or dispatch.provider != "codex-cloud"
+            or (dispatch.identity.full_repository_name, dispatch.identity.issue_number, dispatch.identity.implementation_attempt_id, dispatch.claim_incarnation) != (evidence.repository, evidence.issue_number, evidence.attempt, evidence.incarnation)
+        ):
+            raise ValueError("The read wait does not identify this exact unsent dispatch")
+        try:
+            retained = self.invalidations.retain_issue_dispatch_wait(evidence, max(deadline_floor, evidence.retry_at, result.retry_not_before or 0))
+        except Exception as exc:
+            error = PendingWorkPersistenceError("Could not retain Issue provider read-wait custody")
+            self._record_refill_fault(evidence.repository, None, "issue_provider_read_wait_persistence", error, "intervention_required")
+            raise error from exc
+        self._record_issue_provider_read_wait(result, retained.retry_not_before)
+        if self._loop is not None and self._invalidation_wake_event is not None:
+            self._loop.call_soon_threadsafe(self._invalidation_wake_event.set)
+
+    @staticmethod
+    def _record_issue_provider_read_wait(result: CandidateProcessingResult, deadline: float) -> None:
+        dispatch = result.dispatch_result
+        if dispatch is None or dispatch.read_deferral is None:
+            return
+        evidence = dispatch.read_deferral
+        logger.warning("Retained Issue provider read wait repository={} issue={} phase={} retry_at={} error={}", evidence.repository, evidence.issue_number, evidence.phase, deadline, result.error)
+        try:
+            collector = get_trace_collector()
+            with collector.start_execution(evidence.repository, "issue", evidence.issue_number, origin="issue-provider-read-wait", stage_id="issue.dispatch.read-wait") as handle:
+                _record_issue_stage_result(
+                    evidence.issue_number,
+                    "issue.dispatch.read-wait",
+                    f"issue#{evidence.issue_number} provider read wait",
+                    Outcome.DEFERRED,
+                    {"reason": "issue_provider_read_deferred", "phase": evidence.phase, "retry_at": deadline, "effect": "scheduling-only", "attempt": evidence.attempt, "incarnation": evidence.incarnation},
+                )
+                handle.set_outcome(Outcome.DEFERRED)
+        except Exception:
+            logger.opt(exception=True).debug("Issue read-wait diagnostic failed; preserving durable custody")
 
     def _pending_work_refusal(self, repo_name: str) -> Optional[str]:
         """Return a refusal message unless ``repo_name``'s pending-work storage is READY.
@@ -9096,11 +8429,18 @@ class AutomationEngine:
         Returns:
             Dictionary with processing results
         """
+        if self.config.review_without_merge_pr_url and (not explicit_only or target_type != "pr" or force or retry or resume or self.config.AUTO_MERGE or self.config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{number}"):
+            raise ValueError("Review-without-merge requires its exact explicit PR target and disabled auto-merge")
+        admission = self.config.development_pr_admission
+        if admission is not None and (repo_name != DEVELOPMENT_REPOSITORY or not explicit_only or target_type != "pr" or number != admission.number or force or retry or resume or not self.config.AUTO_MERGE):
+            raise ValueError("Development admission requires its exact explicit Outliner auto-merge PR")
         if retry and not (explicit_only and force):
             raise ValueError("retry requires explicit_only and force")
         if resume and (not explicit_only or retry):
             raise ValueError("resume requires explicit_only and cannot be combined with retry")
-        refusal = self._pending_work_refusal(repo_name)
+        # The scoped development route must identify an actual PR before
+        # initializing admission bookkeeping or recording terminal absence.
+        refusal = None if self.config.review_without_merge_pr_url or admission is not None else self._pending_work_refusal(repo_name)
         if refusal is not None:
             refused: Dict[str, Any] = {
                 "repository": repo_name,
@@ -9118,7 +8458,7 @@ class AutomationEngine:
                     target_reason=refusal,
                 )
             return refused
-        with active_repo_context(repo_name):
+        with active_repo_context(repo_name), development_pr_scope(admission):
             os.environ["REPO_NAME"] = repo_name
             self.config.repo_name = repo_name
             from .llm_backend_config import is_cloud_mode_enabled, is_jules_mode_enabled
@@ -9128,7 +8468,7 @@ class AutomationEngine:
 
             with ProgressStage("Processing single PR/IS"):
                 # Check if current branch corresponds to a closed PR/Issue
-                if not resume and not self._check_and_handle_closed_branch(repo_name):
+                if not resume and not self.config.review_without_merge_pr_url and admission is None and not self._check_and_handle_closed_branch(repo_name):
                     # check_and_handle_closed_state will handle branch switching and exit
                     # This line should not be reached, but just in case
                     closed_result: Dict[str, Any] = {
@@ -9188,6 +8528,14 @@ class AutomationEngine:
                     if explicit_only:
                         result.target_type = candidate.type if candidate.type in {"issue", "pr"} else None
 
+                    if self.config.review_without_merge_pr_url or admission is not None:
+                        refusal = self._pending_work_refusal(repo_name)
+                        if refusal is not None:
+                            result.target_outcome = ExplicitTargetOutcome.FAILED.value
+                            result.target_reason = refusal
+                            result.errors.append(refusal)
+                            return explicit_result()
+
                     if resume:
                         if candidate.type != "issue":
                             raise ValueError("--resume supports Issue targets only")
@@ -9200,53 +8548,6 @@ class AutomationEngine:
                         elif resumed.error:
                             result.errors.append(resumed.error)
                         return explicit_result()
-
-                    if explicit_only and candidate.type == "issue":
-                        try:
-                            refreshed_target = self._preflight_explicit_issue_relationships(repo_name, number, refresh_all=True)
-                            candidate.data.update(refreshed_target)
-                        except ParentSpecificationError as exc:
-                            result.target_outcome = ExplicitTargetOutcome.BLOCKED.value
-                            result.target_reason = f"Blocked relationship reconciliation for Issue #{number}: {exc}"
-                            result.target_actions = [result.target_reason]
-                            result.errors.append(result.target_reason)
-                            return explicit_result()
-                        except ParentOperationalError as exc:
-                            deferred = _reconciliation_admission_deferral(exc)
-                            if deferred is not None:
-                                deferred_result = self._defer_issue_evaluation(
-                                    repo_name,
-                                    number,
-                                    candidate.data,
-                                    deferred,
-                                    CandidateProcessingResult(type="issue", number=number, title=str(candidate.data.get("title") or "")),
-                                )
-                                result.target_outcome = ExplicitTargetOutcome.DEFERRED.value
-                                result.target_reason = deferred_result.target_reason
-                                result.target_actions = list(deferred_result.actions)
-                                result.errors.append(deferred_result.error or str(deferred))
-                                return explicit_result()
-                            result.target_outcome = ExplicitTargetOutcome.DEFERRED.value
-                            result.target_reason = f"Retryable relationship reconciliation failure for Issue #{number}: {exc}"
-                            result.target_actions = [result.target_reason]
-                            result.errors.append(result.target_reason)
-                            return explicit_result()
-
-                    # Explicit/single-item processing is another supported
-                    # discovery origin for specification changes.  Resolve and
-                    # validate a submitted parent generation before unified
-                    # processing can reject a closed child or defer an owned
-                    # child.  This mirrors invalidation-worker discovery and
-                    # keeps validation eligibility independent of
-                    # implementation eligibility.
-                    if candidate.type == "issue":
-                        self._validate_submitted_parent_generation_for_child(
-                            repo_name,
-                            number,
-                            candidate.data,
-                            target_only=explicit_only,
-                            relationships_preflight_done=explicit_only,
-                        )
 
                     # Use unified processing function
                     processing_args = (repo_name, candidate, self.config, jules_mode)
@@ -9333,7 +8634,7 @@ class AutomationEngine:
 
                     # After processing, check if the single PR/issue is now closed
                     try:
-                        if result.issues_processed or result.prs_processed:
+                        if admission is None and (result.issues_processed or result.prs_processed):
                             # Get the processed item
                             first_processed_item: Dict[str, Any]
                             item_number = None
@@ -9363,6 +8664,12 @@ class AutomationEngine:
                                 )
                     except Exception as e:
                         logger.warning(f"Failed to check/handle closed item state: {e}")
+
+                except DevelopmentAdmissionRefused as deferred:
+                    result.target_type = "pr"
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED.value
+                    result.target_reason = str(deferred)
+                    result.target_actions = [str(deferred)]
 
                 except GitHubRequestDeferred as deferred:
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED.value if explicit_only else None
@@ -9731,22 +9038,9 @@ class AutomationEngine:
             }
 
     def _format_feature_issue_body(self, suggestion: Dict[str, Any]) -> str:
-        """Format feature suggestion as issue body."""
-        body = "## Feature Request\n\n"
-        body += f"**Description:**\n{suggestion.get('description', 'No description provided')}\n\n"
-        body += f"**Rationale:**\n{suggestion.get('rationale', 'No rationale provided')}\n\n"
-        body += f"**Priority:** {suggestion.get('priority', 'medium')}\n\n"
+        from .issue_processor import _format_feature_issue_body
 
-        # Add acceptance criteria if present
-        acceptance_criteria = suggestion.get("acceptance_criteria", [])
-        if acceptance_criteria:
-            body += "**Acceptance Criteria:**\n"
-            for criteria in acceptance_criteria:
-                body += f"- [ ] {criteria}\n"
-            body += "\n"
-
-        body += "*This feature request was generated automatically by Auto-Coder.*"
-        return body
+        return _format_feature_issue_body(suggestion)
 
     def _should_auto_merge_pr(self, analysis: Dict[str, Any], pr_data: Dict[str, Any]) -> bool:
         """Determine if PR should be auto-merged."""
@@ -9866,7 +9160,7 @@ class AutomationEngine:
                 github_logs = error_summary
 
             # Prepare enhanced prompt with structured context
-            linked_issues_context = get_linked_issues_context(self.github, repo_name, pr_data.get("body", ""))
+            linked_issues_context = get_linked_issues_context(self.github, repo_name, pr_data.get("body", ""), pr_data)
 
             prompt = render_prompt(
                 "pr.github_actions_fix_direct",
@@ -10062,6 +9356,10 @@ class AutomationEngine:
                         pr = self.github.get_pull_request_metadata_strict(repo_name, number)
                     except httpx.HTTPStatusError as error:
                         if error.response.status_code == 404:
+                            if self.config.development_pr_admission is not None:
+                                raise DevelopmentAdmissionRefused("Admitted development PR is absent or unavailable") from error
+                            if self.config.review_without_merge_pr_url:
+                                raise ValueError(f"Requested PR #{number} in {repo_name} is absent or unavailable (authenticated PR lookup returned HTTP 404)") from error
                             logger.info(f"PR #{number} no longer exists in {repo_name}")
                             self.open_target_observations.observe(OpenTarget("pr", number), "absent")
                             # This strict 404 is authoritative terminal evidence.
@@ -10077,13 +9375,28 @@ class AutomationEngine:
                         raise
                 else:
                     pr = self.github.get_pull_request(repo_name, number)
+                if self.config.development_pr_admission is not None:
+                    self.config.development_pr_admission.require(repo_name, number, pr)
                 pr_data = self.github.get_pr_details(pr) if pr else None
-                if not pr_data or not pr_data.get("number"):
+                if self.config.development_pr_admission is not None:
+                    # Keep strict REST scope fields (notably html_url/merged)
+                    # that the ordinary display-oriented serializer omits.
+                    pr_data = {**(pr or {}), **(pr_data or {})}
+                    self.config.development_pr_admission.require(repo_name, number, pr_data)
+                if pr is None or not pr_data or not pr_data.get("number"):
                     logger.error(f"PR #{number} not found in {repo_name}")
                     return None
+                approval_wait_key = None
                 if propagate_errors:
                     self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), str(pr_data.get("state") or ""))
-                    if pr_data.get("state") == "closed":
+                    if pr_data.get("state") == "closed" and pr.get("merged") is True:
+                        approval_wait_key = self._approval_wait_key(repo_name, number, pr)
+                    already_pending = self.invalidations.observe_product_refresh(repo_name, number, approval_wait_key)
+                    if approval_wait_key and not already_pending:
+                        from .specification_product_merge import MISSING_APPROVAL_REASON
+
+                        _record_pr_stage_result(number, "pr.merge-delivery", f"pr#{number} merge delivery", Outcome.DEFERRED, {"status": "pending", "reason": MISSING_APPROVAL_REASON})
+                    elif not approval_wait_key and pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
                         self.invalidations.retire_ci_watches(repo_name, number)
                         self._schedule_pr_owner_reclamation(repo_name, pr_data)
                     elif pr_data.get("state") == "open":
@@ -10092,6 +9405,8 @@ class AutomationEngine:
                             number,
                             str(pr_data.get("head", {}).get("sha") or ""),
                         )
+                if not propagate_errors and pr_data.get("state") == "closed":
+                    self._reconcile_closed_product_merge(repo_name, number)
                 if not self._is_pr_author_allowed(pr_data):
                     logger.info(f"Skipping PR #{number} - author not in PR allowlist")
                     return None
@@ -10107,6 +9422,7 @@ class AutomationEngine:
                     priority=0,  # Single processing doesn't need priority
                     branch_name=branch_name,
                     related_issues=related_issues,
+                    approval_wait_key=approval_wait_key,
                 )
             elif target_type == "issue":
                 if propagate_errors:
@@ -10164,6 +9480,8 @@ class AutomationEngine:
             raise
         except Exception as e:
             logger.error(f"Failed to create candidate for {target_type} #{number}: {e}")
+            if self.config.development_pr_admission is not None:
+                raise DevelopmentAdmissionRefused("Development PR admission changed or scope is unavailable") from e
             if propagate_errors:
                 raise
             return None

@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from auto_coder.issue_stage_routing import ImplementationRetryRequest
-from auto_coder.retry_dispatch import RetryDispatchConflict, RetryDispatchRepository
+from auto_coder.retry_dispatch import RetryDispatchConflict, RetryDispatchCreationBlocked, RetryDispatchRepository
 
 
 def authority(request: str = "request-1", attempt: str = "attempt-1") -> ImplementationRetryRequest:
@@ -32,6 +32,33 @@ def test_claim_is_durable_and_suppresses_replay_and_restart(tmp_path):
     assert may_create_again is False
     assert recovered.creation_id == claimed.creation_id
     assert recovered.outcome == "claimed"
+
+
+@pytest.mark.parametrize("unsent", [False, True])
+def test_no_create_claim_never_acquires_or_reopens_creation(tmp_path, unsent):
+    path = tmp_path / "handoffs.db"
+    writer = RetryDispatchRepository("owner/repo", path)
+    if unsent:
+        writer.claim(authority(), "codex-cloud", "codex-alias", {"base_branch": "main"})
+        writer.record_outcome("request-1", "definitely-not-started", diagnostic="pre-send refusal")
+    before = writer.get("request-1")
+    with pytest.raises(RetryDispatchCreationBlocked, match="new retry creation is not authorized"):
+        RetryDispatchRepository("owner/repo", path).claim(authority(), "codex-cloud", "codex-alias", {"base_branch": "main"}, allow_create=False)
+    assert writer.get("request-1") == before
+
+
+@pytest.mark.parametrize("outcome", ["claimed", "accepted", "completed", "indeterminate"])
+def test_no_create_claim_retains_suppressing_receipt(tmp_path, outcome):
+    path = tmp_path / "handoffs.db"
+    writer = RetryDispatchRepository("owner/repo", path)
+    writer.claim(authority(), "codex-cloud", "codex-alias", {"base_branch": "main"})
+    if outcome != "claimed":
+        writer.record_outcome("request-1", outcome, external_id="task-retained" if outcome in {"accepted", "completed"} else None)
+    before = writer.get("request-1")
+    retained, may_create = RetryDispatchRepository("owner/repo", path).claim(authority(), "codex-cloud", "codex-alias", {"base_branch": "main"}, allow_create=False)
+    assert not may_create
+    assert retained == before
+    assert writer.get("request-1") == before
 
 
 def test_only_definitely_not_started_reopens_same_creation(tmp_path):

@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Seque
 
 from .accepted_finding_bridge import AcceptedFindingProjection, AcceptedFindingRecord
 from .automation_config import AutomationConfig, ProcessedPRResult, PRProcessingOutcome
-from .effective_decision_application import RetainedDecision
+from .effective_decision_application import OrdinaryCorrectionEvidence, RetainedDecision
 from .ordinary_closure_evidence import ClosureEvidenceRecord
 
 
@@ -34,7 +34,11 @@ class RetainedClosureResumption:
     """Outcome of reconciling retained closure evidence without a model call."""
 
     ordinary_pass_retained: bool = False
-    retained_record: Optional[ClosureEvidenceRecord] = None
+    # A retained Strong-closure record and a retained ordinary assessment both
+    # expose the same attempt/result fields consumed by the coordinator.  Keep
+    # the carrier generic so native-thread settlement can resume before final
+    # review publication without manufacturing Strong closure evidence.
+    retained_record: Optional[ClosureEvidenceRecord | OrdinaryCorrectionEvidence] = None
     revalidate: bool = False
     discussion_changed: bool = False
     discussion_unavailable: bool = False
@@ -404,12 +408,14 @@ def assess_saved_review_state(ports, repo_name: str, pr_data: Dict[str, Any], he
     if saved_status not in {"PASS", "BLOCKED", "NEEDS_FIX", "NEEDS_TESTS"}:
         try:
             pending = ports.EffectiveDecisionStore(repo_name).load(int(pr_data["number"]))
+            if pending is None or not pending.needs_discussion_revalidation:
+                return SavedReviewAssessment()
         except (ports.DecisionRetentionError, RuntimeError, ValueError, OSError) as exc:
             return SavedReviewAssessment(ports.SAVED_REVIEW_WAIT, f"retained discussion recovery state is unreadable: {exc}")
         # A failed recovery must retain its spent allowance even when ERROR is
         # otherwise eligible for an ordinary retry. New discussion still gets
         # its own evidence-bound assessment below.
-        if pending is None or not pending.discussion_revalidation_thread_ids or not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts):
+        if pending.ordinary_correction is None and not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts):
             return SavedReviewAssessment()
     try:
         bridge, target = ports._accepted_state_inputs(repo_name, pr_data, head_sha)
@@ -546,7 +552,12 @@ def replay_saved_nonpass_review(ports, github_client: Any, repo_name: str, pr_da
                 bodies = attached
             else:
                 return ([f"Saved non-passing review for PR #{pr_number} has no actionable unresolved feedback to deliver; revalidating the current head"], True)
-    result = ports._send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, head_sha, report, github_client, bodies, config=config, canonical_blocker_ids=blocker_ids)
+    ordinary = retained.ordinary_correction.restore() if retained is not None and retained.ordinary_correction is not None else None
+    observations = ordinary.requirement_observations if ordinary is not None else ()
+    send_kwargs: Dict[str, Any] = {"config": config, "canonical_blocker_ids": blocker_ids}
+    if observations:
+        send_kwargs["requirement_observations"] = observations
+    result = ports._send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, head_sha, report, github_client, bodies, **send_kwargs)
     ports._record_handoff_state(repo_name, pr_data, github_client, result)
     if projection is not None and records and (getattr(result, "local_phase", "") == "completed_no_change") and ports._closure_review_due(repo_name, pr_number, head_sha, projection, "local:completed_no_change"):
         return ([*result, f"A supported no-change completion was reported for PR #{pr_number}; independently reassessing the accepted finding"], True)

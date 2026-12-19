@@ -19,6 +19,7 @@ from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.issue_processor import _create_pr_for_issue
 from src.auto_coder.label_manager import get_semantic_labels_from_issue, resolve_pr_labels_with_priority
 from tests.fixtures.label_prompt_fixtures import TEST_ISSUE_DATA, TEST_PR_LABEL_MAPPINGS, TEST_PR_LABEL_PRIORITIES
+from tests.issue_execution_support import invoke_adopted
 
 
 def _cmd_result(success=True, stdout="", stderr="", returncode=0):
@@ -231,7 +232,8 @@ class TestPRLabelCopyingIntegration:
                     mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                     # Create PR
-                    result = _create_pr_for_issue(
+                    result = invoke_adopted(
+                        _create_pr_for_issue,
                         repo_name,
                         issue_data,
                         work_branch,
@@ -292,7 +294,8 @@ class TestPRLabelCopyingIntegration:
                 mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                 # Create PR
-                result = _create_pr_for_issue(
+                result = invoke_adopted(
+                    _create_pr_for_issue,
                     repo_name,
                     issue_data,
                     work_branch,
@@ -335,7 +338,8 @@ class TestPRLabelCopyingIntegration:
                 mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                 # Create PR
-                result = _create_pr_for_issue(
+                result = invoke_adopted(
+                    _create_pr_for_issue,
                     repo_name,
                     issue_data,
                     work_branch,
@@ -381,7 +385,8 @@ class TestPRLabelCopyingIntegration:
                 mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                 # Create PR - should not raise despite label error
-                result = _create_pr_for_issue(
+                result = invoke_adopted(
+                    _create_pr_for_issue,
                     repo_name,
                     issue_data,
                     work_branch,
@@ -497,7 +502,8 @@ class TestPRLabelCopyingIntegration:
                     mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                     # Create PR with comprehensive test
-                    result = _create_pr_for_issue(
+                    result = invoke_adopted(
+                        _create_pr_for_issue,
                         repo_name,
                         issue_data,
                         work_branch,
@@ -535,7 +541,8 @@ class TestPRLabelCopyingIntegration:
         }
         with patch("src.auto_coder.issue_processor.get_ghapi_client", return_value=mock_api):
             with patch("src.auto_coder.issue_processor.get_commit_log", return_value=""):
-                result = _create_pr_for_issue(
+                result = invoke_adopted(
+                    _create_pr_for_issue,
                     repo_name,
                     issue_data,
                     f"issue-{issue_number}",
@@ -579,7 +586,8 @@ class TestPRLabelCopyingIntegration:
         }
         with patch("src.auto_coder.issue_processor.get_ghapi_client", return_value=mock_api):
             with patch("src.auto_coder.issue_processor.get_commit_log", return_value=""):
-                result = _create_pr_for_issue(
+                result = invoke_adopted(
+                    _create_pr_for_issue,
                     repo_name,
                     issue_data,
                     f"issue-{issue_number}",
@@ -618,7 +626,8 @@ class TestPRLabelCopyingIntegration:
             }
             with patch("src.auto_coder.issue_processor.get_ghapi_client", return_value=mock_api):
                 with patch("src.auto_coder.issue_processor.get_commit_log", return_value=""):
-                    _create_pr_for_issue(
+                    result = invoke_adopted(
+                        _create_pr_for_issue,
                         "owner/repo",
                         issue_data,
                         f"issue-{issue_number}",
@@ -626,7 +635,9 @@ class TestPRLabelCopyingIntegration:
                         "Test response",
                         mock_github_client_for_pr,
                         config,
+                        publication_attempt=f"publish-{issue_number}",
                     )
+                    assert "Successfully created PR" in result, result
             calls = [call for call in mock_github_client_for_pr.add_labels.call_args_list]
             mock_github_client_for_pr.add_labels.reset_mock()
             return calls

@@ -242,14 +242,11 @@ class TestSiblingExclusionWithMetadataFallback:
         with patch.object(client, "get_open_issues_json", return_value=issues), patch.object(client, "get_open_prs_json", return_value=[]), patch.object(client, "get_open_sub_issues", return_value=[101, 102]):
             candidates = engine._get_candidates("owner/repo")
 
-        # Parent #100 is skipped because it has open sub-issues.
-        # Issue #102 is skipped because elder sibling #101 is open.
-        # Issue #101 should be the candidate!
+        # Discovery includes the parent for tracking. Native admission determines which child can run.
         issue_candidates = [c for c in candidates if c.type == "issue"]
         candidate_numbers = [c.issue_number for c in issue_candidates]
 
-        assert 100 not in candidate_numbers
-        assert candidate_numbers == [101, 102]
+        assert candidate_numbers == [100, 101, 102]
 
     @patch("src.auto_coder.automation_engine.LabelManager")
     @patch.object(AutomationEngine, "_is_issue_author_allowed", return_value=True)
@@ -506,8 +503,5 @@ class TestGetOpenIssuesJsonFallback:
         issue_candidates = [c for c in candidates if c.type == "issue"]
         candidate_numbers = [c.issue_number for c in issue_candidates]
 
-        # Parent #10 must NOT be selected because it has open sub-issues
-        assert 10 not in candidate_numbers
-        # Both roots remain candidates; Issue number does not imply precedence.
-        assert 30 in candidate_numbers
-        assert candidate_numbers == [20, 30]
+        # Discovery offers every open family member to the native specification intake.
+        assert candidate_numbers == [10, 20, 30]

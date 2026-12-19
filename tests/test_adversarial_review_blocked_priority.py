@@ -13,6 +13,8 @@ higher-priority condition (unmergeable, urgent, breaking-change) still wins
 
 from unittest.mock import Mock, patch
 
+import pytest
+
 from auto_coder.adversarial_validator import adversarial_validation_comment_marker
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine
@@ -21,6 +23,7 @@ from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJob
 from auto_coder.pr_processor import is_current_head_adversarial_review_blocked
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.fixtures.review_specification import ReviewSpecifications
 
 # Matches the autouse `_stub_reviewer_app_identity` fixture in tests/conftest.py.
 REVIEWER_LOGIN = "auto-coder-reviewer[bot]"
@@ -43,6 +46,13 @@ def _pr_data(number: int, head_sha: str, mergeable: bool = True, labels=None, li
         "mergeable": mergeable,
         "created_at": "2024-01-01T00:00:00Z",
     }
+
+
+@pytest.fixture(autouse=True)
+def review_specs(monkeypatch, tmp_path, test_repo_name):
+    specs = ReviewSpecifications(monkeypatch, tmp_path)
+    for number in (1, 101, 102):
+        specs.adopt(test_repo_name, number, 42, "## Requirements\nREQ-001: Preserve the reviewed behavior.")
 
 
 class TestAdversarialReviewBlockedUnit:
@@ -109,7 +119,7 @@ class TestAdversarialReviewBlockedUnit:
     def test_no_linked_issue_oracle_is_not_blocked(self, mock_github_client, test_repo_name):
         """Without a linked-Issue specification oracle, adversarial validation never applies."""
         head_sha = "2" * 40
-        pr_data = _pr_data(1, head_sha, linked_issue=None)
+        pr_data = _pr_data(9, head_sha, linked_issue=None)
         mock_github_client.get_pr_reviews_strict.return_value = [_adversarial_review(head_sha, "NEEDS_FIX")]
 
         assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig()) is False
@@ -126,9 +136,11 @@ class TestAdversarialReviewBlockedUnit:
 
         assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig()) is False
 
-    def test_only_unmanaged_dependabot_pr_is_exempt(self, mock_github_client, test_repo_name, tmp_path):
+    @pytest.mark.parametrize("number, linked_issue, blocked", [(1, 42, True), (9, None, False)])
+    def test_only_unmanaged_dependabot_pr_is_exempt(self, mock_github_client, test_repo_name, tmp_path, number, linked_issue, blocked):
         head_sha = "4" * 40
-        pr_data = _pr_data(1, head_sha)
+        pr_data = _pr_data(number, head_sha, linked_issue=linked_issue)
+        pr_data["body"] = f"Fixes #{linked_issue}" if linked_issue else ""
         pr_data["user"] = {"login": "dependabot[bot]"}
         mock_github_client.get_pr_reviews_strict.return_value = [_adversarial_review(head_sha, "NEEDS_FIX")]
         mock_github_client.get_issue.return_value = {"number": 42, "title": "Spec", "body": ""}
@@ -136,8 +148,8 @@ class TestAdversarialReviewBlockedUnit:
         assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig()) is False
 
         store = LocalJobStore(tmp_path / "jobs.sqlite3")
-        store.record_dependabot_repair_participation(DependabotRepairParticipation(test_repo_name, 1, test_repo_name, "dependabot/pip/pkg-2", head_sha, test_repo_name, "main", "base", "check:1"))
-        assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig(), store) is True
+        store.record_dependabot_repair_participation(DependabotRepairParticipation(test_repo_name, number, test_repo_name, "dependabot/pip/pkg-2", head_sha, test_repo_name, "main", "base", "check:1"))
+        assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig(), store) is blocked
 
     def test_disabled_adversarial_validation_is_never_blocked(self, mock_github_client, test_repo_name):
         head_sha = "5" * 40

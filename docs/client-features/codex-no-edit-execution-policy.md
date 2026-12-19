@@ -21,9 +21,9 @@ client options, while Issue/specification and explicit no-edit verification
 retain this no-edit policy. An explicitly capture-enabled review uses Codex's
 dedicated final-message output in either mode, so diagnostic JSONL output does
 not replace the terminal structured response. The temporary final-message file
-is removed before workspace handoff. Editable reviewer output still requires the
-source-change and independent-review handling documented in
-[Editable PR reviewers](editable-pr-reviewers.md).
+is removed before workspace handoff. The review response records what was
+verified on the admitted commit and identifies trial edits separately. See
+[Editable PR review workspaces](editable-pr-reviewers.md).
 
 For a current controller-created private workspace and matching no-edit execution
 boundary, the supervised command launcher replaces that selection with
@@ -60,9 +60,10 @@ container profile (`tests/test_codex_noedit_runtime.py`). Explicit no-edit
 verification uses the production factory, `execute_review`, client, and
 supervisor without a PR edit designation; source, Git metadata, caller, and peer
 write attempts remain denied. The same suite separately drives editable Strong
-Audit through its production producer and durable state. Nonwriting valid
-verdicts retain their normal acceptance rules, malformed results remain
-non-authoritative, and a retained source edit withholds the editing verdict.
+Audit through its production producer and durable state. A reviewer can run a
+scratch test on the admitted source. With tracked edits remaining, the controller
+can accept a demonstrated input-head finding, and it withholds a passing verdict.
+Malformed results remain non-authoritative.
 The controlled provider is configured in both mode-specific CLI option lists.
 
 A caught write denial is advisory even if Codex later emits PASS and exits 0.

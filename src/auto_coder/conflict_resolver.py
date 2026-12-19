@@ -19,6 +19,7 @@ from .cli_helpers import create_high_score_backend_manager
 from .git_utils import get_commit_log, git_commit_with_retry, git_push
 from .issue_context import extract_linked_issues_from_pr_body, get_linked_issues_context
 from .logger_config import get_logger
+from .managed_implementation_contract import ManagedContractUnavailable
 from .prompt_loader import render_prompt
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor, CommandResult, get_pr_author_login, log_action
@@ -154,6 +155,8 @@ def _trigger_fallback_for_conflict_failure(
     repo_name: str,
     pr_number: int,
     failure_reason: str,
+    *,
+    config: Optional[AutomationConfig] = None,
 ) -> None:
     """Trigger fallback by incrementing attempts for linked issues when conflict resolution fails.
 
@@ -164,6 +167,9 @@ def _trigger_fallback_for_conflict_failure(
     """
     try:
         cmd.run_command(["git", "merge", "--abort"])
+        if config is not None and config.review_without_merge_pr_url:
+            logger.info(f"Skipping linked-Issue fallback for PR #{pr_number}: --review-without-merge permits only the selected PR repair")
+            return
 
         # Get PR body to extract linked issues
         head_sha = ""
@@ -259,6 +265,14 @@ def scan_conflict_markers() -> List[str]:
         return []
 
 
+def _conflict_contract(repository: str, pr_data: Dict[str, Any]) -> str:
+    try:
+        client = GitHubClient.get_instance()
+    except Exception:
+        client = None
+    return get_linked_issues_context(client, repository, pr_data.get("body", ""), pr_data)
+
+
 def check_mergeability_with_llm(
     pr_data: Dict[str, Any],
     conflict_info: str,
@@ -279,18 +293,8 @@ def check_mergeability_with_llm(
         base_branch = pr_data.get("base_branch") or pr_data.get("baseRefName") or config.MAIN_BRANCH
         commit_log = get_commit_log(base_branch=base_branch)
 
-        # Get linked issues context
-        linked_issues_context = ""
-        try:
-            client = GitHubClient.get_instance()
-            linked_issues_context = get_linked_issues_context(client, str(pr_data.get("base", {}).get("repo", {}).get("full_name") or ""), pr_data.get("body", ""))
-            # Wait, repo_name is better passed directly if available?
-            # check_mergeability_with_llm doesn't have repo_name arg.
-            # but pr_data usually has it in "base.repo.full_name" or we can guess.
-            # Actually, AutomationConfig doesn't have repo_name.
-            # Let's try to get it from pr_data["base"]["repo"]["full_name"] which standard GitHub API returns.
-        except Exception:
-            pass
+        repo_name = pr_data.get("base", {}).get("repo", {}).get("full_name") or getattr(config, "repo_name", None)
+        linked_issues_context = _conflict_contract(repo_name, pr_data) if repo_name else ""
 
         # Create a prompt for LLM to check mergeability
         prompt = render_prompt(
@@ -359,14 +363,8 @@ def resolve_merge_conflicts_with_llm(
         base_branch = pr_data.get("base_branch") or pr_data.get("baseRefName") or config.MAIN_BRANCH
         commit_log = get_commit_log(base_branch=base_branch)
 
-        # Get linked issues context
-        linked_issues_context = ""
-        try:
-            client = GitHubClient.get_instance()
-            repo_to_use = repo_name or pr_data.get("base", {}).get("repo", {}).get("full_name") or ""
-            linked_issues_context = get_linked_issues_context(client, repo_to_use, pr_data.get("body", ""))
-        except Exception:
-            pass
+        repo_to_use = repo_name or pr_data.get("base", {}).get("repo", {}).get("full_name") or ""
+        linked_issues_context = _conflict_contract(repo_to_use, pr_data)
 
         # Create a prompt for LLM to resolve conflicts
         prompt = render_prompt(
@@ -392,7 +390,7 @@ def resolve_merge_conflicts_with_llm(
         prepare_result = cmd.run_command(["git", "add", "-A"])
         if not prepare_result.success:
             actions.append(f"Failed to prepare merge snapshot: {prepare_result.stderr}")
-            _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Failed to prepare merge snapshot")
+            _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Failed to prepare merge snapshot", config=config)
             return actions
 
         # Call LLM to resolve conflicts
@@ -421,7 +419,7 @@ def resolve_merge_conflicts_with_llm(
             if flagged:
                 actions.append(f"Conflict markers still present in {len(flagged)} file(s): {', '.join(sorted(set(flagged)))}; not committing")
                 # Trigger fallback due to unresolved conflict markers
-                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "LLM left unresolved conflict markers")
+                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "LLM left unresolved conflict markers", config=config)
                 return actions
 
             # Commit via helper and push
@@ -431,7 +429,7 @@ def resolve_merge_conflicts_with_llm(
             else:
                 actions.append(f"Failed to commit resolved merge: {commit_res.stderr or commit_res.stdout}")
                 # Trigger fallback due to commit failure
-                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Failed to commit conflict resolution")
+                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Failed to commit conflict resolution", config=config)
                 return actions
 
             push_res = git_push()
@@ -442,17 +440,19 @@ def resolve_merge_conflicts_with_llm(
             else:
                 actions.append(f"Failed to push resolved merge: {push_res.stderr}")
                 # Trigger fallback due to push failure
-                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Failed to push conflict resolution")
+                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Failed to push conflict resolution", config=config)
         else:
             actions.append("LLM did not provide a clear response for merge conflict resolution")
             # Trigger fallback due to no LLM response
-            _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "LLM provided no response for conflict resolution")
+            _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "LLM provided no response for conflict resolution", config=config)
 
+    except ManagedContractUnavailable as exc:
+        actions.append(f"Deferred merge conflict repair: {exc}")
     except Exception as e:
         logger.error(f"Error resolving merge conflicts with LLM: {e}")
         actions.append(f"Error resolving merge conflicts: {e}")
         # Trigger fallback due to exception
-        _trigger_fallback_for_conflict_failure(repo_name or "", pr_data.get("number", 0), f"Exception during conflict resolution: {str(e)}")
+        _trigger_fallback_for_conflict_failure(repo_name or "", pr_data.get("number", 0), f"Exception during conflict resolution: {str(e)}", config=config)
 
     return actions
 
@@ -618,6 +618,7 @@ def _perform_base_branch_merge_and_conflict_resolution(
                     repo_name or "",
                     pr_number,
                     "LLM determined merge would degrade code quality",
+                    config=config,
                 )
                 return False
 
@@ -639,7 +640,7 @@ def _perform_base_branch_merge_and_conflict_resolution(
             else:
                 logger.error(f"Failed to resolve merge conflicts for PR #{pr_number}")
                 # Trigger fallback due to conflict resolution failure
-                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Merge conflict resolution failed (LLM could not resolve conflicts)")
+                _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "Merge conflict resolution failed (LLM could not resolve conflicts)", config=config)
                 return False
 
     except Exception as e:

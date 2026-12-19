@@ -1,39 +1,20 @@
 # Cloud provider initial-instruction composition
 
 `src/auto_coder/cloud_provider_instructions.py` defines independently
-editable initial-instruction slots for the three supported cloud task
-providers — `jules`, `claude-routine`, `codex-cloud` — and a pure
+editable initial-instruction slots for the supported cloud task providers —
+`claude-routine` and `codex-cloud` — and a pure
 configuration/composition boundary for applying them to a raw task string.
-It replaces the ambiguous `is_jules` flag (which `render_prompt(...,
-is_jules=True)` calls for both real Jules and Claude Routine dispatch alike;
-see `src/auto_coder/issue_processor.py`) as the concept that should eventually
-select provider-specific initial guidance, without changing any current
-`render_prompt` behavior yet.
+It replaces the retired ambiguous `is_jules` template selection with an
+explicit provider identity at the transport boundary.
 
-`cloud_provider_instructions.py` itself performs no GitHub or cloud provider
-transport; it is a pure composition boundary. See
-[`jules-autonomous-execution-checkpoint-recovery-guidance.md`](jules-autonomous-execution-checkpoint-recovery-guidance.md)
-for the shipped Jules initial-instruction text and its regression coverage
-(Issue #2092). It is wired into every supported provider's actual new-task
-submission boundary:
-`JulesClient.start_session`, `ClaudeRoutineClient.fire_routine`, and
-`CodexCloudClient.submit_task` each call `prepare_cloud_task` with their own
-canonical `recipient` immediately before building the outgoing HTTP
-payload/CLI argument, so their public wrappers (`start_task`, `_run_llm_cli`,
-Issue dispatch in `issue_processor.py`/`pr_processor.py`, and Jules recurrent
-task launch in `jules_engine.py`) all compose exactly once regardless of
-which wrapper was used to reach them. `send_followup` on each client passes
-`operation=CONTINUATION`, which is always ineligible, so existing-session
-follow-ups (PR review/CI/conflict repair, ordinary resume) never receive the
-initial component. Because eligibility and composition happen at the
-concrete adapter method rather than in a shared prompt template, the
-historical `is_jules=True` template flag that Claude Routine dispatch also
-sets (`issue_processor.py`, `pr_processor.py`) has no bearing on which
-component is chosen. The shipped Jules entry now carries real guidance text (Issue #2092), so
-composing through this module for a new Jules session decorates the outgoing
-prompt in practice. The Claude Routine and Codex Cloud entries remain empty
-by design (see the linked fragment above), so composing for either of them
-is still a no-op.
+`cloud_provider_instructions.py` itself performs no GitHub or cloud-provider
+transport. `ClaudeRoutineClient.fire_routine` and
+`CodexCloudClient.submit_task` call `prepare_cloud_task` with their canonical
+recipient immediately before constructing the outgoing HTTP payload or CLI
+argument. Their public wrappers therefore compose exactly once. Existing-task
+`send_followup` calls use `operation=CONTINUATION`, which is ineligible for an
+initial component. The shipped entries are empty by design, so composition is
+an exact no-op unless an operator configures the selected provider's slot.
 
 ## Recovering the original task (`managed_prompts.py`)
 
@@ -55,20 +36,8 @@ task/session id) under `~/.auto-coder/<repo>/managed_prompts.json`.
   raises `ManagedPromptRecoveryError` instead of stripping guessed text or
   resending the opaque payload as-is.
 
-`jules_engine.check_and_resume_or_archive_sessions`'s failed-session restart
-path is the one call site that resends a saved prompt as a new session: it
-calls `recover_original_task` (and reads the saved record's `no_edit`) before
-rebuilding, and lets `ManagedPromptRecoveryError` abort that specific restart
-rather than send an ambiguous payload. The remaining Jules recurrent-task
-call sites (`check_and_start_recurrent_jules_tasks`,
-`check_and_restart_recurrent_jules_task_for_pr`) only need to *match* a
-session's YAML frontmatter, not resend it — since composition always
-appends after the complete original task, frontmatter anchored at the start
-of the string survives decoration either way, so matching works directly off
-the raw saved prompt. Those two sites still attempt best-effort recovery and
-silently fall back to the raw prompt on `ManagedPromptRecoveryError`, so a
-missing or corrupted managed record can never be misread as "no matching
-session" and cause a duplicate launch.
+Recovery remains fail closed: a managed marker without its durable record
+raises `ManagedPromptRecoveryError` rather than guessing at the original task.
 
 ## Configuration
 
@@ -77,16 +46,15 @@ under:
 
 ```yaml
 cloud_provider_instructions:
-  jules:
-    initial: ""
   claude-routine:
     initial: ""
   codex-cloud:
     initial: ""
 ```
 
-An equivalent flat dotted key (e.g. a single top-level mapping key literally
-named `"cloud_provider_instructions.jules.initial"`) is also supported and
+An equivalent flat dotted key tied to the same provider (for example, a
+single top-level mapping key literally named
+`"cloud_provider_instructions.codex-cloud.initial"`) is also supported and
 takes precedence over the nested form whenever it is present — even when its
 value is empty (which suppresses the nested entry, yielding "no component")
 or invalid (a non-string flat value raises a configuration error rather than
@@ -97,7 +65,7 @@ An absent entry, or a string containing only whitespace, means "no
 component" — a neutral case, not an error. A present non-string value (in
 either form) is a configuration error. Editing or misconfiguring one
 provider's entry never changes another provider's resolved component: there
-is no shared default and no implicit Jules fallback for a missing entry.
+is no shared default and no fallback to a retired provider for a missing entry.
 
 Instruction text is literal: it is composed onto the outgoing prompt as-is
 and never undergoes a second `render_prompt` template substitution.
@@ -109,8 +77,8 @@ takes explicit inputs rather than inferring provider identity from labels,
 backend names, model names, prompt contents, or the historical `is_jules`
 flag:
 
-- `recipient`: the canonical provider key. Only `"jules"`, `"claude-routine"`,
-  and `"codex-cloud"` are eligible for a component; `"local"` and any
+- `recipient`: the canonical provider key. Only `"claude-routine"` and
+  `"codex-cloud"` are eligible for a component; `"jules"`, `"local"`, and any
   unrecognized string always yield the original task unchanged.
 - `operation`: a `CloudTaskOperation` (`NEW_TASK` or `CONTINUATION`, also
   accepted as their string values). Only `NEW_TASK` is eligible; a
@@ -133,9 +101,7 @@ original task text:
 ```
 
 The block is always appended, never prepended, so any leading YAML
-frontmatter in the original task (the `---\n...\n---\n` block that
-`jules_engine._parse_prompt_file_content` recognizes only when anchored at
-position 0 of the string) stays at the very start of the outgoing prompt.
+frontmatter in the original task stays at the very start of the outgoing prompt.
 When there is no component to add (ineligible call, or an empty/absent
 entry), the outgoing prompt equals the original task exactly — no new
 header, delimiter, or whitespace change.

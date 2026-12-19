@@ -45,8 +45,8 @@ def test_contained_normative_atoms_are_interned_once_in_actual_request(tmp_path,
 
 
 @pytest.mark.parametrize("role", ["standalone", "child"])
-def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evidence(tmp_path, monkeypatch, role):
-    """Transport oracle starts at the real Review lane, not a supplied predecessor."""
+def test_history_reconstructs_real_persisted_resolved_and_closed_family_evidence(tmp_path, monkeypatch, role):
+    """Read prior evidence through the persisted lifecycle without scheduling retired Issue work."""
     target = 2
     parents = {target: 1, **{number: 1 for number in range(100, 125)}} if role == "child" else {}
     github = FakeGitHub([], parents=parents)
@@ -55,7 +55,7 @@ def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evid
     if role == "child":
         github.issues[1] = github.snapshot(1, title="Parent", body="## Objective\nCoordinate the bounded family.")
         for number in range(100, 125):
-            github.issues[number] = github.snapshot(number, title=f"Closed sibling {number}", state="closed", body=f"## Requirements\nREQ-001: Preserve member {number}.\n\n## Context\n" + f"Complete member {number} evidence 日本語.\r\n" * 100)
+            github.issues[number] = github.snapshot(number, title=f"Closed sibling {number}", state="closed", body=f"## Objective\nPreserve member {number}.\n\n## Requirements\nREQ-001: Preserve member {number}.\n\n## Context\n" + f"Complete member {number} evidence 日本語.\r\n" * 100)
     captured = []
 
     def model_transport(prompt):
@@ -78,7 +78,6 @@ def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evid
     # only the model transport is controlled, with real lifecycle contextvars.
     monkeypatch.setattr("auto_coder.specification_validation_lifecycle.analyze_issue_specification", lambda manifest, current_body: analyze_issue_specification(manifest, current_body, prompt_runner=model_transport))
     engine = engine_with_lane(tmp_path, github, None, monkeypatch=monkeypatch)
-    service = engine._get_review_service("owner/repo")
     gate = engine._get_specification_validator("owner/repo")
     decisions = []
     try:
@@ -88,10 +87,9 @@ def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evid
             elif phase == 2:
                 github.issues[100 if role == "child" else target]["body"] += "\nChanged closed-sibling evidence." if role == "child" else "\nA later non-normative edit."
             github.issues[target]["labels"] = [{"name": "implementation-ready"}]
-            outcome = service.pump_target(target, "lossless-production-boundary")
-            assert outcome is not None and outcome.status == "completed"
-            selected = [decision for decision in outcome.decisions.values() if hasattr(decision.identity, "issue_number") and decision.identity.issue_number == target]
-            assert len(selected) == 1
+            descriptions = engine._review_target_descriptors("owner/repo", target, github.issues[target])
+            descriptor = next(d for d in descriptions if d.kind != "decomposition" and d.number == target)
+            selected = [gate.decide(descriptor.manifest, descriptor.title, descriptor.body, descriptor.relationship)]
             decisions.append(selected[0])
             assert len(captured) == phase + 1
             _, inputs = captured[-1]
@@ -181,10 +179,44 @@ def test_invalid_envelopes_never_return_partial_authoritative_input(corruption):
         decode_individual_evidence(encoded)
 
 
+# Exact additive paragraph approved in #3225; keep this independent of YAML.
+APPROVED_EXTERNAL_READ_POLICY = (
+    "For material external reads in the supplied contract, check target scope, decision relevance, evidence producer, "
+    "ordering/call-page bound/early exit, stale or unavailable response behavior, and runnable call/side-effect oracles "
+    "including independent work continuing under shared quota. Identify a missing API-efficiency rule with a concrete "
+    "material consequence as an Issue/specification defect under the existing categories and scope rules below. "
+    "This is semantic review of supplied evidence only; do not retrieve code or the shared policy to perform it."
+)
+
+
+def _assert_original_semantic_template_with_approved_policy(prompt):
+    assert prompt.count(APPROVED_EXTERNAL_READ_POLICY) == 1
+    # The addition follows the opening paragraph; no other bytes are exempted.
+    assert prompt.split("\n\n")[1] == APPROVED_EXTERNAL_READ_POLICY
+    legacy = prompt.replace(APPROVED_EXTERNAL_READ_POLICY + "\n\n", "", 1)
+    # Original pre-transport template, also verified at pre-policy a1bd6c03.
+    assert hashlib.sha256(legacy.encode()).hexdigest() == "60e7f4a89994f93b47597fa070001758fae757e21728139f5dd87d453d5e99cf"
+
+
 def test_original_semantic_template_is_preserved():
-    # Captured from main90 before adding this transport representation.
+    _assert_original_semantic_template_with_approved_policy(load_prompts()["issue"]["adversarial_specification_analysis"])
+
+
+@pytest.mark.parametrize("mutation", ["unrelated-edit", "duplicate-policy", "missing-policy", "altered-policy", "altered-legacy-intent"])
+def test_semantic_template_oracle_rejects_unapproved_changes(mutation):
     prompt = load_prompts()["issue"]["adversarial_specification_analysis"]
-    assert hashlib.sha256(prompt.encode()).hexdigest() == "60e7f4a89994f93b47597fa070001758fae757e21728139f5dd87d453d5e99cf"
+    if mutation == "unrelated-edit":
+        prompt += "\nAn unrelated instruction."
+    elif mutation == "duplicate-policy":
+        prompt += "\n\n" + APPROVED_EXTERNAL_READ_POLICY
+    elif mutation == "missing-policy":
+        prompt = prompt.replace(APPROVED_EXTERNAL_READ_POLICY + "\n\n", "", 1)
+    elif mutation == "altered-policy":
+        prompt = prompt.replace("do not retrieve code or the shared policy", "retrieve code or the shared policy", 1)
+    else:
+        prompt = prompt.replace("Do not invent author intent.", "Infer author intent.", 1)
+    with pytest.raises(AssertionError):
+        _assert_original_semantic_template_with_approved_policy(prompt)
 
 
 @pytest.mark.parametrize("template", ["individual_evidence_field_reference", "individual_evidence_envelope", "header"])
@@ -335,6 +367,7 @@ def test_complete_production_prompt_reconstructs_independent_large_family_fixtur
     captured = []
 
     def receiver(prompt):
+        assert prompt.count(APPROVED_EXTERNAL_READ_POLICY) == 1
         assert prompt.count(requirement) == 1, "Outgoing evidence repeats the same complete Requirement text"
         assert prompt_evidence(prompt) == expected
         captured.append(prompt)

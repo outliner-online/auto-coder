@@ -22,6 +22,8 @@ from auto_coder.local_review_repair import LocalReviewRepairStore
 from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition, PRRepairTargetObservation
 from auto_coder.pr_repair_workspace import PRRepairSource, PRRepairWorkspaceProducer
 
+pytestmark = pytest.mark.usefixtures("repair_controller_identity")
+
 
 def git(path: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=path, check=True, capture_output=True, text=True).stdout.strip()
@@ -418,7 +420,8 @@ def test_finalizer_lease_refuses_changed_remote_without_retry(tmp_path: Path, _u
 
 
 @pytest.mark.parametrize("empty_merge", [False, True])
-def test_finalizer_preserves_real_merge_parents_and_tree(tmp_path: Path, _use_real_commands, empty_merge: bool) -> None:
+def test_finalizer_preserves_real_merge_parents_and_tree(tmp_path: Path, _use_real_commands, empty_merge: bool, repair_override) -> None:
+    repair_override.write_text('[pr-repair.git-identity]\nname = "merge[bot]"\nemail = "123+merge[bot]@users.noreply.github.com"\n')
     source, remote, head, _old_base = repository(tmp_path)
     git(source, "switch", "main")
     if not empty_merge:
@@ -444,6 +447,8 @@ def test_finalizer_preserves_real_merge_parents_and_tree(tmp_path: Path, _use_re
 
     assert result.disposition is PRRepairPublicationDisposition.PUBLISHED
     assert git(prepared.workspace, "show", "-s", "--format=%P", result.candidate_sha).split() == [head, base]
+    actor = "merge[bot] <123+merge[bot]@users.noreply.github.com>"
+    assert git(remote, "show", "-s", "--format=%an <%ae>|%cn <%ce>", "feature") == f"{actor}|{actor}"
     assert git(remote, "rev-parse", "refs/heads/feature") == result.candidate_sha
     assert calls == 1
     model.assert_not_called()
@@ -733,3 +738,238 @@ def test_changed_origin_push_url_is_refused_before_commit_or_push(tmp_path: Path
     assert git(unrelated, "rev-parse", "refs/heads/feature") == head
     commit.assert_not_called()
     push.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["unknown", "wrong_repository", "GIT_AUTHOR", "GIT_COMMITTER"])
+def test_identity_deferral_resumes_exact_repair_once(tmp_path, _use_real_commands, monkeypatch, failure):
+    from auto_coder.controller_git_identity import ControllerGitIdentity, resolve_controller_git_identity
+    from auto_coder.git_branch import git_commit_with_retry
+    from auto_coder.git_commit import git_push
+
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, artifact = completed_job(tmp_path, source, head, base)
+    job = claim.record
+    workspace = prepared.workspace
+    git(workspace, "config", "--remove-section", "user")
+    git(workspace, "config", "user.useConfigOnly", "true")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("EMAIL", raising=False)
+    for role in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        for field in ("NAME", "EMAIL", "DATE"):
+            monkeypatch.delenv(f"{role}_{field}", raising=False)
+        assert subprocess.run(["git", "var", f"{role}_IDENT"], cwd=workspace, capture_output=True).returncode != 0
+        if failure == "wrong_repository":
+            monkeypatch.setenv(f"{role}_NAME", "Personal")
+            monkeypatch.setenv(f"{role}_EMAIL", "personal@example.com")
+    with (
+        patch("auto_coder.pr_repair_finalizer.git_commit_with_retry", wraps=git_commit_with_retry) as commit,
+        patch("auto_coder.pr_repair_finalizer.git_push", wraps=git_push) as push,
+        patch("auto_coder.git_branch.try_llm_commit_push") as model,
+    ):
+        with monkeypatch.context() as missing:
+            if failure == "unknown":
+                missing.setattr("auto_coder.pr_repair_finalizer.resolve_controller_git_identity", lambda repository: resolve_controller_git_identity(repository, home=tmp_path))
+            elif failure == "wrong_repository":
+                missing.setattr("auto_coder.pr_repair_finalizer.resolve_controller_git_identity", lambda _: ControllerGitIdentity("other/repo", "other[bot]", 1, 2))
+            else:
+                missing.setenv(f"{failure}_DATE", "invalid-date")
+            result = PRRepairJobFinalizer(store, observer(remote, base), lambda *_: True).finalize(job.job_id)
+        assert result.disposition is PRRepairPublicationDisposition.PENDING
+        assert "deferred before commit intent" in result.diagnostic
+        if failure == "unknown":
+            assert "configuration/controller_app_missing" in result.diagnostic
+        if failure.startswith("GIT_"):
+            assert f"{failure}_IDENT" in result.diagnostic
+        assert store.get_execution_result_artifact(job.job_id, job.execution_incarnation) == artifact
+        for effect in ("commit", "push"):
+            assert store.get_effect_strict(job.job_id, job.execution_incarnation, effect) is None
+        assert git(workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+        commit.assert_not_called()
+        push.assert_not_called()
+
+        resumed = PRRepairJobFinalizer(LocalJobStore(store.path), observer(remote, base), lambda *_: True)
+        published = resumed.finalize(job.job_id)
+        assert published.disposition is PRRepairPublicationDisposition.PUBLISHED
+        assert resumed.finalize(job.job_id).candidate_sha == published.candidate_sha
+        assert git(remote, "rev-parse", "feature") == published.candidate_sha
+        assert git(remote, "show", "feature:feature.txt") == "repaired"
+        actor = "repair-controller[bot] <4321+repair-controller[bot]@users.noreply.github.com>"
+        assert git(remote, "show", "-s", "--format=%P|%an <%ae>|%cn <%ce>", "feature") == f"{head}|{actor}|{actor}"
+        commit.assert_called_once()
+        push.assert_called_once()
+        model.assert_not_called()
+
+
+def test_identity_restoration_cannot_replay_ambiguous_commit(tmp_path, _use_real_commands):
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, artifact = completed_job(tmp_path, source, head, base)
+    intent = store.claim_effect_intent_if_absent(claim, "commit", PRRepairJobFinalizer._evidence(artifact_id=artifact.artifact_id, expected_parents=[head], changed_files=["feature.txt"], head_ref="feature"))
+    assert intent.inserted
+    with patch("auto_coder.pr_repair_finalizer.git_commit_with_retry") as commit, patch("auto_coder.pr_repair_finalizer.git_push") as push:
+        result = PRRepairJobFinalizer(LocalJobStore(store.path), observer(remote, base), lambda *_: True).finalize(claim.record.job_id)
+    assert result.disposition is PRRepairPublicationDisposition.PENDING
+    assert result.diagnostic == "commit intent is ambiguous and cannot be replayed"
+    assert store.get_effect_strict(claim.record.job_id, claim.record.execution_incarnation, "commit") == intent.effect
+    assert git(prepared.workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+    commit.assert_not_called()
+    push.assert_not_called()
+
+
+@pytest.fixture
+def repair_override(tmp_path, monkeypatch):
+    home = tmp_path / "controller-home"
+    monkeypatch.setenv("HOME", str(home))
+    path = home / ".auto-coder/owner/repo/config.toml"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def test_repair_override_requires_authority_and_attributes_only_commit(tmp_path, repair_override, _use_real_commands, monkeypatch):
+    import os
+
+    from auto_coder.controller_git_identity import load_pr_repair_git_identity, resolve_controller_git_identity
+    from auto_coder.git_commit import git_push
+
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, artifact = completed_job(tmp_path, source, head, base)
+    job = claim.record
+    finalizer = PRRepairJobFinalizer(store, observer(remote, base), lambda *_: True)
+    repair_override.write_text('[pr-repair.git-identity]\nname = "Repair Publisher"\nemail = "publisher@example.com"\n')
+    assert load_pr_repair_git_identity("other/repo") is None
+    with patch("auto_coder.pr_repair_finalizer.resolve_controller_git_identity", wraps=resolve_controller_git_identity) as authority:
+        deferred = finalizer.finalize(job.job_id)
+        authority.assert_called_once_with("owner/repo")
+    assert deferred.disposition is PRRepairPublicationDisposition.PENDING
+    assert "configuration/controller_app_missing" in deferred.diagnostic
+    assert store.get_execution_result_artifact(job.job_id, job.execution_incarnation) == artifact
+    for effect in ("commit", "push"):
+        assert store.get_effect_strict(job.job_id, job.execution_incarnation, effect) is None
+
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Ambient")
+    with patch("auto_coder.pr_repair_finalizer.git_push", wraps=git_push) as push:
+        result = finalizer.finalize(job.job_id)
+    assert result.disposition is PRRepairPublicationDisposition.PUBLISHED
+    push.assert_called_once_with(cwd=str(prepared.workspace), remote="origin", branch=f"{result.candidate_sha}:feature", expected_remote_sha=head)
+    actor = "Repair Publisher <publisher@example.com>"
+    assert git(remote, "show", "-s", "--format=%P|%an <%ae>|%cn <%ce>", "feature") == f"{head}|{actor}|{actor}"
+    assert git(prepared.workspace, "config", "--local", "user.name") == "Test"
+    assert os.environ["GIT_AUTHOR_NAME"] == "Ambient"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "[pr-repair.git-identity",
+        "pr-repair = false",
+        "[pr-repair]\ngit-identity = 3",
+        '[pr-repair.git-identity]\nname = "Only"',
+        '[pr-repair.git-identity]\nemail = "only@example.com"',
+        '[pr-repair.git-identity]\nname = 1\nemail = "x@example.com"',
+        '[pr-repair.git-identity]\nname = " "\nemail = "x@example.com"',
+        '[pr-repair.git-identity]\nname = "X\\nY"\nemail = "x@example.com"',
+        '[pr-repair.git-identity]\nname = "X"\nemail = "bad"',
+        '[pr-repair.git-identity]\nname = "X"\nemail = "x@example.com"\ntoken = "private-value"',
+    ],
+)
+def test_invalid_repair_override_defers_before_intent(tmp_path, repair_override, _use_real_commands, bad):
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, artifact = completed_job(tmp_path, source, head, base)
+    repair_override.write_text(bad)
+    job = claim.record
+    with patch("auto_coder.pr_repair_finalizer.git_commit_with_retry") as commit, patch("auto_coder.pr_repair_finalizer.git_push") as push:
+        result = PRRepairJobFinalizer(store, observer(remote, base), lambda *_: True).finalize(job.job_id)
+    assert result.disposition is PRRepairPublicationDisposition.PENDING
+    assert "deferred before commit intent" in result.diagnostic
+    assert "private-value" not in result.diagnostic
+    assert store.get_execution_result_artifact(job.job_id, job.execution_incarnation) == artifact
+    for effect in ("commit", "push"):
+        assert store.get_effect_strict(job.job_id, job.execution_incarnation, effect) is None
+    assert git(prepared.workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+    commit.assert_not_called()
+    push.assert_not_called()
+
+
+def test_repair_identity_ignores_base_and_checkout_and_rejects_symlinks(tmp_path, repair_override, monkeypatch):
+    from auto_coder.controller_git_identity import ControllerGitIdentityError, load_pr_repair_git_identity
+
+    checkout = tmp_path / "managed"
+    local = checkout / ".auto-coder/owner/repo/config.toml"
+    local.parent.mkdir(parents=True)
+    monkeypatch.chdir(checkout)
+    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(local))
+    for path in (local, checkout / ".auto-coder/config.toml", Path.home() / ".auto-coder/config.toml"):
+        path.write_text('[pr-repair.git-identity]\nname = "Untrusted"\nemail = "x@example.com"\n')
+    assert load_pr_repair_git_identity("owner/repo", workspace=checkout) is None
+    repair_override.symlink_to(local)
+    with pytest.raises(ControllerGitIdentityError, match="outside the repair workspace"):
+        load_pr_repair_git_identity("owner/repo", workspace=checkout)
+
+
+def test_unchanged_ci_artifact_never_acquires_dispatch(tmp_path, _use_real_commands):
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, _ = completed_job(tmp_path, source, head, base, edit=False)
+    job = claim.record
+    for _ in range(2):
+        result = PRRepairJobFinalizer(LocalJobStore(store.path), observer(remote, base), lambda *_: False).finalize(job.job_id)
+        assert result.disposition is PRRepairPublicationDisposition.NO_CHANGE
+        assert store.get_effect_strict(job.job_id, job.execution_incarnation, "commit").state == "skipped"
+        assert store.get_effect_strict(job.job_id, job.execution_incarnation, "push") is None
+        assert git(prepared.workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+
+
+@pytest.mark.parametrize("transition", ["pending", "unknown"])
+def test_prepared_ci_rechecks_guard_after_second_target(tmp_path, monkeypatch, _use_real_commands, transition):
+    import json
+
+    from auto_coder.pr_automation_guard import PENDING_LABEL_REASON, PRCommit, PRCommitHistory
+    from auto_coder.pr_local_job_runtime import build_pr_repair_finalizer
+
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, _ = completed_job(tmp_path, source, head, base)
+    key = (claim.record.job_id, claim.record.execution_incarnation)
+    wake = MagicMock(return_value=True)
+    trace = tmp_path / "git-trace"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    with patch.object(store, "authorize_ci_commit_dispatch", side_effect=RuntimeError("before dispatch")):
+        first = PRRepairJobFinalizer(store, observer(remote, base), wake).finalize(key[0])
+    assert first.diagnostic == "before dispatch"
+    retained = store.get_effect_strict(*key, "commit")
+    assert retained.state == "pending" and json.loads(retained.evidence)["phase"] == "prepared"
+    reads = []
+    paused = False
+
+    def target(repository, number):
+        nonlocal paused
+        paused = reads == ["target", "guard"]
+        reads.append("target")
+        return {
+            "state": "open",
+            "head": {"repo": {"full_name": repository}, "ref": "feature", "sha": head},
+            "base": {"repo": {"full_name": repository}, "ref": "main", "sha": base},
+            "labels": [{"name": "pending"}] if paused else [],
+        }
+
+    def history(repository, number):
+        reads.append("guard")
+        if paused and transition == "unknown":
+            raise RuntimeError("guard unavailable")
+        return PRCommitHistory(head, 1, (PRCommit(head, "feature"),), pending=paused)
+
+    client = MagicMock()
+    client.get_pull_request_metadata_strict.side_effect = target
+    client.get_pr_automation_history_strict.side_effect = history
+    reopened = LocalJobStore(store.path)
+    result = build_pr_repair_finalizer(client, reopened, wake).finalize(key[0])
+    assert reads == ["target", "guard", "target", "guard"]
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    commands = [event["name"] for event in events if event["event"] == "cmd_name"]
+    assert "write-tree" in commands
+    assert "commit" not in commands and "push" not in commands
+    assert result.disposition is PRRepairPublicationDisposition.PENDING
+    assert result.diagnostic == (PENDING_LABEL_REASON if transition == "pending" else "PR automation history unavailable: guard unavailable")
+    assert reopened.get_effect_strict(*key, "commit") == retained
+    assert reopened.get_effect_strict(*key, "push") is None
+    assert reopened.get_effect_strict(*key, "ci_wake") is None
+    assert git(prepared.workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+    wake.assert_not_called()

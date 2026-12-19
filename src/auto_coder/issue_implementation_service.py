@@ -27,6 +27,7 @@ from .issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposi
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from .local_job_handoff import LocalJobStore
 from .logger_config import get_logger
+from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts, bind_execution_adoption
 
 logger = get_logger(__name__)
 
@@ -61,6 +62,7 @@ class IssueImplementationPorts:
     record_not_started: Optional[Callable[[str, Optional[str]], None]] = None
     record_release: Optional[Callable[[bool], None]] = None
     bind_validation_identity: Optional[Callable[[str], bool]] = None
+    reconcile_retry_receipt: Optional[Callable[[str], tuple[ExplicitTargetOutcome, str] | None]] = None
     owner_already_serialized: bool = False
     reconcile_after_dispatch: bool = True
 
@@ -150,38 +152,75 @@ class IssueImplementationService:
             result.capacity_deferred = not bool(self._slots.active_execution_ids(owner))
             return result
 
-        if not inherited_execution and ports.bind_validation_identity is not None and not ports.bind_validation_identity(execution_id):
-            self._slots.finish_execution(owner, execution_id)
-            result.error = "Could not bind implementation ownership to validated Issue generation"
-            return result
-
+        waiting_for_owner_lock = False
+        finished_retry = False
         try:
             if retry_authority is not None and ports.record_retry is not None:
                 ports.record_retry(retry_authority, request.manual_retry)
             serialization = nullcontext() if ports.owner_already_serialized else self._slots.serialize(owner)
+            waiting_for_owner_lock = True
             with serialization:
-                result = ports.dispatch(retry_authority)
+                waiting_for_owner_lock = False
+                finished_retry = retry_authority is not None and execution_id not in self._slots.active_execution_ids(owner)
+                try:
+                    contracts = ManagedImplementationContracts(ports.reconciliation_client or ports.github_client)
+                    if finished_retry:
+                        assert retry_authority is not None
+                        receipt = contracts.retained_retry(retry_authority)
+                        result.dispatch_result = receipt
+                        classification = ports.reconcile_retry_receipt(retry_authority.request_id) if ports.reconcile_retry_receipt else None
+                        if classification is None:
+                            outcome = ExplicitTargetOutcome.SUCCESS if receipt.tracking_complete else ExplicitTargetOutcome.DEFERRED
+                            classification = outcome, receipt.diagnostic or f"Retained {receipt.outcome.value} receipt for retry {retry_authority.request_id}"
+                        result.target_outcome, result.target_reason = classification
+                        result.success = result.target_outcome in {ExplicitTargetOutcome.SUCCESS, ExplicitTargetOutcome.SKIPPED}
+                        result.actions = [result.target_reason]
+                        if not result.success:
+                            result.error = result.target_reason
+                        return result
+                    if not inherited_execution and ports.bind_validation_identity is not None and not ports.bind_validation_identity(execution_id):
+                        result.error = "Could not bind implementation ownership to validated Issue generation"
+                        return result
+                    adopted = contracts.admit_execution(request.repository, request.target_number, execution_id, generation, self._slots, inherited=inherited_execution)
+                except ManagedContractUnavailable as exc:
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.actions = [f"Deferred managed implementation: {exc}"]
+                    result.cloud_submission_not_started = not finished_retry
+                    result.refill_retry_required = True
+                    return result
+                with bind_execution_adoption(adopted):
+                    result = ports.dispatch(retry_authority)
                 if retry_authority is not None:
                     result.actions.insert(0, f"Retry accepted for issue #{request.target_number}: request={retry_authority.request_id} attempt={retry_authority.attempt_id} phase=owned")
         finally:
             local_transfer = result.dispatch_result is not None and result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED
-            if not inherited_execution and not local_transfer:
-                self._slots.finish_execution(owner, execution_id)
+            if not finished_retry and not inherited_execution and not local_transfer:
+                if waiting_for_owner_lock and retry_authority is None and not owner_existed:
+                    reason = "Owner lock was unavailable before dispatch"
+                    self._routing.record_implementation_not_started(request.repository, owner.number, generation, reason)
+                    if ports.record_not_started is not None:
+                        ports.record_not_started(generation, reason)
+                    self._slots.finish_execution(owner, execution_id, release_unused_reservation=True)
+                else:
+                    self._slots.finish_execution(owner, execution_id)
                 if result.cloud_submission_not_started is True:
                     self._routing.record_implementation_not_started(request.repository, request.target_number, generation, result.error or "all dispatch candidates confirmed not started")
                     if ports.record_not_started is not None:
                         ports.record_not_started(generation, result.error)
-                    released = False
-                    with self._slots.serialize(owner):
-                        try:
-                            runs = CloudRunRepository(request.repository).list_for_issue(owner.number)
-                            binding = CloudManager(request.repository).read_bindings_strict().get(str(owner.number))
-                            if not runs and binding is None:
-                                released = self._slots.release_unbound_idle_owner(owner)
-                        except Exception as exc:
-                            logger.warning("Retaining {} after rejected Cloud submission: cannot confirm absent provider ownership: {}", owner.key, exc)
-                    if ports.record_release is not None:
-                        ports.record_release(released)
+                    # The typed read wait settles only its exact operation and
+                    # publication role. Preserve the owner's other accounting.
+                    if result.dispatch_result is None or result.dispatch_result.read_deferral is None:
+                        released = False
+                        with self._slots.serialize(owner):
+                            try:
+                                runs = CloudRunRepository(request.repository).list_for_issue(owner.number)
+                                binding = CloudManager(request.repository).read_bindings_strict().get(str(owner.number))
+                                if not runs and binding is None:
+                                    released = self._slots.release_unbound_idle_owner(owner)
+                            except Exception as exc:
+                                logger.warning("Retaining {} after rejected Cloud submission: cannot confirm absent provider ownership: {}", owner.key, exc)
+                        if ports.record_release is not None:
+                            ports.record_release(released)
                 if not owner_existed and result.actions == ["Skipped - another instance started processing (@auto-coder label added)"]:
                     self._slots.release_unbound_idle_owner(owner)
                 if ports.reconcile_after_dispatch:

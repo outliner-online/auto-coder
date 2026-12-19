@@ -175,7 +175,5 @@ class TestAutomationEngineCandidates:
             mock_label_manager.return_value.__enter__.return_value = True
             candidates = engine._get_candidates(repo_name)
 
-        # 5031 has open sub issues -> skipped
-        # 5032 has parent 5031, elder siblings [] -> chosen
-        # 5033 has parent 5031, elder siblings [5032] -> skipped
-        assert [candidate.data["number"] for candidate in candidates] == [5032, 5033]
+        # Intake observes the tracking parent and both children; native admission resolves their roles.
+        assert [candidate.data["number"] for candidate in candidates] == [5031, 5032, 5033]

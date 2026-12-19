@@ -88,3 +88,39 @@ Untyped operational failures retain that retry result without inventing a typed
 durable obligation. Transport failures emit the existing
 `issue.parent-reconciliation` stage with a deferred outcome, reason, and delivery
 certainty; the dashboard shows the evaluation as deferred, never completed.
+
+An actually transmitted native-parent GET that receives a classified primary,
+secondary, or other throttle also retains its trusted HTTP boundary outcome.
+It is not relabeled as an unsent refusal: delivery stays
+`http_response_received`, and the existing pending-work throttle retry budget
+applies. The pending deadline respects Retry-After, the server reset when quota
+remaining is zero, and a
+60-second local floor; every subsequent read also passes the shared governor,
+which may impose a later deadline. Duplicate worker and refill wakes respect
+this retained deadline. Once due, the normal pending-work handler refreshes the
+Issue and repeats relationship and readiness admission. A review-ready Issue
+does not thereby become implementation-ready.
+Received-parent waits carry the durable unfinished effect
+`authoritative-parent-reconciliation`. The throttle intake guard applies only
+to those reconciliation obligations, not to every Issue-processing obligation
+whose generic pending reason is `throttled`.
+During a scheduler-admitted handler, the unchanged claimed obligation is already
+eligible under that scheduler's due-selection clock or interrupted-recovery
+evidence. The common intake guard does not re-test that same claim against wall
+time. The claim is confined to its handler context and exact durable obligation;
+it does not admit another Issue, repository, revision or newly retained wait.
+All subsequent GitHub sends still require normal governor admission and all
+implementation still requires fresh readiness.
+If another received throttle or an ensuing local governor refusal interrupts
+resumption, the handler preserves the newly retained pending record and deadline.
+It neither spends the same received throttle twice nor replaces that timed wait
+with an evaluation-failed block.
+
+Only explicitly classified network GET throttle responses gain this retry
+authority. Ordinary permission-denied 403 responses, authentication failures,
+nonretryable HTTP errors, malformed evidence, and unexpected faults retain
+their existing error handling. A parent 404 still means no native parent;
+neither a 403 nor an unknown response can stand in for that absence. Mutation
+responses do not gain replay authority. Received parent throttles emit the
+same deferred reconciliation stage as transport failures, preserving their
+classification in the diagnostic and their original delivery certainty.

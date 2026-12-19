@@ -185,79 +185,6 @@ def test_comment_succeeds_label_removal_deferred_completes_independently(tmp_pat
     assert store.get(identity) is None
 
 
-def test_decomposition_publication_stage_handler_resumes_after_restart(tmp_path, monkeypatch):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.decomposition_validation_lifecycle.get_pending_work_store", lambda repository: store)
-    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: store)
-
-    gate = _blocked_gate(tmp_path)
-    parent, children = _parent(), [_child()]
-    decision = _blocked_decision(gate, parent, children)
-    # Manually establish the supported effect ordering: readiness withdrawal
-    # already confirmed durably, diagnostic still missing, and the label is
-    # already gone from GitHub (as the withdrawal itself would leave it).
-    gate.store.save(replace(gate.store.get(decision.identity), readiness_removed=True))
-    parent["labels"] = []
-    github = _FakeDecompositionGithub(parent, children)
-
-    identity = decomposition_publication_identity("owner/repo", 10, decision.identity.key)
-    store.defer(identity, _github_error(GitHubApiOutcome.PRIMARY_THROTTLED), (DIAGNOSTIC_EFFECT,), now=time.time() - 1)
-
-    engine = AutomationEngine(github, AutomationConfig())
-    engine._decomposition_validators["owner/repo"] = gate
-    engine.pending_work_scheduler = PendingWorkScheduler(store, repository="owner/repo", poll_interval=0.02)
-    engine.pending_work_scheduler.register_handler(DECOMPOSITION_PUBLICATION_STAGE, _DecompositionPublicationStageHandler(engine, "owner/repo"))
-
-    async def scenario():
-        shutdown = asyncio.Event()
-        task = asyncio.create_task(engine.pending_work_scheduler.run(shutdown))
-        try:
-            for _ in range(300):
-                if store.get(identity) is None:
-                    break
-                await asyncio.sleep(0.01)
-        finally:
-            shutdown.set()
-            await asyncio.wait_for(task, timeout=2)
-
-    asyncio.run(scenario())
-
-    assert store.get(identity) is None, "retained diagnostic obligation was not automatically discovered/completed"
-    assert len(github.comments) == 1
-    assert github.removals == []
-
-
-def test_stage_handler_supersedes_when_parent_body_changed_while_waiting(tmp_path, monkeypatch):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.decomposition_validation_lifecycle.get_pending_work_store", lambda repository: store)
-
-    gate = _blocked_gate(tmp_path)
-    parent, children = _parent(), [_child()]
-    decision = _blocked_decision(gate, parent, children)
-    identity = decomposition_publication_identity("owner/repo", 10, decision.identity.key)
-    obligation = PendingObligation(identity, PendingReason.THROTTLED, 0.0, (DIAGNOSTIC_EFFECT, READINESS_WITHDRAWAL_EFFECT))
-
-    edited_parent = {**parent, "body": PARENT_BODY + "\nCorrected"}
-    github = _FakeDecompositionGithub(edited_parent, children)
-    engine = AutomationEngine(github, AutomationConfig())
-    engine._decomposition_validators["owner/repo"] = gate
-    handler = _DecompositionPublicationStageHandler(engine, "owner/repo")
-
-    outcome = handler.dispatch(obligation)
-
-    assert outcome == StageOutcome(superseded=True)
-    assert github.comments == []
-    assert github.removals == []
-
-
-def test_stage_handler_supersedes_malformed_entity():
-    engine = AutomationEngine(_FakeDecompositionGithub(_parent(), [_child()]), AutomationConfig())
-    handler = _DecompositionPublicationStageHandler(engine, "owner/repo")
-    obligation = PendingObligation(WorkIdentity("owner/repo", "not-an-issue", DECOMPOSITION_PUBLICATION_STAGE, "rev"), PendingReason.THROTTLED, 0.0, (DIAGNOSTIC_EFFECT,))
-
-    assert handler.dispatch(obligation) == StageOutcome(superseded=True)
-
-
 def test_authentication_failure_during_publication_defers_not_supersedes(tmp_path, monkeypatch):
     store = PendingWorkStore(tmp_path / "pending.db")
     monkeypatch.setattr("auto_coder.decomposition_validation_lifecycle.get_pending_work_store", lambda repository: store)
@@ -277,3 +204,21 @@ def test_authentication_failure_during_publication_defers_not_supersedes(tmp_pat
     assert obligation is not None
     assert obligation.reason == PendingReason.AUTHENTICATION
     assert obligation.unfinished_effects == (DIAGNOSTIC_EFFECT,)
+
+
+def test_retired_family_publication_recovers_without_replaying_partial_diagnostic(tmp_path, monkeypatch):
+    store = PendingWorkStore(tmp_path / "pending.db")
+    parent, children = _parent(), [_child()]
+    gate = _blocked_gate(tmp_path)
+    decision = _blocked_decision(gate, parent, children)
+    gate.store.save(replace(gate.store.get(decision.identity), readiness_removed=True))
+    history = gate.store.get(decision.identity)
+    github = _FakeDecompositionGithub(parent, children)
+    identity = decomposition_publication_identity("owner/repo", 10, decision.identity.key)
+    receipt = store.defer(identity, _github_error(GitHubApiOutcome.PRIMARY_THROTTLED), (DIAGNOSTIC_EFFECT,), now=time.time() - 1)
+    engine = AutomationEngine(github, AutomationConfig())
+    for method in ("dispatch", "recover"):
+        handler = _DecompositionPublicationStageHandler(engine, "owner/repo")
+        assert getattr(handler, method)(receipt).blocked_reason is not None
+    assert gate.store.get(decision.identity) == history and store.get(identity) == receipt
+    assert not github.comments and not github.removals

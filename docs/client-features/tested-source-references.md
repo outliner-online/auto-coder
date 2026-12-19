@@ -310,3 +310,9 @@ the processing callback as completion. A controlled delayed final-routing case
 covers this test-harness ordering while retaining the original strict-fetch,
 urgent-admission and unfinished-obligation assertions. Production worker
 cancellation, invocation protection and handoff contracts are unchanged.
+
+The separate [legacy maintenance qualification](legacy-maintenance-qualification.md)
+uses a dedicated trusted-main launch and read-only reconstruction of native
+evidence for `refs/heads/release-maintenance`. It creates no
+main tested-source record and does not alter main/Beta eligibility or install a
+worker. Its external operator-stage handoff must be completed before any switch.

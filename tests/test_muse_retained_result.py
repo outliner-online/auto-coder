@@ -281,7 +281,9 @@ def test_issue_resume_recovers_retained_candidate_without_model_call(mock_ui, tm
     monkeypatch.setattr(IssueLocalJobAdapter, "authorize_recovery", lambda _self, _job: True)
     model = Mock(side_effect=AssertionError("Retained result must not invoke Muse again"))
     monkeypatch.setattr(IssueLocalJobAdapter, "resume_continuation", model)
-    engine = AutomationEngine(Mock(), AutomationConfig())
+    from tests.issue_execution_support import adopt_issue
+
+    engine = AutomationEngine(adopt_issue("owner/repo", 41).github, AutomationConfig())
     engine.local_job_store = store
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
     monkeypatch.setattr(engine, "_resume_local_issue_publications", lambda *_args, **_kwargs: [SimpleNamespace(disposition="published", pr_number=99)])

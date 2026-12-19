@@ -152,6 +152,7 @@ class TestCloseEmptyPR:
         config = AutomationConfig()
 
         pr_data = _empty_pr_data_with_commits()
+        _install_declared_pr_history(github_client, pr_data)
         result = _close_empty_pr(github_client, "owner/repo", pr_data, config)
 
         assert result.closed is True
@@ -174,6 +175,7 @@ class TestCloseEmptyPR:
         config = AutomationConfig()
 
         pr_data = _empty_pr_data_with_commits()
+        _install_declared_pr_history(github_client, pr_data)
         result = _close_empty_pr(github_client, "owner/repo", pr_data, config)
 
         assert result.closed is True
@@ -187,6 +189,7 @@ class TestCloseEmptyPR:
         github_client = Mock()
         config = AutomationConfig()
         pr_data = _non_empty_pr_data()
+        _install_declared_pr_history(github_client, pr_data)
 
         result = _close_empty_pr(github_client, "owner/repo", pr_data, config)
         assert result.closed is False
@@ -198,6 +201,7 @@ class TestCloseEmptyPR:
         github_client = Mock()
         config = AutomationConfig()
         pr_data = _empty_pr_data_with_commits()
+        _install_declared_pr_history(github_client, pr_data)
         pr_data["state"] = "closed"
 
         result = _close_empty_pr(github_client, "owner/repo", pr_data, config)
@@ -236,6 +240,7 @@ class TestCloseEmptyPRCloudRunAware:
         github_client = Mock()
         config = AutomationConfig()
         pr_data = self._empty_codex_pr()
+        _install_declared_pr_history(github_client, pr_data)
 
         with patch("src.auto_coder.pr_processor.get_current_attempt", return_value=0):
             result = _close_empty_pr(github_client, "owner/repo", pr_data, config)
@@ -263,6 +268,7 @@ class TestCloseEmptyPRCloudRunAware:
         github_client = Mock()
         config = AutomationConfig()
         pr_data = self._empty_codex_pr(number=200)
+        _install_declared_pr_history(github_client, pr_data)
 
         with patch("src.auto_coder.pr_processor.get_current_attempt", return_value=0):
             result = _close_empty_pr(github_client, "owner/repo", pr_data, config)
@@ -283,6 +289,7 @@ class TestCloseEmptyPRCloudRunAware:
         github_client = Mock()
         config = AutomationConfig()
         pr_data = self._empty_codex_pr()
+        _install_declared_pr_history(github_client, pr_data)
 
         with patch("src.auto_coder.pr_processor.get_current_attempt", return_value=0):
             _close_empty_pr(github_client, "owner/repo", pr_data, config)
@@ -303,6 +310,7 @@ class TestCloseEmptyPRCloudRunAware:
         github_client.get_issue.return_value = {"state": "open", "number": 4800}
         config = AutomationConfig()
         pr_data = _empty_pr_data_with_commits()
+        _install_declared_pr_history(github_client, pr_data)
 
         with patch("src.auto_coder.pr_processor.get_current_attempt", return_value=0):
             result = _close_empty_pr(github_client, "owner/repo", pr_data, config)

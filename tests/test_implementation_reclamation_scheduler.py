@@ -639,3 +639,104 @@ def test_capacity_refill_admits_new_issue_after_release_within_same_run(tmp_path
     assert released == 1
     assert admitted_after_release == [True]
     assert ISSUE_200 in slots.active_owners()
+
+
+@pytest.mark.parametrize("owner", [ISSUE_100, ImplementationOwner("pr", 201)])
+def test_pending_pr_yields_idle_capacity_and_reacquires_same_owner(tmp_path, owner):
+    from auto_coder.implementation_reclamation_scheduler import schedule_reevaluation_for_pr_owner
+
+    slots = _setup_slots(tmp_path, limit=1)
+    store = ReclamationObligationStore.for_slots(slots)
+    number = 201
+    generation = "g1" if owner.kind == "issue" else None
+    execution = slots.start_execution(owner, implementation_pr=number if generation else None, generation=generation)
+    incarnation = slots.owner_incarnation(owner)
+    assert execution and incarnation
+    pr = {"number": number, "state": "open", "labels": [{"name": "pending"}]}
+    github = _make_github_client({number: pr})
+    wakes = []
+    assert schedule_reevaluation_for_pr_owner(pr, slots, github, store, reason="pending-label")
+    now = time.time() + 1
+    assert run_due_reclamation_checks(slots, store, github_client=github, now=now, on_capacity_freed=lambda: wakes.append("free")) == 0
+    assert slots.available_normal_slots() == 0
+    slots.finish_execution(owner, execution)
+    slots = _setup_slots(tmp_path, limit=1)
+    assert run_due_reclamation_checks(slots, store, github_client=github, now=now + 100, on_capacity_freed=lambda: wakes.append("free")) == 1
+    assert wakes == ["free"]
+    snapshot = slots.snapshot()
+    assert snapshot.normal_available == 1 and snapshot.normal_usage == 0
+    assert snapshot.owners[0].capacity_parked and snapshot.owners[0].incarnation == incarnation
+    assert slots.retired_records() == ()
+    assert not schedule_reevaluation_for_pr_owner(pr, slots, github, store, reason="pending-label")
+    assert slots.reserve_new(ISSUE_200)
+
+    pr["labels"] = []
+    assert slots.start_execution(owner, generation=generation, bypass_capacity=True) is None
+    slots.release(ISSUE_200)
+    assert slots.start_execution(owner, generation=generation)
+    assert slots.owner_incarnation(owner) == incarnation
+    assert slots.implementation_generation(owner) == generation
+    snapshot = slots.snapshot()
+    assert snapshot.normal_usage == 1 and not snapshot.owners[0].capacity_parked
+
+
+@pytest.mark.parametrize("sibling_labels", [[], None, [{}]])
+def test_pending_pr_retains_capacity_for_sibling_without_confirmed_pause(tmp_path, sibling_labels):
+    slots = _setup_slots(tmp_path, limit=1)
+    _establish_owner_with_closed_pr(slots, ISSUE_100, 201, "g1")
+    assert slots.record_implementation_pr(ISSUE_100, 202)
+    github = _make_github_client({201: {"number": 201, "state": "open", "labels": ["pending"]}, 202: {"number": 202, "state": "open", "labels": sibling_labels}})
+    assert schedule_reevaluation(ISSUE_100, slots, reason="pending-label", due_at=1)
+    assert run_due_reclamation_checks(slots, github_client=github, now=2) == 0
+    assert slots.available_normal_slots() == 0
+
+
+def test_pending_emergency_owner_returns_lane_before_late_provider_receipt(tmp_path):
+    slots = _setup_slots(tmp_path, limit=1)
+    assert slots.reserve_new(ISSUE_200)
+    execution = slots.start_execution(ISSUE_100, implementation_pr=201, allow_urgent_emergency=True)
+    assert execution
+    slots.finish_execution(ISSUE_100, execution)
+    github = _make_github_client({201: {"number": 201, "state": "open", "labels": ["pending"]}})
+    assert schedule_reevaluation(ISSUE_100, slots, reason="pending-label", due_at=0)
+    assert run_due_reclamation_checks(slots, github_client=github, now=1) == 1
+    assert slots.snapshot().emergency_usage == 0
+    urgent = ImplementationOwner("issue", 300)
+    assert slots.start_execution(urgent, allow_urgent_emergency=True)
+    assert slots.record_provider_session(ISSUE_100, "already-accepted-session")
+    snapshot = slots.snapshot()
+    assert (snapshot.normal_usage, snapshot.normal_available, snapshot.emergency_usage) == (2, 0, 1)
+    assert not next(row for row in snapshot.owners if row.owner == ISSUE_100).capacity_parked
+
+
+def test_terminal_pr_observation_releases_parked_standalone_owner(tmp_path):
+    from auto_coder.automation_engine import AutomationEngine
+
+    slots = _setup_slots(tmp_path, limit=1)
+    owner = ImplementationOwner("pr", 201)
+    assert slots.reserve(owner)
+    pr = {"number": 201, "state": "open", "labels": ["pending"]}
+    github = _make_github_client({201: pr})
+    assert schedule_reevaluation(owner, slots, reason="pending-label", due_at=0)
+    assert run_due_reclamation_checks(slots, github_client=github, now=1) == 1
+    engine = MagicMock(spec=AutomationEngine)
+    engine.github = github
+    engine._get_implementation_slots.return_value = slots
+    pr["state"] = "closed"
+    AutomationEngine._schedule_pr_owner_reclamation(engine, REPO, pr)
+    assert slots.active_owners() == ()
+    assert slots.retired_records() == ()
+
+
+def test_standalone_pending_capacity_check_retries_unavailable_label_read(tmp_path):
+    slots = _setup_slots(tmp_path, limit=1)
+    owner = ImplementationOwner("pr", 201)
+    assert slots.reserve(owner)
+    responses = {201: {"number": 201, "state": "open"}}
+    github = _make_github_client(responses)
+    assert schedule_reevaluation(owner, slots, reason="pending-label", due_at=0)
+    assert run_due_reclamation_checks(slots, github_client=github, now=1) == 0
+    assert slots.available_normal_slots() == 0
+    responses[201]["labels"] = [{"name": "pending"}]
+    assert run_due_reclamation_checks(slots, github_client=github, now=1 + RECLAMATION_RECHECK_SECONDS) == 1
+    assert slots.available_normal_slots() == 1

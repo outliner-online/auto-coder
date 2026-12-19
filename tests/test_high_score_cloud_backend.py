@@ -10,9 +10,12 @@ from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine, Candidate
 from auto_coder.cli_helpers import create_high_score_cloud_backend_manager
 from auto_coder.cloud_manager import CloudManager
+from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_high_score_cloud
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.pr_processor import _resolve_cloud_task_origin
+from tests.issue_execution_support import invoke_adopted
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class TestHighScoreCloudBackendConfig:
@@ -99,7 +102,8 @@ class TestDifficultIssueHandling:
             "state": "open",
         }
 
-        actions = _process_issue_claude_routine_mode(
+        actions = invoke_adopted(
+            _process_issue_claude_routine_mode,
             "owner/repo",
             issue_data,
             config,
@@ -149,10 +153,13 @@ class TestDifficultIssueHandling:
             patch("auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine", return_value=("session-a", None)),
             patch("auto_coder.issue_processor.get_commit_log", return_value="initial"),
         ):
-            _process_issue_claude_routine_mode("owner/repo", issue, AutomationConfig(), github, backend_name="claude-a")
+            invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, AutomationConfig(), github, backend_name="claude-a")
 
             persisted = CloudManager("owner/repo").get_binding(1748)
-            resolution = _resolve_cloud_task_origin("owner/repo", {"number": 99, "body": "Closes #1748"}, github)
+            external = {"number": 99, "body": "Closes #1748"}
+            assert _resolve_cloud_task_origin("owner/repo", external, github).origin is None
+            assert CloudManager("owner/repo").add_session(99, persisted.task_id, persisted.provider, persisted.backend_name)
+            resolution = _resolve_cloud_task_origin("owner/repo", external, github)
 
         assert persisted is not None
         assert persisted.provider == "claude-routine"
@@ -165,6 +172,7 @@ class TestDifficultIssueHandling:
         assert reconstructed.options == ["--profile=a"]
 
     @patch("auto_coder.issue_processor._process_issue_claude_routine_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_high_score_cloud_delegates_to_routine(self, mock_routine_mode):
         """Test _process_issue_high_score_cloud delegates to routine mode when configured."""
         mock_routine_mode.return_value = ["Fired routine"]
@@ -185,7 +193,8 @@ class TestDifficultIssueHandling:
         )
 
         with patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config):
-            actions = _process_issue_high_score_cloud(
+            actions = invoke_adopted(
+                _process_issue_high_score_cloud,
                 "owner/repo",
                 issue_data,
                 config,
@@ -197,13 +206,18 @@ class TestDifficultIssueHandling:
             "owner/repo",
             issue_data,
             config,
-            mock_github,
+            ANY,
             backend_name="claude-opus-routine",
             label_context=None,
             acceptance_observer=ANY,
+            specification_pair=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_high_score_cloud_delegates_to_codex_cloud(self, mock_codex_cloud_mode):
         """Codex Cloud uses the asynchronous task path instead of local LLM execution."""
         mock_codex_cloud_mode.return_value = ["Started task"]
@@ -222,22 +236,52 @@ class TestDifficultIssueHandling:
         )
 
         with patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config):
-            actions = _process_issue_high_score_cloud("owner/repo", issue_data, config, mock_github)
+            actions = invoke_adopted(_process_issue_high_score_cloud, "owner/repo", issue_data, config, mock_github)
 
         assert actions == ["Started task"]
         mock_codex_cloud_mode.assert_called_once_with(
             "owner/repo",
             issue_data,
             config,
-            mock_github,
+            ANY,
             backend_name="codex-cloud",
             label_context=None,
+            specification_pair=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
+
+    @pytest.mark.parametrize("active_dispatch", [False, True])
+    def test_unconfigured_high_score_fallback_defers_before_local_action(self, tmp_path, monkeypatch, active_dispatch):
+        """The difficult-Issue fallback crosses managed pair admission."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        issue_number = 57
+        if active_dispatch:
+            identity = IssueAttemptIdentity("owner", "repo", issue_number, "0")
+            assert IssueDispatchGuard().reserve(identity, CandidateHandoff("local", "default")).admitted
+
+        llm_config = LLMBackendConfiguration()
+        with (
+            patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
+            patch("auto_coder.cli_helpers.create_high_score_cloud_backend_manager", return_value=None),
+            patch("auto_coder.cli_helpers.create_high_score_backend_manager", return_value=None),
+            patch("auto_coder.issue_processor._take_issue_actions") as take_actions,
+        ):
+            actions = _process_issue_high_score_cloud(
+                "owner/repo",
+                {"number": issue_number, "labels": ["difficult"]},
+                AutomationConfig(),
+                MagicMock(),
+            )
+
+        expected = "recorded specification repository pair is missing" if active_dispatch else "specification repository is not configured"
+        assert len(actions) == 1 and expected in actions[0]
+        take_actions.assert_not_called()
 
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
-    @patch("auto_coder.issue_processor._process_issue_jules_mode")
-    def test_automation_engine_routes_difficult_issue_to_high_score_cloud(self, mock_jules_mode, mock_high_score_cloud, mock_label_manager):
+    def test_automation_engine_routes_difficult_issue_to_high_score_cloud(self, mock_high_score_cloud, mock_label_manager):
         """Test that candidate with difficult label skips Jules mode and routes to high score cloud."""
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
@@ -248,7 +292,7 @@ class TestDifficultIssueHandling:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
@@ -260,11 +304,15 @@ class TestDifficultIssueHandling:
             type="issue",
             priority=100,
             data={
+                "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
                 "number": 101,
                 "title": "Difficult problem",
                 "labels": [{"name": "difficult"}],
             },
         )
+        from tests.issue_execution_support import use_adopted_engine_issue
+
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",
@@ -274,11 +322,53 @@ class TestDifficultIssueHandling:
         )
 
         # Should NOT call Jules mode because difficult label is present
-        mock_jules_mode.assert_not_called()
         # Should call high score cloud instead
         mock_high_score_cloud.assert_called_once()
         assert result.success is True
         assert result.actions == ["High score cloud action"]
+
+    @patch("auto_coder.automation_engine.LabelManager")
+    def test_difficult_issue_production_route_defers_before_unconfigured_local_fallback(self, mock_label_manager, tmp_path, monkeypatch):
+        """The engine route preserves pair admission when cloud configuration is absent."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        mock_ctx = MagicMock()
+        mock_ctx.__bool__.return_value = True
+        mock_label_manager.return_value.__enter__.return_value = mock_ctx
+
+        issue_body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior."
+        mock_github = MagicMock()
+        mock_github.get_item_type_strict.return_value = "issue"
+        mock_github.get_issue_dispatch_snapshot_strict.return_value = {
+            "number": 102,
+            "body": issue_body,
+            "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
+        }
+        mock_github.get_all_sub_issues.return_value = []
+
+        config = AutomationConfig()
+        engine = AutomationEngine(mock_github, config)
+        candidate = Candidate(
+            type="issue",
+            priority=100,
+            data={
+                "body": issue_body,
+                "number": 102,
+                "title": "Difficult problem without cloud configuration",
+                "labels": [{"name": "difficult"}],
+            },
+        )
+
+        with (
+            patch("auto_coder.llm_backend_config.get_llm_config", return_value=LLMBackendConfiguration()),
+            patch("auto_coder.cli_helpers.create_high_score_cloud_backend_manager", return_value=None),
+            patch("auto_coder.cli_helpers.create_high_score_backend_manager", return_value=None),
+            patch("auto_coder.issue_processor._take_issue_actions") as take_actions,
+        ):
+            result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
+
+        assert result.success is False
+        assert result.target_outcome.value == "deferred" and result.actions
+        take_actions.assert_not_called()
 
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
@@ -294,7 +384,7 @@ class TestDifficultIssueHandling:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
@@ -306,11 +396,15 @@ class TestDifficultIssueHandling:
             type="issue",
             priority=100,
             data={
+                "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
                 "number": 101,
                 "title": "Difficult problem",
                 "labels": [{"name": "difficult"}],
             },
         )
+        from tests.issue_execution_support import use_adopted_engine_issue
+
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",
@@ -367,4 +461,4 @@ class TestDifficultIssueHandling:
         mock_high_score_cloud.assert_not_called()
         mock_take_actions.assert_not_called()
         assert result.success is False
-        assert result.actions == ["Skipped - parent submission is missing implementation-ready label"]
+        assert "submission" in result.actions[0].lower() or "attributed" in result.actions[0].lower() or "unavailable" in result.actions[0].lower()

@@ -61,7 +61,7 @@ class TestPromptsRequireAddressWithoutResolve:
         assert "adversarial" in lowered
 
     def test_issue_action_prompt(self):
-        self._assert_protocol_present(get_prompt_template("issue.action"))
+        assert "Do not post review-addressed claims from intake" in get_prompt_template("issue.action")
 
     def test_adversarial_validation_fix_prompt(self):
         self._assert_protocol_present(get_prompt_template("pr.adversarial_validation_fix"))
@@ -75,22 +75,10 @@ class TestPromptsRequireAddressWithoutResolve:
     def test_codex_cloud_ci_review_repair_details_prompt(self):
         self._assert_protocol_present(get_prompt_template("codex_cloud.ci_review_repair_details"))
 
-    def test_jules_issue_action_prompt(self):
-        # jules.issue.action is the template actually used when a Jules-specific
-        # template exists, so it must carry the protocol directly too.
-        self._assert_protocol_present(get_prompt_template("jules.issue.action"))
-
-    def test_effective_rendered_prompt_for_jules_issue_dispatch(self):
-        # REQ-001/REQ-007: Jules and Claude Routine initial dispatch call
-        # render_prompt("issue.action", is_jules=True, ...), which redirects to
-        # jules.issue.action. Exercise that real redirect path (not just the raw
-        # "issue.action" template) so a jules.issue.action regression is caught.
-        rendered = render_prompt("issue.action", is_jules=True, **ISSUE_ACTION_RENDER_KWARGS)
-        self._assert_protocol_present(rendered)
-
-    def test_effective_rendered_prompt_for_non_jules_issue_dispatch(self):
-        rendered = render_prompt("issue.action", is_jules=False, **ISSUE_ACTION_RENDER_KWARGS)
-        self._assert_protocol_present(rendered)
+    def test_effective_rendered_issue_dispatch_prompt(self):
+        rendered = render_prompt("issue.action", **ISSUE_ACTION_RENDER_KWARGS)
+        assert "Do not post review-addressed claims from intake" in rendered
+        assert "This intake has no adopted specification" in rendered
 
 
 @pytest.mark.parametrize(

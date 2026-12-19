@@ -10,6 +10,7 @@ from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_context import extract_lifecycle_directive_issue_references
 from auto_coder.pr_processor import CloudTaskOriginResolution
+from tests.issue_execution_support import adopt_issue
 from tests.pr_automation_fakes import install_mock_pr_history
 
 NARRATIVE = "Grid: existing closed #5459/REQ-007–008 ... No Issue Requirements or ownership were rewritten"
@@ -52,6 +53,13 @@ def test_real_startup_owner_discovery_never_fetches_documentary_issue(tmp_path, 
         monkeypatch.setattr(engine, name, idle)
     monkeypatch.setattr(engine, "_worker_loop", lane)
 
+    async def specification_lane(repository):
+        assert engine.startup_reconciled
+        lanes.append("specification")
+        await idle()
+
+    monkeypatch.setattr(engine, "_specification_progression_loop", specification_lane)
+
     async def startup():
         task = asyncio.create_task(engine.start_automation("outliner-online/auto-coder", concurrency=1))
         try:
@@ -61,12 +69,12 @@ def test_real_startup_owner_discovery_never_fetches_documentary_issue(tmp_path, 
                 assert not engine.startup_reconciled and lanes == []
             else:
                 for _ in range(200):
-                    if len(lanes) == 2:
+                    if len(lanes) == 3:
                         break
                     if task.done():
                         await task
                     await asyncio.sleep(0.01)
-                assert sorted(lanes) == ["issue", "pr"]
+                assert sorted(lanes) == ["issue", "pr", "specification"]
                 assert engine.startup_reconciled and engine.daemon_serving
                 github.get_open_entities_strict.assert_called_once_with("outliner-online/auto-coder")
         finally:
@@ -142,10 +150,10 @@ def test_unowned_draft_without_backend_defers_before_reservation(tmp_path, monke
     assert all(event.outcome == "deferred" and event.facts["owner"] == "pr:5940" for event in admissions)
     assert slots.active_owners() == ()
     next_owner = ImplementationOwner("issue", 5949)
-    from tests.test_issue_discovery_admission import _issue
 
-    issue = {**_issue(5949), "labels": [{"name": "implementation-ready"}]}
-    github.get_issue_dispatch_snapshot_strict.return_value = issue
+    admitted_issue = adopt_issue("owner/repo", 5949, delegate=github)
+    engine.github = admitted_issue.github
+    issue = admitted_issue.github.issues[5949]
     with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult(type="issue", number=5949, title="Issue 5949", success=True)) as dispatch:
         admitted = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue, priority=0), config)
         replay = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue, priority=0), config)
@@ -229,8 +237,39 @@ def test_multiple_explicit_directives_remain_ordered(body):
     assert extract_lifecycle_directive_issue_references(body) == [(None, 1), (None, 2)]
 
 
+def _bind_adopted_draft(github, pr, monkeypatch):
+    from auto_coder.specification_work_state import WorkStateStore
+    from auto_coder.util.gh_cache import GitHubClient
+    from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+    from tests.issue_execution_support import adopt_issue
+
+    repo, source = "owner/repo", 5459
+    admitted = adopt_issue(repo, source)
+    pr["head"].setdefault("sha", "a" * 40)
+    pr["head"]["repo"] = {"id": 1, "full_name": repo}
+    pr.setdefault("base", {"ref": "main"})["repo"] = {"id": 1, "full_name": repo}
+    pr["base"]["sha"] = "c" * 40
+    ledger = WorkflowPrBindingRepository(repo)
+    reserved = ledger.reserve(
+        target_branch="main",
+        head_repository=repo,
+        head_ref=pr["head"]["ref"],
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(source,),
+        publication_attempt="draft-implementation",
+        implementation_repository=repo,
+        specification_repository=admitted.pair.specification.canonical_name,
+        specification_branch="main",
+    )
+    confirmed = ledger.confirm(reserved.binding.binding_id, pr["number"], repository=repo, target_branch="main", head_repository=repo, head_ref=pr["head"]["ref"])
+    WorkStateStore().retain_implementation_binding(confirmed.binding)
+    for name in ("api_for", "get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
+        getattr(github, name).side_effect = getattr(admitted.github, name)
+    monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(lambda: github))
+
+
 @pytest.mark.parametrize("issue_owner", [None, 5459])
-def test_draft_provider_preflight_does_not_promote_narrative_to_provider_ownership(issue_owner):
+def test_draft_provider_preflight_does_not_promote_narrative_to_provider_ownership(issue_owner, monkeypatch):
     from auto_coder.cloud_manager import CloudManager
     from auto_coder.pr_processor import draft_pr_implementation_blocker
 
@@ -244,6 +283,8 @@ def test_draft_provider_preflight_does_not_promote_narrative_to_provider_ownersh
         "draft": True,
         "head": {"ref": "issue-5459" if issue_owner else "grid-cleanup"},
     }
+    if issue_owner:
+        _bind_adopted_draft(github, github.get_pull_request_metadata_strict.return_value, monkeypatch)
     with patch("auto_coder.pr_processor._selected_local_backend_name", return_value=""), patch("auto_coder.cloud_task_engine.CloudTaskEngine") as provider:
         provider.return_value.get_client_for_provider.return_value = MagicMock()
         blocker = draft_pr_implementation_blocker("owner/repo", 5940, github, issue_owner)
@@ -260,7 +301,7 @@ def test_draft_provider_preflight_does_not_promote_narrative_to_provider_ownersh
     ],
 )
 @pytest.mark.parametrize("provenance", ["missing", "direct-pr", "lifecycle-issue"])
-def test_recorded_provider_session_requires_independent_draft_association(provider, stored, marker, provenance):
+def test_recorded_provider_session_requires_independent_draft_association(provider, stored, marker, provenance, monkeypatch):
     from auto_coder.cloud_manager import CloudTaskBinding
     from auto_coder.pr_processor import DraftPRAdmissionEvidence, DraftPRRepairAuthority, _resolve_cloud_task_origin, _revalidate_cloud_origin, draft_pr_implementation_blocker, draft_pr_repair_authority_scope
 
@@ -270,8 +311,10 @@ def test_recorded_provider_session_requires_independent_draft_association(provid
     manager.read_bindings_strict.return_value = {"5459": binding}
     github = MagicMock()
     install_mock_pr_history(github, "a" * 40)
-    github.get_pull_request_metadata_strict.return_value = {"number": 5940, "state": "open", "draft": True, "body": NARRATIVE + "\n" + marker, "head": {"ref": "grid-cleanup", "sha": "h1"}}
+    github.get_pull_request_metadata_strict.return_value = {"number": 5940, "state": "open", "draft": True, "body": NARRATIVE + "\n" + marker, "head": {"ref": "grid-cleanup", "sha": "a" * 40}}
     owner = 5459 if provenance == "lifecycle-issue" else None
+    if owner:
+        _bind_adopted_draft(github, github.get_pull_request_metadata_strict.return_value, monkeypatch)
     evidence = DraftPRAdmissionEvidence()
     with (
         patch("auto_coder.pr_processor.CloudManager", return_value=manager),
@@ -281,9 +324,9 @@ def test_recorded_provider_session_requires_independent_draft_association(provid
     ):
         attribution.return_value.origin = None
         factory.return_value.get_client_for_provider.return_value = MagicMock()
-        blocker = draft_pr_implementation_blocker("owner/repo", 5940, github, owner, expected_head=("grid-cleanup", "h1"), evidence=evidence)
+        blocker = draft_pr_implementation_blocker("owner/repo", 5940, github, owner, expected_head=("grid-cleanup", "a" * 40), evidence=evidence)
         assert (blocker is None) is (provenance != "missing")
-        authority = evidence.authority or DraftPRRepairAuthority("owner/repo", 5940, "grid-cleanup", "h1")
+        authority = evidence.authority or DraftPRRepairAuthority("owner/repo", 5940, "grid-cleanup", "a" * 40)
         with draft_pr_repair_authority_scope(authority):
             resolution = _resolve_cloud_task_origin("owner/repo", github.get_pull_request_metadata_strict.return_value, github)
             if provenance == "missing":
@@ -386,7 +429,6 @@ def test_reconciliation_after_active_sample_cannot_recreate_unsupported_draft(tm
     from concurrent.futures import ThreadPoolExecutor
 
     from tests.test_implementation_slots import GitHubState
-    from tests.test_issue_discovery_admission import _issue
 
     config = AutomationConfig()
     old = ImplementationOwner("issue", 5459)
@@ -434,8 +476,9 @@ def test_reconciliation_after_active_sample_cannot_recreate_unsupported_draft(tm
         assert real_active_owners() == ()
         process.assert_not_called()
     assert real_active_owners() == ()
-    issue = {**_issue(5949), "labels": [{"name": "implementation-ready"}]}
-    github.get_issue_dispatch_snapshot_strict.return_value = issue
+    admitted_issue = adopt_issue("owner/repo", 5949, delegate=github)
+    engine.github = admitted_issue.github
+    issue = admitted_issue.github.issues[5949]
     with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult(type="issue", number=5949, success=True)) as dispatch:
         admitted = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue, priority=0), config)
         engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue, priority=0), config)
@@ -567,21 +610,28 @@ def test_genuine_directive_after_commonmark_code_example_survives(tmp_path, body
 
 @pytest.mark.parametrize("other_binding", [False, True])
 @pytest.mark.parametrize("retained", [False, True])
-def test_draft_admission_and_actual_review_repair_use_same_issue_provider(tmp_path, other_binding, retained):
-    _joined_draft_review_repair(tmp_path, other_binding=other_binding, retained=retained)
+def test_draft_admission_and_actual_review_repair_use_same_issue_provider(tmp_path, other_binding, retained, monkeypatch):
+    _joined_draft_review_repair(tmp_path, monkeypatch, other_binding=other_binding, retained=retained)
 
 
 @pytest.mark.parametrize("change", ["binding", "head", "unavailable"])
-def test_draft_repair_holds_when_preflight_authority_changes(tmp_path, change):
-    _joined_draft_review_repair(tmp_path, other_binding=True, change=change)
+def test_draft_repair_holds_when_preflight_authority_changes(tmp_path, change, monkeypatch):
+    _joined_draft_review_repair(tmp_path, monkeypatch, other_binding=True, change=change)
 
 
-def _joined_draft_review_repair(tmp_path, *, other_binding, retained=False, change=""):
+def test_draft_issue_task_replacement_during_native_assignment_blocks_send(tmp_path, monkeypatch):
+    _joined_draft_review_repair(tmp_path, monkeypatch, other_binding=True, retained=True, change="assignment")
+
+
+def _joined_draft_review_repair(tmp_path, monkeypatch, *, other_binding, retained=False, change=""):
+    from types import SimpleNamespace
+
+    from auto_coder import claude_routine_client as claude
     from auto_coder.cloud_manager import CloudManager
     from auto_coder.execution_trace import Outcome
     from auto_coder.pr_processor import _adversarial_repair_outcome, _delegate_cloud_review_thread_repair, _resolve_pr_issue_numbers
     from auto_coder.speculative_jules_lifecycle import LifecycleDecision
-    from auto_coder.util.gh_cache import PullRequestRepairMetadata, ReviewThread, ReviewThreadComment
+    from auto_coder.util.gh_cache import PullRequestRepairMetadata, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 
     manager = CloudManager("owner/repo")
     assert manager.add_session(5459, "task-A", provider="claude-routine")
@@ -589,10 +639,17 @@ def _joined_draft_review_repair(tmp_path, *, other_binding, retained=False, chan
         assert manager.add_session(5460, "task-B", provider="claude-routine")
     calls = []
 
-    class Transport:
-        def send_followup(self, task_id, prompt):
-            calls.append((task_id, prompt))
-            return True
+    # Keep the native sender and its final authority callback. Only the
+    # credential, usage observation and command boundary are synthetic.
+    def command(cmd, **kwargs):
+        assert cmd[:2] == ["claude", "-p"]
+        calls.append((cmd[2].removeprefix("--cloud="), cmd[3]))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def usage(*args, **kwargs):
+        if change == "assignment":
+            assert manager.add_session(5459, "task-C", provider="claude-routine")
+        return SimpleNamespace(available=True, insufficient=False)
 
     # Isolate draft repair association from the separately tested origin fence.
     # A narrative Issue mention must not replace the retained lifecycle provider.
@@ -603,7 +660,9 @@ def _joined_draft_review_repair(tmp_path, *, other_binding, retained=False, chan
     github.get_pr_comments_strict.return_value = []
     github.get_issue.return_value = {"number": 5459, "state": "open"}
     github.get_issue_details.side_effect = lambda issue: issue
+    _bind_adopted_draft(github, pr, monkeypatch)
     github.get_pull_request_metadata_strict.return_value = pr
+    github.get_pull_request_routing_metadata_strict = MagicMock(return_value=PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 5940, "open", pr["body"], "owner/repo", pr["head"]["ref"], pr["head"]["sha"]))
     github.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(head_ref=pr["head"]["ref"], head_sha=pr["head"]["sha"], base_ref="main")
     github.get_pr_comments.return_value = []
     config = AutomationConfig()
@@ -629,20 +688,28 @@ def _joined_draft_review_repair(tmp_path, *, other_binding, retained=False, chan
         patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
         patch.object(engine, "refresh_review_adjudications"),
         patch("auto_coder.pr_processor._selected_local_backend_name", return_value=""),
-        patch("auto_coder.cloud_task_engine.CloudTaskEngine") as factory,
+        patch.object(claude.ClaudeRoutineClient, "get_task", return_value=None),
+        patch.object(claude, "resolve_claude_oauth_token_non_inference", return_value="fixture"),
+        patch.object(claude, "observe_claude_usage_strict", side_effect=usage) as quota,
+        patch.object(claude.CommandExecutor, "run_command", side_effect=command),
         patch.object(engine, "_process_single_candidate_reserved", side_effect=dispatch),
     ):
-        factory.return_value.get_client_for_provider.return_value = Transport()
         result = engine._process_single_candidate_unified("owner/repo", Candidate(type="pr", data=pr, priority=0), config)
     assert _resolve_pr_issue_numbers("owner/repo", pr, github) == [5460]
     assert len(repairs) == 1
-    if change:
+    if change == "assignment":
+        quota.assert_called_once()
+        assert not result.success and not repairs[0].delivered
+        assert any("Final Claude follow-up authority changed before assignment" in action for action in repairs[0])
+        assert calls == []
+    elif change:
         assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
         assert repairs[0].deferred is True
         assert repairs[0].delivered is False
         assert _adversarial_repair_outcome(repairs[0]) is Outcome.DEFERRED
         assert calls == []
     else:
+        quota.assert_called_once()
         assert result.success is True
         assert repairs[0].delivered is True
         assert _adversarial_repair_outcome(repairs[0]) is Outcome.ACCEPTED_HANDOFF
@@ -701,7 +768,7 @@ def test_directive_whitespace_can_span_authored_paragraphs():
 
 
 @pytest.mark.parametrize("change", ["", "binding", "head"])
-def test_bound_draft_conflict_repair_rechecks_authority_before_send(tmp_path, change):
+def test_bound_draft_conflict_repair_rechecks_authority_before_send(tmp_path, change, monkeypatch):
     from auto_coder import pr_processor
     from auto_coder.cloud_manager import CloudManager
 
@@ -720,6 +787,7 @@ def test_bound_draft_conflict_repair_rechecks_authority_before_send(tmp_path, ch
     pr = {"number": 5940, "body": "Related to #5460", "draft": True, "state": "open", "head": {"ref": "issue-5459-grid", "sha": "a" * 40}, "base": {"ref": "main", "sha": "base"}}
     github = MagicMock()
     install_mock_pr_history(github, "a" * 40)
+    _bind_adopted_draft(github, pr, monkeypatch)
     github.get_pull_request_metadata_strict.return_value = pr
     evidence = pr_processor.DraftPRAdmissionEvidence()
     recorder = pr_processor._record_cloud_conflict_deliveries

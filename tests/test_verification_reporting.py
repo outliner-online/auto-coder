@@ -5,7 +5,7 @@ from dataclasses import replace
 from auto_coder.adversarial_validator import AdversarialValidationResult, format_adversarial_review_summary
 from auto_coder.ci_review_evidence import CIReviewEvidenceMetadata, CIRunReviewMetadata
 from auto_coder.pr_processor import _parse_adversarial_validation_retry_not_before
-from auto_coder.validation_runners import DynamicCheckExecution, VerificationExecutionMetadata, verification_execution_metadata
+from auto_coder.validation_runners import DynamicCheckExecution, RunnerPreparationMetadata, RunnerPreparationStage, VerificationExecutionMetadata, verification_execution_metadata
 from auto_coder.verification_reporting import verification_audit_fields, verification_report_lines, verification_trace_facts
 
 
@@ -63,3 +63,53 @@ def test_exhausted_published_summary_preserves_retry_applicability():
     assert _parse_adversarial_validation_retry_not_before(summary) == 1900000123.0
     assert "EXHAUSTED" in summary and "adjudication=deferred" in summary
     assert "started=true; completed=true; exit=0" in summary
+
+
+def test_preparation_failure_reports_its_process_without_inventing_a_test_process():
+    preparation = RunnerPreparationMetadata(
+        profile_name="native-local",
+        profile_digest="1" * 64,
+        configuration_digest="2" * 64,
+        request_digest="3" * 64,
+        requested_target="scripts/tests/nested/example.spec.ts",
+        translated_target="nested/example.spec.ts",
+        expected_sha="a" * 40,
+        status="unavailable",
+        stage="readiness",
+        observations=(
+            RunnerPreparationStage("prepare", ("npm", "ci"), True, True, 0, "completed", "a" * 40, "a" * 40, True),
+            RunnerPreparationStage("readiness", ("local-runner", "--version"), True, True, 7, "completed", "a" * 40, "a" * 40, True),
+        ),
+        diagnostic="The configured readiness command exited with status 7",
+    )
+    receipt = verification_execution_metadata(DynamicCheckExecution(started=False, completed=False, execution_outcome="not_started", preparation=preparation), phase="preparation", adjudication_status="not_requested")
+    result = AdversarialValidationResult(result="INCONCLUSIVE", verification_execution=receipt)
+
+    report = "\n".join(verification_report_lines(result))
+    facts = verification_trace_facts(result)
+
+    assert "Preparation: status=unavailable; stage=readiness" in report
+    assert "prepare process: started=true; completed=true; exit=0" in report
+    assert "readiness process: started=true; completed=true; exit=7" in report
+    assert "Process: started=false; completed=false; exit=unknown; outcome=not_started" in report
+    assert facts["preparation_readiness_started"] is True and facts["preparation_readiness_exit_code"] == 7
+    assert facts["preparation_readiness_fences_intact"] is True
+    assert facts["verification_started"] is False and facts["verification_exit_code"] == "unknown"
+    assert facts["preparation_configuration_digest"] == "2" * 64 and facts["preparation_request_digest"] == "3" * 64
+    assert verification_audit_fields(result)["verification_execution"]["preparation"]["observations"][1]["returncode"] == 7
+    assert not result.allows_auto_merge
+
+
+def test_preparation_unknown_and_test_nonzero_remain_independent_in_projections():
+    preparation = RunnerPreparationMetadata(status="unknown", stage="readiness", observations=(RunnerPreparationStage(stage="readiness", started=None, completed=None, outcome="unknown"),))
+    receipt = VerificationExecutionMetadata(started=True, completed=True, returncode=1, execution_outcome="completed", verification_phase="preparation", preparation=preparation)
+    result = AdversarialValidationResult(result="ERROR", verification_execution=receipt)
+
+    report = "\n".join(verification_report_lines(result))
+    facts = verification_trace_facts(result)
+
+    assert "readiness process: started=unknown; completed=unknown; exit=unknown" in report
+    assert "Process: started=true; completed=true; exit=1; outcome=completed" in report
+    assert facts["preparation_readiness_started"] == "unknown" and facts["preparation_readiness_exit_code"] == "unknown"
+    assert facts["verification_started"] is True and facts["verification_exit_code"] == 1
+    assert facts["preparation_status"] == "unknown"

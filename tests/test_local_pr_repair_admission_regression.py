@@ -180,7 +180,7 @@ def test_local_repair_policy_round_trips_and_overrides_per_repository(tmp_path: 
     assert get_llm_config(repo_name="owner/other").get_local_pr_repair_backends() == ["local-edit"]
 
 
-@pytest.mark.parametrize("ordinary,expected", [(["jules", "codex"], ["codex"]), (["codex-cloud"], []), ([], [])])
+@pytest.mark.parametrize("ordinary,expected", [(["codex"], ["codex"]), (["codex-cloud"], []), ([], [])])
 def test_absent_repair_policy_only_uses_local_ordinary_candidates(ordinary: list[str], expected: list[str]) -> None:
     config = LLMBackendConfiguration.load_from_dict({"backend": {"order": ordinary}, "backends": {"codex-cloud": {"backend_type": "codex-cloud"}}})
     assert config.get_local_pr_repair_backends() == expected

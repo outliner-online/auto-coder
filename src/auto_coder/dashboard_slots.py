@@ -80,6 +80,7 @@ class SlotOwnerRow:
     number: int
     detail_path: str
     class_label: str  # "normal" | "emergency"
+    capacity_parked: bool
     executions: Tuple[SlotExecutionRow, ...]
     implementation_prs: Tuple[int, ...]
     provider_sessions: Tuple[str, ...]
@@ -96,7 +97,7 @@ def owner_row(owner: ImplementationOwnerSnapshot) -> SlotOwnerRow:
 
     Every field is copied verbatim from the observation: an owner with
     empty membership lists or not-recorded admission flags is still shown
-    and counted, never silently treated as free capacity (REQ-003, AS-006).
+    with its recorded capacity status.
     """
     return SlotOwnerRow(
         key=owner.owner_key,
@@ -104,6 +105,7 @@ def owner_row(owner: ImplementationOwnerSnapshot) -> SlotOwnerRow:
         number=owner.number,
         detail_path=_detail_path(owner.kind, owner.number),
         class_label="emergency" if owner.emergency else "normal",
+        capacity_parked=owner.capacity_parked,
         executions=tuple(_execution_row(execution) for execution in owner.executions),
         implementation_prs=owner.implementation_prs,
         provider_sessions=owner.provider_sessions,

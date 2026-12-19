@@ -15,9 +15,16 @@ from auto_coder.execution_trace import get_trace_collector
 from auto_coder.implementation_skip_diagnostic import explain_already_owned
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import CandidateHandoff, DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authorization_ports
 from auto_coder.local_job_handoff import ContinuationState, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 from auto_coder.utils import CommandExecutor
 
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
@@ -96,7 +103,29 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     assert execution
     identity = IssueAttemptIdentity("owner", "repo", 41, attempt)
     reserved = guard.reserve(identity, CandidateHandoff("codex", "local"))
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, attempt, "codex", "implement", execution)
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/spec", 2, "planning"),
+        "owner/spec",
+    )
+    from tests.issue_execution_support import adopt_issue
+
+    admitted = adopt_issue("owner/repo", 41, pair=pair)
+    admitted.provider(attempt)
+    SpecificationPairStore().bind(41, attempt, pair)
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        "owner/repo",
+        41,
+        attempt,
+        "codex",
+        "implement",
+        execution,
+        "owner/spec",
+        "planning",
+        specification_pair_identity=specification_pair_identity(pair),
+        adopted_specification_id=admitted.adoption.adoption_id,
+    )
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted
     # An unrelated earlier job must remain untouched by --only.
@@ -112,6 +141,9 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
         unrelated_notification = store.observe_issue_start(notification_job, backend_name="codex", model_name="model", marker=f"marker-{notification_job.job_id}")
         assert unrelated_notification is not None
     github = Mock()
+    github.get_item_type_strict.return_value = "issue"
+    for method in ("api_for", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_issue_dispatch_snapshot_strict"):
+        getattr(github, method).side_effect = getattr(admitted.github, method)
     unrelated_notification_entered = Event()
 
     def reject_unrelated_notification(*_args, **_kwargs):
@@ -124,7 +156,9 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     traces.clear()
     engine.local_job_store = store
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
-    snapshot = {"number": 41, "title": "Implement", "body": "initial generation"}
+    snapshot = dict(admitted.github.issues[41])
+    submitted_body = snapshot["body"]
+
     candidate = Candidate(type="issue", data=snapshot, priority=1)
     dispatch = DispatchResult(identity, DispatchOutcome.LOCAL_ACCEPTED, "codex", "local", accepted.job_id, claim_incarnation=reserved.claim_incarnation)
     processing = CandidateProcessingResult(type="issue", number=41, success=True, target_outcome=ExplicitTargetOutcome.SUCCESS, dispatch_result=dispatch, actions=["Accepted local implementation job"])
@@ -136,11 +170,11 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     if behavior != "newer_generation":
         monkeypatch.setattr("auto_coder.issue_local_job.IssueLocalJobAdapter.authorize_provider_entry", lambda *_args: behavior != "refused")
     else:
-        github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_args: dict(snapshot)
+        github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, _number, *, fresh=False: dict(snapshot)
         monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _snapshot: True)
         monkeypatch.setattr(engine, "_authorize_stale_jules_dispatch", lambda _repo, _number, current: current)
         monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_args: None)
-        monkeypatch.setattr(engine, "_compute_implementation_generation", lambda _repo, current, _family: "generation" if current["body"] == "initial generation" else "new-generation")
+        monkeypatch.setattr(engine, "_compute_implementation_generation", lambda _repo, current, _family: "generation" if current["body"] == submitted_body else "new-generation")
         monkeypatch.setattr("auto_coder.issue_local_job.get_current_attempt", lambda *_args: 0)
     monkeypatch.setattr("auto_coder.util.github_action.check_and_handle_closed_state", lambda *_args: None)
     entered, release = Event(), Event()
@@ -200,10 +234,18 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     github.find_pr_by_head_branch_strict.side_effect = lambda *_args: published[0] if published else None
     github.get_issue.return_value = candidate.data
 
-    def create(_repo, _issue, branch, *_args):
+    def create(_repo, _issue, branch, *_args, **_kwargs):
         if behavior == "publication_pending":
             raise RuntimeError("publication unavailable")
-        published.append({"number": 91, "head": {"ref": branch}, "body": "Closes #41"})
+        published.append(
+            {
+                "number": 91,
+                "head": {"ref": branch, "repo": {"full_name": "owner/repo"}},
+                "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+                "body": "Closes #41",
+            }
+        )
+        return PrCreationEvidence("accepted", "provider accepted create", 91)
 
     monkeypatch.setattr("auto_coder.issue_processor._create_pr_for_issue", create)
     results = []
@@ -235,7 +277,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     try:
         if behavior == "newer_generation":
             assert preparation_finished.wait(10)
-            snapshot["body"] = "newer generation"
+            snapshot["body"] = submitted_body.replace("Deliver outcome 41.", "Deliver a different outcome.")
             release_preparation.set()
         elif behavior not in {"refused", "fetch_failed"}:
             assert entered.wait(10)
@@ -254,8 +296,8 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
             external_runner.close(wait=True)
     assert not thread.is_alive()
     assert len(results) == 1
-    expected = "success" if behavior in {"published", "no_change"} else "failed" if behavior in {"failed", "cannot_fix", "fetch_failed"} else "deferred"
-    assert results[0]["target_outcome"] == expected
+    expected = "success" if behavior == "published" else "failed" if behavior in {"failed", "cannot_fix", "fetch_failed"} else "deferred"
+    assert results[0]["target_outcome"] == expected, results[0]["target_reason"]
     assert results[0]["target_type"] == "issue"
     assert results[0]["target_number"] == 41
     assert calls == ([] if behavior in {"refused", "newer_generation", "fetch_failed"} else ["implement"])
@@ -267,7 +309,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     assert git(source, "rev-parse", "HEAD") == shared_head
     job = store.get(accepted.job_id)
     assert job
-    if behavior in {"published", "no_change", "failed", "cannot_fix", "fetch_failed"}:
+    if behavior in {"published", "failed", "cannot_fix", "fetch_failed"}:
         assert job.state is LocalJobState.SETTLED
         assert slots.active_execution_ids(owner) == ()
     if behavior == "continuation_timeout":
@@ -298,7 +340,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
         assert job.workspace_path == job.source_commit == ""
         assert store.get_effect(job.job_id, job.execution_incarnation, "push") is None
         assert published == []
-    elif behavior == "publication_pending":
+    elif behavior in {"no_change", "publication_pending"}:
         assert job.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
         assert "publication deferred" in results[0]["target_reason"]
         assert slots.active_execution_ids(owner) == (execution,)
@@ -312,8 +354,8 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
         assert len(finalizations) == 1
         assert finalizations[0].origin == "explicit-single-target"
         assert finalizations[0].facts["job_id"] == accepted.job_id
-        assert finalizations[0].facts["disposition"] == ("pending" if behavior == "publication_pending" else "failed" if behavior == "fetch_failed" else behavior)
-        assert finalizations[0].outcome == ("completed" if behavior in {"published", "no_change"} else "failed" if behavior in {"failed", "cannot_fix", "fetch_failed"} else "deferred")
+        assert finalizations[0].facts["disposition"] == ("pending" if behavior in {"no_change", "publication_pending"} else "failed" if behavior == "fetch_failed" else behavior)
+        assert finalizations[0].outcome == ("completed" if behavior == "published" else "failed" if behavior in {"failed", "cannot_fix", "fetch_failed"} else "deferred")
     with patch("auto_coder.dashboard.ui") as mock_ui:
         diagram = _mounted_detail(mock_ui, "issue", 41)
     _assert_required_stage_visible(diagram, "local completion")
@@ -345,6 +387,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
         )
         engine.config.issue_specification_validation = False
         engine.config.issue_decomposition_validation = False
+        github.get_repository.return_value = {"id": 1, "full_name": "owner/repo", "default_branch": "main"}
         github.get_issue_dispatch_snapshot_strict.return_value = candidate.data
         monkeypatch.setattr(engine, "_compute_implementation_generation", lambda *_args, **_kwargs: "generation")
         engine._process_single_candidate_unified = AutomationEngine._process_single_candidate_unified.__get__(engine)
@@ -352,7 +395,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
         duplicate = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, origin="worker")
         retained = explain_already_owned(store, "owner/repo", 41, "generation")
 
-        assert duplicate.target_outcome is ExplicitTargetOutcome.SKIPPED, duplicate.error
+        assert not duplicate.success and duplicate.dispatch_result and not duplicate.dispatch_result.admitted, duplicate.target_reason
         assert "Current outcome=unknown" in retained.message
         assert "History[attempt=0" in retained.message
         assert "invocation=failed" in retained.message

@@ -1,4 +1,8 @@
 import asyncio
+import multiprocessing
+import os
+import sqlite3
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
@@ -28,13 +32,13 @@ from auto_coder.pr_processor import (
     evaluate_dependency_bot_admission,
     local_pr_repair_context,
 )
-from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
+from auto_coder.pr_repair_dispatch import RepairKind
 from auto_coder.pr_repair_workspace import PRRepairWorkspaceProducer
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_local_pr_repair_engine_entry import _dependabot_pr
 from tests.test_pr_repair_finalizer import observer
-from tests.test_z_local_ci_repair_job import Harness, git, snapshot, wait_until
+from tests.test_z_local_ci_repair_job import PATCH_PATH, UPDATED_MANIFEST, Harness, compatibility_patch, git, snapshot, wait_until
 
 
 def _participation(head: str) -> DependabotRepairParticipation:
@@ -111,9 +115,13 @@ def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters
         assert adapters[LocalJobKind.PR_MERGE_CONFLICT]._route_authority(job, metadata) is True
 
 
-def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path: Path, _use_real_commands) -> None:
+@pytest.mark.usefixtures("repair_controller_identity")
+@pytest.mark.parametrize("stale_ref", [None, "head", "base"])
+def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path: Path, _use_real_commands, stale_ref) -> None:
     """The supported handler, runtime adapter, workspace and result stay joined."""
-    harness = Harness.create(tmp_path)
+    harness = Harness.create(tmp_path, dependency=True)
+    assert git(harness.controller, "show", f"{harness.base}:package.json") == '{"dependencies":{"example":"1.0.0"}}'
+    assert subprocess.run(["bash", "scripts/test.sh", "package.json"], cwd=harness.controller).returncode != 0
     pr = harness.github.get_pull_request_metadata_strict("owner/repo", 17)
     pr["body"] = ""
     pr["mergeable"] = True
@@ -133,9 +141,31 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
     assert participation.source_evidence_identity == "workflow:101:run:202:attempt:1"
     job_id = harness.offer_from_pr_handler(participating_dependabot=True)
 
+    if stale_ref:
+        live = harness.github.get_pull_request_metadata_strict("owner/repo", 17)
+        live[stale_ref]["sha"] = "f" * 40
+    prompts = []
+
+    def edit(prompt, **kwargs):
+        prompts.append(prompt)
+        workspace = Path(harness.store.get(job_id).workspace_path)
+        (workspace / "patches/example+1.0.0.patch").rename(workspace / PATCH_PATH)
+        (workspace / PATCH_PATH).write_text(compatibility_patch(2))
+        return "ACTION_SUMMARY: migrated versioned patch"
+
+    def run_selected(_config, *, test_file, workspace_root):
+        result = subprocess.run(["bash", "scripts/test.sh", test_file], cwd=workspace_root, capture_output=True, text=True)
+        return {"success": result.returncode == 0, "output": result.stdout, "errors": result.stderr, "return_code": result.returncode, "test_file": test_file}
+
     with (
         patch("auto_coder.ci_repair_authority.current_ci_failure_authority", harness.authority),
-        patch("auto_coder.pr_processor.build_durable_ci_correction", side_effect=lambda job, prepared, *_args: harness.correction(job, prepared)),
+        patch("auto_coder.cli_helpers.build_backend_manager", return_value=SimpleNamespace()),
+        patch("auto_coder.pr_processor._get_github_actions_logs", return_value="missing example+2.0.0.patch"),
+        patch("auto_coder.pr_processor.extract_all_failed_tests", return_value=["package.json"]),
+        patch("auto_coder.pr_processor.get_commit_log", return_value="Bump example to 2.0.0"),
+        patch("auto_coder.pr_processor.run_llm_prompt", side_effect=edit),
+        patch("auto_coder.pr_processor.run_local_tests", side_effect=run_selected) as verify,
+        patch("auto_coder.util.github_action.is_item_closed_on_github", return_value=False),
     ):
         adapters = build_pr_local_job_adapters(harness.github, AutomationConfig(), harness.store, repository_path=harness.controller)
         runner = LocalJobRunner(harness.store, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters=adapters)
@@ -143,25 +173,42 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
         wait_until(lambda: runner.active_count() == 0)
 
     completed = harness.store.get(job_id)
+    if stale_ref:
+        runner.close()
+        assert completed is not None and completed.state is LocalJobState.PENDING
+        assert not completed.provider_entered
+        assert "head, base, open state" in completed.diagnostic
+        assert prompts == []
+        verify.assert_not_called()
+        assert git(harness.remote, "rev-parse", "refs/heads/feature") == harness.head
+        assert harness.store.get_effect_strict(job_id, completed.execution_incarnation, "commit") is None
+        assert harness.store.get_effect_strict(job_id, completed.execution_incarnation, "push") is None
+        return
     assert completed is not None and completed.provider_entered
     assert completed.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
     assert completed.invocation_outcome is InvocationOutcome.COMPLETED
     artifact = harness.store.get_result_artifact(completed.result_reference)
     assert artifact is not None
     verified = PRRepairWorkspaceProducer(harness.store, harness.root / "workspaces").revalidate_result(completed, artifact)
-    assert dict(verified.manifest.changed_files)["feature.txt"] is not None
-    assert Path(verified.manifest.workspace, "feature.txt").read_text(encoding="utf-8") == "repaired\n"
-    git(Path(verified.manifest.workspace), "config", "user.email", "test@example.com")
-    git(Path(verified.manifest.workspace), "config", "user.name", "Test")
-    assert harness.editor_calls == 1
+    workspace = Path(verified.manifest.workspace)
+    assert set(dict(verified.manifest.changed_files)) == {"patches/example+1.0.0.patch", PATCH_PATH}
+    assert (workspace / PATCH_PATH).read_text() == compatibility_patch(2)
+    assert (workspace / "package.json").read_text() == UPDATED_MANIFEST
+    assert len(prompts) == 1
+    assert "missing example+2.0.0.patch" in prompts[0]
+    assert "+" + UPDATED_MANIFEST.strip() in prompts[0]
+    assert "including versioned patches" in prompts[0]
+    verify.assert_called_once()
     runner.close()
 
     # Stop at the durable publication receipt, before settlement, then reopen
     # the same job and verify that recovery neither invokes nor publishes again.
+    from auto_coder.git_branch import git_commit_with_retry
     from auto_coder.git_commit import git_push as real_push
     from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition
 
     with (
+        patch("auto_coder.pr_repair_finalizer.git_commit_with_retry", wraps=git_commit_with_retry) as commit,
         patch("auto_coder.pr_repair_finalizer.git_push", wraps=real_push) as push,
         patch.object(harness.store, "settle", return_value=False),
     ):
@@ -174,15 +221,24 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
         assert harness.store.get(job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
 
         reopened = LocalJobStore(harness.store.path)
-        recovery_runner = LocalJobRunner(reopened, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters=adapters)
+        recovered_adapters = build_pr_local_job_adapters(harness.github, AutomationConfig(), reopened, repository_path=harness.controller)
+        recovery_runner = LocalJobRunner(reopened, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters=recovered_adapters)
         recovery_runner.recover_unsettled()
         recovery_runner.close()
-        recovered = PRRepairJobFinalizer(reopened, observer(harness.remote, harness.base), lambda *_: True).finalize(job_id)
+        with patch.object(reopened, "settle", wraps=reopened.settle) as settle:
+            recovered = PRRepairJobFinalizer(reopened, observer(harness.remote, harness.base), lambda *_: True).finalize(job_id)
         assert recovered.disposition is PRRepairPublicationDisposition.PUBLISHED
         assert reopened.get(job_id).state is LocalJobState.SETTLED
         assert git(harness.remote, "rev-parse", "refs/heads/feature") == published
-        assert push.call_count == 1
-        assert harness.editor_calls == 1
+        settle.assert_called_once()
+        commit.assert_called_once()
+        push.assert_called_once()
+        assert git(harness.remote, "rev-parse", f"{published}^") == harness.head
+        assert git(harness.remote, "show", f"{published}:package.json") == UPDATED_MANIFEST.strip()
+        assert git(harness.remote, "show", f"{published}:{PATCH_PATH}") == compatibility_patch(2).strip()
+        with sqlite3.connect(reopened.path) as db:
+            assert db.execute("SELECT job_id FROM local_jobs").fetchall() == [(job_id,)]
+        assert len(prompts) == 1
 
 
 def _participating_production_scope(engine: AutomationEngine, pr: dict) -> ExitStack:
@@ -252,9 +308,28 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
     # re-enter through the same production origin.  The retained record must
     # select ordinary ownership and offer exactly one durable job without a
     # second external event or a synthetic local-origin marker.
+    first.implementation_slots.release(occupying)
+
+    def stop_before_offer() -> None:
+        worker = build_engine()
+        with _participating_production_scope(worker, pr), patch("auto_coder.automation_engine.process_pull_request", side_effect=lambda *_a, **_kw: os._exit(73)):
+            worker._process_single_candidate_unified("owner/repo", Candidate("pr", pr, 1), config, origin="capacity-release")
+
+    interrupted = multiprocessing.get_context("fork").Process(target=stop_before_offer)
+    interrupted.start()
+    interrupted.join(10)
+    if interrupted.is_alive():
+        interrupted.kill()
+        interrupted.join()
+    assert interrupted.exitcode == 73
     restarted = build_engine()
+    owner = ImplementationOwner("pr", 23)
+    retained = restarted.implementation_slots.active_execution_ids(owner)
+    assert len(retained) == 1
+    assert restarted.local_job_store.discover_unsettled() == ()
+    assert restarted.local_job_store.get_dependabot_repair_participation_strict("owner/repo", 23) == participation
+    assert restarted.implementation_slots.reclaim_stale_executions() == retained
     contender = build_engine()
-    restarted.implementation_slots.release(occupying)
     entered = Event()
     release = Event()
 
@@ -274,15 +349,15 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
             # The first worker is held after reservation and before offer.  A
             # contender must remain serialized at this material checkpoint;
             # it cannot manufacture a second execution or job.
-            assert not loser.done()
+            contested = loser.result(timeout=3)
+            assert contested.actions == ["Deferred - active execution already exists (pr:23)"]
             assert len(restarted.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23))) == 1
             assert LocalJobStore(jobs_path).discover_unsettled() == ()
             release.set()
             resumed = winner.result(timeout=5)
-            contested = loser.result(timeout=5)
 
     assert resumed.repair_result is not None and resumed.repair_result.local_handoff is not None
-    assert contested.repair_result is None or contested.repair_result.disposition is RepairDisposition.DEFERRED
+    assert contested.repair_result is None
     jobs = LocalJobStore(jobs_path).discover_unsettled()
     assert len(jobs) == 1
     assert jobs[0].target_number == 23
@@ -319,6 +394,8 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
     assert invoked == [jobs[0].job_id]
     settled = LocalJobStore(jobs_path).get(jobs[0].job_id)
     assert settled is not None and settled.state is LocalJobState.SETTLED
+    with sqlite3.connect(jobs_path) as db:
+        assert db.execute("SELECT job_id FROM local_jobs").fetchall() == [(settled.job_id,)]
     assert settled.invocation_outcome is InvocationOutcome.CANNOT_FIX
     assert recovered.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23)) == ()
 
@@ -423,3 +500,92 @@ def test_capacity_release_wakes_participating_dependabot_without_new_invalidatio
     jobs = LocalJobStore(jobs_path).discover_unsettled()
     assert len(jobs) == 1
     assert jobs[0].target_number == 31
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_participating_dependabot_review_job_rechecks_author_and_thread(tmp_path, explicit):
+    from auto_coder.codex_pr_attribution import AttributionDisposition, AttributionResult
+    from auto_coder.durable_repair_allowance import RepairAllowanceLedger
+    from auto_coder.local_review_repair import LocalReviewRepairRequest, LocalReviewRepairStore, admit_local_repair_allowance
+    from auto_coder.pr_correction_job import PRCorrectionJobAdapter, offer_pr_correction_job
+    from auto_coder.pr_processor import _review_feedback_identity
+    from auto_coder.util.gh_cache import GitHubClient, ReviewThread, ReviewThreadComment
+
+    github = GitHubClient(token="fixture")
+    pr = _dependabot_pr(42)
+    if explicit:
+        pr["body"] = "<!-- auto-coder:local-llm -->"
+        del pr["user"]
+    head = pr["head"]["sha"]
+    reads = []
+    history = install_pr_history(github, head)
+    observe = history.side_effect
+
+    def read_history(*args):
+        reads.append("history")
+        return observe(*args)
+
+    history.side_effect = read_history
+
+    change_author = False
+
+    def wire(method, url, **kwargs):
+        assert (method, url) == ("GET", "https://api.github.com/repos/owner/repo/pulls/42")
+        assert kwargs["headers"]["Authorization"] == "Bearer fixture"
+        reads.append("pull")
+        if change_author and reads.count("pull") > 1:
+            return Mock(json=lambda: {**pr, "user": {"login": "renovate[bot]"}})
+        return Mock(json=lambda: pr)
+
+    thread = ReviewThread(id="thread-1", comments=[ReviewThreadComment(database_id=1, body="Restore the versioned patch")])
+    threads = [thread]
+
+    def read_threads(*args):
+        reads.append("threads")
+        return threads
+
+    request = LocalReviewRepairRequest("owner/repo", 42, "owner/repo", pr["head"]["ref"], head, (_review_feedback_identity("owner/repo#42:local:", thread, 0),), "bounded prompt")
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    store.record_dependabot_repair_participation(_participation(head))
+    repairs = LocalReviewRepairStore(tmp_path / "reviews.sqlite3")
+    ledger = RepairAllowanceLedger(tmp_path / "allowance.sqlite3")
+    assert admit_local_repair_allowance(request, ledger)[0] is not None
+    job = offer_pr_correction_job(request, "codex", store=store, repair_store=repairs, allowance_ledger=ledger)
+    assert job is not None
+    factory = MagicMock()
+    adapter = PRCorrectionJobAdapter(github, factory, LocalJobStore(store.path))
+    with (
+        patch("auto_coder.util.gh_cache._strict_request", side_effect=wire),
+        patch.object(github, "get_pr_review_threads_strict", side_effect=read_threads),
+        patch("auto_coder.pr_correction_job.local_review_repair_db_path", return_value=repairs.path),
+        patch("auto_coder.pr_correction_job.RepairAllowanceLedger", return_value=ledger),
+        patch("auto_coder.pr_processor.CloudManager.read_bindings_strict", return_value={}),
+        patch("auto_coder.pr_processor.resolve_codex_pr_origin", return_value=AttributionResult(AttributionDisposition.UNRESOLVED)),
+    ):
+        assert adapter.authorize_provider_entry(job) is True
+        assert reads == ["history", "pull", "pull", "pull", "threads"]
+        reads.clear()
+        threads.clear()
+        assert adapter.authorize_provider_entry(job) is False
+        assert reads == ["history", "pull", "pull", "pull", "threads"]
+        if not explicit:
+            threads.append(thread)
+            reads.clear()
+            pr["user"] = {"login": "renovate[bot]"}
+            assert adapter.authorize_provider_entry(job) is False
+            assert reads == ["history", "pull", "pull"]
+            reads.clear()
+            pr["user"] = {"login": "dependabot[bot]"}
+            change_author = True
+            assert adapter.authorize_provider_entry(job) is False
+            assert reads == ["history", "pull", "pull", "pull"]
+            reads.clear()
+            pr["number"] = 43
+            assert adapter.authorize_provider_entry(job) is False
+            assert reads == ["history", "pull"]
+            reads.clear()
+            pr["number"] = 42
+            del pr["user"]
+            assert adapter.authorize_provider_entry(job) is False
+            assert reads == ["history", "pull"]
+    factory.assert_called_once_with("codex", request)

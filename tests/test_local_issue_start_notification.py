@@ -10,6 +10,8 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from auto_coder.attempt_manager import extract_attempt_number
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.backend_manager import BackendManager
@@ -94,7 +96,15 @@ def _offer(store: LocalJobStore, tmp_path: Path, *, number: int, attempt: str) -
     identity = IssueAttemptIdentity("owner", "repo", number, attempt)
     assert guard.reserve(identity, CandidateHandoff("local-alias", "local")).admitted
     offered = store.offer_issue(
-        LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", number, attempt, "local-alias", f"implement issue {number}"),
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            number,
+            attempt,
+            "local-alias",
+            f"implement issue {number}",
+            implementation_target_branch="main",
+        ),
         identity,
         guard,
     )
@@ -456,12 +466,22 @@ def test_notification_state_failures_are_diagnostic_and_preserve_uncertainty(tmp
         diagnostics.clear()
 
         LocalIssueStartNotifier(failing_store, github)._reconcile(claimed)
+        assert any("readback claim failed" in message for message in diagnostics)
+        assert base.get_start_notification(job.job_id).state is StartNotificationState.INDETERMINATE  # type: ignore[union-attr]
+
+        class ReceiptFailureStore(LocalJobStore):
+            def set_start_notification_state(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+                raise RuntimeError("receipt write failed")
+
+        diagnostics.clear()
+        LocalIssueStartNotifier(ReceiptFailureStore(base.path), github)._reconcile(claimed)
         assert any("reconciliation receipt write failed" in message for message in diagnostics)
         assert base.get_start_notification(job.job_id).state is StartNotificationState.INDETERMINATE  # type: ignore[union-attr]
     finally:
         notification_logger.remove(sink)
 
 
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return(tmp_path: Path, monkeypatch) -> None:
     """REQ-001/008: the supported no-handoff route reaches the same boundary."""
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -504,9 +524,12 @@ def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return
     command = MagicMock(success=True, stdout="main", returncode=1)
     result: list[object] = []
 
+    from tests.issue_execution_support import invoke_adopted
+
     def dispatch() -> None:
         result.append(
-            _dispatch_issue_candidates(
+            invoke_adopted(
+                _dispatch_issue_candidates,
                 "owner/repo",
                 {"number": 2471, "title": "Synchronous", "body": "Implement", "labels": [], "state": "open", "author": "owner"},
                 AutomationConfig(),
@@ -520,7 +543,7 @@ def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return
         patch("auto_coder.issue_processor.get_current_attempt", return_value=7),
         patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
         patch("auto_coder.cli_helpers.build_backend_manager", return_value=manager),
-        patch("auto_coder.issue_processor.cmd.run_command", return_value=command),
+        patch("auto_coder.issue_processor.cmd.run_command", side_effect=lambda args, **_: MagicMock(success=True, stdout="https://github.com/owner/repo.git", returncode=0) if args == ["git", "remote", "get-url", "origin"] else command),
         patch("auto_coder.issue_processor.get_current_branch", return_value="main"),
         patch("auto_coder.issue_processor.get_commit_log", return_value=""),
         patch("auto_coder.issue_processor.BranchManager", branch_manager),
@@ -528,7 +551,7 @@ def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return
     ):
         worker = Thread(target=dispatch)
         worker.start()
-        assert entered.wait(10)
+        assert entered.wait(10), result
         deadline = monotonic() + 5
         while github.posts != 1 and monotonic() < deadline:
             sleep(0.01)

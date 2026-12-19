@@ -462,7 +462,7 @@ def test_validation_run_persists_gap_identity_and_scope_for_rereview(tmp_path) -
     assert saved.last_head_sha == "sha-a"
     assert saved.test_oracle_gaps == result.test_oracle_gaps
     assert saved.test_oracle_gaps[0].requirement_text == validation_context.issue_requirements[0].text
-    assert '"requirement_text"' not in run_prompt.call_args.args[0]
+    assert '"gap_id": "TOG-' not in run_prompt.call_args.args[0]
 
 
 def test_validation_run_rejects_unknown_gap_requirement_id(tmp_path) -> None:

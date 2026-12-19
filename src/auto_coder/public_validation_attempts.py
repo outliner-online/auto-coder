@@ -164,6 +164,16 @@ class IssueInput:
 
 
 @dataclass
+class SpecificationInput:
+    repository: PublicIdentity
+    pr_number: Optional[int]
+    adoption_id: PublicIdentity
+    commit: PublicIdentity
+    path: PublicIdentity
+    document: Optional[Fingerprint]
+
+
+@dataclass
 class InputSection:
     state: SectionState = field(default_factory=SectionState)
     captured_at: Optional[str] = None
@@ -174,6 +184,7 @@ class InputSection:
     linked_issue_context: Optional[Fingerprint] = None
     resolved_issues: List[IssueInput] = field(default_factory=list)
     resolved_issues_count: CountInfo = field(default_factory=CountInfo)
+    adopted_specification: Optional[SpecificationInput] = None
 
 
 @dataclass
@@ -593,6 +604,17 @@ class _Projector:
                     link,
                 )
             )
+        source = raw.get("adopted_specification")
+        adopted = None
+        if isinstance(source, dict):
+            adopted = SpecificationInput(
+                repository=self.identity(source.get("repository")),
+                pr_number=_int(source.get("pr_number")),
+                adoption_id=self.identity(source.get("adoption_id")),
+                commit=self.identity(source.get("commit")),
+                path=self.identity(source.get("path")),
+                document=self.fingerprint(source.get("document")),
+            )
         return InputSection(
             SectionState("available", None, count.incomplete),
             self.label("input.captured_at", raw.get("captured_at")),
@@ -603,6 +625,7 @@ class _Projector:
             self.fingerprint(raw.get("linked_issue_context")),
             views,
             count,
+            adopted,
         )
 
     def manifest(self, raw: "dict[str, Any]") -> ManifestView:

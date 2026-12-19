@@ -112,8 +112,11 @@ def test_uncertain_deployment_approval_is_not_repeated_after_renewal():
             return super().credential_for(repo_name, required_permissions)
 
     renewed = [False]
+    from tests.pr_automation_fakes import install_pr_history
+
     provider = ApprovalProvider()
     client = GitHubClient(auth_provider=provider, repository="owner/repo")
+    install_pr_history(client, "head")
     requests = []
 
     def send(method, url, **kwargs):
@@ -521,7 +524,12 @@ def test_review_thread_mutations_use_repository_installation_credentials():
         "bearer installation-two",
         "bearer installation-two",
     ]
-    assert provider.requests == [("owner/repo", {"pull_requests": "write"})] * 4
+    assert provider.requests == [
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "write", "contents": "write"}),
+        ("owner/repo", {"pull_requests": "write"}),
+    ]
 
 
 def test_issue_pr_publication_retains_server_author_observation():
@@ -553,12 +561,15 @@ def test_issue_pr_publication_retains_server_author_observation():
             return_value={"title": "Controller PR", "body": "Publication body"},
         ),
         patch("time.sleep"),
-        patch.object(client, "find_pr_by_head_branch", return_value=None),
+        patch.object(client, "find_pr_by_head_branch_strict", return_value=None) as strict_lookup,
         patch.object(client, "get_pr_closing_issues", return_value=[42]),
         patch("auto_coder.util.gh_cache.get_caching_client", return_value=transport),
         get_trace_collector().start_execution("owner/repo", "issue", 42, origin="worker"),
     ):
-        result = _create_pr_for_issue(
+        from tests.issue_execution_support import invoke_adopted
+
+        result = invoke_adopted(
+            _create_pr_for_issue,
             "owner/repo",
             {"number": 42, "title": "Route controller auth", "body": "Body", "labels": []},
             "issue-42",
@@ -569,14 +580,13 @@ def test_issue_pr_publication_retains_server_author_observation():
         )
 
     assert result.startswith("Successfully created PR")
+    strict_lookup.assert_called_once_with("owner/repo", "issue-42")
     sent = transport.request.call_args
     assert sent.kwargs["headers"]["Authorization"] == "Bearer installation-one"
-    assert sent.kwargs["json"] == {
-        "title": "Controller PR",
-        "body": "<!-- auto-coder:local-llm -->\n\nCloses #42\n\nPublication body",
-        "head": "issue-42",
-        "base": "main",
-    }
+    payload = sent.kwargs["json"]
+    assert (payload["title"], payload["head"], payload["base"]) == ("Controller PR", "issue-42", "main")
+    assert "Closes #42" in payload["body"] and "Publication body" in payload["body"]
+    assert "/changes/42.md" in payload["body"] and "/pull/10042" in payload["body"]
     snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=42)
     publication = [event for event in snapshot.events if event.stage_id == "issue.pr-publication"]
     assert len(publication) == 1
@@ -614,10 +624,13 @@ def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
             "auto_coder.issue_processor.parse_llm_output_as_json",
             return_value={"title": "Controller PR", "body": "Publication body"},
         ),
-        patch.object(client, "find_pr_by_head_branch", return_value=None),
+        patch.object(client, "find_pr_by_head_branch_strict", return_value=None) as strict_lookup,
         patch.object(client, "api_for") as api_for,
     ):
-        result = _create_pr_for_issue(
+        from tests.issue_execution_support import invoke_adopted
+
+        result = invoke_adopted(
+            _create_pr_for_issue,
             "owner/repo",
             {"number": 42, "title": "Route controller auth", "body": "Body"},
             "issue-42",
@@ -628,6 +641,7 @@ def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
         )
 
     assert result == "Failed to create PR for issue #42: Controller authentication failed (role_composition/same_app_id)"
+    strict_lookup.assert_called_once_with("owner/repo", "issue-42")
     api_for.assert_not_called()
 
 
@@ -682,19 +696,23 @@ def test_strict_head_lookup_preserves_no_cache_header_on_repository_adapter():
     )
 
 
-def test_linked_issue_cleanup_uses_injected_scoped_read_and_write_apis():
+def test_linked_issue_cleanup_uses_injected_scoped_read_and_write_apis(tmp_path):
     from auto_coder.pr_processor import _close_linked_issues
 
     client = Mock()
     read_api = Mock()
     write_api = Mock()
-    read_api.pulls.get.return_value = {"body": "Closes #42"}
+    read_api.pulls.get.return_value = {"body": "Closes #42", "merge_commit_sha": "e" * 40, "merged": True}
+    write_api.issues.create_comment.return_value = {"id": 1003}
     client.api_for.side_effect = [read_api, write_api]
 
-    _close_linked_issues("owner/repo", 9, client)
+    from auto_coder.linked_issue_closure import LinkedIssueClosureStore
+
+    with patch("auto_coder.linked_issue_closure.LinkedIssueClosureStore", return_value=LinkedIssueClosureStore(tmp_path / "closure.db")):
+        _close_linked_issues("owner/repo", 9, client, confirmed_merge_commit_sha="e" * 40)
 
     assert client.api_for.call_args_list == [
-        __import__("unittest.mock").mock.call("owner/repo", required_permissions={"pull_requests": "read"}),
+        __import__("unittest.mock").mock.call("owner/repo", required_permissions={"pull_requests": "read"}, extra_headers={"Cache-Control": "no-cache"}),
         __import__("unittest.mock").mock.call("owner/repo", required_permissions={"issues": "write"}),
     ]
     read_api.pulls.get.assert_called_once_with("owner", "repo", 9)
@@ -865,7 +883,7 @@ def test_merge_entry_and_rejection_recheck_use_installation_pr_reads(tmp_path):
     assert [call.kwargs["headers"]["Authorization"] for call in transport.request.call_args_list] == ["Bearer installation-one", "Bearer installation-two"]
     assert provider.requests == [
         ("owner/repo", {"pull_requests": "read"}),
-        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"contents": "write"}),
         ("owner/repo", {"pull_requests": "read"}),
     ]
 

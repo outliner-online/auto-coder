@@ -26,12 +26,12 @@ if TYPE_CHECKING:
 # and must never be injected as defaults.
 REQUIRED_OPTIONS_BY_BACKEND = {
     "codex": [],
+    "codex-exec-cloud": [],
     "claude": ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
     "antigravity": ["--dangerously-skip-permissions"],
     "auggie": ["--print"],
     "muse": [],
     "qwen": ["-y"],
-    "jules": [],  # Session-based, no required flags
     "codex-mcp": [],  # MCP-based, options flexible
     "aider": [],  # Aider-based, options flexible
     "opencode": [],  # Local CLI; the required "provider/model" value is validated by OpenCodeClient
@@ -43,7 +43,7 @@ REQUIRED_OPTIONS_BY_BACKEND = {
 # as the dispatched candidate, but any synchronous manager (general LLM prompts,
 # no-edit/message generation, review) must exclude them from its own candidate
 # pool rather than try to use them as a synchronous client.
-TASK_ONLY_BACKEND_TYPES = {"codex-cloud", "claude-routine", "jules"}
+TASK_ONLY_BACKEND_TYPES = {"codex-cloud", "claude-routine"}
 
 
 def resolve_config_path(config_path: Optional[str] = None) -> str:
@@ -272,6 +272,8 @@ class BackendConfig:
     url: Optional[str] = None
     # Codex Cloud environment and best-of-N task settings
     environment_id: Optional[str] = None
+    # Runtime provenance only. A merged value can otherwise come from the global file.
+    environment_repository: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     attempts: int = 1
     # For custom configurations
     extra_args: Dict[str, Any] = field(default_factory=dict)
@@ -436,9 +438,6 @@ class LLMBackendConfiguration:
     backend_for_noedit_order: List[str] = field(default_factory=list)
     backend_for_noedit_default: Optional[str] = None
     backend_for_noedit_explicit: bool = False
-    # Single local adapter for management Issue guidance generation; absent keeps
-    # the historical Issue reviewer route.
-    backend_issue_guidance_correction: Optional[str] = None
     # Local PR CI/conflict repair selection is independent of remote Issue dispatch.
     backend_for_failed_pr_order: List[str] = field(default_factory=list)
     backend_for_failed_pr_explicit: bool = False
@@ -480,7 +479,7 @@ class LLMBackendConfiguration:
         """Initialize default backends if none are configured."""
         if not self.backends:
             # Add default configurations for known backends
-            default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "jules", "codex-mcp", "aider"]
+            default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "codex-mcp", "aider"]
             for backend_name in default_backends:
                 self.backends[backend_name] = BackendConfig(name=backend_name)
 
@@ -518,6 +517,7 @@ class LLMBackendConfiguration:
         if "backend_cloud" in base_data:
             raise ValueError(f"Retired key 'backend_cloud' is present in {config_path}; move ordinary selection to [backend]")
         effective_data = base_data
+        explicit_environments: set[str] = set()
 
         # If repo_name is provided, check for repository-specific override
         if repo_name:
@@ -536,9 +536,17 @@ class LLMBackendConfiguration:
                 if "backend_cloud" in override_data:
                     raise ValueError(f"Retired key 'backend_cloud' is present in {override_path}; move ordinary selection to [backend]")
                 effective_data = deep_merge_config_dict(base_data, override_data)
+                overrides = override_data.get("backends")
+                for name, settings in overrides.items() if isinstance(overrides, dict) else ():
+                    if isinstance(settings, dict) and "environment_id" in settings:
+                        explicit_environments.add(name)
 
         try:
-            return cls._load_from_data(effective_data, config_path=config_path)
+            config = cls._load_from_data(effective_data, config_path=config_path)
+            for name in explicit_environments:
+                if name in config.backends:
+                    config.backends[name].environment_repository = repo_name
+            return config
         except Exception as e:
             if isinstance(e, ValueError):
                 raise
@@ -629,6 +637,12 @@ class LLMBackendConfiguration:
         # Helper to parse a backend config dict
         def parse_backend_config(name: str, config_data: dict) -> BackendConfig:
             # Set explicit flags based on whether options were actually specified in config
+            # Built-in names select their own factory. Do not let the ordinary
+            # provider route disagree with it during migration to exec --cloud.
+            declared_type = config_data.get("backend_type") or name
+            if name != declared_type and "codex-exec-cloud" in (name, declared_type) and (name in REQUIRED_OPTIONS_BY_BACKEND or name in TASK_ONLY_BACKEND_TYPES):
+                raise ValueError(f"Built-in backend '{name}' cannot select backend_type '{declared_type}'. Configure a separate alias instead.")
+
             options_explicitly_set = "options" in config_data
             options_for_noedit_explicitly_set = "options_for_noedit" in config_data
 
@@ -774,7 +788,7 @@ class LLMBackendConfiguration:
 
         # Exclude reserved top-level keys from recursion
         reserved_keys = {
-            "backend_issue_guidance_correction",
+            "backend_issue_guidance_correction",  # Ignore the retired selector in existing installations.
             "backend",
             "backend_cloud",
             "message_backend",
@@ -805,7 +819,7 @@ class LLMBackendConfiguration:
                     backend_config.options_for_noedit = list(parent_config.options_for_noedit)
 
         # Add default backends if they are not already in the configuration
-        default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "jules", "codex-mcp", "aider"]
+        default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "codex-mcp", "aider"]
         for backend_name in default_backends:
             if backend_name not in backends:
                 backends[backend_name] = BackendConfig(name=backend_name)
@@ -945,15 +959,7 @@ class LLMBackendConfiguration:
             fallback_name = backend_strong_pr_adversarial_validation_data.get("name", "backend_strong_pr_adversarial_validation")
             backend_strong_pr_adversarial_validation = parse_backend_config(fallback_name, backend_strong_pr_adversarial_validation_data)
 
-        guidance_backend = None
-        if "backend_issue_guidance_correction" in data:
-            guidance = data["backend_issue_guidance_correction"]
-            if not isinstance(guidance, dict) or set(guidance) != {"backend"} or not isinstance(guidance["backend"], str) or not guidance["backend"].strip():
-                raise ValueError("backend_issue_guidance_correction requires exactly one nonempty backend string")
-            guidance_backend = guidance["backend"]
-
         config = cls(
-            backend_issue_guidance_correction=guidance_backend,
             backend_order=backend_order,
             backend_priority_groups=backend_priority_groups,
             backend_selector_explicit=backend_selector_explicit,
@@ -1417,8 +1423,6 @@ class LLMBackendConfiguration:
         }
         if self.backend_for_failed_pr_explicit or self.backend_for_failed_pr_order:
             data["backend_for_failed_pr"] = {"order": self.backend_for_failed_pr_order}
-        if self.backend_issue_guidance_correction is not None:
-            data["backend_issue_guidance_correction"] = {"backend": self.backend_issue_guidance_correction}
 
         # Add backend_with_high_score section if configured
         if backend_with_high_score_data:
@@ -1490,6 +1494,10 @@ class LLMBackendConfiguration:
             return self.backend_pr_adversarial_validation
         if self.backend_strong_pr_adversarial_validation and self.backend_strong_pr_adversarial_validation.name == backend_name:
             return self.backend_strong_pr_adversarial_validation
+        # Resolve explicit selection without adding a metered cloud provider to
+        # the implicit pool returned by get_active_backends().
+        if backend_name == "codex-exec-cloud":
+            return BackendConfig(name=backend_name)
         return None
 
     def get_active_backends(self) -> List[str]:
@@ -1524,9 +1532,7 @@ class LLMBackendConfiguration:
                     raise ValueError(f"backend selector references unresolvable backend '{name}'")
                 backend_type = self.resolve_backend_type(name)
                 seen.add(name)
-                # Jules is retained as a resolvable type for historical task
-                # reconciliation, but it is no longer an ordinary Issue producer.
-                if backend.enabled and backend_type != "jules":
+                if backend.enabled:
                     retained.append(name)
             if retained:
                 result.append(retained)
@@ -1763,7 +1769,7 @@ class LLMBackendConfiguration:
             return config.model
 
         # Default models for known backends
-        default_models = {"antigravity": "gemini-2.5-pro", "qwen": "qwen3-coder-plus", "auggie": "GPT-5", "claude": "sonnet", "codex": "codex", "jules": "jules", "codex-mcp": "codex-mcp", "aider": "aider"}
+        default_models = {"antigravity": "gemini-2.5-pro", "qwen": "qwen3-coder-plus", "auggie": "GPT-5", "claude": "sonnet", "codex": "codex", "codex-mcp": "codex-mcp", "aider": "aider"}
         return default_models.get(backend_name)
 
     def apply_env_overrides(self) -> None:
@@ -2060,6 +2066,52 @@ def _get_config_value(
     return default
 
 
+def get_specification_repository_from_config(config_path: Optional[str] = None, repo_name: Optional[str] = None) -> Optional[str]:
+    """Return the explicitly configured planning repository for ``repo_name``."""
+    value = _get_config_value("specification", "repository", None, config_path=config_path, repo_name=repo_name)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def get_specification_target_branch_from_config(config_path: Optional[str] = None, repo_name: Optional[str] = None) -> Optional[str]:
+    """Return an optional explicit planning-repository target branch."""
+    value = _get_config_value("specification", "target_branch", None, config_path=config_path, repo_name=repo_name)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def get_specification_repository_assignments_from_config(config_path: Optional[str] = None) -> tuple[tuple[str, str], ...]:
+    """Return every effective controller-owned implementation/specification selection."""
+    data = load_app_config_data(config_path=config_path, repo_name=None)
+    repositories = data.get("repository", {})
+    if not isinstance(repositories, dict):
+        return ()
+    global_specification = data.get("specification", {})
+    inherited = global_specification.get("repository") if isinstance(global_specification, dict) else None
+    assignments: list[tuple[str, str]] = []
+    for implementation, settings in repositories.items():
+        if not isinstance(implementation, str) or not isinstance(settings, dict):
+            continue
+        specification = settings.get("specification", {})
+        selected = specification.get("repository") if isinstance(specification, dict) else None
+        if not isinstance(selected, str) or not selected.strip():
+            selected = inherited
+        if isinstance(selected, str) and selected.strip():
+            assignments.append((implementation, selected.strip()))
+    return tuple(assignments)
+
+
+def get_specification_repository_conflict_from_config(config_path: Optional[str] = None, repo_name: Optional[str] = None) -> Optional[str]:
+    """Diagnose duplicate effective planning-repository assignments owned here."""
+    owners: dict[str, str] = {}
+    for implementation, selected in get_specification_repository_assignments_from_config(config_path):
+        canonical = selected.casefold()
+        previous = owners.get(canonical)
+        if previous is not None and previous.casefold() != implementation.casefold():
+            if repo_name is None or repo_name.casefold() in {previous.casefold(), implementation.casefold()}:
+                return f"specification repository {selected!r} is assigned to both {previous!r} and {implementation!r}"
+        owners[canonical] = implementation
+    return None
+
+
 def get_jules_enabled_from_config(
     config_path: Optional[str] = None,
     repo_name: Optional[str] = None,
@@ -2103,24 +2155,9 @@ def get_auto_update_enabled_from_config(config_path: Optional[str] = None) -> bo
 
 
 def is_jules_mode_enabled(repo_name: Optional[str] = None) -> bool:
-    """Check if Jules mode or Cloud mode is enabled.
-
-    Cloud/Jules mode is enabled if:
-    1. A cloud backend is configured via [backend_cloud] in llm_config.toml, OR
-    2. The 'jules' backend is enabled in llm_config.toml and [jules].enabled is true in config.toml
-    """
-    llm_config = get_llm_config(repo_name=repo_name)
-    if llm_config.backend_cloud_order or llm_config.backend_cloud_priority_groups or llm_config.backend_cloud:
-        return True
-
-    # Check [backends.jules] in llm_config.toml
-    jules_config = llm_config.get_backend_config("jules")
-    jules_backend_enabled = jules_config.enabled if jules_config else False
-
-    # Check [jules].enabled in config.toml
-    jules_config_enabled = get_jules_enabled_from_config(repo_name=repo_name)
-
-    return jules_backend_enabled and jules_config_enabled
+    """Return false for the retired provider compatibility query."""
+    del repo_name
+    return False
 
 
 def is_cloud_mode_enabled(repo_name: Optional[str] = None) -> bool:

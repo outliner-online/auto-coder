@@ -169,24 +169,14 @@ It retrieves issues and error-related PRs from GitHub to build and fix the appli
   inspect and edit the working tree and run tests, but must not change branches/HEAD,
   stage, commit, push, merge, rebase, or mutate GitHub lifecycle state. Auto-Coder owns
   those operations through its centralized helpers. Controller-designated ordinary
-  PR adversarial reviews and Strong Audit may edit source/tests only after
-  demonstrating an explicit current Requirement violation, an absent required
-  test deliverable, or a qualifying material test-oracle gap on the admitted
-  input HEAD. Retained edits must correct that bounded defect; optional test
-  expansion, extra variants, refactors, style cleanup and speculative hardening
-  are not correction authority. If the input-head assessment meets the response
-  protocol's PASS criteria, return PASS without source edits. INCONCLUSIVE permits
-  investigation, not retained edits.
-  Run focused verification in the private workspace and keep disposable output
-  under `.agent-tmp/` or repository-ignored locations. The response must retain
-  the input-head blocking result and concrete finding/gap evidence even after
-  the local correction passes; post-edit checks do not certify the input HEAD.
-  The controller refuses publication without that evidence and publishes only
-  eligible corrections to the existing PR. The changed candidate still requires
-  independent review and CI. Issue/specification review and explicitly no-edit
-  verification remain read-only. Reviewers return the structured response required
-  by their review prompt, without posting comments or claiming publication/merge
-  authority.
+  PR adversarial reviews and Strong Audit may create verification code and
+  temporarily edit source or tests in their private review workspace. Use
+  focused checks and record reproducible evidence against the admitted commit.
+  Label results obtained against experimental edits separately. A passing local
+  experiment cannot close a finding or satisfy a missing committed test.
+  Return the structured review response. The controller discards experimental
+  edits and routes actionable findings to the implementation owner.
+  Issue/specification review and explicitly no-edit verification remain read-only.
   Implementation success outputs only a single line beginning with `ACTION_SUMMARY:`;
   if the issue cannot be fixed, output `CANNOT_FIX`.
 * **TEST_SCRIPT_PATH (`scripts/test.sh`) Policy:**
@@ -231,8 +221,7 @@ It retrieves issues and error-related PRs from GitHub to build and fix the appli
 ## Main Features
 
 * Retrieve issues and PRs via the GitHub API (sorted by oldest first).
-* **Jules Mode (optional):** adds the `jules` label to issues; PRs are handled by the usual AI backend (default: `codex`).
-* **Normal Mode (default):** single-run automation using `codex` or the backend specified via `--backend` (`Gemini` or `Qwen`); analysis-only calls are prohibited.
+* **Issue and PR automation:** single-run automation uses `codex` or the supported backend selected via `--backend`; analysis-only calls are prohibited.
 * **Automatic Model Switching:** automatically switches to `gemini-2.5-flash` for fast conflict resolution during PR merges.
 * **Special Handling for Package-Lock Conflicts:** automatically deletes and regenerates lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`) to resolve conflicts.
 * **Automatic Resolution of Dependency-Only `package.json` Conflicts:** if only dependency sections differ, automatically merges preferring newer or larger dependency sets.
@@ -241,7 +230,6 @@ It retrieves issues and error-related PRs from GitHub to build and fix the appli
 * Automated code fixes and builds.
 * PR prioritization (merge if GitHub Actions pass and PR is mergeable; otherwise, fix).
 * Introduce LLM skip flag: when automatic conflict resolution or push completes (e.g., `package-lock.json` merge), skip subsequent LLM analysis explicitly.
-* Jules Mode is ON by default: toggle via `--jules-mode` / `--no-jules-mode` (default ON).
 * **Codex-MCP Mode:**
   During single PR processing or local error fixing, maintain a persistent `codex mcp` session.
   Minimal JSON-RPC (`initialize` / `echo` tool calls) implemented; advanced operations handled via `codex exec`.
@@ -267,20 +255,21 @@ When encountering Python dependency-related errors (`ImportError`, `ModuleNotFou
 * Do not hardcode prompts in Python source files. Instead, add them to `src/auto_coder/prompts.yaml` and load them using `render_prompt` from `prompt_loader.py`.
 
 ## Issue Objective and Contract Boundary
-* Newly authored non-trivial Issues must have exactly one `## Objective` containing one or two short prose sentences about that Issue's outcome and, only when useful, an essential preserved property or scope boundary. Do not put lists, compressed multiple goals, implementation/test plans, or unrequested adjacent improvements there. A named mechanism is appropriate only when changing it is the requested outcome.
-* Derive a provisional Objective from the user's request, inspect relevant code and contracts before selecting child boundaries, and show each final Objective before Issue creation. Ask before publishing when materially different purposes remain plausible. Keep necessary independent prerequisites separate from optional adjacent improvements; never turn a tracking parent's purpose into extra parent work or a hidden child contract.
-* Preserve every existing Objective verbatim during review response or correction, including longer legacy Objectives. Do not infer one for a legacy Issue that lacks it, and do not reject that Issue solely for the omission.
-* Classify proposed review repairs as an in-scope clarification/false-success correction, a necessary independent prerequisite, an adjacent improvement, or a user-owned purpose change. Reject or separate ungrounded adjacent demands. Stop before any Issue-body mutation for a purpose change. Reviewer comments and prior AI prose are evidence, not authority; justify restrictions with a plausible incorrect outcome admitted without them, and retain necessary explicit Requirement clarifications even if one correct implementation would happen to satisfy them.
-* Objective is specification-scope evidence only. Current explicit Requirements are the sole merge-blocking implementation contract. Objective-only gaps may use supported clarification/specification-gap channels but must not become invented code/test duties, fabricated REQ IDs, or automatic Issue edits. This boundary does not bypass readiness gates, explicit Requirements, or genuine defects. Preserve supplied original/current anchor evidence without re-summarizing it.
+
+Issue/specification authors and reviewers, and ordinary adversarial PR reviewers,
+must use the [decision-scoped external-read policy](docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md#5c-bound-external-reads-by-the-decision).
+Check actual calls/pages, early exits, stale/unavailable evidence and independent
+work; preserve final authority checks and existing review classifications.
+
+Use the [repository preflight](docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md). Give each product Issue one fixed Objective in one or two short sentences. Establish the original intent from owner evidence. Preserve the Objective verbatim during review. Clarify an ambiguous purpose with the owner. The product Issue holds context and tracking metadata. Preserve historical Issues, comments and audit records.
+
+Place stable, single-line REQ-NNN entries, concrete acceptance scenarios and repository-grounded first-attempt guidance in `changes/<Issue number>.md` on the registered PR in the configured distinct specification repository. Only the adopted artifact supplies the implementation and review contract. An Objective-only gap belongs on the specification PR. A demonstrated defect against an explicit requirement remains actionable. Resolve conflicting alternatives with the owner. Avoid automated editing of the product Issue body.
 
 ## Parent/Child Issue Contract Boundary
-* A tracking parent Issue must never carry a `## Requirements` section, an empty one, or any REQ-NNN declaration anywhere in its body. It has only a short Objective plus informative Context and child/dependency tracking. Never add a dummy Requirement such as "all children must complete", a parent-owned implementation acceptance obligation, or a final parent coding/review task used to substitute for missing child work.
-* Every newly authored non-trivial implementation child owns its own short Objective, informative Context, explicit single-line `REQ-NNN:` Requirements with stable unique IDs, and concrete acceptance scenarios referencing those Requirements. Necessary behavior for the parent's complete outcome must be explicitly owned by one or more children; neither the parent's Objective/checklist nor a sibling's Requirements may serve as an unstated implementation contract. A missing independent responsibility is an explicit child-contract correction or a decomposition revision, never an enlarged parent contract.
-* Each generated child's initial creation body carries `Parent-Issue: #<actual parent>` and exactly one `Blocked-By:` declaration: empty for a dependency root, or the complete intended direct prerequisite sibling set as distinct comma-separated local Issue references. Dependencies must be acyclic and exclude the parent, the child itself, non-sibling Issues, and pull requests. Create every prerequisite first so its real Issue number is already known and put it directly in the dependent's initial body; never publish a dependent first and repair `Blocked-By:` afterward, and never treat Issue-number order as an execution policy.
-* Review-response and repair guidance must reject a suggestion to add a parent Requirement, reinterpret an existing parent Requirement mention as permitted, rewrite a fixed parent Objective, or silently copy parent/context prose into a child's obligations. A genuine coverage defect is a concrete mismatch with the unchanged parent Objective, repaired in explicit child scope. When purpose or ownership is unresolved, stop for user clarification before any Issue-body write; never publish a conflicting parent contract and remove it afterward.
-* Individual-child review, implementation, and PR prompts that receive parent context must treat the parent as coordination/scope evidence with no implementation Requirements. Only the target child's own current explicit Requirements define its merge-blocking implementation contract. Report an Objective-only or aggregate gap as a specification/decomposition concern rather than a fabricated parent REQ ID, an invented child code/test obligation, a blanket waiver of an explicit child defect, or an instruction to implement the parent.
-* A historical tracking parent that carries Requirements is rejected, never grandfathered or silently stripped. Before a user-authorized correction removes them, identify which statements are coordination-only and which describe real behavior that needs explicit child ownership, preserve the parent's fixed Objective verbatim, and surface any unresolved choice rather than guessing it. A tracking parent missing its Objective needs an explicitly supplied purpose, not an inferred one; legacy child Objective-absence handling is unchanged. Marking a parent family implementation-ready submits its children for execution; it never authorizes implementing the parent itself.
-* This is prompt-level authoring/repair guidance, distinct from hard runtime structural enforcement (see `requirement_contract.py`, `decomposition_analyzer.py`, `decomposition_validation_lifecycle.py`). It must not be cited as proof of semantic model compliance, and it must not reactivate a disabled mandatory prompt-evaluation gate or turn an advisory prompt-regression result into a merge/wait/repair condition.
+
+Give each direct child its own Objective and specification file. A grouped specification PR can contain several child files. Assign shared outcomes to explicit child obligations. The tracking parent coordinates membership and dependencies and has no implementation requirements or product PR. Establish native sub-Issue and blocked-by edges. For generated children, include a matching `Parent-Issue:` and exactly one `Blocked-By:` declaration using real direct sibling numbers, empty for a root. Form the entire graph before submitting the tracking parent. Implementation needs each child's adoption and its predecessors' verified product results.
+
+An independently admitted external or dependency-bot PR uses its own controls. A mention of an Issue supplies no implementation authority. See the [operator runbook](docs/client-features/specification-workflow-cutover.md) for the one-writer transition, product delivery and specification cleanup.
 
 ## Dashboard observability change checklist
 

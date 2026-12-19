@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -101,13 +102,44 @@ class DispatchClaimStore:
                 workflow_id TEXT NOT NULL,
                 state TEXT NOT NULL,
                 created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-                , holder_id TEXT NOT NULL DEFAULT ''
+                updated_at REAL NOT NULL,
+                holder_id TEXT NOT NULL DEFAULT '',
+                workflow_run_id INTEGER
             )
             """)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(dispatch_claims)")}
         if "holder_id" not in columns:
             conn.execute("ALTER TABLE dispatch_claims ADD COLUMN holder_id TEXT NOT NULL DEFAULT ''")
+        if "workflow_run_id" not in columns:
+            conn.execute("ALTER TABLE dispatch_claims ADD COLUMN workflow_run_id INTEGER")
+
+    def accepted_run_id(self, identity: DispatchIdentity) -> int | None:
+        """Read only a holder-bound GitHub receipt. Legacy outcomes cannot identify a run."""
+        try:
+            if not self._db_path.is_file():
+                return None
+            with closing(sqlite3.connect(self._db_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=30)) as conn:
+                if "workflow_run_id" not in {row[1] for row in conn.execute("PRAGMA table_info(dispatch_claims)")}:
+                    return None
+                row = conn.execute(
+                    "SELECT workflow_run_id FROM dispatch_claims WHERE claim_key=? AND state=? AND holder_id <> ''",
+                    (identity.key(), DispatchOutcome.ACCEPTED.value),
+                ).fetchone()
+                return row[0] if row and type(row[0]) is int and row[0] > 0 else None
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("Dispatch receipt unavailable for {}: {}", identity.key(), exc)
+            return None
+
+    def get_outcome(self, identity: DispatchIdentity) -> DispatchOutcome | None:
+        """Read the suppressing outcome without acquiring a claim or creating a store."""
+        try:
+            self._db_path.stat()
+        except FileNotFoundError:
+            return None
+        uri = self._db_path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
+            row = conn.execute("SELECT state FROM dispatch_claims WHERE claim_key=?", (identity.key(),)).fetchone()
+        return DispatchOutcome(row[0]) if row else None
 
     def try_acquire_claim(self, identity: DispatchIdentity) -> ClaimResult:
         """Attempt to durably acquire the dispatch-suppressing claim for identity.
@@ -155,7 +187,7 @@ class DispatchClaimStore:
                         state = row[0]
                         if state == DispatchOutcome.REJECTED.value:
                             conn.execute(
-                                "UPDATE dispatch_claims SET state = ?, updated_at = ?, holder_id = ? WHERE claim_key = ?",
+                                "UPDATE dispatch_claims SET state = ?, updated_at = ?, holder_id = ?, workflow_run_id = NULL WHERE claim_key = ?",
                                 (DispatchOutcome.PENDING.value, now, holder_id, key),
                             )
                             conn.execute("COMMIT")
@@ -175,8 +207,8 @@ class DispatchClaimStore:
             logger.error(f"Dispatch claim store error while acquiring claim for {key}: {e}")
             return ClaimResult(acquired=False, reason=f"store error: {e}")
 
-    def record_outcome(self, identity: DispatchIdentity, outcome: DispatchOutcome, holder_id: str = "") -> bool:
-        """Durably record the observable outcome of a dispatch attempt.
+    def record_outcome(self, identity: DispatchIdentity, outcome: DispatchOutcome, holder_id: str = "", *, workflow_run_id: int | None = None) -> bool:
+        """Durably record the observable outcome and any native run receipt.
 
         Returns True only if the write is confirmed. On storage failure the
         caller must treat the identity as still suppressing (it already is:
@@ -192,14 +224,15 @@ class DispatchClaimStore:
                     try:
                         now = time.time()
                         if holder_id:
+                            receipt = workflow_run_id if outcome == DispatchOutcome.ACCEPTED and type(workflow_run_id) is int and 0 < workflow_run_id < 2**63 else None
                             cursor = conn.execute(
-                                "UPDATE dispatch_claims SET state = ?, updated_at = ? WHERE claim_key = ? AND holder_id = ?",
-                                (outcome.value, now, key, holder_id),
+                                "UPDATE dispatch_claims SET state = ?, updated_at = ?, workflow_run_id = ? WHERE claim_key = ? AND holder_id = ?",
+                                (outcome.value, now, receipt, key, holder_id),
                             )
                         else:
                             # Kept for callers created before holder tokens were exposed.
                             cursor = conn.execute(
-                                "UPDATE dispatch_claims SET state = ?, updated_at = ? WHERE claim_key = ?",
+                                "UPDATE dispatch_claims SET state = ?, updated_at = ?, workflow_run_id = NULL WHERE claim_key = ?",
                                 (outcome.value, now, key),
                             )
                         conn.execute("COMMIT")

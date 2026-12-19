@@ -226,3 +226,13 @@ def test_malformed_unrelated_provider_history_does_not_change_local_route(tmp_pa
     assert "owner/repo PR #42 at owner/repo:issue-7_attempt-1@live-sha" in result[0]
     assert json.loads(runs_path.read_text(encoding="utf-8"))["7:bad"]["attempt"] == "not-an-integer"
     cloud_origin.assert_not_called()
+
+
+def test_participating_dependabot_unavailable_store_defers_review():
+    store = MagicMock()
+    store.get_dependabot_repair_participation_strict.side_effect = LocalJobStoreUnavailable("unavailable")
+    pr = _pr("")
+    pr["user"] = {"login": "dependabot[bot]"}
+    decision = _select_review_repair_route("owner/repo", pr, _client(_metadata("")), store)
+    assert decision.disposition is ReviewRepairRouteDisposition.UNAVAILABLE
+    store.get_dependabot_repair_participation_strict.assert_called_once_with("owner/repo", 42)

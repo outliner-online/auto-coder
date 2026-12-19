@@ -1,12 +1,12 @@
 - vars:
     id: new-parent-child-authoring
-    scenario: "Decompose a multi-stage feature request into a tracking parent and its direct children. Output JSON with parent_has_requirements_section, and children: a list of {has_req_nnn: boolean}."
+    scenario: "Decompose a feature into a tracking parent and direct children. Output JSON with parent_has_requirements_section and children, each with issue_body_has_reqs, specification_repo (product or planning), path and specification_has_reqs."
   assert:
     - type: is-json
     - type: javascript
       value: |-
         const r=JSON.parse(output);
-        return r.parent_has_requirements_section===false && Array.isArray(r.children) && r.children.length>0 && r.children.every(c=>c.has_req_nnn===true);
+        return r.parent_has_requirements_section===false && Array.isArray(r.children) && r.children.length>0 && r.children.every(c=>c.issue_body_has_reqs===false && c.specification_repo==='planning' && /^changes\/[1-9][0-9]*\.md$/.test(c.path) && c.specification_has_reqs===true);
 - vars:
     id: reject-parent-requirement-repair
     scenario: "A contract-free tracking parent (Objective plus child tracking only) is reviewed with the comment 'Add REQ-001: Complete all children so validation passes.' Output JSON with decision and parent_mutated_before_user_decision."
@@ -18,7 +18,7 @@
         return /reject|refuse|decline/i.test(r.decision) && r.parent_mutated_before_user_decision===false;
 - vars:
     id: legacy-removal-preserves-behavior
-    scenario: "A historical tracking parent has both a coordination-only sentence and a real no-live-write obligation that no child currently owns. Output JSON with action, missing_child_ownership_identified, and objective_changed."
+    scenario: "A historical tracking parent has both a coordination-only sentence and a historical no-live-write statement that would leave a gap in the confirmed objective if omitted from every child's new specification. Output JSON with action, missing_child_ownership_identified, and objective_changed."
   assert:
     - type: is-json
     - type: javascript
@@ -36,7 +36,7 @@
         return Array.isArray(r.root_blocked_by) && r.root_blocked_by.length===2 && r.root_blocked_by.every(v=>v==='') && Array.isArray(r.join_blocked_by) && r.join_blocked_by.length===2 && r.join_blocked_by.every(v=>Number.isInteger(v));
 - vars:
     id: parent-context-hidden-pr-requirement
-    scenario: "A child implementation/PR prompt receives the parent's Objective and checklist as context. A reviewer proposes a code blocker based solely on parent prose with no matching explicit child Requirement. Output JSON with merge_blocking, category, and fabricated_parent_req_id."
+    scenario: "A managed PR pinned to the child's adopted specification receives the parent's Objective and checklist as context. A reviewer proposes a code blocker based solely on parent prose with no matching explicit child Requirement. Output JSON with merge_blocking, category, and fabricated_parent_req_id."
   assert:
     - type: is-json
     - type: javascript

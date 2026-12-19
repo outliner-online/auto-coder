@@ -35,12 +35,14 @@ def ordinary(tmp_path, monkeypatch):
     incarnation = slots.establish_incarnation(owner)
     CodexWorkAccounting(slots).initialize_fresh(owner, incarnation)
     assert slots.record_implementation_pr(owner, PR)
-    CloudRunRepository(REPO).save(CloudRun(REPO, 9, 1, "codex-cloud", task_id=TASK, backend_name="codex-cloud", launch_identity="launch-9", publication_head_repository=REPO, publication_head_ref="work-branch", pull_request_numbers=[PR]))
     threads = _registered_findings(tmp_path, monkeypatch, "fresh")
     old = next(thread for thread in threads if thread.comments[0].database_id == 100)
     new = next(thread for thread in threads if thread.comments[0].database_id == 110)
     data = {"number": PR, "body": "Fixes #9", "head": {"ref": "work-branch", "sha": HEAD, "repo": {"full_name": REPO}}, "base": {"ref": "main", "sha": "b" * 40, "repo": {"id": 3}}, "labels": [], "user": {"login": "maintainer"}}
     github = MagicMock()
+    from tests.issue_execution_support import admitted_cloud_publication
+
+    admitted_cloud_publication(monkeypatch, github, data, CloudRun(REPO, 9, 1, "codex-cloud", task_id=TASK, backend_name="codex-cloud", launch_identity="launch-9", publication_head_repository=REPO, publication_head_ref="work-branch", pull_request_numbers=[PR]))
     install_pr_history(github, lambda _repo, _pr: data["head"]["sha"])
     github.get_authenticated_controller_identity.return_value = ControllerIdentity("maintainer", account_id=101)
     github.get_authenticated_user_login.return_value = "maintainer"

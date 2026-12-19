@@ -15,6 +15,7 @@ from .ci_repair_authority import CIRepairAuthority, evaluate_ci_repair_snapshot
 from .local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobStore, PRRepairAdmission
 from .local_review_repair import LocalReviewRepairStore
 from .logger_config import get_logger
+from .managed_implementation_contract import ManagedImplementationContracts
 from .pr_repair_dispatch import RepairKind
 
 logger = get_logger(__name__)
@@ -43,6 +44,7 @@ class LocalPRRepairOffer:
     invocation_input: str
     implementation_execution_id: str = ""
     explicit_local_checkout: bool = False
+    adopted_specification_id: str = ""
 
 
 OwnerAdmission = Callable[[LocalPRRepairOffer, dict[str, Any]], bool]
@@ -76,6 +78,7 @@ def offer_local_pr_repair_job(
     if request.head_repository != request.repository or request.base_repository != request.repository:
         return refuse("PR head/base repository does not match the local repair repository")
     try:
+        ManagedImplementationContracts(github_client).resolve_repair(request.repository, request.pr_number, request.adopted_specification_id)
         metadata = github_client.get_pull_request_metadata_strict(request.repository, request.pr_number)
         head = metadata.get("head") or {}
         base = metadata.get("base") or {}
@@ -120,8 +123,11 @@ def offer_local_pr_repair_job(
         return refuse("Unsupported local PR repair kind")
 
     kind = LocalJobKind.PR_CI_FAILURE if request.kind is RepairKind.CI_FAILURE else LocalJobKind.PR_MERGE_CONFLICT
-    payload = json.dumps(asdict(request), sort_keys=True, separators=(",", ":"), default=lambda value: value.value)
-    offer = LocalJobOffer(kind, request.repository, request.pr_number, request.upstream_attempt, request.backend_name, payload, request.implementation_execution_id)
+    captured = asdict(request)
+    if not request.adopted_specification_id:
+        captured.pop("adopted_specification_id")
+    payload = json.dumps(captured, sort_keys=True, separators=(",", ":"), default=lambda value: value.value)
+    offer = LocalJobOffer(kind, request.repository, request.pr_number, request.upstream_attempt, request.backend_name, payload, request.implementation_execution_id, adopted_specification_id=request.adopted_specification_id)
     admission = PRRepairAdmission(
         request.head_repository,
         request.head_ref,

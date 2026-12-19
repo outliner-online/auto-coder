@@ -15,6 +15,7 @@ from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.cloud_manager import CloudManager, claude_session_alias
 from src.auto_coder.issue_processor import _process_issue_claude_routine_mode
 from src.auto_coder.pr_processor import _find_issue_by_session_id_in_comments, _link_supported_provider_pr_to_issue
+from tests.issue_execution_support import invoke_adopted
 
 
 class _FakePull:
@@ -123,7 +124,7 @@ class TestOppositePrefixRecovery:
             patch("src.auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine", return_value=(cse_id, session_url)),
             patch("src.auto_coder.issue_processor.get_commit_log", return_value="initial"),
         ):
-            _process_issue_claude_routine_mode(repo_name, issue_data, AutomationConfig(), github_for_issue, backend_name="claude-routine")
+            invoke_adopted(_process_issue_claude_routine_mode, repo_name, issue_data, AutomationConfig(), github_for_issue, backend_name="claude-routine")
 
         start_comment = captured_comments[issue_number][0]
         assert f"Session ID: {cse_id}" in start_comment

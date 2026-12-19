@@ -1,4 +1,4 @@
-"""Offline legacy Release evidence and explicit scoped maintenance authorization."""
+"""Offline preservation of legacy Release evidence."""
 
 from __future__ import annotations
 
@@ -312,24 +312,9 @@ def main() -> None:
     parser.add_argument("--pid", required=True, type=int)
     parser.add_argument("--start-token", required=True)
     parser.add_argument("--generation", required=True)
-    parser.add_argument("--maintenance-authorization", help="Explicit closed v1 authorization JSON for one guidance job")
-    parser.add_argument("--runtime-id", help="Independently verified staged runtime for maintenance")
     args = parser.parse_args()
     try:
-        parameters = vars(args)
-        authorization = parameters.pop("maintenance_authorization")
-        runtime_id = parameters.pop("runtime_id")
-        config = SupervisorConfig.environment()
-        if authorization is not None:
-            from .release_maintenance import GuidanceAuthorization, authorize
-
-            if runtime_id is None:
-                raise RecoveryRefused("staged maintenance runtime required")
-            result = authorize(WorkerSupervisor(config), parameters, GuidanceAuthorization.parse(_decode(authorization.encode())), runtime_id)
-        elif runtime_id is not None:
-            raise RecoveryRefused("maintenance authorization required")
-        else:
-            result = prepare(config, **parameters)
+        result = prepare(SupervisorConfig.environment(), **vars(args))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, RecoveryRefused) else type(error).__name__
         parser.exit(2, f"Legacy preparation refused: {reason}\n")

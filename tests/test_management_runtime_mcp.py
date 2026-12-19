@@ -920,50 +920,21 @@ def test_access_token_expiry_alone_does_not_revoke_accepted_operation(runtime_bo
         assert beta.send_calls == 1
 
 
-def test_issue_guidance_mcp_keeps_generation_and_publication_separate(runtime_boundary, monkeypatch) -> None:
-    settings, _grants, signed, policy, beta, _release = runtime_boundary
-    monkeypatch.setattr(beta, "worker_process_run_id", beta.run, raising=False)
-    monkeypatch.setattr(beta, "worker_deployment_generation", beta.deployment, raising=False)
-    calls: list[str] = []
-    receipts = {}
-
-    def enqueue(correction, run_id, generation):
-        assert run_id == beta.run and generation == beta.deployment
-        calls.append("enqueue")
-        value = {"operation_id": correction.operation_id, "status": "PROPOSED", "proposed_body_sha256": "c" * 64}
-        receipts[correction.operation_id] = value
-        return WorkerNetworkResult(202, "ACCEPTED", value, beta.generation, "enqueue")
-
-    def status(operation_id):
-        calls.append("read")
-        return WorkerNetworkResult(200, "OK", receipts[operation_id], beta.generation, "read")
-
-    def publish(operation_id, candidate, expiry, run_id, generation):
-        assert candidate == "c" * 64 and run_id == beta.run and generation == beta.deployment
-        calls.append("publish")
-        return WorkerNetworkResult(200, "OK", {"operation_id": operation_id, "status": "SAVED", "saved_body_sha256": candidate}, beta.generation, "publish")
-
-    monkeypatch.setattr(beta, "submit_issue_guidance", enqueue, raising=False)
-    monkeypatch.setattr(beta, "read_issue_guidance", status, raising=False)
-    monkeypatch.setattr(beta, "publish_issue_guidance", publish, raising=False)
-    submit = "auto_coder_request_issue_guidance_correction"
-    read = "auto_coder_issue_guidance_correction_get"
-    save = "auto_coder_publish_issue_guidance_correction"
+@pytest.mark.parametrize("target", ["beta-worker", "release-worker"])
+def test_retired_issue_guidance_tools_cannot_reach_either_worker(runtime_boundary, target) -> None:
+    settings, _grants, signed, _, beta, release = runtime_boundary
+    retired = {
+        "auto_coder_request_issue_guidance_correction": {"target_id": target, "issue_number": 2971, "expected_body_sha256": "a" * 64, "findings": "Correct cap", "idempotency_key": "correction-2971"},
+        "auto_coder_issue_guidance_correction_get": {"target_id": target, "operation_id": "b" * 64},
+        "auto_coder_publish_issue_guidance_correction": {"target_id": target, "operation_id": "b" * 64, "candidate_sha256": "c" * 64},
+    }
     with TestClient(_application(runtime_boundary), base_url=settings.oauth.canonical_issuer) as client:
-        reader = _issue(client, settings, signed, "alice", "alice-client", READ_SCOPE)["access_token"]
         operator = _issue(client, settings, signed, "bob", "bob-client", READ_SCOPE + " " + OPERATE_SCOPE)["access_token"]
-        arguments = {"target_id": "beta-worker", "issue_number": 2971, "expected_body_sha256": "a" * 64, "findings": "Correct cap", "idempotency_key": "correction-2971"}
-        assert _mcp(client, reader, "tools/call", 2, {"name": submit, "arguments": arguments}).status_code == 403
-        proposed = _call(client, operator, submit, arguments)
-        assert proposed["status"] == "PROPOSED"
-        lookup = {"target_id": "beta-worker", "operation_id": proposed["operation_id"]}
-        assert _call(client, reader, read, lookup)["status"] == "NOT_FOUND"
-        assert _call(client, operator, read, lookup)["proposed_body_sha256"] == "c" * 64
-        assert calls == ["enqueue", "read"]
-        policy.write_text(policy.read_text().replace("profile: beta", "profile: observe"), encoding="utf-8")
-        assert _call(client, operator, save, {**lookup, "candidate_sha256": "c" * 64})["status"] == "DENIED"
-        assert calls == ["enqueue", "read"]
-        policy.write_text(policy.read_text().replace("profile: observe", "profile: beta"), encoding="utf-8")
-        saved = _call(client, operator, save, {**lookup, "candidate_sha256": "c" * 64})
-        assert saved["status"] == "SAVED"
-        assert calls == ["enqueue", "read", "publish"]
+        available = {item["name"] for item in _mcp(client, operator, "tools/list", 1).json()["result"]["tools"]}
+        assert retired.keys().isdisjoint(available)
+        assert {"auto_coder_reevaluate_target", "auto_coder_operation_get"} <= available
+        for name, arguments in retired.items():
+            response = _mcp(client, operator, "tools/call", 2, {"name": name, "arguments": arguments})
+            assert response.status_code == 403
+        for worker in (beta, release):
+            assert (worker.inspect_calls, worker.read_calls, worker.send_calls) == (0, 0, 0)

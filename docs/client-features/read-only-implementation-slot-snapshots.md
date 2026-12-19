@@ -6,7 +6,7 @@ snapshot reports the effective store path, repository, observation time,
 configured normal limit, logical-owner rows, recorded execution/PR/provider
 membership, admission flags, and normal/emergency occupancy derived from one
 complete state image. Missing legacy fields retain their documented absence or
-empty/default meaning without migration.
+empty/default meaning without migration. A parked PR-backed reservation retains its owner row with `capacity_parked=true` and counts toward neither occupancy total.
 
 Observation never creates or repairs the state or coordination files, performs
 lifecycle cleanup, probes liveness, or contacts an external service. It reads one

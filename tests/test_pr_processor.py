@@ -630,7 +630,7 @@ class TestPRProcessorMerge:
             mock_api.pulls.create_review.assert_called_once_with("owner", "repo", 123, event="APPROVE", commit_id=head_sha)
             # Verify merge was called for the expected head
             mock_api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=head_sha)
-            mock_close.assert_called_once_with("owner/repo", 123, mock_instance)
+            mock_close.assert_called_once_with("owner/repo", 123, mock_instance, confirmed_merge_commit_sha="mergedsha")
 
     @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
@@ -982,7 +982,7 @@ class TestPRProcessorMerge:
             install_pr_history(client, new_head)
             assert _merge_pr("owner/repo", 123, {}, config) is True
 
-        close_linked.assert_called_once_with("owner/repo", 123, client)
+        close_linked.assert_called_once_with("owner/repo", 123, client, confirmed_merge_commit_sha="new-merge")
         api.pulls.create_review.assert_not_called()
         api.pulls.merge.assert_not_called()
 
@@ -1070,7 +1070,7 @@ class TestPRProcessorMerge:
 
         api.pulls.create_review.assert_not_called()
         api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=new_head)
-        close_linked.assert_called_once_with("owner/repo", 123, client)
+        close_linked.assert_called_once_with("owner/repo", 123, client, confirmed_merge_commit_sha="new-merge")
 
     @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
@@ -1171,7 +1171,7 @@ class TestPRProcessorMerge:
 
         api.pulls.create_review.assert_not_called()
         api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=new_head)
-        close_linked.assert_called_once_with("owner/repo", 123, client)
+        close_linked.assert_called_once_with("owner/repo", 123, client, confirmed_merge_commit_sha="new-merge")
 
     def test_ordinary_controller_merge_rejects_same_reviewer_app(self, tmp_path):
         from src.auto_coder.automation_config import AutomationConfig
@@ -1435,7 +1435,6 @@ class TestPRProcessorMerge:
         with (
             self._patch_merge_operation_store(tmp_path),
             patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
-            patch("src.auto_coder.jules_client.JulesClient", side_effect=AssertionError("historical Jules session accessed")),
             patch("src.auto_coder.pr_processor._extract_session_id_from_pr_body", side_effect=AssertionError("historical session binding read")),
         ):
             assert _merge_pr("owner/repo", 127, {}, AutomationConfig()) is False
@@ -1510,16 +1509,17 @@ class TestResolvePRMergeConflictsDependabot:
 
 
 class TestPRMergeChecksInProgress:
-    """When GitHub Actions checks are in progress, PR merge is deferred and CI watch recheck is scheduled."""
+    """Normal CI waiting retains durable fallback and webhook wake ownership."""
 
+    @pytest.mark.parametrize("receipts,wake", [((), 400), ((130,), 132), ((130, 131, 131.5), 133.5), (tuple(range(130, 141)), 140)])
     @patch("src.auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=False)
     @patch("src.auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "CLEAN"})
     @patch("src.auto_coder.pr_processor._reject_unsafe_codex_cloud_pr")
-    def test_checks_in_progress_defers_and_schedules_ci_watch(self, mock_unsafe, mock_merge_status, mock_should_continue, tmp_path):
+    def test_checks_in_progress_retains_durable_ci_wake(self, mock_unsafe, mock_merge_status, mock_should_continue, tmp_path, receipts, wake):
         import os
 
         from src.auto_coder.automation_config import AutomationConfig, ProcessedPRResult, PRProcessingOutcome
-        from src.auto_coder.entity_invalidation import DurableInvalidationQueue
+        from src.auto_coder.entity_invalidation import CIWebhookDelivery, DurableInvalidationQueue
         from src.auto_coder.github_controller_auth import ControllerIdentity
         from src.auto_coder.pr_processor import _handle_pr_merge
 
@@ -1533,6 +1533,8 @@ class TestPRMergeChecksInProgress:
         head_sha = "c" * 40
         queue.ensure_ci_watch("owner/repo", 55, head_sha, "", now=100)
         assert queue.promote_due_ci_watches("owner/repo", now=100) == 1
+        claim = queue.claim("owner/repo")
+        assert claim is not None and queue.begin_processing(claim)
 
         config = AutomationConfig()
         pr_data = {"number": 55, "head": {"sha": head_sha}}
@@ -1544,16 +1546,43 @@ class TestPRMergeChecksInProgress:
                 patch(
                     "src.auto_coder.pr_processor._check_github_actions_status",
                     side_effect=authoritative_ci_status(success=False, ids=[1], in_progress=True),
-                ),
+                ) as ci_read,
+                patch("src.auto_coder.pr_processor._merge_pr") as merge,
             ):
                 actions = _handle_pr_merge(mock_gh, "owner/repo", pr_data, config, {}, processing_status=status)
+                assert any("GitHub Actions checks are still in progress for PR #55" in a for a in actions)
+                assert status.outcome == PRProcessingOutcome.DEFERRED
+                assert queue.complete(claim) is False
+                assert ci_read.call_count == 1
+                merge.assert_not_called()
+                assert queue._connection.execute("SELECT last_attempt_at, next_reconcile_at FROM ci_watches").fetchone() == (100, 400)
 
-        assert any("GitHub Actions checks are still in progress for PR #55" in a for a in actions)
-        assert status.outcome == PRProcessingOutcome.DEFERRED
-
-        # Watch should now be scheduled at 120 + 30 = 150 (not waiting until 400)
-        assert queue.promote_due_ci_watches("owner/repo", now=149.9) == 0
-        assert queue.promote_due_ci_watches("owner/repo", now=150.0) == 1
+                # Reopen the real database: elapsed time and restart must not
+                # manufacture another evaluation before the retained deadline.
+                queue = DurableInvalidationQueue(db_path)
+                queue.recover("owner/repo")
+                for index, receipt in enumerate(receipts):
+                    assert queue.accept_ci_delivery(CIWebhookDelivery("owner/repo", str(index), "check_run", "completed", (55,), head_sha), now=receipt)
+                assert queue._connection.execute("SELECT next_reconcile_at FROM ci_watches").fetchone() == (wake,)
+                with patch("src.auto_coder.entity_invalidation.time.time", return_value=wake - 0.01):
+                    assert queue.promote_due_ci("owner/repo") == 0
+                    assert queue.promote_due_ci_watches("owner/repo") == 0
+                    assert queue.claim("owner/repo") is None
+                assert ci_read.call_count == 1
+                with patch("src.auto_coder.entity_invalidation.time.time", return_value=wake):
+                    assert queue.promote_due_ci("owner/repo") == int(bool(receipts))
+                    assert queue.promote_due_ci_watches("owner/repo") == int(not receipts)
+                    followup = queue.claim("owner/repo")
+                    assert followup is not None and queue.begin_processing(followup)
+                    _handle_pr_merge(mock_gh, "owner/repo", pr_data, config, {}, processing_status=status)
+                    assert queue.complete(followup) is False
+                assert ci_read.call_count == 2
+                merge.assert_not_called()
+                assert queue._connection.execute("SELECT last_attempt_at, next_reconcile_at FROM ci_watches").fetchone() == (wake, wake + 300)
+                queue = DurableInvalidationQueue(db_path)
+                queue.recover("owner/repo")
+                assert queue.promote_due_ci_watches("owner/repo", now=wake + 299.99) == 0
+                assert queue.claim("owner/repo") is None
 
 
 def test_controller_branch_origin_reaches_local_conflict_repair():

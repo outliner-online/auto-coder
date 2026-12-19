@@ -1,0 +1,11 @@
+description: Existing-product verification at an exact product commit and adopted requirement
+providers:
+  - id: openai:responses:gpt-6.1-terra
+    config:
+      reasoning:
+        effort: high
+      max_output_tokens: 8192
+      store: false
+prompts:
+  - file://prompt.py:render
+tests: file://cases/*.yaml

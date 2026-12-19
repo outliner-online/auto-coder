@@ -10,6 +10,12 @@ import pytest
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceError, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobStore
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 
 
 def git(path: Path, *args: str) -> str:
@@ -33,13 +39,46 @@ def repository(tmp_path: Path) -> tuple[Path, str]:
     return repo, git(repo, "rev-parse", "HEAD")
 
 
-def claim(store: LocalJobStore, target: int, *, attempt: str | None = None):
+def claim(
+    store: LocalJobStore,
+    target: int,
+    *,
+    attempt: str | None = None,
+    specification_repository: str = "",
+    specification_branch: str = "",
+    admitted_issue=None,
+    backend_name: str = "codex",
+):
     attempt = attempt or f"attempt-{target}"
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", target, attempt, "codex", f"prompt-{target}")
+    pair_identity = ""
+    if specification_repository and specification_branch:
+        pair = ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+            ResolvedRepositoryIdentity(specification_repository, 2, specification_branch),
+            specification_repository,
+        )
+        pair_identity = specification_pair_identity(pair)
+        SpecificationPairStore().bind(target, attempt, pair)
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        "owner/repo",
+        target,
+        attempt,
+        backend_name,
+        f"prompt-{target}",
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
+        specification_pair_identity=pair_identity,
+        adopted_specification_id=admitted_issue.adoption.adoption_id if admitted_issue else "",
+    )
     identity = IssueAttemptIdentity("owner", "repo", target, attempt)
-    guard = IssueDispatchGuard(store.path.with_name(f"dispatch-{target}-{attempt}.sqlite3"))
-    dispatch = guard.reserve(identity, CandidateHandoff("codex", "local"))
+    guard = IssueDispatchGuard() if admitted_issue else IssueDispatchGuard(store.path.with_name(f"dispatch-{target}-{attempt}.sqlite3"))
+    dispatch = guard.reserve(identity, CandidateHandoff(backend_name, backend_name))
     assert dispatch.admitted
+    if admitted_issue:
+        from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+
+        ManagedImplementationContracts(admitted_issue.github, dispatch_guard=guard).resolve_attempt("owner/repo", target, attempt, incarnation=dispatch.claim_incarnation)
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted is not None
     acquired = store.claim(offer.job_id)
