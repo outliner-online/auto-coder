@@ -1320,6 +1320,44 @@ class DurableInvalidationQueue:
             ).fetchone()
         return int(row[0])
 
+    def observe_product_refresh(self, repository: str, number: int, key: str | None) -> bool:
+        """Return whether a separate strict observation matches an existing wait."""
+        wait = self.get_deferred(EntityIdentity(repository, "pr", number))
+        if not wait or wait.reason != EXTERNAL_MERGE_APPROVAL_WAIT or not (wait.api_origin or "").startswith("external-v1:"):
+            return False
+        if wait.api_origin == key:
+            return True
+        with self._lock, self._connection:
+            self._connection.execute(
+                """UPDATE entity_invalidations SET retry_not_before = NULL, deferral_reason = NULL, deferral_api_origin = NULL
+                   WHERE repository = ? AND entity_type = 'pr' AND entity_number = ? AND state = 'dirty'
+                   AND deferral_reason = ? AND deferral_api_origin = ? AND generation = ?""",
+                (repository, number, EXTERNAL_MERGE_APPROVAL_WAIT, wait.api_origin, wait.generation),
+            )
+        return False
+
+    def refresh_approval_waits(self, repository: str, unchanged: Callable[[int, str], bool]) -> None:
+        """Check only local evidence outside the lock. A concurrent wake always wins."""
+        with self._lock:
+            waits = self._connection.execute(
+                """SELECT entity_number, generation, retry_not_before, deferral_api_origin
+                   FROM entity_invalidations WHERE repository = ? AND entity_type = 'pr'
+                   AND state = 'dirty' AND deferral_reason = ? AND deferral_api_origin LIKE 'external-v1:%'""",
+                (repository, EXTERNAL_MERGE_APPROVAL_WAIT),
+            ).fetchall()
+        for number, generation, deadline, key in waits:
+            same = unchanged(number, key)
+            now = time.time()
+            if same and deadline is not None and deadline > now:
+                continue
+            with self._lock, self._connection:
+                self._connection.execute(
+                    """UPDATE entity_invalidations SET retry_not_before = ?, deferral_reason = ?, deferral_api_origin = ?
+                       WHERE repository = ? AND entity_type = 'pr' AND entity_number = ? AND state = 'dirty'
+                       AND generation = ? AND retry_not_before IS ? AND deferral_reason = ? AND deferral_api_origin = ?""",
+                    (now + EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS if same else None, EXTERNAL_MERGE_APPROVAL_WAIT if same else None, key if same else None, repository, number, generation, deadline, EXTERNAL_MERGE_APPROVAL_WAIT, key),
+                )
+
     def claim(self, repository: str) -> Optional[ClaimedInvalidation]:
         """Atomically reserve one dirty identity for the in-memory queue."""
         with self._lock, self._connection:
@@ -1330,12 +1368,14 @@ class DurableInvalidationQueue:
                        SELECT rowid FROM entity_invalidations
                        WHERE repository = ? AND state = 'dirty'
                          AND capacity_waiting = 0
+                         -- A deadline may pass between the local comparison and this claim.
+                         AND NOT (entity_type = 'pr' AND deferral_reason IS ? AND COALESCE(deferral_api_origin, '') LIKE 'external-v1:%')
                          AND (not_before IS NULL OR not_before <= ?)
                          AND (retry_not_before IS NULL OR retry_not_before <= ?)
                        ORDER BY rowid LIMIT 1
                    ) AND state = 'dirty'
                    RETURNING entity_type, entity_number, generation, urgent_admission""",
-                (repository, time.time(), time.time()),
+                (repository, EXTERNAL_MERGE_APPROVAL_WAIT, time.time(), time.time()),
             ).fetchone()
             if row is None:
                 return None
@@ -1499,6 +1539,7 @@ class DurableInvalidationQueue:
                 # A notification during the read requires a normal follow-up;
                 # the older observation cannot impose a new passive wait.
                 supplied = 0.0
+                api_origin = "pr-merge-reconciliation"
             deadline = max(
                 handled_at + 1.0,
                 supplied,

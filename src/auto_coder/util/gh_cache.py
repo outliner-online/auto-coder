@@ -314,6 +314,7 @@ class PullRequestRoutingMetadata:
     head_repository: str
     head_ref: str
     head_sha: str
+    author_login: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1665,7 +1666,20 @@ class GitHubClient:
         }
         if not all(isinstance(value, str) for value in values.values()) or not all(values[key] for key in ("state", "head_repository", "head_ref", "head_sha")):
             raise RuntimeError(f"GitHub did not return complete current routing metadata for PR #{pr_number} in {repo_name}")
-        return PullRequestRoutingMetadata(api_origin, repo_name, pr_number, cast(str, values["state"]), cast(str, values["body"]), cast(str, values["head_repository"]), cast(str, values["head_ref"]), cast(str, values["head_sha"]))
+        # Author-based authority requires the same numbered payload as a full strict read.
+        user = payload.get("user") if payload.get("number") == pr_number else None
+        login = user.get("login") if isinstance(user, dict) else None
+        return PullRequestRoutingMetadata(
+            api_origin,
+            repo_name,
+            pr_number,
+            cast(str, values["state"]),
+            cast(str, values["body"]),
+            cast(str, values["head_repository"]),
+            cast(str, values["head_ref"]),
+            cast(str, values["head_sha"]),
+            author_login=login if isinstance(login, str) else None,
+        )
 
     @retry_with_backoff()
     def get_open_prs_json(self, repo_name: str, limit: int = 100) -> List[Dict[str, Any]]:

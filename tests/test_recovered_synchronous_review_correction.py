@@ -985,3 +985,32 @@ def test_upheld_review_cannot_delegate_recovered_pr_to_historical_issue(recovere
         actions, revalidate = pr_processor._apply_review_adjudication_effects("owner/repo", 91, native.pr, native)
         assert (provider.call_count, provider.return_value.send_followup.call_count) == (0, 0), actions
         assert revalidate and any("was not delivered" in action for action in actions)
+
+
+@pytest.mark.parametrize("recovery_case", ["codex-exec-cloud"], indirect=True)
+def test_recovered_correction_provider_entry_read_order(recovered, monkeypatch):
+    ordinary(recovered)
+    (job,) = recovered.store.discover_unsettled_strict()
+    native = recovered.native
+    reads = []
+
+    def count(name):
+        reader = getattr(native, name)
+
+        def observe(*args, **kwargs):
+            reads.append(name)
+            return reader(*args, **kwargs)
+
+        monkeypatch.setattr(native, name, observe)
+
+    history = "get_pr_automation_history_strict"
+    routing = "get_pull_request_routing_metadata_strict"
+    metadata = "get_pull_request_metadata_strict"
+    threads = "get_pr_review_threads_strict"
+    for name in (history, routing, metadata, threads):
+        count(name)
+    adapter = PRCorrectionJobAdapter(native, lambda *_: lambda *_: "", recovered.store)
+    assert adapter.authorize_provider_entry(job) is True
+    # Retain the managed contract read and both independent recovery proofs.
+    proof = [routing, metadata, metadata]
+    assert reads == [metadata, history, routing, *proof, *proof, threads]

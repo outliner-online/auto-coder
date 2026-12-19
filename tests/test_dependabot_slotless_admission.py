@@ -46,8 +46,8 @@ def flow(tmp_path, monkeypatch):
         "draft": False,
         "mergeable": True,
         "mergeStateStatus": "CLEAN",
-        "head": {"ref": "dependabot/npm_and_yarn/dependency-2", "sha": HEAD},
-        "base": {"ref": "main", "sha": "base"},
+        "head": {"ref": "dependabot/npm_and_yarn/dependency-2", "sha": HEAD, "repo": {"full_name": REPOSITORY}},
+        "base": {"ref": "main", "sha": "base", "repo": {"full_name": REPOSITORY}},
         "labels": [],
         "commits": 1,
         "changed_files": 2,
@@ -138,6 +138,67 @@ def test_six_feature_owners_allow_real_dependabot_merge_without_slot_writes(flow
     assert operation.effect(EffectName.APPROVAL).state is EffectState.CONFIRMED_COMPLETE
     assert operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE
     assert [request.method for request in flow.requests if request.method != "GET"] == ["POST", "PUT"]
+
+
+@pytest.mark.parametrize("explicit,force", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("case", ["ignored", "ordinary", "unavailable"])
+def test_common_participation_store_construction(flow, explicit, force, case):
+    flow.config.IGNORE_DEPENDABOT_PRS = case == "ignored"
+    if case == "ordinary":
+        flow.pr["user"]["login"] = "human"
+        flow.pr["body"] = "<!-- auto-coder:local-llm -->"
+    # Stop before independent CI retirement, which legitimately needs the job store.
+    with (
+        patch.object(flow.engine, "_get_local_job_store", side_effect=OSError("database offline")) as factory,
+        patch.object(flow.slots, "resolve_owner", side_effect=RuntimeError("owner boundary")) as owner,
+    ):
+        result = flow.run(explicit_only=explicit, force=force)
+    if case == "ordinary":
+        owner.assert_called_once()
+        assert result.error == "owner boundary"
+    else:
+        owner.assert_not_called()
+    if case == "unavailable":
+        factory.assert_called_once_with()
+        assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+        assert result.target_reason == "Dependabot repair participation is unavailable"
+        assert result.refill_retry_required and result.retry_not_before is not None
+    else:
+        factory.assert_not_called()
+        if case == "ignored":
+            assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
+            assert "IGNORE_DEPENDABOT_PRS" in result.target_reason
+    assert flow.slots.storage_path.read_bytes() == flow.before
+    assert not any(request.method != "GET" for request in flow.requests)
+
+
+@pytest.mark.parametrize("case", ["ignored", "ordinary", "unavailable", "absent"])
+def test_collector_participation_store_construction(flow, case, tmp_path):
+    from auto_coder.github_controller_auth import ControllerIdentity
+    from auto_coder.local_job_handoff import LocalJobStore
+
+    flow.config.IGNORE_DEPENDABOT_PRS = case == "ignored"
+    flow.config.pr_adversarial_validation = flow.config.ENABLE_ADVERSARIAL_VALIDATION = True
+    if case == "ordinary":
+        flow.pr["user"]["login"] = "human"
+        flow.pr["body"] = "<!-- auto-coder:local-llm -->"
+    github = flow.engine.github
+    with (
+        patch.object(github, "get_authenticated_controller_identity", return_value=ControllerIdentity("controller", account_id=101)),
+        patch.object(github, "get_open_prs_json", return_value=[flow.pr]),
+        patch.object(github, "get_open_issues_json", return_value=[]),
+        patch("auto_coder.automation_engine.LabelManager") as label,
+        patch.object(flow.engine, "_get_local_job_store", side_effect=OSError("database offline")) as factory,
+    ):
+        label.return_value.__enter__.return_value = True
+        if case == "absent":
+            factory.side_effect = lambda: LocalJobStore(tmp_path / "empty.sqlite3")
+        candidates = flow.engine._get_candidates(REPOSITORY)
+    assert [candidate.data["number"] for candidate in candidates] == ([NUMBER] if case in {"ordinary", "absent"} else [])
+    if case in {"ignored", "ordinary"}:
+        factory.assert_not_called()
+    else:
+        factory.assert_called_once_with()
 
 
 @pytest.mark.parametrize("author", ["human", "renovate[bot]", "some-dependabot-user", "controller[bot]"])
@@ -435,11 +496,74 @@ def test_slotless_admission_reaches_mounted_detail(mock_ui, flow):
     assert "completed" in diagram
 
 
-def test_red_dependabot_preserves_existing_no_repair_policy_when_auto_merge_disabled(flow):
+def test_red_dependabot_with_auto_merge_disabled_enters_ordinary_capacity(flow):
     flow.config.AUTO_MERGE_DEPENDABOT_PRS = False
     flow.ci = "failure"
     result = flow.run()
-    assert result.outcome is not PRProcessingOutcome.SUCCESS, (result.actions, result.error)
-    assert "dependabot" in " ".join(result.actions).lower()
+    assert result.outcome is PRProcessingOutcome.DEFERRED, (result.actions, result.error)
+    assert result.capacity_deferred is True
+    assert flow.engine._get_local_job_store().get_dependabot_repair_participation_strict(REPOSITORY, NUMBER) is not None
+    assert not any(request.method != "GET" for request in flow.requests)
+
+
+@pytest.mark.parametrize("case", ["disabled", "cancelled", "pending", "foreign", "ignore"])
+def test_non_actionable_dependabot_never_adopts(flow, case):
+    flow.ci = {"cancelled": "cancelled", "pending": None}.get(case, "failure")
+    flow.config.automatic_test_fix = case != "disabled"
+    flow.config.IGNORE_DEPENDABOT_PRS = case == "ignore"
+    if case == "foreign":
+        flow.pr["head"]["repo"]["full_name"] = "fork/outliner"
+    result = flow.run()
+    assert result.target_outcome is not ExplicitTargetOutcome.SUCCESS
+    assert flow.engine._get_local_job_store().get_dependabot_repair_participation_strict(REPOSITORY, NUMBER) is None
     assert flow.slots.storage_path.read_bytes() == flow.before
+    assert not any(request.method != "GET" for request in flow.requests)
+
+
+@patch("auto_coder.dashboard.ui")
+def test_adoption_reaches_detail_and_green_before_offer_keeps_capacity_gate(mock_ui, flow):
+    flow.ci = "failure"
+    assert flow.run().capacity_deferred is True
+    store = flow.engine._get_local_job_store()
+    record = store.get_dependabot_repair_participation_strict(REPOSITORY, NUMBER)
+    assert record is not None and record.admitted_head_sha == HEAD
+    events = TraceCollector().get_snapshot(repository=REPOSITORY, item_type="pr", item_number=NUMBER).events
+    stages = [event for event in events if event.stage_id == "pr.dependabot-repair-participation"]
+    assert len(stages) == 1
+    assert stages[0].facts["head_sha"] == HEAD
+    pages = {}
+    mock_ui.page.side_effect = lambda path: lambda function: pages.setdefault(path, function)
+    init_dashboard(FastAPI(), flow.engine, REPOSITORY)
+    pages["/detail/{item_type}/{item_number}"](item_type="pr", item_number=NUMBER)
+    diagram = mock_ui.mermaid.call_args[0][0]
+    assert "Dependabot compatibility repair participation" in diagram
+    assert "deferred" in diagram
+
+    flow.ci = "success"
+    flow.pr["head"]["sha"] = "b" * 40
+    flow.pr["base"]["sha"] = "c" * 40
+    assert flow.run().capacity_deferred is True
+    assert store.get_dependabot_repair_participation_strict(REPOSITORY, NUMBER) == record
+    assert store.discover_unsettled() == ()
+    assert not any(request.method != "GET" for request in flow.requests)
+
+
+@pytest.mark.parametrize("change", ["closed", "author", "storage"])
+def test_retained_dependabot_requires_fresh_authority(flow, monkeypatch, change):
+    flow.ci = "failure"
+    assert flow.run().capacity_deferred is True
+    flow.ci = "success"
+    if change == "storage":
+        with flow.engine._get_local_job_store()._connect() as connection:
+            connection.execute("UPDATE dependabot_repair_participation SET admitted_head_sha = '' WHERE repository = ? AND pr_number = ?", (REPOSITORY, NUMBER))
+    else:
+        live = copy.deepcopy(flow.pr)
+        if change == "closed":
+            live["state"] = "closed"
+        else:
+            live["user"]["login"] = "renovate[bot]"
+        monkeypatch.setattr(flow.engine.github, "get_pull_request_metadata_strict", lambda *_: live)
+    result = flow.run()
+    assert result.target_outcome is (ExplicitTargetOutcome.DEFERRED if change == "storage" else ExplicitTargetOutcome.SKIPPED)
+    assert not result.capacity_deferred
     assert not any(request.method != "GET" for request in flow.requests)

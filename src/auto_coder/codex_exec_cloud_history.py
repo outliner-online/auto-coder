@@ -1,4 +1,4 @@
-"""Shared #3237 read-only native history subset from openai/codex rust-v0.175.0.
+"""Read-only native history subset from openai/codex rust-v0.175.0.
 
 See codex-rs/cloud-client/src/{history,history_wire,transcript_wire,item_wire,
 turns_wire}.rs and app-server-client/src/cloud_backend/auth.rs. Native pages
@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import time
 from collections.abc import Callable
 
 import proto
@@ -87,6 +88,83 @@ class Entry(proto.Message):
 Read = Callable[[str, bytes], bytes]
 
 
+def _answer(read: Read, thread: str, turn: Turn, prompt: str) -> str | None:
+    """Verify the two endpoints of one completed turn in chronological order."""
+    if turn.status != 1 or "error" in turn or not prompt:
+        return None
+    prefix: list[bytes] = []
+    seen: set[str] = set()
+    for order in (1, 2):
+        request = ItemsRequest(thread_id=thread, turn_id=turn.id, limit=50, order=order)
+        page = Page.deserialize(read("ListItems", ItemsRequest.serialize(request)))
+        rows = list(page.data.values)
+        if not 1 <= len(rows) <= request.limit:
+            return None
+        if order == 2:
+            # A second independent first page must also show pagination.
+            if not page.next_cursor:
+                return None
+            rows.reverse()
+            # Only an exact, contiguous overlap can represent the same items.
+            for size in range(min(len(prefix), len(rows)), 0, -1):
+                if prefix[-size:] == rows[:size]:
+                    rows = rows[size:]
+                    break
+        terminal_page = order == 2 or not page.next_cursor
+        for index, row in enumerate(rows):
+            entry = Entry.deserialize(row)
+            if entry.turn_id != turn.id or "item" not in entry:
+                return None
+            item = entry.item
+            first = order == 1 and index == 0
+            last = terminal_page and index == len(rows) - 1
+            if first:
+                inputs = item.user.content.values
+                if "user" not in item or len(inputs) != 1 or inputs[0].text.text != prompt:
+                    return None
+            elif "user" in item:
+                return None
+            if "user" in item or "agent" in item:
+                identity = item.user.id if first else item.agent.id
+                if not identity or identity in seen:
+                    return None
+                seen.add(identity)
+            final = "agent" in item and "final" in item.agent.phase
+            if final != last:
+                return None
+            if last:
+                if item.agent.phase.final != 1:
+                    return None
+                return item.agent.text.strip() or None
+        if terminal_page:
+            return None
+        prefix = rows
+    return None
+
+
+def _recover(read: Read, thread: str, prompt: str, resumed: bool) -> str | None:
+    request = TurnsRequest.serialize(TurnsRequest(thread_id=thread, limit=4, order=2))
+    candidate = ""
+    for delay in (0, 5, 15):
+        if delay:
+            time.sleep(delay)
+        page = Page.deserialize(read("ListTurns", request))
+        if page.next_cursor or not 1 <= len(page.data.values) <= (4 if resumed else 1):
+            return None
+        turns = [Turn.deserialize(row) for row in page.data.values]
+        if len({t.id for t in turns}) != len(turns) or any(not t.id.strip() or "error" in t for t in turns) or any(t.status != 1 for t in turns[1:]):
+            return None
+        # Descending order only selects a candidate. Never fall back to older items.
+        turn = turns[0]
+        if candidate and turn.id != candidate:
+            return None
+        candidate = turn.id
+        if turn.status == 4:
+            continue
+        return _answer(read, thread, turn, prompt)
+    return None
+
+
 def _metadata() -> tuple[tuple[str, str], ...]:
     path = _codex_auth_path()
     if not path.is_absolute():
@@ -102,3 +180,17 @@ def _metadata() -> tuple[tuple[str, str], ...]:
     if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token) or not re.fullmatch(r"[A-Za-z0-9_-]+", account):
         raise ValueError
     return (("authorization", "Bearer " + token), ("chatgpt-account-id", account))
+
+
+def recover(thread: str, prompt: str, resumed: bool) -> str | None:
+    import grpc
+
+    metadata = _metadata()
+    options = (("grpc.enable_retries", 0), ("grpc.enable_http_proxy", 0), ("grpc.max_receive_message_length", 8 << 20))
+    with grpc.secure_channel("codex-cloud-backend.chatgpt.com:443", grpc.ssl_channel_credentials(), options=options) as channel:
+
+        def read(method: str, body: bytes) -> bytes:
+            rpc = channel.unary_unary("/oaiproto.codex_app_server_backend.ThreadService/" + method)
+            return rpc(body, metadata=metadata, timeout=5)
+
+        return _recover(read, thread, prompt, resumed)

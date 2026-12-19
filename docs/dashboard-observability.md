@@ -5285,6 +5285,22 @@ need no new success state. Run `bash scripts/test.sh --ci-tests-only
 tests/test_ci_cancelled_timeout_evidence.py tests/test_ci_repair_feedback.py`
 for exact evidence, refusal races and native continuation/durable-journal proof.
 
+## Dependabot compatibility-repair participation
+
+An actual Dependabot PR adopted for compatibility repair emits
+`pr.dependabot-repair-participation` only after its repository/PR-scoped route
+record is durably committed. The event includes the repository, initiating head
+and admission reason; `completed` means participation was recorded, not that a
+repair ran or succeeded. Subsequent capacity waits, durable repair acceptance,
+publication and current-head CI continue to use the existing
+`pr.implementation-admission`, `pr.repair-delegation` and effect-receipt stages,
+so the generic detail projection does not infer completion from adoption.
+Storage tests in `tests/test_dependabot_repair_participation.py` cover durable
+reopen, idempotent contention, and malformed-state deferral.
+Run `bash scripts/test.sh --ci-tests-only tests/test_dependabot_slotless_admission.py::test_adoption_reaches_detail_and_green_before_offer_keeps_capacity_gate`
+to verify the production adoption event and deferred capacity outcome in the
+mounted PR detail view, including a subsequent green head before job offer.
+
 ### Pre-dispatch worker access failure reconciliation
 
 The Supervisor's `startup_access_failed` outcome precedes worker-management and
@@ -6001,13 +6017,13 @@ external merge without attribution, evidence hold, reopened/newer generation,
 and persistence failure. The successful closure test also checks the completed
 stage's projected facts and absence of a merge-delivery completion.
 
-Issue #3209 changes only the passive retry deadline for the policy's typed
-missing-retained-approval result on an exact externally merged product PR. The
-production `_reconcile_closed_product_merge_outcome` emission remains
-`pr.merge-delivery` / `Outcome.DEFERRED` with the existing status and reason;
-the generic dashboard evidence rows continue to show pending integration, never
-completion. No new outcome, origin, provider route or event schema is introduced.
-The 300-second deadline is durable scheduling state, not delivery evidence.
+Issue #3268 extends the #3209 missing-approval wait. The strict refresh in
+`_create_candidate_from_single` emits one `pr.merge-delivery` result with
+`Outcome.DEFERRED` and the existing pending reason for an exact external merge.
+The worker rechecks local evidence before persisting the wait. Local renewals
+at the 300-second deadline emit no additional results. Other reconciliation
+outcomes still use `_reconcile_closed_product_merge_outcome`. The generic
+dashboard evidence rows show pending integration without implying completion.
 The early-return recorder remains legacy/unscoped when no enclosing execution
 exists; this cadence change does not introduce target-scoped trace coverage.
 `test_external_merge_passive_reads_are_bounded_across_restart` in
@@ -6021,7 +6037,10 @@ tests/test_specification_product_merge.py` for these production-boundary and
 existing retained-approval safety controls.
 `tests/test_specification_product_merge.py::test_durable_consumer_reevaluates_later_attributable_approval`
 also drives the ordinary worker after restart with a genuinely captured open-PR
-approval becoming available, retaining the existing attributable-delivery oracle.
+approval becoming available with or without a review event, plus mismatched proof.
+`test_parked_merge_revalidates_changed_evidence` and
+`test_independent_strict_refresh_revokes_only_changed_wait` cover local generation,
+native revision, reopening and independent target behavior in the same selection.
 The shared-version correction preserves the pinned queue SQL schema by retaining
 the in-flight wake marker in existing deferral state. No trace origin, outcome,
 provider route or dashboard schema changes: the marker is scheduling evidence,
@@ -6140,3 +6159,12 @@ as a successful execution in the dashboard. Run
 `bash scripts/test.sh tests/test_codex_exec_cloud_progress.py tests/test_codex_exec_cloud_routing.py`
 for the receipt producer/readback and existing routing gates. See
 [Cloud CLI receipts](client-features/codex-exec-cloud.md#early-thread-receipts).
+
+For [disconnected streams](client-features/codex-exec-cloud.md#disconnected-streams),
+`observe_local_llm_call` still brackets one adapter invocation. The CLI exit
+stays failed. Only verified history and normal result handling can let the
+adapter return successfully. No new dispatch, async recovery, publication
+event or dashboard schema is introduced. Run
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_history.py::test_supervised_patch`
+to verify the production `llm.local-execution` start and result for the same
+invocation, including completed patch import and stale-input failure.

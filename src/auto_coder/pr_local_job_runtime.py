@@ -68,6 +68,7 @@ def build_pr_local_job_adapters(
         _is_codex_or_claude_pr,
         _is_dependabot_pr,
         _is_dependency_bot_login,
+        _is_feature_slotless_dependabot_pr,
         _is_local_llm_pr,
         build_durable_ci_correction,
     )
@@ -80,6 +81,9 @@ def build_pr_local_job_adapters(
         except (TypeError, ValueError):
             return False
         return isinstance(payload, dict) and payload.get("explicit_local_checkout") is True
+
+    def participating_dependabot(job: Any, metadata: dict[str, Any]) -> bool:
+        return _is_feature_slotless_dependabot_pr(metadata) and store.get_dependabot_repair_participation_strict(job.repository, job.target_number) is not None
 
     def ci_route(job: Any, metadata: dict[str, Any]) -> bool:
         if not assess_pr_automation(github_client, job.repository, job.target_number).allowed:
@@ -98,6 +102,8 @@ def build_pr_local_job_adapters(
         login = login.lower()
         if (get_pr_author_login(metadata) or "").lower() != login:
             return False
+        if participating_dependabot(job, metadata):
+            return True
         if not login.endswith("[bot]"):
             return user.get("type", "User") == "User" and _is_local_llm_pr(metadata)
 
@@ -112,8 +118,9 @@ def build_pr_local_job_adapters(
             return False
         return _is_local_llm_pr(metadata, identity)
 
-    def conflict_route(_job: object, metadata: dict[str, Any]) -> bool:
-        return not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
+    def conflict_route(job: Any, metadata: dict[str, Any]) -> bool:
+        participating = participating_dependabot(job, metadata)
+        return participating or not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
 
     def conflict_authority(job: Any, _metadata: dict[str, Any]) -> bool:
         """Refresh every revocable execution-time conflict authority."""

@@ -62,7 +62,7 @@ option lists and multiple attempts are rejected.
 
 ## Results and limits
 
-The CLI receives the prompt on stdin. A successful exit, a thread identity,
+The CLI receives the prompt on stdin. Normally a successful exit, a thread identity,
 a completed turn and a final assistant message are required. Intermediate
 messages, command output and a thread ID alone cannot complete a job. The
 thread ID identifies the accepted Cloud session. Ordinary invocations still
@@ -169,6 +169,43 @@ The dashboard records the synchronous job and CLI invocation under the
 local execution stages, with the resolved type `codex-exec-cloud`. The
 hosted service performs the model work. The legacy CloudRun task polling and
 apply commands are not used.
+
+## Disconnected streams
+
+Read-only and patch submissions include a fresh random marker on stdin.
+Managed push edits keep their original exit and delivery requirements.
+Only the known
+Cloud stream disconnect on exit 1 after local completion and a durable start
+can trigger read-only history recovery. This uses the existing private Codex
+ChatGPT file login and native TLS gRPC at `codex-cloud-backend.chatgpt.com`
+with the runtime's grpcio and proto-plus packages. Unsupported credentials
+or unavailable dependencies leave the original failure intact.
+
+Auto-Coder reads up to four turn summaries from the observed UUID. A fresh
+thread must have exactly one turn. An authorized continuation checks only
+the newest candidate and never falls back to an older turn. An in-progress
+candidate gets at most two further checks after delays of 5 and 15 seconds.
+A changed candidate or incomplete turn list stops recovery.
+For one completed candidate it reads the first
+ascending page of up to 50 items and, when that page has a cursor, independently
+reads the first descending page of up to 50 items from the same turn. It never
+follows item cursors or downloads intervening pages, even for histories longer
+than 150 items. Overlapping windows must agree. The originating user input at
+the start must match the exact retained prompt including the marker before
+any suffix read. The last
+item must be a nonempty explicit final-phase answer. Duplicate identities,
+additional user/final items in the observed windows, wrong-turn entries,
+incomplete endpoints and transport errors refuse recovery. These endpoint reads
+do not certify unseen intermediate content. Unchanged receipt ownership is
+still required. Older unmarked threads are diagnostic only. No retry or resume
+is submitted. Normal patch validation and `CANNOT_FIX` handling still apply.
+The original CLI exit remains failed even when the adapter recovers an answer.
+Recovery uses the in-memory prompt during the synchronous call. A saved UUID
+alone cannot authorize a later restart or asynchronous recovery.
+
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_history.py`
+exercises the existing disconnect entry point and native encoded history with
+offline RPC call traces, including long histories and fail-closed contrasts.
 
 ## Explicit continuation
 
