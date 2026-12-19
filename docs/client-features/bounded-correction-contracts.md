@@ -115,19 +115,6 @@ Repair attempts stop only when:
 Conversely, an omitted unresolved blocker, missing evidence, or retry exhaustion is never
 converted into `PASS` or permission to merge.
 
-## Universal Bounded Semantics
-
-The bounded bundle contract governs all repair and rereview pathways:
-- Local test-fix and repair prompts
-- Codex Cloud, Jules, and Claude task follow-ups
-- Ordinary review-repair routing of canonical findings
-- Cached report replay and audit inspection
-- Incremental reviewer prompt assembly
-
-When bundle data is absent or stale, actionable delivery is deferred rather than falling
-back to raw comment strings. Unrelated initial provider-instruction slots remain unchanged.
-
-
 ## Current diagnostic evidence at the implementation handoff
 
 The bundle's existing `current_evidence` field is included in the rendered repair
@@ -148,3 +135,16 @@ This fixes the ordinary cloud bounded-bundle route discarding retained execution
 observations before provider transport. Local validated finding bodies already
 carry their substantive evidence; the same renderer is used for their canonical
 bundle context without changing their admission or delivery rules.
+
+## Universal Bounded Semantics
+
+The bounded bundle contract governs all repair and rereview pathways:
+- Local test-fix and repair prompts
+- Codex Cloud, Jules, and Claude task follow-ups
+- Ordinary review-repair routing of canonical findings
+- Cached report replay and audit inspection
+- Incremental reviewer prompt assembly
+
+When bundle data is absent or stale, actionable delivery is deferred rather than falling
+back to raw comment strings. Unrelated initial provider-instruction slots remain unchanged.
+
