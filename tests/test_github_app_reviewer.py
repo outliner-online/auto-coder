@@ -1519,3 +1519,25 @@ def test_feedback_mapping_accepts_only_the_complete_attachment_suffix():
     assert not _adversarial_feedback_matches_request(comment["body"] + "\n\nA separate requirement is also violated.", {original})
     assert not _adversarial_feedback_matches_request(comment["body"].replace("<!-- /auto-coder-review-attachment:v1 -->", ""), {original})
     assert not _adversarial_feedback_matches_request(comment["body"].replace("The selected state is discarded", "A different state is discarded"), {original})
+
+
+@pytest.mark.parametrize("status, verdict, unavailable", [(201, "ERROR", False), (422, "ERROR", False), (201, "BLOCKED", False), (201, "ERROR", True)])
+def test_diagnostic_echo_requires_native_publication(tmp_path, monkeypatch, status, verdict, unavailable):
+    from auto_coder.review_diagnostic_echo import matches_diagnostic
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if unavailable:
+        (tmp_path / ".auto-coder" / "review_diagnostic_echo.db").mkdir(parents=True)
+    responses = auth_responses()[:-1] + [response(200, []), response(200, {"slug": "reviewer", "id": 4765828}), response(status, {"id": 9})]
+    client = RecordingClient(responses)
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+    result = AdversarialValidationResult(result=verdict, summary="## ⚠️ Auto-Coder adversarial validation: ERROR", attempt_id="attempt-1", attempt_sequence=1)
+    publication = reviewer.publish("owner/repo", 42, "sha-a", result, ledger=CanonicalPRBlockerLedger(tmp_path / "ledger.db"))
+    assert publication.success is (status == 201)
+    assert [call[0] for call in client.calls] == ["GET", "POST", "GET", "GET", "GET", "POST"]
+    submitted = client.calls[-1][2]["json"]
+    assert submitted["event"] == "COMMENT"
+    review = {"body": submitted["body"], "user": {"login": "reviewer[bot]", "type": "Bot"}, "commit_id": "sha-a", "state": "commented"}
+    pr = {"number": 42, "head": {"sha": "sha-a"}}
+    assert not matches_diagnostic("owner/repo", {"pull_request": pr, "review": dict(review, id=10)})
+    assert matches_diagnostic("owner/repo", {"pull_request": pr, "review": dict(review, id=9)}) is (status == 201 and verdict == "ERROR" and not unavailable)

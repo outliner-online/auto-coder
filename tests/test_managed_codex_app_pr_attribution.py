@@ -19,7 +19,7 @@ from auto_coder.codex_wham_client import WhamTask, WhamTurn
 from auto_coder.dashboard_detail import evidence_rows
 from auto_coder.entity_invalidation import EntityIdentity
 from auto_coder.execution_trace import TraceCollector, get_trace_collector
-from auto_coder.github_request_governor import GitHubRequestDeferred
+from auto_coder.github_request_governor import GitHubRequestDeferred, GitHubRequestGovernor
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.jules_candidate_observation import CandidateObservationStore, JulesCandidateObservationAdapter, LegacySessionBinding, PullRequestIdentity, VerifiedPullRequest
 from auto_coder.jules_competition_ledger import JulesCompetitionLedger
@@ -27,7 +27,7 @@ from auto_coder.managed_implementation_contract import ManagedImplementationCont
 from auto_coder.pr_processor import _pr_automation_decision, evaluate_retired_jules_ingress
 from auto_coder.speculative_jules_lifecycle import ArtifactClassification, RefreshingSpeculativeClassifier, RetiredJulesReader, SpeculativeCleanupStore, SpeculativeJulesLifecycle, configure_speculative_jules_lifecycle
 from auto_coder.util.gh_cache import GitHubClient
-from auto_coder.util.github_request_outcome import DeliveryCertainty, DiagnosticTransport, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance
+from auto_coder.util.github_request_outcome import DeliveryCertainty, DiagnosticTransport, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance, github_http_client
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.issue_execution_support import admitted_cloud_run
 from tests.pr_automation_fakes import install_pr_history
@@ -255,8 +255,6 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
                 assert deferred.value.reason == "rate_limit_cooldown"
                 if current_evidence == "403-primary":
                     assert deferred.value.retry_at == pytest.approx(reset_at, abs=0.05)
-                else:
-                    assert deferred.value.retry_at <= retained.retry_not_before
                 assert deferred.value.retry_at >= started + minimum_wait
 
             status = None
@@ -308,6 +306,123 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
         if consumer is not None:
             consumer.cancel()
         await asyncio.gather(*(task for task in (worker, consumer) if task is not None), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_durable_worker_early_wake_retains_generation_until_governor_allows_http(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path):
+    client, _, _, _, metadata, _ = managed_app
+    epoch = 1_800_000_000.0
+    elapsed = 0.0
+    governor = GitHubRequestGovernor(monotonic=lambda: elapsed, wall_time=lambda: epoch + elapsed, store_path=tmp_path / "governor.sqlite3")
+    monkeypatch.setattr(automation_engine, "GitHubRequestGovernor", lambda: governor)
+    monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda: epoch + elapsed)
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    engine = AutomationEngine(client, AutomationConfig(jules_mode=False))
+    number = metadata["number"]
+    control = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, number))
+    assert evaluate_retired_jules_ingress(client, REPO, control, refresh_metadata=False).allow_ordinary_processing
+    origins = CodexPrAttributionRepository(REPO)
+    roles = WorkflowPrBindingRepository(REPO)
+    retained_origin = origins.get(number)
+    retained_role = roles.get_by_pr(number)
+    assert retained_origin.disposition is AttributionDisposition.VERIFIED
+    assert retained_role.disposition is WorkflowBindingDisposition.CONFIRMED
+    sends = []
+    refusals = []
+    status = 403
+
+    def respond(request):
+        assert request.method == "GET"
+        assert request.url.path == f"/repos/{REPO}/pulls/{number}"
+        assert request.headers["Authorization"].startswith("Bearer installation-")
+        sends.append(status)
+        payload = {"message": "You have exceeded a secondary rate limit"} if status == 403 else metadata
+        return httpx.Response(status, request=request, json=payload)
+
+    def strict_request(method, url, **kwargs):
+        with github_http_client(subsystem="controller-strict", transport=httpx.MockTransport(respond)) as wire:
+            try:
+                return wire.request(method, url, **kwargs)
+            except GitHubRequestDeferred as deferred:
+                refusals.append(deferred)
+                raise
+
+    monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", strict_request)
+    with pytest.raises(httpx.HTTPStatusError):
+        client.get_pull_request_metadata_strict(REPO, number)
+    assert sends == [403]
+    status = 200
+
+    identity = EntityIdentity(REPO, "pr", number)
+    assert engine.invalidations.invalidate(identity)
+    claim = engine.invalidations.claim(REPO)
+    assert claim is not None
+    assert engine.invalidations.begin_processing(claim)
+    # Model the independent queue hint landing 2 ms before the shared cooldown.
+    initial = engine.invalidations.defer(claim, "Managed source Issue read failed: HTTP 403", epoch + 59.998, "pr-processing-cycle")
+    assert initial.generation == 1
+    assert engine.invalidations.claim(REPO) is None
+    completed = []
+    next_checks = []
+    complete = engine.invalidations.complete_with_outcome
+
+    def acknowledge(claim):
+        completed.append((claim.identity, claim.generation))
+        return complete(claim)
+
+    def next_check(repository, pr):
+        next_checks.append((repository, pr["number"], pr["_verified_codex_pr_origin"]))
+
+    monkeypatch.setattr(engine.invalidations, "complete_with_outcome", acknowledge)
+    monkeypatch.setattr(engine, "refresh_review_adjudications", next_check)
+    monkeypatch.setattr(engine, "_is_pr_author_allowed", lambda pr: "_verified_codex_pr_origin" not in pr)
+    worker = asyncio.create_task(engine._worker_loop(REPO, 0))
+    try:
+        elapsed = 59.998
+        await engine._enqueue_pending_invalidations(REPO)
+        async with asyncio.timeout(5):
+            await engine.queue.join()
+        assert sends == [403]
+        (refused,) = refusals
+        assert refused.reason == "rate_limit_cooldown"
+        assert refused.outcome.classification is GitHubApiOutcome.REFUSED
+        assert refused.outcome.delivery is DeliveryCertainty.DEFINITELY_NOT_SENT
+        assert refused.retry_at == epoch + 60
+        retained = engine.invalidations.get_deferred(identity)
+        assert retained is not None
+        assert (retained.identity, retained.generation) == (identity, initial.generation)
+        assert retained.reason == refused.reason
+        assert retained.api_origin == "https://api.github.com"
+        assert retained.retry_not_before >= refused.retry_at
+        assert engine.invalidations.pending_count(REPO) == 1
+        assert engine.invalidations.claim(REPO) is None
+        assert completed == next_checks == []
+        assert origins.get(number) == retained_origin
+        assert roles.get_by_pr(number) == retained_role
+
+        elapsed = retained.retry_not_before - epoch + 0.001
+        await engine._enqueue_pending_invalidations(REPO)
+        async with asyncio.timeout(5):
+            await engine.queue.join()
+        # Verify a real refresh and one downstream admission, without freezing
+        # the number of metadata reads performed by that admission.
+        assert 200 in sends
+        sends_after_resume = sends.copy()
+        assert len(refusals) == 1
+        assert next_checks == [(REPO, number, TASK)]
+        assert completed == [(identity, 1)]
+        assert engine.invalidations.pending_count(REPO) == 0
+        assert engine.invalidations.get_deferred(identity) is None
+        assert origins.get(number) == retained_origin
+        assert roles.get_by_pr(number) == retained_role
+        await engine._enqueue_pending_invalidations(REPO)
+        assert engine.queue.empty()
+        assert sends == sends_after_resume
+        assert completed == [(identity, 1)]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["raw-http", "typed-outcome"])

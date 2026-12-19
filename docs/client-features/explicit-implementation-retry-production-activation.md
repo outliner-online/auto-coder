@@ -14,7 +14,7 @@ processing, `--only`, and `--only --force` remain suppressed after a completed
 start. The same request and attempt are passed to the local or cloud handoff
 journal, so adapter replay cannot allocate another attempt or creation.
 
-A different CLI invocation has a new request identity even when its text is
+The [stopped Cloud follow-up](codex-exec-cloud.md#operator-follow-up-for-a-stopped-managed-issue) binds one retry to its original job and refuses a second invocation. For ordinary retries a different CLI invocation has a new request identity even when its text is
 identical. A still-pending request whose creation outcome is not known blocks a
 second grant and is named in the diagnostic. Command diagnostics distinguish
 that deferral from historical-generation suppression, and the existing
@@ -42,3 +42,12 @@ perform this retirement. `issue.retry-predecessor-retirement` reports
 Run `bash scripts/test.sh tests/test_stopped_issue_retry.py` for stopped-runner
 recovery, protected live/unknown/result states, concurrent resume, durable
 retirement replay, and the mounted dashboard detail projection.
+
+A stopped Cloud follow-up reuses the original lifetime Issue slot even
+at capacity. Finishing execution can leave both `admission_pending` and
+`admission_established` true. The pending marker retains the hierarchy
+for revalidation. The controller checks the established owner incarnation,
+generation, settled job and dispatch claim, then atomically checks the
+reservation again before starting the successor. An unestablished pending
+intake, replacement owner, active execution, PR or provider session blocks
+the follow-up. Do not clear either flag manually.

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 # and must never be injected as defaults.
 REQUIRED_OPTIONS_BY_BACKEND = {
     "codex": [],
+    "codex-exec-cloud": [],
     "claude": ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
     "antigravity": ["--dangerously-skip-permissions"],
     "auggie": ["--print"],
@@ -271,6 +272,8 @@ class BackendConfig:
     url: Optional[str] = None
     # Codex Cloud environment and best-of-N task settings
     environment_id: Optional[str] = None
+    # Runtime provenance only. A merged value can otherwise come from the global file.
+    environment_repository: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     attempts: int = 1
     # For custom configurations
     extra_args: Dict[str, Any] = field(default_factory=dict)
@@ -514,6 +517,7 @@ class LLMBackendConfiguration:
         if "backend_cloud" in base_data:
             raise ValueError(f"Retired key 'backend_cloud' is present in {config_path}; move ordinary selection to [backend]")
         effective_data = base_data
+        explicit_environments: set[str] = set()
 
         # If repo_name is provided, check for repository-specific override
         if repo_name:
@@ -532,9 +536,17 @@ class LLMBackendConfiguration:
                 if "backend_cloud" in override_data:
                     raise ValueError(f"Retired key 'backend_cloud' is present in {override_path}; move ordinary selection to [backend]")
                 effective_data = deep_merge_config_dict(base_data, override_data)
+                overrides = override_data.get("backends")
+                for name, settings in overrides.items() if isinstance(overrides, dict) else ():
+                    if isinstance(settings, dict) and "environment_id" in settings:
+                        explicit_environments.add(name)
 
         try:
-            return cls._load_from_data(effective_data, config_path=config_path)
+            config = cls._load_from_data(effective_data, config_path=config_path)
+            for name in explicit_environments:
+                if name in config.backends:
+                    config.backends[name].environment_repository = repo_name
+            return config
         except Exception as e:
             if isinstance(e, ValueError):
                 raise
@@ -625,6 +637,12 @@ class LLMBackendConfiguration:
         # Helper to parse a backend config dict
         def parse_backend_config(name: str, config_data: dict) -> BackendConfig:
             # Set explicit flags based on whether options were actually specified in config
+            # Built-in names select their own factory. Do not let the ordinary
+            # provider route disagree with it during migration to exec --cloud.
+            declared_type = config_data.get("backend_type") or name
+            if name != declared_type and "codex-exec-cloud" in (name, declared_type) and (name in REQUIRED_OPTIONS_BY_BACKEND or name in TASK_ONLY_BACKEND_TYPES):
+                raise ValueError(f"Built-in backend '{name}' cannot select backend_type '{declared_type}'. Configure a separate alias instead.")
+
             options_explicitly_set = "options" in config_data
             options_for_noedit_explicitly_set = "options_for_noedit" in config_data
 
@@ -1476,6 +1494,10 @@ class LLMBackendConfiguration:
             return self.backend_pr_adversarial_validation
         if self.backend_strong_pr_adversarial_validation and self.backend_strong_pr_adversarial_validation.name == backend_name:
             return self.backend_strong_pr_adversarial_validation
+        # Resolve explicit selection without adding a metered cloud provider to
+        # the implicit pool returned by get_active_backends().
+        if backend_name == "codex-exec-cloud":
+            return BackendConfig(name=backend_name)
         return None
 
     def get_active_backends(self) -> List[str]:

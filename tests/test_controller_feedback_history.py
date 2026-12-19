@@ -105,7 +105,7 @@ def feedback_fixture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Feedbac
     monkeypatch.setattr(github, "add_comment_to_pr", lambda _repo, _pr, body: fixture.publications.append(body))
     monkeypatch.setattr(provider, "send_followup", send)
     monkeypatch.setattr(provider, "get_task", lambda *_: None)
-    monkeypatch.setattr(processor, "_resolve_cloud_task_origin", lambda *_: CloudTaskOriginResolution(origin=CloudTaskOrigin("claude-routine", TASK, provider)))
+    monkeypatch.setattr(processor, "_resolve_cloud_task_origin", lambda *_, review_route: CloudTaskOriginResolution(origin=CloudTaskOrigin("claude-routine", TASK, provider, review_route=review_route)))
     monkeypatch.setattr(processor, "_read_review_repair_routing_metadata", lambda *_: None)
     monkeypatch.setattr(processor, "_cloud_review_repair_state_path", lambda *_: fixture.state_path)
     return fixture

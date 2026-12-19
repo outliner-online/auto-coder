@@ -2438,7 +2438,10 @@ class TestAdversarialValidationPRFlow:
         ):
             first, _, actions = review("first", [publication, sibling])
             assert first.result == "INCONCLUSIVE", actions
-            original, unresolved = first.requirement_observations
+            original, unresolved, trace = first.requirement_observations
+            assert (trace.requirement_id, trace.scope, trace.remaining_question, trace.outcome) == (requirement.requirement_id, "Offer recovery trace", "Offer recovery trace", "UNINSPECTED")
+            assert trace.observation_id not in {original.observation_id, unresolved.observation_id}
+            assert (trace.assessment_head_sha, trace.assessment_base_sha, trace.assessment_validation_snapshot) == ("head-a", "base-a", "snapshot-a")
             assert (original.requirement_id, original.requirement_text, original.scope, original.outcome, original.evidence, original.evidence_source) == (requirement.requirement_id, requirement.text, publication["scope"], "ESTABLISHED", publication["evidence"], publication["evidence_source"])
             assert (unresolved.scope, unresolved.outcome, unresolved.evidence, unresolved.remaining_question, unresolved.limiting_condition) == (sibling["scope"], "PARTIAL", sibling["evidence"], sibling["remaining_question"], sibling["limiting_condition"])
             assert original.observation_id != unresolved.observation_id
@@ -2446,16 +2449,17 @@ class TestAdversarialValidationPRFlow:
             assert (original.observed_head_sha, original.observed_base_sha, original.validation_snapshot, original.requirement_manifest_identity, original.provenance) == ("head-a", "base-a", "snapshot-a", "manifest-a", "first/codex/strong")
             reopened = ReviewerSessionRegistry(state_path).get("owner/repo", 100, "first", "codex", "strong")
             assert reopened is not None
-            assert reopened.requirement_observations == [original, unresolved]
+            assert reopened.requirement_observations == [original, unresolved, trace]
 
             _, prompt, _ = review("duplicate", [publication, sibling])
-            assert projected(prompt) == [asdict(original), asdict(unresolved)]
+            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(trace)]
             conflict = {**publication, "outcome": "VIOLATED", "evidence": "publication restart lost state", "evidence_source": "contrary publication trace"}
             contrary, prompt, _ = review("conflict", [conflict], verdict="PASS")
-            assert projected(prompt) == [asdict(original), asdict(unresolved)]
+            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(trace)]
             assert contrary.result == "INCONCLUSIVE"
             assert contrary.requirement_coverage[0].status == "UNVERIFIED"
             opposing = contrary.requirement_observations[0]
+            assert (opposing.observation_id, opposing.evidence_outcome, opposing.evidence) == (original.observation_id, "VIOLATED", conflict["evidence"])
 
             before = state_path.read_bytes()
             _, _, actions = review("stale", [{**sibling, "evidence": "unaccepted stale evidence"}], superseded=True)
@@ -2474,8 +2478,11 @@ class TestAdversarialValidationPRFlow:
             }
             affected = {**sibling, "evidence": "changed reservation path inspected", "evidence_source": "reservation trace at head-b"}
             changed, prompt, _ = review("changed", [carried, affected])
-            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(opposing)]
-            retained, current_sibling = changed.requirement_observations
+            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(trace), asdict(opposing)]
+            assert changed.result == "INCONCLUSIVE"
+            retained, current_sibling, current_trace = changed.requirement_observations
+            assert (current_trace.observation_id, current_trace.remaining_question, current_trace.outcome) == (trace.observation_id, "Offer recovery trace", "UNINSPECTED")
+            assert (current_trace.assessment_head_sha, current_trace.assessment_base_sha, current_trace.assessment_validation_snapshot) == ("head-b", "base-b", "snapshot-b")
             assert (retained.evidence_origin_id, retained.observed_head_sha, retained.observed_base_sha, retained.validation_snapshot, retained.requirement_manifest_identity) == (original.evidence_origin_id, "head-a", "base-a", "snapshot-a", "manifest-a")
             assert (retained.assessment_head_sha, retained.assessment_base_sha, retained.assessment_validation_snapshot) == ("head-b", "base-b", "snapshot-b")
             assert current_sibling.outcome == "PARTIAL"
@@ -2485,8 +2492,9 @@ class TestAdversarialValidationPRFlow:
             assert current_sibling.observation_id == unresolved.observation_id
             assert current_sibling.evidence_origin_id != unresolved.evidence_origin_id
 
-            _, prompt, _ = review("restarted", [])
-            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(opposing), asdict(retained), asdict(current_sibling)]
+            restarted, prompt, _ = review("restarted", [])
+            assert restarted.result == "INCONCLUSIVE"
+            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(trace), asdict(opposing), asdict(retained), asdict(current_sibling), asdict(current_trace)]
             assert "unaccepted stale evidence" not in prompt
             merge_pr.assert_not_called()
             assert dedicated_reviewer_publication.call_count == 5
@@ -3926,15 +3934,16 @@ class TestAdversarialValidationPRFlow:
 class TestAtomicMergeSHAPrecondition:
     """Test atomic SHA precondition enforcement in _merge_pr."""
 
+    # Import the adapter before patching the factory it binds at module load.
     @patch("auto_coder.pr_processor.has_unresolved_review_threads", return_value=False)
-    @patch("auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
+    @patch("auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.pr_processor._close_linked_issues")
     def test_merge_pr_supplies_sha_precondition_to_github_api(
         self,
         mock_close_issues,
-        mock_get_ghapi,
         mock_get_ghapi_adapter,
+        mock_get_ghapi,
         mock_threads,
         tmp_path,
     ):
@@ -3974,7 +3983,7 @@ class TestAtomicMergeSHAPrecondition:
             merge_method="squash",
             sha="abc123456789",
         )
-        mock_close_issues.assert_called_once_with("owner/repo", 100, client)
+        mock_close_issues.assert_called_once_with("owner/repo", 100, client, confirmed_merge_commit_sha="mergedsha")
 
     @patch("auto_coder.pr_processor.has_unresolved_review_threads", return_value=False)
     @patch("auto_coder.merge_operation_adapter.get_ghapi_client")

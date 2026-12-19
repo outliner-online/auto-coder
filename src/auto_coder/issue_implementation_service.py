@@ -207,17 +207,20 @@ class IssueImplementationService:
                     self._routing.record_implementation_not_started(request.repository, request.target_number, generation, result.error or "all dispatch candidates confirmed not started")
                     if ports.record_not_started is not None:
                         ports.record_not_started(generation, result.error)
-                    released = False
-                    with self._slots.serialize(owner):
-                        try:
-                            runs = CloudRunRepository(request.repository).list_for_issue(owner.number)
-                            binding = CloudManager(request.repository).read_bindings_strict().get(str(owner.number))
-                            if not runs and binding is None:
-                                released = self._slots.release_unbound_idle_owner(owner)
-                        except Exception as exc:
-                            logger.warning("Retaining {} after rejected Cloud submission: cannot confirm absent provider ownership: {}", owner.key, exc)
-                    if ports.record_release is not None:
-                        ports.record_release(released)
+                    # The typed read wait settles only its exact operation and
+                    # publication role. Preserve the owner's other accounting.
+                    if result.dispatch_result is None or result.dispatch_result.read_deferral is None:
+                        released = False
+                        with self._slots.serialize(owner):
+                            try:
+                                runs = CloudRunRepository(request.repository).list_for_issue(owner.number)
+                                binding = CloudManager(request.repository).read_bindings_strict().get(str(owner.number))
+                                if not runs and binding is None:
+                                    released = self._slots.release_unbound_idle_owner(owner)
+                            except Exception as exc:
+                                logger.warning("Retaining {} after rejected Cloud submission: cannot confirm absent provider ownership: {}", owner.key, exc)
+                        if ports.record_release is not None:
+                            ports.record_release(released)
                 if not owner_existed and result.actions == ["Skipped - another instance started processing (@auto-coder label added)"]:
                     self._slots.release_unbound_idle_owner(owner)
                 if ports.reconcile_after_dispatch:

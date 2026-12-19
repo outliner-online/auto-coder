@@ -39,3 +39,33 @@ exercises the actual local-client observation boundary, negative read-only and
 pre-boundary cases, exact-marker ambiguity reconciliation, unavailable reads,
 post-settlement recovery, attempt-parser isolation, and a barrier-synchronized
 transactional publisher contest.
+
+Indeterminate comment readbacks reserve a per-notification 60-second eligibility
+window in the authoritative local-job SQLite row before strict GitHub I/O. A
+successful non-match or read failure extends that deadline to at least 60 seconds
+after completion; typed GitHub deferrals also retain their later retry deadline.
+Ordinary repeated polls and store/controller reopen cannot shorten it. A crashed
+read reservation becomes eligible again at its retained deadline. Old databases
+receive a zero-default deadline, allowing their first recovery without a reset.
+The deadline-column migration first probes the schema without acquiring a writer
+lock, so opening an already-migrated WAL database remains possible while another
+caller holds a writer transaction. Only a missing column acquires a short SQLite
+writer transaction, rechecks the schema, and adds the column if still absent.
+Concurrent constructors opening an older database serialize this migration and
+preserve the retained notifications. Unrelated database errors still propagate.
+Eligibility is claimed atomically, so competing controllers cannot consume the
+same due slot. The shared GitHub governor still gates every eligible read.
+
+Missing or unavailable comments preserve indeterminate delivery and the original
+diagnostic/receipt; only the existing exact marker confirms it. Pending and
+definitely-unsent notifications retain their normal send paths, independent of
+other notification identities, repository, Issue open/closed state or job
+settlement. This does not alter runner polling, implementation admission,
+capacity, provider execution, or external publication providers.
+`tests/test_local_issue_start_notification_pacing.py` drives ordinary runner polls
+through the real Issue adapter, notifier, strict GitHub client and fake physical
+HTTP transport with controlled time and temporary SQLite stores. It covers
+non-match, restart, read failure, governor deferral, eventual confirmation,
+legacy-row migration (including two concurrent missing-column probes), mature
+store opens under writer contention, independent send paths and concurrent
+read-slot claims.

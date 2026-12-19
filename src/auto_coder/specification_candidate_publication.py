@@ -91,20 +91,40 @@ def _checkout_objects(checkout: Path, repository: str, *commits: str, github: Gi
         try:
             _git(checkout, "cat-file", "-e", sha + "^{commit}")
         except subprocess.CalledProcessError:
-            if isinstance(github, GitHubClient) and getattr(github, "_auth_provider", None) is not None:
-                credential = github._credential_for(repository, {"contents": "read"})
-                if credential.repository.casefold() != repository.casefold() or credential.api_origin != "https://api.github.com" or not credential.token:
-                    raise ValueError("No matching repository credential for the requested Git object")
-                remote = f"https://github.com/{repository}.git"
-                auth = base64.b64encode(("x-access-token:" + credential.token).encode()).decode("ascii")
-                # The read credential applies only to this fetch and this repository URL.
-                env = {**os.environ, "AUTO_CODER_GIT_READ_HEADER": "Authorization: Basic " + auth, "GIT_TERMINAL_PROMPT": "0"}
-                result = subprocess.run(["git", "--no-replace-objects", "--config-env=http." + remote + ".extraHeader=AUTO_CODER_GIT_READ_HEADER", "-c", "http.followRedirects=false", "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, sha], cwd=checkout, capture_output=True, env=env)
-                if result.returncode:
-                    raise RuntimeError(f"Could not fetch the recorded Git object from {repository}")
-            else:
-                _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "origin", sha)
+            _fetch_objects(checkout, repository, (sha,), github=github)
             _git(checkout, "cat-file", "-e", sha + "^{commit}")
+
+
+def _fetch_objects(checkout: Path, repository: str, objects: tuple[str, ...], *, github: GitHubClient | None = None, timeout: float = 120, full_commit: bool = False) -> None:
+    """Acquire named objects through the existing repository-scoped read authority."""
+    remote = f"https://github.com/{repository}.git"
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    options = ["-c", "http.followRedirects=false"]
+    fetch_options: list[str] = []
+    if full_commit:
+        if len(objects) != 1:
+            raise ValueError("Full product acquisition requires one exact commit")
+        _sha(objects[0])
+        # This mode is used only in an empty disposable repository, never in P.
+        options += ["-c", "fetch.unpackLimit=1", "-c", "pack.threads=1"]
+        fetch_options = ["--depth=1", "--no-filter", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-commit-graph"]
+    if isinstance(github, GitHubClient) and getattr(github, "_auth_provider", None) is not None:
+        credential = github._credential_for(repository, {"contents": "read"})
+        if credential.repository.casefold() != repository.casefold() or credential.api_origin != "https://api.github.com" or not credential.token:
+            raise ValueError("No matching repository credential for the requested Git object")
+        auth = base64.b64encode(("x-access-token:" + credential.token).encode()).decode("ascii")
+        # The read credential applies only to this fetch and this repository URL.
+        env["AUTO_CODER_GIT_READ_HEADER"] = "Authorization: Basic " + auth
+        options += ["--config-env=http." + remote + ".extraHeader=AUTO_CODER_GIT_READ_HEADER"]
+    result = subprocess.run(
+        ["git", "--no-replace-objects", *options, "fetch", "--no-tags", "--no-write-fetch-head", *fetch_options, "--", remote, *objects],
+        cwd=checkout,
+        capture_output=True,
+        env=env,
+        timeout=timeout,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not fetch the recorded Git objects from {repository}")
 
 
 def _changed_paths(binding: WorkflowPrBinding, checkout: Path, base: str, head: str) -> tuple[str, ...]:
@@ -241,6 +261,8 @@ class SpecificationCandidatePublisher:
         source_sha: str,
         documents: Mapping[int, str],
         expected_head: str,
+        *,
+        authorize: Callable[[], object] | None = None,
     ) -> WorkflowPrBinding:
         """Draft at the expected S base or repair at the expected candidate head.
 
@@ -259,9 +281,9 @@ class SpecificationCandidatePublisher:
         lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)
         with file_lock(lock):
-            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions)
+            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions, authorize)
 
-    def _publish_reserved(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]]) -> WorkflowPrBinding:
+    def _publish_reserved(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]], authorize: Callable[[], object] | None) -> WorkflowPrBinding:
         repository = binding.repository
         owner, repo = repository.split("/")
         api = self.github.api_for(repository, required_permissions={"contents": "write", "pull_requests": "write"}, extra_headers={"Cache-Control": "no-cache"})
@@ -279,6 +301,8 @@ class SpecificationCandidatePublisher:
 
         branch = binding.head_ref
         headline, message = _message(binding, source_sha, additions)
+        if authorize:
+            authorize()
         planned = _planned_tree(api, owner, repo, expected_head, additions)
         try:
             ref = api.git.get_ref(owner, repo, "heads/" + branch)
@@ -289,7 +313,11 @@ class SpecificationCandidatePublisher:
                 raise RuntimeError("Candidate branch is missing or the specification base changed") from exc
             # Publish the first complete tree atomically. A branch already
             # present at the base SHA is never adopted as ours by coincidence.
+            if authorize:
+                authorize()
             first = api.git.create_commit(owner, repo, message=headline + "\n\n" + message, tree=planned, parents=[expected_head])
+            if authorize:
+                authorize()
             ref = api.git.create_ref(owner, repo, ref="refs/heads/" + branch, sha=_sha(first["sha"]))
         current = _sha(ref["object"]["sha"])
         if current != expected_head:
@@ -307,17 +335,21 @@ class SpecificationCandidatePublisher:
                 "message": {"headline": headline, "body": message},
                 "fileChanges": {"additions": additions},
             }
+            if authorize:
+                authorize()
             result = self.github.graphql_query(_COMMIT, {"input": commit_input}, repo_name=repository, required_permissions={"contents": "write"})
             current = _sha(result["data"]["createCommitOnBranch"]["commit"]["oid"])
-        return self._confirm_pr(binding, ledger, current, number if existing is not None else None)
+        return self._confirm_pr(binding, ledger, current, number if existing is not None else None, authorize)
 
-    def _confirm_pr(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, current: str, number: int | None) -> WorkflowPrBinding:
+    def _confirm_pr(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, current: str, number: int | None, authorize: Callable[[], object] | None) -> WorkflowPrBinding:
         repository, branch = binding.repository, binding.head_ref
         if number is None:
             owner, repo = repository.split("/")
             api = self.github.api_for(repository, required_permissions={"pull_requests": "write"})
             marker = f"<!-- specification-binding:{binding.binding_id} -->"
             issues = ", ".join(f"{binding.implementation_repository}#{number}" for number in binding.members)
+            if authorize:
+                authorize()
             created = api.pulls.create(owner, repo, title=f"Change specification for {issues}", body=f"{marker}\n\nSpecification for {issues}.", head=branch, base=binding.target_branch)
             number = created["number"]
         observed, _ = _native_pr(self.github, binding, number)
@@ -328,7 +360,7 @@ class SpecificationCandidatePublisher:
             raise RuntimeError(confirmed.diagnostic or "Could not confirm the specification PR")
         return confirmed.binding
 
-    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path) -> WorkflowPrBinding | None:
+    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path, *, allow_create: bool = True, authorize: Callable[[], object] | None = None) -> WorkflowPrBinding | None:
         """Resume an attributable original publication without asking a model to recreate its bytes."""
         _sha(source_sha)
         product, spec = pair.implementation, pair.specification
@@ -385,9 +417,11 @@ class SpecificationCandidatePublisher:
             number = existing["number"] if existing is not None else None
             if number is not None:
                 _native_pr(self.github, binding, number)
+            elif not allow_create:
+                return None
             elif head != first:
                 raise RuntimeError("Unpublished specification branch changed after its original commit")
-            return self._confirm_pr(binding, ledger, head, number)
+            return self._confirm_pr(binding, ledger, head, number, authorize)
 
     def previous_documents(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> dict[int, str]:
         """Read first-parent documents verbatim, including contracts needing repair."""
@@ -450,10 +484,14 @@ class SpecificationCandidatePublisher:
             return False
         return self.reviewer_for(binding.repository).get_identity().matches_login(login)
 
+    @staticmethod
+    def findings_body(binding: WorkflowPrBinding, expected_head: str, body: str) -> str:
+        return f"<!-- specification-findings:{binding.binding_id}:{expected_head} -->\n\n{body}"
+
     def publish_findings(self, binding: WorkflowPrBinding, expected_head: str, body: str) -> int:
         """Reconcile or publish one authenticated COMMENT review pinned to the candidate commit."""
         number, _ = self._current(binding, expected_head)
-        body = f"<!-- specification-findings:{binding.binding_id}:{expected_head} -->\n\n{body}"
+        body = self.findings_body(binding, expected_head, body)
         reviewer = self.reviewer_for(binding.repository)
         lock = lock_path(binding.repository, self.ledger_for(binding.repository).path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)

@@ -320,6 +320,11 @@ class ReviewEffectRepository:
             raw = self._read()["operations"].get(operation_id)
             return self._from_raw(raw) if isinstance(raw, dict) else None
 
+    def has_unfinished_effect(self, pr_number: int) -> bool:
+        """A reserved, retryable or uncertain operation still requires reconciliation."""
+        with self._locked():
+            return any(raw["repository"] == self.repo_name and raw["pr_number"] == pr_number and raw["status"] not in {CONFIRMED, RETIRED} for raw in self._read()["operations"].values())
+
     def confirmed_strong_publications(self, pr_number: int, round_id: str) -> tuple[EffectOperation, ...]:
         """Recover immutable root-marker identities after findings change status."""
         with self._locked():

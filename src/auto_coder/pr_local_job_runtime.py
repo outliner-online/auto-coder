@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -62,13 +63,17 @@ def build_pr_local_job_adapters(
     from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
     from .local_ci_repair_job import LocalCIRepairJobPorts, build_local_ci_repair_job_adapter
     from .pr_processor import (
+        _has_local_implementation_origin,
         _has_retired_provider_bot_origin,
         _is_codex_or_claude_pr,
         _is_dependabot_pr,
+        _is_dependency_bot_login,
+        _is_feature_slotless_dependabot_pr,
         _is_local_llm_pr,
         build_durable_ci_correction,
     )
     from .pr_repair_guard import check_pr_repair_exhaustion
+    from .utils import get_pr_author_login
 
     def explicit_local_checkout(job: Any) -> bool:
         try:
@@ -77,8 +82,45 @@ def build_pr_local_job_adapters(
             return False
         return isinstance(payload, dict) and payload.get("explicit_local_checkout") is True
 
-    def conflict_route(_job: object, metadata: dict[str, Any]) -> bool:
-        return not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
+    def participating_dependabot(job: Any, metadata: dict[str, Any]) -> bool:
+        return _is_feature_slotless_dependabot_pr(metadata) and store.get_dependabot_repair_participation_strict(job.repository, job.target_number) is not None
+
+    def ci_route(job: Any, metadata: dict[str, Any]) -> bool:
+        if not assess_pr_automation(github_client, job.repository, job.target_number).allowed:
+            return False
+        if explicit_local_checkout(job):
+            return True
+
+        # The strict REST reader validates the PR number, not the author.
+        # An alias must never replace a missing or contradictory live login.
+        user = metadata.get("user")
+        if not isinstance(user, dict):
+            return False
+        login = user.get("login")
+        if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\[bot\])?", login, re.ASCII | re.IGNORECASE):
+            return False
+        login = login.lower()
+        if (get_pr_author_login(metadata) or "").lower() != login:
+            return False
+        if participating_dependabot(job, metadata):
+            return True
+        if not login.endswith("[bot]"):
+            return user.get("type", "User") == "User" and _is_local_llm_pr(metadata)
+
+        # Require the live bot account ID, never a fallback author_id.
+        account_id = user.get("id")
+        if type(account_id) is not int or account_id <= 0 or _is_dependency_bot_login(login):
+            return False
+        if not _has_local_implementation_origin(metadata) or _has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata):
+            return False
+        identity = github_client.get_authenticated_controller_identity(job.repository)
+        if identity is None or not identity.login or identity.account_id is None:
+            return False
+        return _is_local_llm_pr(metadata, identity)
+
+    def conflict_route(job: Any, metadata: dict[str, Any]) -> bool:
+        participating = participating_dependabot(job, metadata)
+        return participating or not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
 
     def conflict_authority(job: Any, _metadata: dict[str, Any]) -> bool:
         """Refresh every revocable execution-time conflict authority."""
@@ -114,7 +156,7 @@ def build_pr_local_job_adapters(
         source=lambda _job: PRRepairSource(repository_path or Path.cwd()),
         github_client=lambda _job: github_client,
         authority=lambda client, repository, number, head: current_ci_failure_authority(client, repository, number, head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())),
-        local_route=lambda job, metadata: assess_pr_automation(github_client, job.repository, job.target_number).allowed and (explicit_local_checkout(job) or _is_local_llm_pr(metadata)),
+        local_route=ci_route,
         correction=lambda job, prepared: build_durable_ci_correction(job, prepared, github_client, config),
     )
     return {

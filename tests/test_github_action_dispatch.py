@@ -16,7 +16,7 @@ def test_pending_label_fences_each_manual_dispatch_effect(allowed_effects, expec
     controller = MagicMock()
     api = controller.api_for.return_value
     rejection = httpx.HTTPStatusError("workflow trigger missing", request=httpx.Request("POST", "https://api.github.com"), response=httpx.Response(422))
-    api.actions.create_workflow_dispatch.side_effect = [rejection, None]
+    api.side_effect = [rejection, None]
     api.repos.get_content.return_value = {"content": base64.b64encode(b"name: CI\non:\n  push:\n").decode(), "sha": "workflow-sha"}
     paused = PRGuardDecision("paused", PENDING_LABEL_REASON)
     guard = MagicMock(side_effect=[PRGuardDecision("allowed")] * allowed_effects + [paused])
@@ -24,7 +24,7 @@ def test_pending_label_fences_each_manual_dispatch_effect(allowed_effects, expec
         result = trigger_workflow_dispatch("owner/repo", "ci.yml", "feature", controller, new_effect_guard=guard)
     assert result.refusal == paused
     assert result.outcome is DispatchOutcome.REJECTED
-    assert api.actions.create_workflow_dispatch.call_count == expected_dispatches
+    assert api.call_count == expected_dispatches
     assert api.repos.create_or_update_file_contents.call_count == expected_updates
 
 
@@ -53,20 +53,12 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
 
         # Verify
         mock_gh_client_cls.get_instance.return_value.api_for.assert_called_once_with(repo_name, required_permissions={"actions": "write"})
-        mock_api.actions.create_workflow_dispatch.assert_called_once()
-        args, kwargs = mock_api.actions.create_workflow_dispatch.call_args
-
-        # Verify positional args (owner, repo, workflow_id)
-        self.assertEqual(args[0], "owner")
-        self.assertEqual(args[1], "repo")
-        self.assertEqual(args[2], "ci.yml")
-
-        # Verify 'ref' is passed as keyword argument
-        self.assertIn("ref", kwargs)
-        self.assertEqual(kwargs["ref"], "main")
-
-        # Ensure it was NOT passed positionally (should only be 3 args)
-        self.assertEqual(len(args), 3, "Should not have 4th positional argument")
+        mock_api.assert_called_once_with(
+            "/repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches",
+            "POST",
+            route={"owner": "owner", "repo": "repo", "workflow_id": "ci.yml"},
+            data={"ref": "main", "return_run_details": True},
+        )
 
     @patch("auto_coder.util.github_action.GitHubClient")
     def test_trigger_workflow_dispatch_fallback(self, mock_gh_client_cls):
@@ -84,7 +76,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
         # _extract_http_status_code).
         rejection = Exception("422 Unprocessable Entity")
         rejection.status_code = 422
-        mock_api.actions.create_workflow_dispatch.side_effect = [rejection, None]  # First call fails  # Second call succeeds
+        mock_api.side_effect = [rejection, {"workflow_run_id": 71}]  # First call fails  # Second call succeeds
 
         # Mock get_content to return file without workflow_dispatch
         import base64
@@ -101,9 +93,10 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
 
         # Verify
         self.assertTrue(result)
+        self.assertEqual(result.workflow_run_id, 71)
 
         # Check create_workflow_dispatch called twice
-        self.assertEqual(mock_api.actions.create_workflow_dispatch.call_count, 2)
+        self.assertEqual(mock_api.call_count, 2)
 
         # Check get_content called
         mock_api.repos.get_content.assert_called_once_with("owner", "repo", ".github/workflows/ci.yml", ref=ref)
@@ -138,7 +131,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
         # infers a status from free-form exception text.
         rejection = Exception("422 Unprocessable Entity")
         rejection.status_code = 422
-        mock_api.actions.create_workflow_dispatch.side_effect = [rejection, None]  # First call fails  # Second call succeeds
+        mock_api.side_effect = [rejection, {"workflow_run_id": 71}]  # First call fails  # Second call succeeds
 
         # Mock get_content to return file with duplicate workflow_dispatch
         import base64
@@ -155,6 +148,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
 
         # Verify
         self.assertTrue(result)
+        self.assertEqual(result.workflow_run_id, 71)
 
         # Check create_or_update_file_contents called
         mock_api.repos.create_or_update_file_contents.assert_called_once()
@@ -172,7 +166,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
 
         rejection = Exception("404 Not Found")
         rejection.status_code = 404
-        mock_api.actions.create_workflow_dispatch.side_effect = rejection
+        mock_api.side_effect = rejection
 
         result = trigger_workflow_dispatch("owner/repo", "ci.yml", "main", mock_gh_client_cls.get_instance.return_value)
 
@@ -185,7 +179,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
         mock_api = MagicMock()
         mock_gh_client_cls.get_instance.return_value.api_for.return_value = mock_api
 
-        mock_api.actions.create_workflow_dispatch.side_effect = ConnectionResetError("connection reset by peer")
+        mock_api.side_effect = ConnectionResetError("connection reset by peer")
 
         result = trigger_workflow_dispatch("owner/repo", "ci.yml", "main", mock_gh_client_cls.get_instance.return_value)
 
@@ -202,7 +196,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
         mock_gh_client_cls.get_instance.return_value.api_for.return_value = mock_api
 
         transport_error = ConnectionError("illegal header line: bytearray(b'X-Error: 404 Not Found\\x00')")
-        mock_api.actions.create_workflow_dispatch.side_effect = transport_error
+        mock_api.side_effect = transport_error
 
         result = trigger_workflow_dispatch("owner/repo", "ci.yml", "main", mock_gh_client_cls.get_instance.return_value)
 
@@ -218,7 +212,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
         mock_gh_client_cls.get_instance.return_value.api_for.return_value = mock_api
 
         transport_error = ConnectionError("illegal header line: bytearray(b'X-Error: 422 Unprocessable Entity\\x00')")
-        mock_api.actions.create_workflow_dispatch.side_effect = transport_error
+        mock_api.side_effect = transport_error
 
         result = trigger_workflow_dispatch("owner/repo", "ci.yml", "main", mock_gh_client_cls.get_instance.return_value)
 
@@ -226,7 +220,7 @@ class TestTriggerWorkflowDispatch(unittest.TestCase):
         self.assertEqual(result.outcome, DispatchOutcome.INDETERMINATE)
         mock_api.repos.get_content.assert_not_called()
         mock_api.repos.create_or_update_file_contents.assert_not_called()
-        self.assertEqual(mock_api.actions.create_workflow_dispatch.call_count, 1)
+        self.assertEqual(mock_api.call_count, 1)
 
 
 class TestTriggerWorkflowDispatchRealHttpAdapter(unittest.TestCase):

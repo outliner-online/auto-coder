@@ -133,6 +133,7 @@ class IssueRetryAdmissionService:
         bypass_capacity: bool = False,
     ) -> IssueRetryAdmission:
         """Acquire one existing request without performing provider submission."""
+        retained_issue = None
         authority: Optional[ImplementationRetryRequest] = None
         try:
             if origin is IssueRetryOrigin.STALE_JULES:
@@ -153,8 +154,16 @@ class IssueRetryAdmissionService:
                     )
                 with self._slots.serialize(ImplementationOwner("issue", target_number)):
                     authority = self._routing.retry_request(request_id)
+                    if request_id.startswith("cloud-followup-"):
+                        from .cloud_issue_followup import stopped_job
+
+                        if authority is not None:
+                            return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, "Cloud follow-up already admitted")
+                        retained_issue = stopped_job(self._local_jobs or LocalJobStore(), repository, target_number, request_id.removeprefix("cloud-followup-"))
+                        if retained_issue.owner_generation != generation or not self._slots.matches_retained_issue(retained_issue):
+                            return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, None, "Stopped Cloud Issue ownership changed or competing work exists")
                     if authority is None or authority.status == "pending":
-                        predecessors, reason = self._stopped_predecessors(repository, target_number)
+                        predecessors, reason = ((), None) if retained_issue else self._stopped_predecessors(repository, target_number)
                         if reason is not None:
                             return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, reason)
                         authority = self._routing.accept_retry_request(request_id, repository, target_number, generation)
@@ -171,6 +180,7 @@ class IssueRetryAdmissionService:
                 authority.request_id,
                 github_client=github_client,
                 bypass_capacity=bypass_capacity if origin is IssueRetryOrigin.MANUAL else False,
+                retained_issue=retained_issue,
             )
         except (ImplementationHierarchyConflict, ImplementationHierarchyUnavailable, ImplementationSlotUnavailable):
             # These classifications are part of the engine's ownership-boundary

@@ -53,6 +53,13 @@ def test_real_startup_owner_discovery_never_fetches_documentary_issue(tmp_path, 
         monkeypatch.setattr(engine, name, idle)
     monkeypatch.setattr(engine, "_worker_loop", lane)
 
+    async def specification_lane(repository):
+        assert engine.startup_reconciled
+        lanes.append("specification")
+        await idle()
+
+    monkeypatch.setattr(engine, "_specification_progression_loop", specification_lane)
+
     async def startup():
         task = asyncio.create_task(engine.start_automation("outliner-online/auto-coder", concurrency=1))
         try:
@@ -62,12 +69,12 @@ def test_real_startup_owner_discovery_never_fetches_documentary_issue(tmp_path, 
                 assert not engine.startup_reconciled and lanes == []
             else:
                 for _ in range(200):
-                    if len(lanes) == 2:
+                    if len(lanes) == 3:
                         break
                     if task.done():
                         await task
                     await asyncio.sleep(0.01)
-                assert sorted(lanes) == ["issue", "pr"]
+                assert sorted(lanes) == ["issue", "pr", "specification"]
                 assert engine.startup_reconciled and engine.daemon_serving
                 github.get_open_entities_strict.assert_called_once_with("outliner-online/auto-coder")
         finally:
@@ -612,12 +619,19 @@ def test_draft_repair_holds_when_preflight_authority_changes(tmp_path, change, m
     _joined_draft_review_repair(tmp_path, monkeypatch, other_binding=True, change=change)
 
 
+def test_draft_issue_task_replacement_during_native_assignment_blocks_send(tmp_path, monkeypatch):
+    _joined_draft_review_repair(tmp_path, monkeypatch, other_binding=True, retained=True, change="assignment")
+
+
 def _joined_draft_review_repair(tmp_path, monkeypatch, *, other_binding, retained=False, change=""):
+    from types import SimpleNamespace
+
+    from auto_coder import claude_routine_client as claude
     from auto_coder.cloud_manager import CloudManager
     from auto_coder.execution_trace import Outcome
     from auto_coder.pr_processor import _adversarial_repair_outcome, _delegate_cloud_review_thread_repair, _resolve_pr_issue_numbers
     from auto_coder.speculative_jules_lifecycle import LifecycleDecision
-    from auto_coder.util.gh_cache import PullRequestRepairMetadata, ReviewThread, ReviewThreadComment
+    from auto_coder.util.gh_cache import PullRequestRepairMetadata, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 
     manager = CloudManager("owner/repo")
     assert manager.add_session(5459, "task-A", provider="claude-routine")
@@ -625,10 +639,17 @@ def _joined_draft_review_repair(tmp_path, monkeypatch, *, other_binding, retaine
         assert manager.add_session(5460, "task-B", provider="claude-routine")
     calls = []
 
-    class Transport:
-        def send_followup(self, task_id, prompt):
-            calls.append((task_id, prompt))
-            return True
+    # Keep the native sender and its final authority callback. Only the
+    # credential, usage observation and command boundary are synthetic.
+    def command(cmd, **kwargs):
+        assert cmd[:2] == ["claude", "-p"]
+        calls.append((cmd[2].removeprefix("--cloud="), cmd[3]))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def usage(*args, **kwargs):
+        if change == "assignment":
+            assert manager.add_session(5459, "task-C", provider="claude-routine")
+        return SimpleNamespace(available=True, insufficient=False)
 
     # Isolate draft repair association from the separately tested origin fence.
     # A narrative Issue mention must not replace the retained lifecycle provider.
@@ -641,6 +662,7 @@ def _joined_draft_review_repair(tmp_path, monkeypatch, *, other_binding, retaine
     github.get_issue_details.side_effect = lambda issue: issue
     _bind_adopted_draft(github, pr, monkeypatch)
     github.get_pull_request_metadata_strict.return_value = pr
+    github.get_pull_request_routing_metadata_strict = MagicMock(return_value=PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 5940, "open", pr["body"], "owner/repo", pr["head"]["ref"], pr["head"]["sha"]))
     github.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(head_ref=pr["head"]["ref"], head_sha=pr["head"]["sha"], base_ref="main")
     github.get_pr_comments.return_value = []
     config = AutomationConfig()
@@ -666,20 +688,28 @@ def _joined_draft_review_repair(tmp_path, monkeypatch, *, other_binding, retaine
         patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
         patch.object(engine, "refresh_review_adjudications"),
         patch("auto_coder.pr_processor._selected_local_backend_name", return_value=""),
-        patch("auto_coder.cloud_task_engine.CloudTaskEngine") as factory,
+        patch.object(claude.ClaudeRoutineClient, "get_task", return_value=None),
+        patch.object(claude, "resolve_claude_oauth_token_non_inference", return_value="fixture"),
+        patch.object(claude, "observe_claude_usage_strict", side_effect=usage) as quota,
+        patch.object(claude.CommandExecutor, "run_command", side_effect=command),
         patch.object(engine, "_process_single_candidate_reserved", side_effect=dispatch),
     ):
-        factory.return_value.get_client_for_provider.return_value = Transport()
         result = engine._process_single_candidate_unified("owner/repo", Candidate(type="pr", data=pr, priority=0), config)
     assert _resolve_pr_issue_numbers("owner/repo", pr, github) == [5460]
     assert len(repairs) == 1
-    if change:
+    if change == "assignment":
+        quota.assert_called_once()
+        assert not result.success and not repairs[0].delivered
+        assert any("Final Claude follow-up authority changed before assignment" in action for action in repairs[0])
+        assert calls == []
+    elif change:
         assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
         assert repairs[0].deferred is True
         assert repairs[0].delivered is False
         assert _adversarial_repair_outcome(repairs[0]) is Outcome.DEFERRED
         assert calls == []
     else:
+        quota.assert_called_once()
         assert result.success is True
         assert repairs[0].delivered is True
         assert _adversarial_repair_outcome(repairs[0]) is Outcome.ACCEPTED_HANDOFF

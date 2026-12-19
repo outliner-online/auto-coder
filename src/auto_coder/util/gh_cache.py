@@ -34,6 +34,7 @@ from .github_request_outcome import (
     DiagnosticTransport,
     GitHubApiOutcome,
     GitHubMutationAuthorityRetry,
+    GitHubReadCancelled,
     GitHubRequestContext,
     GitHubRequestError,
     GitHubRequestOutcome,
@@ -60,6 +61,125 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 IMPLEMENTATION_READY_LABEL = "implementation-ready"
 _ORIGINAL_HTTPX_GET = httpx.get
+_ATTEMPT_LOG_PATH = re.compile(r"/repos/[^/?#]+/[^/?#]+/actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*/logs")
+
+
+class AttemptArchiveBudgetExceeded(ValueError):
+    """The exact-attempt stream exceeded its byte or elapsed limit."""
+
+
+@contextmanager
+def _attempt_download_diagnostics() -> Iterator[None]:
+    """Redact this transfer's third-party HTTP logs, without changing levels."""
+    owner_thread = threading.get_ident()
+
+    class TransferFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if threading.get_ident() == owner_thread:
+                record.msg = "Attempt archive HTTP transfer (details withheld)"
+                record.args = ()
+                record.exc_info = None
+                record.stack_info = None
+            return True
+
+    names = {"httpx", "httpcore", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy", "httpcore.socks"}
+    names.update(name for name in logging.Logger.manager.loggerDict if name.startswith("httpcore."))
+    sinks = [logging.getLogger(name) for name in names]
+    redactor = TransferFilter()
+    for sink in sinks:
+        sink.addFilter(redactor)
+    try:
+        yield
+    finally:
+        for sink in sinks:
+            sink.removeFilter(redactor)
+
+
+def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes: int, max_seconds: float, admission_hook: AdmissionHook | None, observation_hook: ObservationHook | None, subsystem: str) -> bytes:
+    """One governed API redirect and one credential-free bounded storage read."""
+    if type(max_bytes) is not int or max_bytes <= 0 or not 0 < max_seconds <= 300:
+        raise ValueError("Invalid attempt archive transfer budget")
+    origin = httpx.URL(url)
+    if origin.scheme != "https" or origin.host != "api.github.com" or origin.port not in (None, 443) or origin.userinfo or origin.query or origin.fragment or not _ATTEMPT_LOG_PATH.fullmatch(origin.path):
+        raise ValueError("Invalid native attempt archive endpoint")
+    deadline = time.monotonic() + max_seconds
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: elapsed limit")
+        return min(30.0, seconds)
+
+    # Match CachedGhApi's operation boundary. The native response hook consumes
+    # this operation's receipt before any foreign response can reach that hook.
+    begin_operation()
+    try:
+        with github_http_client(subsystem=subsystem, follow_redirects=False, timeout=remaining(), admission_hook=admission_hook, observation_hook=observation_hook) as native:
+            response = native.get(url, headers={key.lower(): value for key, value in headers.items()}, follow_redirects=False)
+            try:
+                remaining()
+                if response.status_code != 302:
+                    raise ValueError("Native attempt archive did not supply the expected redirect")
+                location = response.headers.get("location", "")
+                if not location or any(ord(char) <= 32 or ord(char) == 127 for char in location):
+                    raise ValueError("Invalid attempt archive redirect")
+                target = httpx.URL(location)
+                # Only the native Actions results storage hosts are admitted.
+                # No API/repository moves, userinfo, alternate ports or further
+                # redirects can turn this download into another authority read.
+                allowed_host = target.host == "results-receiver.actions.githubusercontent.com" or re.fullmatch(r"productionresultssa[0-9]+\.blob\.core\.windows\.net", target.host) is not None
+                if target.scheme != "https" or target.port not in (None, 443) or target.userinfo or target.fragment or not allowed_host:
+                    raise ValueError("Unexpected attempt archive storage origin")
+            finally:
+                response.close()
+        # A fresh client has no native headers, auth, cookies or redirect state.
+        # DiagnosticTransport excludes this foreign origin from GitHub receipts;
+        # its response hook consequently leaves the body available for streaming.
+        with github_http_client(subsystem=subsystem, follow_redirects=False, timeout=remaining(), admission_hook=admission_hook, observation_hook=observation_hook) as storage:
+            with storage.stream("GET", target, headers={"Accept-Encoding": "identity"}, follow_redirects=False, timeout=remaining()) as archive:
+                remaining()
+                if archive.status_code != 200 or archive.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("Unavailable or encoded attempt archive")
+                length = archive.headers.get("content-length")
+                if length is not None and (not re.fullmatch(r"[0-9]+", length) or len(length) > 20):
+                    raise ValueError("Invalid attempt archive length")
+                if length is not None and int(length) > max_bytes:
+                    raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: declared byte limit")
+                accepted_bytes = min(max_bytes, int(length)) if length is not None else max_bytes
+                if accepted_bytes == 0:
+                    raise ValueError("Empty attempt archive")
+                result = bytearray()
+                chunks = iter(archive.iter_raw())
+                while True:
+                    remaining()
+                    try:
+                        chunk = next(chunks)
+                    except StopIteration:
+                        break
+                    # Do not coalesce many tiny wire chunks before checking the
+                    # deadline: a trickling response must not defer this check.
+                    # Check after every bounded read, before retaining any bytes.
+                    remaining()
+                    if len(chunk) > max_bytes - len(result):
+                        raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: actual byte limit")
+                    if len(chunk) > accepted_bytes - len(result):
+                        raise ValueError("Attempt archive exceeds transfer byte budget")
+                    if len(result) < 4:
+                        prefix = bytes(result) + chunk[: 4 - len(result)]
+                        if len(prefix) == 4 and prefix != b"PK\x03\x04":
+                            raise ValueError("Malformed attempt archive header")
+                    result.extend(chunk)
+                remaining()
+                if len(result) < 4 or (length is not None and len(result) != int(length)):
+                    raise ValueError("Empty or incomplete attempt archive")
+                return bytes(result)
+    except (AttemptArchiveBudgetExceeded, GitHubReadCancelled, GitHubRequestError):
+        # Retain native governor refusal/throttling semantics and typed receipts.
+        raise
+    except Exception:
+        # Foreign exceptions may embed signed capabilities. Never expose their
+        # text, request, response, or exception chain to diagnostics/history.
+        raise ValueError("Attempt archive transfer unavailable or rejected") from None
 
 
 def _strict_request(method: str, url: str, **kwargs: Any) -> httpx.Response:
@@ -314,6 +434,7 @@ class PullRequestRoutingMetadata:
     head_repository: str
     head_ref: str
     head_sha: str
+    author_login: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -734,7 +855,20 @@ def get_ghapi_client(
     hook_client = get_caching_client(admission_hook, observation_hook, subsystem) if admission_hook is not None or observation_hook is not None else None
 
     class CachedGhApi(GhApi):
-        def __call__(self, path: str, verb: Optional[str] = None, headers: Optional[Dict[str, Any]] = None, route: Optional[Dict[str, Any]] = None, query: Optional[Dict[str, Any]] = None, data=None, timeout=None, decode=True):
+        def __call__(
+            self,
+            path: str,
+            verb: Optional[str] = None,
+            headers: Optional[Dict[str, Any]] = None,
+            route: Optional[Dict[str, Any]] = None,
+            query: Optional[Dict[str, Any]] = None,
+            data=None,
+            timeout=None,
+            decode=True,
+            *,
+            max_response_bytes: int | None = None,
+            max_download_seconds: float = 60.0,
+        ):
             # Use the shared caching client
             client = hook_client or get_caching_client()
             # GhApi passes None when no timeout was specified. In HTTPX that
@@ -774,6 +908,16 @@ def get_ghapi_client(
                     url = f"{self.gh_host}{path}"
                 else:
                     url = path
+
+            # Attempt archives alone bypass eager CachedGhApi body buffering.
+            # Keep native identity/catalog reads and all other routes unchanged.
+            if verb == "GET" and "/attempts/" in url and _ATTEMPT_LOG_PATH.fullmatch(httpx.URL(url).path):
+                if query or data is not None:
+                    raise ValueError("Unexpected attempt archive request arguments")
+                with _attempt_download_diagnostics():
+                    return _download_attempt_archive(url, headers, max_bytes=max_response_bytes if max_response_bytes is not None else 32 * 1024 * 1024, max_seconds=max_download_seconds, admission_hook=effective_admission, observation_hook=effective_observation, subsystem=subsystem)
+            if max_response_bytes is not None:
+                raise ValueError("Transfer budgets are supported only for attempt archives")
 
             # Handle data arg for httpx (json vs content)
             json_data = None
@@ -1463,6 +1607,10 @@ class GitHubClient:
 
         Returns an object compatible with dot usage (AttrDict).
         """
+        from ..development_pr_admission import admitted_pr_read
+
+        if admitted_pr_read(repo_name, pr_number):
+            return self.get_pull_request_metadata_strict(repo_name, pr_number)
         try:
             owner, repo = repo_name.split("/")
             client = get_caching_client()
@@ -1557,6 +1705,9 @@ class GitHubClient:
         )
         response.raise_for_status()
         payload = response.json()
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         if not isinstance(payload, dict) or payload.get("number") != pr_number:
             raise RuntimeError(f"GitHub did not return PR metadata for PR #{pr_number} in {repo_name}")
         return payload
@@ -1582,6 +1733,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         head_sha = head.get("sha") if isinstance(head, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         if not isinstance(head_sha, str) or not head_sha:
             raise RuntimeError(f"GitHub did not return a current head SHA for PR #{pr_number} in {repo_name}")
         return head_sha
@@ -1606,6 +1760,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         base = payload.get("base") if isinstance(payload, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         head_ref = head.get("ref") if isinstance(head, dict) else None
         head_sha = head.get("sha") if isinstance(head, dict) else None
         base_ref = base.get("ref") if isinstance(base, dict) else None
@@ -1637,6 +1794,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         head_repo = head.get("repo") if isinstance(head, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         raw_body = payload.get("body") if isinstance(payload, dict) else None
         values = {
             "state": payload.get("state") if isinstance(payload, dict) else None,
@@ -1649,7 +1809,20 @@ class GitHubClient:
         }
         if not all(isinstance(value, str) for value in values.values()) or not all(values[key] for key in ("state", "head_repository", "head_ref", "head_sha")):
             raise RuntimeError(f"GitHub did not return complete current routing metadata for PR #{pr_number} in {repo_name}")
-        return PullRequestRoutingMetadata(api_origin, repo_name, pr_number, cast(str, values["state"]), cast(str, values["body"]), cast(str, values["head_repository"]), cast(str, values["head_ref"]), cast(str, values["head_sha"]))
+        # Author-based authority requires the same numbered payload as a full strict read.
+        user = payload.get("user") if payload.get("number") == pr_number else None
+        login = user.get("login") if isinstance(user, dict) else None
+        return PullRequestRoutingMetadata(
+            api_origin,
+            repo_name,
+            pr_number,
+            cast(str, values["state"]),
+            cast(str, values["body"]),
+            cast(str, values["head_repository"]),
+            cast(str, values["head_ref"]),
+            cast(str, values["head_sha"]),
+            author_login=login if isinstance(login, str) else None,
+        )
 
     @retry_with_backoff()
     def get_open_prs_json(self, repo_name: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -2235,6 +2408,63 @@ class GitHubClient:
             if len(prs) < 100:
                 return None
             page += 1
+
+    def issue_publication_operator_strict(self, repo_name: str) -> str:
+        """Authenticate a personal operator with current repository push permission.
+
+        Installation credentials are controller authority, not an operator grant.
+        No cached identity or permission can authorize manual adoption.
+        """
+        if self._auth_provider is not None:
+            raise ValueError("Manual publication recovery requires personal operator authentication")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        user = api.users.get_authenticated()
+        repository = api.repos.get(owner, repo)
+        login = user.get("login")
+        permissions = repository.get("permissions")
+        if not isinstance(login, str) or not login or user.get("type") != "User" or repository.get("full_name") != repo_name or not isinstance(permissions, Mapping) or permissions.get("push") is not True:
+            raise ValueError("Authenticated operator lacks current repository push permission")
+        return login
+
+    def get_issue_publication_pr_strict(self, repo_name: str, branch_name: str, pr_number: int) -> Mapping[str, object]:
+        """Read exactly one open native PR for recovery, rejecting ambiguity."""
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        matches = []
+        page = 1
+        while True:
+            prs = api.pulls.list(owner, repo, state="open", head=f"{owner}:{branch_name}", per_page=100, page=page)
+            matches.extend(prs)
+            if len(prs) < 100:
+                break
+            page += 1
+        if len(matches) != 1 or matches[0].get("number") != pr_number:
+            raise ValueError("Recovery requires one unambiguous existing open PR")
+        return self.get_pr_details(api.pulls.get(owner, repo, pr_number))
+
+    def require_pr_publication_descendant_strict(self, repo_name: str, original: str, head: str) -> None:
+        """Prove a continued managed PR head without relabeling its publication."""
+        if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (original, head)):
+            raise ValueError("Publication lineage requires exact native commits")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+        comparison = api.repos.compare_commits(owner, repo, f"{original}...{head}")
+        base, merge_base, commits = comparison.get("base_commit"), comparison.get("merge_base_commit"), comparison.get("commits")
+        if (
+            comparison.get("status") != "ahead"
+            or comparison.get("behind_by") != 0
+            or type(comparison.get("ahead_by")) is not int
+            or comparison["ahead_by"] <= 0
+            or not isinstance(base, Mapping)
+            or base.get("sha") != original
+            or not isinstance(merge_base, Mapping)
+            or merge_base.get("sha") != original
+            or not isinstance(commits, list)
+            or not commits
+            or commits[-1].get("sha") != head
+        ):
+            raise ValueError("Current head has no verified native lineage from the recovered publication")
 
     def find_pr_by_head_branch_strict(self, repo_name: str, branch_name: str) -> Optional[Dict[str, Any]]:
         """Find an open or closed head-branch PR, propagating lookup failures."""
@@ -3450,6 +3680,8 @@ class GitHubClient:
                     headers={"Cache-Control": "no-cache"},
                     query={"per_page": per_page, "page": page},
                 )
+                if not isinstance(comments, list):
+                    raise RuntimeError(f"Invalid Issue comment page {page} for {repo_name}#{issue_number}")
             else:
                 comments = api.issues.list_comments(owner, repo, issue_number, per_page=per_page, page=page)
             if not comments:
@@ -3461,7 +3693,16 @@ class GitHubClient:
                 if hasattr(created_at, "isoformat"):
                     created_at = created_at.isoformat()
 
-                result.append({"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")})
+                entry = {"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")}
+                if fresh:
+                    # Check optional REST links before projecting away native fields.
+                    # Returning a partial conversation would hide conflicting scope.
+                    issue_url = f"https://api.github.com/repos/{repo_name}/issues/{issue_number}"
+                    comment_url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment.get('id')}"
+                    if str(comment.get("issue_url", issue_url)).casefold() != issue_url.casefold() or str(comment.get("url", comment_url)).casefold() != comment_url.casefold():
+                        raise RuntimeError(f"Conflicting Issue comment scope on page {page} for {repo_name}#{issue_number}")
+                    entry["html_url"] = comment.get("html_url")
+                result.append(entry)
 
             if len(comments) < per_page:
                 break
@@ -3908,9 +4149,8 @@ class GitHubClient:
     def get_blocking_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
         return self._get_issue_dependencies_strict(repo_name, issue_number, "blocking")
 
-    @retry_with_backoff()
     def mutate_blocked_by_strict(self, repo_name: str, issue_number: int, dependency_id: int, *, add: bool) -> None:
-        """Add/remove an incoming dependency using its stable GitHub Issue ID."""
+        """Send once by stable Issue ID. A lost reply requires a fresh graph before another write."""
         owner, repo = repo_name.split("/")
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         base = f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by"

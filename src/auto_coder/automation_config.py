@@ -7,6 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from .development_pr_admission import DevelopmentPRAdmission
 from .issue_dispatch import DispatchResult
 from .logger_config import get_logger
 from .pr_processing_evidence import FinalGateEvidence
@@ -14,6 +15,7 @@ from .pr_repair_dispatch import PRRepairResult
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .cloud_issue_followup import CloudFollowup
     from .validation_runners import ValidationRunnerProfile
     from .verification_probes import VerificationProbeConfiguration
 
@@ -784,7 +786,11 @@ class AutomationConfig:
     AUTO_MERGE: bool = True
 
     # Invocation-only capability, never loaded from operator configuration.
+    cloud_followup: Optional["CloudFollowup"] = None
     review_without_merge_pr_url: Optional[str] = None
+    development_pr_admission: Optional[DevelopmentPRAdmission] = None
+    review_after_ci_recovery: Optional[str] = None
+    review_recovery_receipt: Optional[Path] = None
 
     # Pipeline feature switches (defaults to True)
     issue_specification_validation: bool = True
@@ -806,14 +812,9 @@ class AutomationConfig:
     MAX_ADVERSARIAL_VALIDATION_ATTEMPTS: Optional[int] = None
     max_adversarial_validation_attempts: Optional[int] = None
 
-    # Enable/disable auto-merge for Dependabot PRs
-    # When IGNORE_DEPENDABOT_PRS is False and this is True:
-    # - Only process dependency-bot PRs with passing tests and mergeable state
-    # - These PRs will be auto-merged automatically
-    # - Non-ready PRs are skipped (do nothing)
-    # When this is False:
-    # - Process all dependency-bot PRs, attempting to fix failing ones
-    # Default: True (auto-merge for ready Dependabot PRs enabled)
+    # Gate dependency-only processing on green, mergeable PRs. With either
+    # value, actual Dependabot PRs can enter ordinary compatibility repair
+    # on actionable CI failure when automatic fixes are enabled. Ignore wins.
     AUTO_MERGE_DEPENDABOT_PRS: bool = True
 
     # PR label copying configuration
@@ -954,6 +955,7 @@ class Candidate:
     invalidation_generation: Optional[int] = None
     urgent_admission: bool = False
     implementation_generation: Optional[str] = None
+    approval_wait_key: Optional[str] = None
 
 
 class ExplicitTargetOutcome(str, Enum):

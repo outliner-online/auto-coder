@@ -64,14 +64,15 @@
         - "Explicit-local PRs route actionable NEEDS_FIX or NEEDS_TESTS findings through the existing durable local review correction flow, including saved-report replay. Independently rejected addressed claims remain repairable; the validated head must still match the authoritative PR head."
         - "For PRs with neither an explicit-local declaration nor an existing provider task, the PR author or other recipient remains responsible for applying the correction. After a new commit and green CI, Auto-Coder validates the new head SHA and only merges after PASS."
 
-Every explicit Requirement in the validator manifest uses `#<issue>/REQ-NNN`, even for a single Issue or a unique ID across Issues. The Issue body keeps its original `REQ-NNN:` declaration. Coverage, findings, accepted gaps and thread resolution evidence must reference the exact qualified ID; legacy extracted hashed IDs remain unchanged.
+The controller stores explicit requirements as `#<issue>/REQ-NNN`. In fresh
+ordinary review responses, a short `REQ-NNN` identifies a requirement only
+when exactly one entry owns it in the complete review-bound manifest. With
+multiple owners, use the qualified ID. Legacy generated IDs remain exact.
+No Issue prose, earlier review, selected subset or extra lookup can resolve
+an ambiguous reference. The same rule applies during recovery and rereview.
 
-The ordinary validation prompt supplies the exact permitted ID list and explicitly
-forbids dropping Issue prefixes on both initial review and rereview, regardless of
-whether a strong-finding closure assessment is attached. Current manifest IDs take
-precedence over bare declarations in Issue bodies and historical session responses.
-Unknown or shortened IDs still fail closed; they are never silently remapped.
-
-This prompt correction is observability-neutral: it changes the ID instructions
-sent to the existing reviewer, while preserving verdict precedence, diagnostic
-categories, production trace emissions, and the dashboard's result projection.
+Coverage, observations, findings and gaps use the canonical IDs before
+duplicate detection, identity derivation and evidence checks. Only the
+controller supplies authoritative requirement bodies. An ID alone proves
+neither behavior nor closure. Thread, correction and execution fingerprints
+and final target checks remain mandatory.

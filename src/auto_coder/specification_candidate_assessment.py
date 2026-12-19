@@ -19,13 +19,22 @@ from .prompt_loader import render_prompt
 from .requirement_contract import NormativeRequirement, build_normative_issue_manifest
 from .specification_artifact import _artifact_contract_body, canonical_specification_path
 from .specification_candidate_family import CandidateFamilyEvidence
-from .specification_candidate_publication import _checkout_objects
+from .specification_product_source import ProductSourceUnavailable, prepare_product_source
 from .util.gh_cache import GitHubClient
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
-# Keep the entire prompt below the Linux single-argument limit even on
-# review routes that transport their task via argv instead of stdin.
+# Conservative argv bound for authoring and unproven injected runners.
+# Registered review applies it after selecting the effective client transport.
 _CANDIDATE_PROMPT_MAX_BYTES = 96 * 1024
+
+
+def submitted_text_exceeds_prompt_budget(texts: tuple[tuple[str, str], ...]) -> bool:
+    """A lower bound for the inline evidence, independent of the checkout and future drafts."""
+    return sum(len(title.encode("utf-8")) + len(body.encode("utf-8")) for title, body in texts) > _CANDIDATE_PROMPT_MAX_BYTES
+
+
+class CandidateTransportUnavailable(ValueError):
+    """The configured reviewer could not receive the complete candidate input."""
 
 
 class CandidateInputTooLarge(ValueError):
@@ -298,14 +307,21 @@ def _parse_assessment(response: str, operation: str, intents: tuple[CandidateInt
     return CandidateAssessment("written", documents=written)
 
 
-def _model_response(prompt: str) -> str:
+def _model_response(prompt: str, *, prompt_argv_max_bytes: int | None = None) -> str:
     from .backend_manager import run_llm_prompt
     from .cli_helpers import create_adversarial_validation_backend_manager
 
     manager = create_adversarial_validation_backend_manager(validation_kind="issue")
     if manager is None:
+        if prompt_argv_max_bytes is not None:
+            raise CandidateTransportUnavailable("No read-only specification backend is available")
         raise RuntimeError("No read-only specification backend is available")
-    return run_llm_prompt(prompt, backend_manager=manager, is_noedit=True)
+    if prompt_argv_max_bytes is None:
+        return run_llm_prompt(prompt, backend_manager=manager, is_noedit=True)
+    try:
+        return run_llm_prompt(prompt, backend_manager=manager, is_noedit=True, prompt_argv_max_bytes=prompt_argv_max_bytes)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise CandidateTransportUnavailable(f"Complete specification candidate review transport unavailable: {exc}") from exc
 
 
 def evaluate_candidate(
@@ -365,33 +381,41 @@ def evaluate_candidate(
         if family.implementation_repository != implementation_repository or family.specification_repository != specification_repository or set(family.selected) != members:
             raise ValueError("Candidate family input differs from its selected repository and Issue group")
         data["family"] = family.review_scope()
-    if product_client is not None:
-        # A runtime object cache can be empty when the controller starts outside P.
-        # Fetch only the pinned product commit with P's scoped read credential.
-        _checkout_objects(source_checkout, implementation_repository, source_revision, github=product_client)
+    prepare_product_source(source_checkout, implementation_repository, source_revision, github=product_client)
     with TemporaryDirectory(prefix="auto-coder-spec-preflight-") as directory:
         checkout = Path(directory) / "product"
-        _git(Path(directory), "clone", "--shared", "--no-checkout", "--", str(source_checkout.resolve()), str(checkout))
         try:
+            # A runtime object cache can have an unborn HEAD and no refs. Local
+            # clone may treat it as empty and omit the alternates relationship.
+            object_format = _git(source_checkout, "rev-parse", "--show-object-format").decode().strip()
+            objects = _git(source_checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects").rstrip(b"\n")
+            _git(Path(directory), "init", "--quiet", "--template=", "--object-format=" + object_format, "--", str(checkout))
+            # Native local clone copies line-delimited absolute alternates;
+            # quoted entries cannot survive that downstream private clone.
+            if b"\n" in objects:
+                raise ValueError("Product object directory cannot be represented in native clone alternates")
+            (checkout / ".git" / "objects" / "info" / "alternates").write_bytes(objects + b"\n")
             commit = _git(checkout, "rev-parse", "--verify", source_revision + "^{commit}")
-        except ValueError:
-            # A running controller's product checkout can lag the recorded GitHub branch.
-            # Fetch the one named object only into the disposable checkout.
-            _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, source_revision)
-            commit = _git(checkout, "rev-parse", "--verify", source_revision + "^{commit}")
-        if commit.decode().strip() != source_revision:
-            raise ValueError("Identified product revision is not a commit")
-        _git(checkout, "checkout", "--detach", source_revision)
-        data["product_files"] = _source_preview(checkout, source_revision)
+            if commit.decode().strip() != source_revision:
+                raise ValueError("Identified product revision is not a commit")
+            _git(checkout, "checkout", "--detach", source_revision)
+            # Checkout can return zero after reporting an unreadable tracked blob.
+            _git(checkout, "diff", "--quiet", "--no-ext-diff", "--no-textconv", source_revision, "--")
+            data["product_files"] = _source_preview(checkout, source_revision)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ProductSourceUnavailable(f"Product source unavailable at {source_revision}: {exc}") from None
         # Backends escape literal @ mentions. Encoding them as JSON escapes
         # preserves the decoded Issue bytes across those transports.
         evidence = json.dumps(data, ensure_ascii=False, sort_keys=True).replace("@", r"\u0040")
         prompt = render_prompt("specification_candidate.assess", evidence=evidence)
-        if len(prompt.encode("utf-8")) > _CANDIDATE_PROMPT_MAX_BYTES:
+        if len(prompt.encode("utf-8")) > _CANDIDATE_PROMPT_MAX_BYTES and (operation != "review" or prompt_runner is not None):
             raise CandidateInputTooLarge(f"Complete specification candidate {operation} prompt exceeds the {_CANDIDATE_PROMPT_MAX_BYTES}-byte transport budget for Issues {sorted(members)}")
         token = bind_command_execution_cwd(str(checkout))
         try:
-            response = (prompt_runner or _model_response)(prompt)
+            if operation == "review" and prompt_runner is None:
+                response = _model_response(prompt, prompt_argv_max_bytes=_CANDIDATE_PROMPT_MAX_BYTES)
+            else:
+                response = (prompt_runner or _model_response)(prompt)
         finally:
             reset_command_execution_cwd(token)
         return _parse_assessment(response, operation, intents, documents, previous_documents or {}, checkout, source_revision, family, candidate_head)

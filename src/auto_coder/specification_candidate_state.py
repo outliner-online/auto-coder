@@ -84,8 +84,12 @@ class CandidateReview:
 class CandidateStore:
     """Serialize observation, assessment and owner replies across worker restarts."""
 
+    @staticmethod
+    def default_path() -> Path:
+        return Path.home() / ".auto-coder" / "specification-candidates.sqlite3"
+
     def __init__(self, path: Optional[Path] = None) -> None:
-        self.path = path or Path.home() / ".auto-coder" / "specification-candidates.sqlite3"
+        self.path = path or self.default_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
@@ -145,11 +149,13 @@ class CandidateStore:
     def _matches(row: Optional[sqlite3.Row], ticket: CandidateTicket) -> bool:
         return row is not None and row["generation"] == ticket.generation and row["identity"] == ticket.identity.encode()
 
-    def observe(self, identity: CandidateIdentity) -> CandidateTicket:
+    def observe(self, identity: CandidateIdentity, *, predecessor: CandidateTicket | None = None) -> CandidateTicket:
         """Obtain a ticket for freshly checked inputs; repeated uninterrupted reads are idempotent."""
         encoded = identity.encode()
         with self._transaction(write=True) as db:
             row = self._current(db, identity.binding_id)
+            if predecessor is not None and not self._matches(row, predecessor):
+                raise ValueError("Candidate was superseded during review publication")
             if row is not None and row["identity"] == encoded:
                 return CandidateTicket(identity, row["generation"])
             # The planning inbox issues a new delivery ID for an observed A-B-A

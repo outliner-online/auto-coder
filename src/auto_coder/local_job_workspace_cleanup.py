@@ -167,6 +167,8 @@ def authenticated_successful_disposition(store: LocalJobStore, record: LocalJobR
     expected_parents = [authority.head_sha]
     if record.kind is LocalJobKind.PR_MERGE_CONFLICT:
         expected_parents.append(authority.base_identity)
+    if not isinstance(push, dict) or not isinstance(wake, dict):
+        return None
     if not candidate or commit.get("artifact_id") != artifact.artifact_id or parents != expected_parents:
         return None
     if push.get("candidate_sha") != candidate or push.get("artifact_id") != artifact.artifact_id or push.get("head_ref") != authority.head_ref:

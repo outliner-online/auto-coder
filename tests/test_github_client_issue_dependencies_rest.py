@@ -1,5 +1,8 @@
 from unittest.mock import MagicMock, patch
 
+import httpx
+import pytest
+
 from src.auto_coder.util.gh_cache import GitHubClient
 
 
@@ -34,3 +37,15 @@ def test_dependency_mutation_uses_github_issue_id_not_issue_number(mock_github_t
 
     assert http.post.call_args.kwargs["json"] == {"issue_id": 991_205}
     assert http.post.call_args.args[0].endswith("/issues/101/dependencies/blocked_by")
+
+
+@pytest.mark.parametrize("add", [True, False])
+def test_ambiguous_dependency_write_is_not_replayed_by_transport(mock_github_token, add):
+    http = MagicMock()
+    send = http.post if add else http.delete
+    send.side_effect = httpx.ReadTimeout("reply lost")
+    context = MagicMock()
+    context.__enter__.return_value = http
+    with patch("src.auto_coder.util.gh_cache.httpx.Client", return_value=context), pytest.raises(httpx.ReadTimeout):
+        GitHubClient.get_instance("token").mutate_blocked_by_strict("owner/repo", 101, 991_205, add=add)
+    send.assert_called_once()

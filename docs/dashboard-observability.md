@@ -1,5 +1,75 @@
 # Dashboard observability verification
 
+The opt-in Outliner development review scheduler uses the unchanged explicit
+`process-issues` entry point and its ordinary review/repair/refusal trace
+producers. It adds no native processing origin, provider route, event schema,
+merge or completion authority; scheduler waits and uncertain receipts are local
+operator state, not dashboard success. The dashboard projection is therefore
+unchanged. Run `bash scripts/test.sh --ci-tests-only
+tests/test_development_review_supervisor.py -q` for scheduler admission, durable
+replay fences and outcome controls. See the [operator contract](client-features/outliner-development-review-supervisor.md).
+The startup `--auto-merge` opt-in uses that same ordinary exact-PR entry point,
+including its existing native `pr.merge-gate`, `pr.merge-delivery` and refusal
+events. Default review-without-merge still reaches the blocked merge gate.
+No production origin, provider routing, durable resumption path or event schema
+changes: existing head receipts continue to block rescheduling in either mode.
+Local `auto_merge` permission and GitHub-readback `merge_observed` status are
+operator receipts, not dashboard completion or native product verification.
+The dashboard projection and its native merge event owners therefore remain
+unchanged. The scheduler test file above covers both command modes, immutable
+uncertain receipts, exact scope and authoritative readback. Run
+`bash scripts/test.sh --ci-tests-only tests/test_native_merge_attempt_authority.py
+tests/test_controller_merge_permissions.py -q` for offline production sender
+authorization, forbidden/uncertain receipt retention and exact-head reconciliation.
+Explicit `--only` terminal-failure admission now reaches those same native
+producers; broad discovery retains its green-CI requirement. The local
+`native_repair_evaluated` outcome establishes only a bound native evaluation,
+never accepted delivery or implementation progress. The local attempt pins run
+ID/attempt; no stdout or scheduler result synthesizes dashboard CI or repair
+success. This is observability-neutral for the production-to-view contract:
+native routing and trace producers are unchanged. The native failed-CI intake
+and refusal projection tests below remain the dashboard oracle; run
+`bash scripts/test.sh --ci-tests-only tests/test_codex_cloud_pr_review_flow.py
+tests/test_review_without_merge.py -q` alongside the scheduler regressions.
+
+Reviewer-requested CI repetitions continue through the ordinary
+`pr.adversarial-validation` producer. Outstanding acquisition and configuration/
+environment blocks emit `Deferred`, `effect=reviewer-ci-evidence` and
+`evidence_only=true`, `review_disposition=RECONCILIATION_WAIT`, with the examined
+head and bounded per-attempt diagnostics. Prompt capture includes the actual
+delivered repeat capability and evidence in the initial or focused reviewer turn.
+They are evidence waits, not implementation failure, successful repair, approval
+or merge. Existing stage/fact rendering displays them without a new schema or
+processing origin. Native readback only requests the existing independent review
+admission; subsequent ordinary review and CI/merge gates retain their authority.
+The public-entry regression
+`tests/test_effective_decision_pr_flow.py::test_public_ordinary_reviewer_requests_ci_repeat_and_resumes_with_evidence`
+joins a real reviewer response, durable rerun intent, unchanged-pending deduplication
+and a fresh attempt's delivery into the next normal review prompt. Run it with
+`bash scripts/test.sh --ci-tests-only` plus that explicit test selector, together
+with `tests/test_reviewer_ci_repeat.py` and `tests/test_reviewer_ci_profiles.py`.
+See [Reviewer-requested CI repetitions](client-features/reviewer-requested-ci-repetitions.md)
+for production entry, configuration, evidence limits and operator readback.
+The public handler's receipt-only pass, for green and non-green CI, emits the same stage as
+`Deferred`, with `effect=reviewer-ci-evidence-continuation`, `evidence_only=true`,
+the examined head, `delivered`, `delivery_modes` and `logical_review_ids` facts.
+Modes distinguish `review_context_restored` from `same_session_resumed`.
+It does not emit successful review,
+repair or merge evidence. The existing fact renderer displays delivery/refusal;
+no stage schema or processing origin is added. Runnable public-handler controls
+are `tests/test_effective_decision_pr_flow.py::test_public_handle_delivers_repeat_evidence_before_red_unknown_routes_once`
+and `::test_unrelated_red_pr_without_repeat_request_keeps_existing_route`, run
+through `bash scripts/test.sh --ci-tests-only` with those explicit selectors.
+They assert original logical-review delivery, no publication or effect on that
+pass, unchanged-digest suppression, and resumption of normal terminal routing.
+`tests/test_effective_decision_pr_flow.py::test_fresh_codex_manager_restores_same_logical_review_from_durable_ledger`
+adds first/next worker passes with fresh real BackendManager instances at a
+controlled provider boundary, explicit read-only delivery, persistent logical
+review/result identity, and no session-continuation claim for local Codex.
+Pending receipts emit `effect=reviewer-ci-evidence-pending` without a model turn.
+The 502/401/403 controls in `tests/test_reviewer_ci_repeat.py` distinguish
+retryable accepted-send readback from real permission refusal without another POST.
+
 Ordinary Codex review repair's current fence-construction refusal releases only
 its authenticated invocation's fresh reservation. The existing
 `pr.repair-delegation` producer reports the unsuccessful attempt as `FAILED`;
@@ -23,12 +93,15 @@ The existing same-task recovery control still reports `ACCEPTED_HANDOFF` only
 after a fresh authorized delivery. This strengthens the persistence guard without
 changing events, processing origins, provider routes or dashboard rendering.
 
-Observation-sized adversarial-review progress is durable controller input but
-does not add a dashboard event or change the existing
-`pr.adversarial-validation` outcome. Accepted facts are projected into the next
-ordinary review across provider-session changes; requirement coverage, findings,
-effective verdicts, and merge events remain the observable authorities. Focused
-codec/store coverage lives in `tests/test_requirement_observation_progress.py`.
+The existing `pr.adversarial-validation` producer reports the final ordinary
+decision after bounded observation completion. A provisional INCONCLUSIVE
+does not emit a separate hold or publication. The existing
+`requirement_observation_completion` evidence phase records the focused turn.
+Only an actionable decision can enter correction. An approval can still be
+blocked by independent merge gates. The stage schema and renderer are unchanged.
+
+    INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_effective_decision_pr_flow.py::test_initial_hold_is_resolved_before_publication tests/test_dashboard_observability.py::TestNewOriginCoverage::test_asynchronous_pr_adversarial_validation_origin_is_recorded tests/test_requirement_observation_progress.py
+
 When that evidence narrows a bounded repair, the existing
 `pr.repair-delegation` outcome remains authoritative: only currently demonstrated
 owned concerns enter the payload, and verification-only or uncertain progress
@@ -597,6 +670,10 @@ trace. Accepted resumptions retain the stored operation repository in the
 `merge-operation-resumption` execution, strict GitHub refresh and normal candidate
 handoff. Escaping refresh errors remain `FAILED`; handled GitHub request errors
 remain `DEFERRED`. Neither retry pacing nor a 404 produces merge completion.
+For confirmed merges with pending linked Issues, the same execution records
+`pr.merge-operation-resume-refresh` as `DEFERRED` while closure remains uncertain
+or `COMPLETED` when settled. This describes closure recovery only. Run
+`bash scripts/test.sh tests/test_controller_merge_permissions.py::test_worker_recovers_only_journaled_closure_after_restart`.
 No event schema or renderer change is needed. Run
 `bash scripts/test.sh tests/test_merge_operation_resumption_isolation.py tests/test_dashboard_observability.py`.
 The shared-store collision test checks retained repository attribution through the
@@ -752,6 +829,41 @@ Run `bash scripts/test.sh tests/test_issue_dispatch.py tests/test_cloud_backend.
 for this admission contract; the existing dashboard suites remain the
 production-to-view oracle for adapter trace emissions.
 
+Issue #3205 reuses the ordinary synchronous job route for `codex-exec-cloud`.
+The model runs remotely while the controller waits for the CLI, so
+`issue.dispatch.selection` reports `candidate_pool=local` and the selected
+alias alongside `backend_type=codex-exec-cloud`. Durable acceptance uses
+`issue.dispatch.local-job`. The existing `llm.local-execution` events show
+the alias, invocation and phase in the mounted detail view. The legacy
+`codex-cloud` branch keeps its asynchronous stages. Run
+`bash scripts/test.sh tests/test_codex_exec_cloud_routing.py tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
+to exercise the dispatch and detail-view boundaries.
+
+For #3266 the existing explicit retry path emits `issue.dispatch.local-job`
+with the new job ID, `cloud_predecessor` and `hosted_check_pending`. Only
+the ordinary finalizer reports PR publication. The CLI start, native turn
+and staging ref do not establish hosted verification. Operator text and
+native messages stay out of dashboard facts. Missing hosted proof follows
+the existing ordinary product review wait. The dispatch flag remains a
+historical handoff fact. The merge decision rechecks the durable proof.
+Run `bash scripts/test.sh --ci-tests-only tests/test_specification_product_verification.py::test_hosted_followup_requires_current_native_job`.
+Exercise the dispatch with
+`bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_followup.py tests/test_codex_exec_cloud_push.py::test_issue_test_only_push_reaches_controller_publication tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`.
+
+Managed Git delivery, including the fresh scratch checkout on every edit, stays
+inside the same supervised CLI invocation. The admission-time transport
+choice is stored on the job and does not change the selected backend.
+A staging push has no publication or review outcome of its own. For an
+Issue, proof that the fetched source still descends from the pinned base
+and joint readback of the fetched tips run inside this same invocation.
+Failure stops handoff before backend success. Receipt,
+remote and tree checks finish before backend success, so the existing
+`llm.local-execution` outcome and mounted detail projection remain valid
+without a new event or schema. Run
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_push.py tests/test_pr_correction_job.py`
+to check delivery refusal, failed CLI exits and the separate correction
+publication gate.
+
 Issue #2285 refines that same admission gate: an issue-level `cloud.csv`
 binding with no matching CloudRun for the requesting attempt is now first
 resolved against every other attempt's durable `REMOTE_ACCEPTED` handoff
@@ -896,6 +1008,20 @@ Retained evidence waiting on an unavailable observation is a deferred
 admission gate or dashboard projection is added; production-to-view coverage is
 `tests/test_single_review_ordinary_closure_flow.py` and
 `tests/test_effective_decision_pr_flow.py`.
+
+For #3244, `tests/test_single_review_ordinary_closure_flow.py::test_terminal_error_then_verified_pass_resumes_accepted_publication`
+drives `_handle_pr_merge` after reopening the stores. It checks the existing
+`pr.two-tier-review-effect` confirmation against the actual closure POST,
+original source, acknowledgement, reviewer count and merge entry. A failed
+transport leaves the effect pending. Historical ERROR remains in the attempt
+registry. The timeline continues to report the original publication and its
+outcome through the existing reason field. The companion regression
+`test_historical_error_pass_requires_original_native_evidence` covers the
+same effect after observing pre-upgrade attempts and native receipts.
+`test_mixed_legacy_pair_followed_by_current_approval` covers later approvals
+and concurrent starts. `test_recovered_closure_reconciles_lost_response_once_across_restart`
+checks that an uncertain effect becomes confirmed with the same operation
+and native receipt before the independent CI gate permits merge.
 
 Issue #2678 also checks the producing discussion at the ordinary closure target
 observer before cycle acceptance and during retained-source recovery. Its
@@ -1125,6 +1251,31 @@ trace emissions and unrelated-root preservation, and covers reply/mutation
 failures, response-loss reconciliation, missing/untrusted roots and head-change
 rollback before successful retry.
 
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py`
+for the three-root producer and resumed merge regression. The
+`test_first_closure_binds_resolved_strong_discussion` case checks a single
+completed accepted-ordinary-closure event with three confirmations and zero
+unfinished roots. CI can still defer merge after this event.
+
+A failed publication lookup after durable closure acceptance keeps
+`pr.adversarial-validation` deferred with the reconciliation reason. Run
+`bash scripts/test.sh tests/test_single_review_ordinary_closure_flow.py::test_pending_closure_lookup_failure_holds_approval_and_resumes`
+to check the wait and subsequent reuse of the accepted source.
+
+For a verified root still awaiting bounded closure, inspect
+`pr.review-thread-closure` for the accepted ordinary effect and
+`pr.adversarial-validation` for a deferred reconciliation wait. A retained
+marker with current proof should produce no new discussion reassessment.
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py`.
+The cases `test_verified_root_settlement` and
+`test_confirmed_resolve_with_retained_marker` check model and native
+effect counts through restart, including a readback outage. A concurrent
+decision change during marker verification emits the existing deferred
+reconciliation wait on `pr.adversarial-validation` and stops admission.
+`test_omitted_root_callbacks_merge_only_for_the_same_producer` checks that
+concurrent omissions retain every required discussion input. Marker addition
+is bookkeeping and emits no reviewer or completion event.
+
 Ledger-ahead recovery keeps `pr.adversarial-validation` nonapproving until
 independent lifecycle closure. It reuses `pr.ordinary-closure` and, when audit
 authority changed, `pr.strong-audit`; no renderer or event schema changes are
@@ -1353,6 +1504,14 @@ existing `llm.local-execution` production-to-view contract and its runnable
 dashboard tests remain the authoritative visual observability coverage; focused
 comment/outbox regressions live in
 `tests/test_local_issue_start_notification.py`.
+Indeterminate readback pacing (#3184) adds only a durable eligibility deadline
+inside that notification side effect. It changes no processing admission,
+provider execution, settlement outcome or structured trace field, so production
+trace emissions and the mounted dashboard projection remain unchanged.
+`tests/test_local_issue_start_notification_pacing.py::test_runner_readback_pacing_survives_restart_and_eventually_confirms`
+checks the ordinary recovery path across restart, failed reads and GitHub
+cooldown, with exact transport counts and zero provider execution. Run
+`bash scripts/test.sh --ci-tests-only tests/test_local_issue_start_notification_pacing.py tests/test_local_issue_start_notification.py`.
 
 `tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
 drives the real shared manager boundary with controlled client calls, asserts
@@ -1637,6 +1796,22 @@ Mermaid node map is not sufficient: none proves that a real producer still emits
 the evidence. The renderer is generic, so a valid new production-emitted stage and
 repeated stage occurrences require no static graph edit. Display-text-only changes
 likewise do not require meaningless producer changes.
+
+An unchanged periodic CI watch (#3231) emits the existing `pr.ci-observation`
+diagnostic outside ordinary PR execution. Its completion describes the CI read
+only. There is no worker outcome, provider attempt, publication or merge to
+display. Changed evidence or an unassociated fallback enters the existing
+durable worker trace. A stored dispatch run ID only correlates the watch.
+It adds no new stage or outcome to the manual dispatch trace. Run
+`bash scripts/test.sh --ci-tests-only tests/test_ci_watch_recovery.py tests/test_pr_worker_observation_status.py`
+to check the admission boundary and worker outcome projection.
+The adjacent SQLite comparison file adds no dashboard event or authority.
+A stale clock returns to the existing admission path. The deployed writer and
+blocked-reader cases in the same selection exercise both transitions.
+Setup and runtime failure tests verify that timer, webhook and approval
+work remains on that same worker trace. The native comparison token and
+saved watchdog are internal eligibility checks. Neither emits a provider
+attempt or supplies a new dashboard outcome.
 
 Terminal PR CI-watch retirement is observability-neutral: it changes the durable
 producer's eligibility for future periodic invalidations, not a processing
@@ -1940,6 +2115,54 @@ event schema, entity execution or dashboard projection is introduced.
 
 ## Codex quota transport
 
+Ordinary managed Codex Cloud Issue read cooldowns proven to precede submission
+emit `issue.dispatch.codex-cloud` / `DEFERRED`, with reason
+`github read deferred before submission`, `phase=provider-entry` or
+`phase=fenced-revalidation`, and the effective Unix `retry_at`. The guard retains
+the structured wait across restart; early reevaluation never sends. These facts
+describe a pre-submission deferral, not accepted Cloud work or an operator retry.
+Guard persistence uses additive, exact-incarnation side evidence without altering
+the deployed handoff row schema. This storage correction is observability-neutral:
+qualified waits still expose the same deferred result, phase and effective
+deadline; accepted/unknown or changed rows still suppress replacement. It adds
+no trace stage, processing origin, outcome or dashboard field. The exact old/new
+store round trips in `tests/test_issue_dispatch_shared_version_store.py` verify
+that behavior, while the ordinary worker/refill trace regressions below retain
+the production-to-view checks.
+Failed exact settlement, generic errors and lost submission responses retain
+unknown delivery and do not emit this proof-bearing deferred event.
+The Issue service also emits the existing `issue.implementation-not-started`
+receipt with `provider_started=false`, preserving semantic start history and
+the slot's accounting. It does not emit a slot-release claim for this wait.
+After the actual queue write, `issue.dispatch.read-wait` records a deferred
+scheduling execution with origin `issue-provider-read-wait`, reason
+`issue_provider_read_deferred`, phase, effective `retry_at`, logical attempt,
+execution incarnation and `effect=scheduling-only`. The effective deadline
+includes any stricter native queue bound. This event is neither specification
+intake nor provider acceptance. The original processing error stays visible in
+the worker's deferred diagnostic. A failed worker wait write instead emits
+`worker.failure-backoff` / `FAILED` with `retry_state_persistence_failed`, stops
+the worker and retains its claim; no successful scheduling event is emitted.
+Refill/pending-work handoff failures retain their existing intervention barrier
+and unfinished pending effects. `tests/test_ordinary_cloud_read_wait_worker.py`
+drives both production sites through native invalidation, worker, reopened
+stores and scheduler selection, reads the committed scheduling facts, and checks
+failed persistence and generic/lost-response negative controls. This uses the
+existing generic stage/fact rendering; no dashboard schema or global cadence
+changes.
+`tests/test_ordinary_cloud_read_deferral.py::test_typed_read_wait_reopens_then_sends_once_through_ordinary_admission`
+drives both production sites and reads the execution-scoped stage facts before
+checking the early wait and subsequent single accepted send. The same module's
+negative cases exercise the real guard and stores for failed settlement and
+unresolved delivery. Existing stage rendering displays the deferred outcome and
+facts without a dashboard schema change; the queue scheduling origin is
+documented separately above.
+`test_normal_engine_reopens_semantic_ownership_after_unsent_read` in the same
+module enters through the full ordinary engine on each pass and verifies the
+durable semantic non-start receipt is consumed only by an admitted send;
+`test_normal_reentry_rechecks_provider_admission_and_active_execution` checks
+that current provider and active-owner gates still refuse replacement.
+
 Codex quota reads use the app-server account API. This transport change does not
 introduce a new processing origin, provider dispatch, durable resumption path, or
 trace schema: quota retrieval still feeds the existing eligible, insufficient, and
@@ -1968,6 +2191,18 @@ resolved pair so their production paths reach the intended submission outcomes.
 Run those two tests plus `tests/test_codex_cloud_pair_recovery.py` for deterministic
 coverage of the existing dashboard contract and no-send recovery. See
 [workflow role bindings](client-features/workflow-pr-role-bindings.md).
+
+Managed explicit legacy Codex Cloud retry attempt comments are best-effort
+display. An unconfirmed comment now logs a warning and permits an otherwise
+authorized dispatch using the journal's allocated number. The existing
+`issue.dispatch.codex-cloud` producer still reports the actual accepted,
+unknown, failed or deferred provider result; a failed comment supplies no
+acceptance or ownership evidence. No trace schema, processing origin, provider
+route, or dashboard rendering changes. The runnable
+`tests/test_managed_codex_retry_attempt_projection.py` asserts accepted production
+trace emission after a failed comment, exact durable attribution and replay,
+and no sends through required admission/allocation/ownership failures. See
+[durable retry handoffs](client-features/durable-explicit-retry-dispatch-handoffs.md).
 
 ## Production-origin coverage inventory
 
@@ -2179,6 +2414,12 @@ regression above uses the production reconciliation path, checks whether dispatc
 is reached independently, and renders the actual collector event in the detail
 view. No static diagram mapping or new dashboard request is needed.
 
+For a new owner submission, `issue.specification-intake` reports invalid
+sibling declarations as blocked and unconfirmed dependency writes as deferred.
+A tracking plan requires fresh GitHub agreement before drafting. The
+`test_review_` cases in `tests/test_managed_issue_intake.py` cover validation,
+readback, retry and specification publication through this intake.
+
 For a managed family, the same sibling gate checks the child’s adopted specification
 and its prerequisites’ verified product results. Tracking parents emit
 `issue.container-parent-completion` separately. The execution detail includes the
@@ -2234,6 +2475,45 @@ observations, including unavailable reads and scoped reuse. Run that node throug
 no processing origin, outcome mapping, trace schema or dashboard decision changes;
 the existing CI rows still describe diagnostics independently of review and final
 merge authority. No dashboard renderer change is required.
+
+Attempt ZIP collection remains on the same production observation and validation
+metadata path. Its source dispositions distinguish complete logs from skipped,
+missing, ambiguous, over-budget and unavailable sources independently of inline
+preview truncation. Catalog-informed archive/preview ordering adds no observation
+reads, stage schemas, processing outcomes or dashboard decisions. The focused
+`tests/test_ci_review_evidence.py` regressions
+`test_context_hints_reach_late_native_job_after_cataloging_all_runs`,
+`test_byte_boundaries_drop_secret_fragments_before_redaction` and
+`test_over_limit_preview_requires_integrity_and_retains_no_searchable_source`
+cover retrieval priority and bounded preview diagnostics without granting merge
+or Requirement authority. Run these through `bash scripts/test.sh --ci-tests-only`.
+
+Removing the ordinary-review workflow count cap (#3234) retains the same producer
+and validation metadata path: every current observed run/attempt is indexed,
+while existing source and archive budgets remain enforced. Explicit preview
+truncation is independent of source availability, and publication failures or
+resource exhaustion cannot label a packet complete. No processing origin,
+trace schema, dashboard outcome mapping or gate authority changes; no renderer
+change is required. Run
+`tests/test_ci_review_evidence.py::test_every_exact_head_run_reaches_ordinary_reviewer_file`
+and `tests/test_ci_review_evidence.py::test_all_run_replay_negative_and_resource_controls`
+through the same test script to check five and twelve current runs, archive call
+counts, reviewer-visible file integrity and negative controls. The existing
+`ci_job_log_dispositions` field counts source outcomes. Preview shortening
+alone does not report a truncated source. The existing report and trace test
+`tests/test_pr_adversarial_validation_evidence.py::test_unavailable_native_ci_logs_reach_metadata_report_and_real_trace_rows`
+checks the unavailable archive through the production emitter.
+
+The attempt-only streaming transport uses the existing GitHub request dispatcher:
+one native Actions:read GET produces its ordinary governor receipt, while the
+credential-free signed foreign transfer produces no GitHub quota receipt or
+additional observation read. Transfer rejection remains an unavailable-log
+diagnostic in the same validation metadata, without changing the processing
+origin, trace schema, CI gate or dashboard decision. No renderer change is
+required. `tests/test_gh_cache_attempt_logs.py` covers single-send accounting,
+bounded/early-stop failures, credential isolation, redirect rejection, redacted
+diagnostics and the ordinary reviewer file handoff through this production path.
+Run that file through `bash scripts/test.sh --ci-tests-only`.
 
 Canonical-suite evidence reuse consumes the existing `pr.ci-observation`
 decision without changing its trace schema or the production CI gate. Rejected
@@ -2859,6 +3139,57 @@ and exactly one PR read. Run
 `bash scripts/test.sh --ci-tests-only tests/test_managed_codex_app_pr_attribution.py tests/test_github_client.py tests/test_github_author_allowlist.py::TestGitHubClientAuthorIdExtraction tests/test_retired_jules_pr_noninterference.py tests/test_retired_competition_fence_regression.py`.
 
 ## Explicit-local unresolved-review routing observability
+
+The separately authenticated recovered synchronous route (issue #3219) uses the
+same production `pr.repair-delegation` stage. Accepted durable correction work
+emits `route_disposition=RECOVERED_SYNCHRONOUS`, `local_phase=pending` and
+`Outcome.DEFERRED`; this is neither a provider-task receipt nor published code.
+The existing generic dashboard detail projection preserves the route facts.
+Fresh ordinary evaluation of an identified synchronous publication with lost
+recovery permission emits `UNAVAILABLE` and a failed repair-delegation outcome;
+competing exact-PR provider ownership emits `CONFLICT`. Neither is a legacy
+linked-Issue handoff. The same `UNAVAILABLE` result covers a changed or disabled
+backend alias and an unresolved local publication key after job-store loss.
+The restart regression runs ordinary processing in a fresh interpreter with
+the store absent or recreated empty. A corrupt database can instead defer at
+`pr.speculative-jules-authority` before review. Independent provider publication
+roles continue to use their own evidence in each case.
+A transient workflow ownership error reports `UNAVAILABLE` and a conflicting
+read reports `CONFLICT`. A confirmed absence permits direct PR attribution
+only for that evaluation. The ordinary regression
+`test_transient_role_read_cannot_dispatch_historical_issue` covers the three
+read results and role replacement. `test_source_role_must_survive_until_assignment`
+checks the last provider callback against the selected product role and
+recipient. Neither a failed ownership check nor a withheld send counts as
+delivery. These use the existing delegation facts and dashboard projection.
+Validation handoffs and Strong findings retain their existing delivery and
+wait outcomes. A rejected owner check supplies no delivery confirmation.
+In the same module, `test_validation_cannot_regain_historical_issue_after_transient_role`,
+`test_validation_transport_rechecks_source_at_assignment` and
+`test_validation_resolved_root_cannot_replace_direct_pr_with_same_issue_task`
+check the dispatcher and final command boundary. An undelivered ordinary
+UPHOLD remains pending at `pr.review-adjudication-effect`, covered by
+`test_upheld_review_cannot_delegate_recovered_pr_to_historical_issue`.
+The regression counts legacy resolver entry as well as simulated sends and
+checks an independent provider publication still reaches its own task.
+The same regression records the actual examined head and
+unresolved-review phase after valid native ingress and passing CI, and verifies
+zero provider initialization, transport, correction offers or source replays on
+duplicate/restarted evaluation. Provider-only PR controls retain their old lane.
+Disagreement between selected recovered-synchronous and fresh explicit-local
+observations (or the reverse) also emits `CONFLICT` / failed repair delegation
+without allowance admission or job offer. The deterministic public-processing
+regression injects only native routing observations, preserves the real selector,
+and verifies that a later stable evaluation can still use either executable
+route. This uses the existing stage and generic projection; no origin or schema
+is added.
+`tests/test_recovered_synchronous_review_correction.py` drives public ordinary PR
+processing after exact manual recovery, asserts this real emission, then drives
+the scoped durable runner through controlled Cloud command output and native Git
+publication. Restart, indeterminate results and fresh authority rejection retain
+the existing correction states. See
+[Recovered synchronous correction](client-features/recovered-synchronous-review-correction.md)
+for the boundary and the independent runtime coverage limits.
 
 Issue #2298 reuses the existing `pr.repair-delegation` stage for explicit-local
 review correction. Its facts now include the machine-readable
@@ -3577,6 +3908,55 @@ tests/test_local_job_runner.py` to verify actual private-clone edits, confirmed
 local Git push, exact-job isolation, single invocation, command waiting, and
 finalization trace origins/outcomes including refusal and publication failure.
 
+Exact manual Issue publication recovery uses the existing
+`issue.local-publication-finalization` stage. Automatic remote-head conflicts
+emit DEFERRED with `pending_reason=remote_head_conflict`, preserving original
+publication checkpoints. The authenticated `pr-safety recover-issue-publication`
+entry scopes the event to the retained Issue under `explicit-single-target`,
+with `manual_recovery=true`, the actual disposition and PR number, a diagnostic,
+and `pending_reason=recovery_unavailable` for failed evidence validation.
+COMPLETED means publication ownership was associated, never review, CI or merge
+completion. No new provider execution event is emitted. The generic detail view
+needs no renderer changes. `tests/test_issue_publication_recovery.py` drives
+production CLI and automatic runtime emissions through the mounted detail view,
+asserting completed/deferred outcomes and independently checking zero push,
+PR-create and model calls for recovery. Its real Git and controlled native REST
+fixtures also cover restart before/after the separate operator receipt and a
+last-moment head change before association. Run `bash scripts/test.sh
+--ci-tests-only tests/test_issue_publication_recovery.py
+tests/test_issue_job_finalizer.py tests/test_git_commit.py`.
+
+Ordinary ingress now corroborates the settled operator receipt independently of
+product-role discovery. It emits no provider creation, publication or review
+completion claim. Missing/stale/conflicting recovery authority retains DEFERRED
+at `pr.speculative-jules-authority`, with the actual classifier/provenance reason;
+valid recovery lets normal subsequent PR stages decide their own outcomes.
+`tests/test_issue_publication_recovery_ingress.py::test_cli_settled_recovery_reaches_real_empty_history_ingress`
+drives automatic deferral, the production operator CLI, persisted/reopened stores,
+the production provenance resolver and actual empty-history classifier. Its
+pre-association stage reaches the mounted PR detail; successful ingress adds no
+false gate completion. The same file tests stale/missing/supplied-only evidence,
+confirmed historical retired ownership and native continuation-head validation.
+Run `bash scripts/test.sh --ci-tests-only
+tests/test_issue_publication_recovery_ingress.py
+tests/test_retired_jules_pr_noninterference.py
+tests/test_retired_competition_fence_regression.py`.
+
+Recovered-origin family coalescing is trace-neutral: it changes repeated reads
+inside one provenance proof, with independent closing native validation, but
+creates no origin, outcome or provider/review completion event. The unchanged
+`pr.speculative-jules-authority` stage still emits the actual deferred reason
+on quota exhaustion, stale evidence or retired ownership. The public processor
+regression `tests/test_recovered_pr_family_validation.py` drives real automatic
+finalization, operator CLI recovery, reopened stores and ordinary processing to
+the actual CI/review-routing gate (controlled pending CI). Its 300-GET primary
+quota control reproduces the old deferred stage and verifies the revised route
+reaches that next gate without a model, branch push or PR-create effect. The
+existing mounted-detail regression above remains the production-to-view oracle;
+there is no schema or renderer change. Run `bash scripts/test.sh --ci-tests-only
+tests/test_recovered_pr_family_validation.py
+tests/test_issue_publication_recovery_ingress.py`.
+
 The command-owned `issue.local-completion` execution binds finalization events
 to the requested Issue and reports its terminal outcome after the runner returns.
 CLI JSON response extraction changes no provider-entry event or schema: a
@@ -3780,6 +4160,26 @@ unavailable/incomplete reads and concurrent runner ownership; neither admits a
 replacement. `test_explicit_pending_reason_includes_preparation_failure` verifies
 that the explicit result preserves the runner's operational diagnostic.
 
+For ordinary CI supersession (#3246), the durable invalidation worker emits
+`pr.repair-delegation` with `admission_status=superseded`, `prior_state`,
+`prior_head`, `current_head`, the old job ID and `provider_started=false` after
+the matching release. The facts table distinguishes this deferred old job from
+the current head's review. If the runner refuses entry before retirement, the
+single successful retry reports `prior_state=pending` and the original job ID.
+The failed RUNNING comparison emits no supersession event.
+If provider entry wins, `pr.implementation-admission`
+defers without a supersession event. Release replay does not report another
+repair. Run `test_ordinary_webhook_races_workspace_entry` and
+`test_ordinary_ci_retirement_restart` in the recovery file below for the
+worker, SQLite checkpoint, slot and restart assertions.
+
+An unavailable CI release journal uses the existing pending startup
+reconciliation obligation. It emits no new supersession or publication event.
+`test_startup_retries_unavailable_ci_release_before_slot_reconciliation` in
+`tests/test_local_pr_repair_recovery.py` covers the retained obligation and
+exact release on recovery. For the separate, logged cleanup failure run
+`bash scripts/test.sh tests/test_local_job_workspace_cleanup.py::test_startup_reclamation_failure_does_not_block_reconciliation`.
+
 Workspace preparation fetches the admitted base SHA even if the remote base
 branch tip has advanced while strict PR metadata still advertises that SHA.
 This is observability-neutral: the retained job, execution, provider routing,
@@ -3832,6 +4232,14 @@ Rediscovery intentionally preserves those fields; publication receipts remain
 in the local-job effect journal rather than being inferred from the presence
 of a pending-work row.
 
+The existing snapshot reason `indeterminate_local_commit` denotes a waiting
+repair with a scheduled proof check. It is neither a throttle attempt nor
+a publication result. The finalizer emits no new processing origin or
+terminal trace for this wait. Run
+`tests/test_pr_repair_finalizer.py::test_commit_proof_scheduler` for the
+scheduler, receipt and strict-read checks. An accepted authenticated PR
+delivery can advance the existing deadline after local receipt validation.
+This preserves the existing invalidation origin and finalization identity.
 
 ### Accepted closure discussion after a newer ordinary PASS
 
@@ -4924,6 +5332,22 @@ need no new success state. Run `bash scripts/test.sh --ci-tests-only
 tests/test_ci_cancelled_timeout_evidence.py tests/test_ci_repair_feedback.py`
 for exact evidence, refusal races and native continuation/durable-journal proof.
 
+## Dependabot compatibility-repair participation
+
+An actual Dependabot PR adopted for compatibility repair emits
+`pr.dependabot-repair-participation` only after its repository/PR-scoped route
+record is durably committed. The event includes the repository, initiating head
+and admission reason; `completed` means participation was recorded, not that a
+repair ran or succeeded. Subsequent capacity waits, durable repair acceptance,
+publication and current-head CI continue to use the existing
+`pr.implementation-admission`, `pr.repair-delegation` and effect-receipt stages,
+so the generic detail projection does not infer completion from adoption.
+Storage tests in `tests/test_dependabot_repair_participation.py` cover durable
+reopen, idempotent contention, and malformed-state deferral.
+Run `bash scripts/test.sh --ci-tests-only tests/test_dependabot_slotless_admission.py::test_adoption_reaches_detail_and_green_before_offer_keeps_capacity_gate`
+to verify the production adoption event and deferred capacity outcome in the
+mounted PR detail view, including a subsequent green head before job offer.
+
 ### Pre-dispatch worker access failure reconciliation
 
 The Supervisor's `startup_access_failed` outcome precedes worker-management and
@@ -5204,6 +5628,28 @@ or the cause of a live denial.
 
 ### Original Issue evidence in managed specification review
 
+Pinned-product object preparation (#3186) also uses the existing candidate
+`deferred` result and diagnostic: `Product source unavailable at <pinned SHA>`.
+The failing draft/review/repair call never starts a model execution or publishes
+a candidate/review. There is no new processing origin, provider route, durable
+resumption path, trace schema or dashboard projection field, so no production
+trace emission change is required. The source refusal is not a model verdict.
+See [pinned product objects](client-features/specification-pinned-product-objects.md).
+Run `bash scripts/test.sh --ci-tests-only tests/test_specification_partial_clone.py`:
+the native clone/private-launch cases verify exact source materialization and
+hydrated reuse, including 3297 missing blobs acquired through one disposable
+depth-one exact-commit fetch and a warmed retry with canonical transport offline.
+Unavailable-source, full-acquisition deadline and service cases verify refusal
+before the affected backend call and before publication on repeated attempts.
+The full-acquisition path uses the same existing deferral and adds no trace event
+or provider route. Ref-less runtime object caches use explicit disposable
+alternates rather than relying on an advertised source HEAD. This is only a
+checkout-construction correction at the same preflight boundary: it adds no
+processing origin, provider route, durable state, outcome, trace or projection.
+Run `bash scripts/test.sh --ci-tests-only tests/test_specification_ref_less_product.py`
+for actual runtime-cache hydration, pinned private patch capture, warmed offline
+reuse and source-unavailable/no-publication/same-attempt recovery controls.
+
 Native intake temporarily deferred on repository-pair resolution resumes from
 the retained owner event after restart. The worker checks current authority and
 graph before continuing the same intake route. A missing or inapplicable
@@ -5436,6 +5882,39 @@ CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/
 
 See [Single-PR development review without merge](client-features/review-without-merge.md).
 
+The narrower Outliner CI recovery entry retains the same explicit origin.
+Its baseline identifies the actually failed native workflow, not a green sibling.
+The typed invocation artifact reports `independent_review` as `not_started` on
+the pre-review CI-failure branch or `entered` on coordinator entry. Neither value
+asserts publication. Ambiguous historical absence, native identity changes,
+attempt/audit uncertainty and the entire ordinary CI gate can defer recovery.
+Production `pr.adversarial-validation` deferrals explain native CI, prior-attempt,
+thread or adjudication refusal without claiming repair delivery. After ordinary
+publication completes, that stage reports `effect=ci-recovered-review`,
+`examined_head`, `review_status`, `repair_requested=false` and `merge_allowed=false`.
+Completion describes evaluation/publication, not a passing semantic verdict or
+merge readiness. The supervisor's separate local reservation is not a new
+dashboard origin. `tests/test_ci_recovered_review.py` joins the actual supervisor,
+public CLI and review publisher boundary, verifies one publication after a
+failed sibling recovers while primary CI stays green, retains an addressed claim
+under ordinary closure gates, checks effect-boundary changes and audit
+uncertainty, and mounts the production detail view for these facts. Run:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_ci_recovered_review.py tests/test_development_review_supervisor.py tests/test_review_without_merge.py -q
+```
+
+Development scan fairness is observability-neutral for the native dashboard:
+unsettled or inconsistent CI leaves a per-PR `required_ci` (or post-preflight
+`eligibility_changed`) observation in the existing local `status.json`, without
+creating a native processing attempt or event for that held PR. An unrelated
+eligible PR retains its normal native origin and stage emissions. Authentication,
+transport and circuit-breaker failures retain the scan-wide local `held` outcome.
+`tests/test_development_review_supervisor_fairness.py` verifies these observations,
+receipt absence, native scheduling and repository-failure controls through the
+production REST selector and scan. Run it with
+`bash scripts/test.sh --ci-tests-only tests/test_development_review_supervisor_fairness.py -q`.
+
 Scoped synchronous conflict failure also retains the existing failed repair
 outcome and base-update/remediation trace stages. The invocation scope now reaches
 conflict fallback, where local merge abort remains allowed and linked-Issue
@@ -5462,3 +5941,277 @@ compares actual advisory observations, SQLite watch/job contents, ownership stat
 and reclamation calls across scoped and ordinary native responses.
 `tests/test_review_without_merge.py::test_native_identified_pr_keeps_normal_scoped_review_admission`
 checks the ordering and preserved admission/CI/review gates after identification.
+
+## Managed readiness label presentation (#3165)
+
+Ordinary managed family routing commits the admitted lane and durable presentation
+intent without outbound label I/O. The independently scheduled
+`managed-readiness-projection` handler projects the eligible adopted generation
+into native `implementation-ready` labels, including with full slots. A pending
+label transport cannot delay ordinary implementation dispatch. For partial writes,
+existing retry deadlines, throttle budgets and operational blocks are preserved.
+Label failures log a repository/Issue diagnostic and leave ordinary dispatch and
+its `implementation-lane-pump` trace unchanged. The label itself is not an
+execution, admission, start or delivery event, so no new execution trace schema
+or dashboard progress state is emitted. Pending-work diagnostics expose retained
+presentation failures. Owner withdrawal ends projection without minting admission.
+
+Runnable local regression selection:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_managed_readiness_projection.py tests/test_managed_specification_workflow.py::test_producer_dispatches_the_adopted_specification_once
+```
+
+These synthetic native transports prove full-slot projection through the real
+pending scheduler, waiting/tracking exclusion, partial-effect restart, self-event
+reuse of the same generation, and ordinary dispatch while the real label client
+is blocked inside a synthetic POST. Fresh scoped readback adds no repository-wide
+cache invalidations; existing mutation fencing remains unchanged. See the matching
+dashboard feature note in `docs/client-features/implementation-slot-occupancy-on-the-dashboard.md`.
+
+The startup registry includes `managed-readiness-projection` as a presentation
+consumer, without a new admission or implementation event. During failed startup
+enumeration, the composed-startup regression drives the actual handler against a
+stale generation, asserts zero label writes and untouched foreign pending work,
+and retains the existing zero producer/worker/local-poll assertions. The lifecycle
+contract alias runs that same scenario independently. Exact handler-set and
+repository/client-binding checks also cover both equal-Issue repository variants.
+These checks preserve the production-to-view boundary; they do not infer
+implementation start from handler registration. Runnable selection:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_codex_retry_promotion.py::test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_retained_state tests/test_issue_lifecycle_contract.py::test_composed_startup_recovers_without_early_admission_or_foreign_mutation tests/test_pending_work_resumption.py::test_production_binding_isolates_equal_issue_due_and_overlapping_recovery
+```
+
+First-read presentation ancestry uses the admitted member's captured submission,
+not a fold of the latest labels or the oldest Objective anchor. Exact native
+submission events anchor the admitted action; competing equal-time actions stay
+pending when their ancestry is ambiguous. Unproven ancestry stays pending without writes; proven later native actions
+supersede only presentation. Case-equivalent repository configuration names share
+the existing validated ownership key and canonical transport destination. Native
+repository/Issue/generation/writer checks remain unchanged. These local checks add
+no GitHub requests to the producer and no trace origin, stage schema or dispatch
+route: `implementation-lane-pump` continues independently of presentation.
+
+`tests/test_managed_readiness_projection.py` now holds the first timeline read
+while the owner removes/reapplies `review-ready`, checks same-second and
+owner/writer-overlap cases, root/child histories, missing evidence, own uncertain
+effects and a case-variant bound scheduler. It asserts unchanged admitted work
+and one specification request, preserves the fresh label, and verifies that
+reentry does not repeat the held history read. Run the existing #3165 selection
+above for these cases together with full-slot and blocked-label dispatch controls.
+
+Unresolved readiness-add attribution survives retirement of mutating
+presentation. Native source classification consults that durable ambiguity and
+its already-read complete timeline independently of the current managed gate.
+The first compatible same-account label epoch cannot mint a new owner submission
+from an unconfirmed controller add; a proven later owner remove/re-add remains
+valid input. Missing chronology stays conservative, and a later definite refusal
+cannot settle an earlier possible add. This adds no wire request, trace origin,
+provider send or implementation admission. The existing pending-work and
+`implementation-lane-pump` meanings are unchanged.
+
+The `retired_uncertain_same_actor_add`, `definitely_unsent_add` and
+`definite_refusal_of_later_retry` cases in
+`tests/test_managed_readiness_projection.py` drive real routing, the normal
+durable scheduler's reload/retry and the authoritative native event classifier.
+They assert exact label effects, no reissue after withdrawal, retained ambiguity,
+later owner input and unchanged adopted work/specification counts. The ordinary
+selection above also retains first-read, family, alias and blocked-POST controls.
+
+
+Native admission now retains held opening labels and the authenticated parent
+boundary locally. Equal-revision child labels covered by a later admitted parent
+and delayed initial opening-label timeline entries can project at full slots.
+This changes only optional presentation ancestry: work identities, slot ownership,
+trace emissions, `implementation-lane-pump` and dashboard execution states are
+unchanged. There are no added outbound reads during intake or routing. Historical
+records without sufficient retained evidence remain pending, and missing timeline
+entries can recover only where held admission evidence supports them. The
+`native_parent_admits_preexisting_child_readiness`,
+`native_opened_submission_projects_initial_readiness_at_full_slots`,
+`native_admission_boundary_preserves_post_admission_owner_action` and
+`opening_label_timeline_recovers_only_with_retained_admission_evidence` tests in
+the existing #3165 selection cover full-slot production entry, later owner input
+and durable reload. Their presentation results do not imply an execution start.
+
+
+The held native opening evidence also covers an eligible child's equal-revision
+initial label when a tracking parent was submitted by opening, without a parent
+label event. Current root/owner/request and unchanged-history checks precede
+child effects; missing or malformed opening evidence remains pending. The
+`native_opened_parent_admits_preexisting_child_readiness` and
+`opened_parent_boundary_holds_after_owner_change_or_without_exact_evidence`
+regressions in the same #3165 file drive native intake, grouped adoption,
+full-slot routing, scheduler reload and owner-change holds. This adds no provider
+reads, work identity, trace origin or dashboard occupancy/execution state.
+
+## Confirmed closed product PR non-delivery (Issue #3187)
+
+The ordinary durable invalidation worker emits `pr.closed-nondelivery` with
+`Outcome.COMPLETED`, the policy reason and `work_settled=false` only after
+PR-local watch retirement and the existing owner-reclamation scheduling path.
+This marks completion of PR monitoring, not product delivery or cancellation.
+Uncertain policy results retain `pr.merge-delivery` / `Outcome.DEFERRED`; an
+actual watch-persistence failure retains `worker.failure-backoff` and its durable
+retry. The existing generic stage evidence projection displays these facts;
+there is no provider route or event-schema change.
+
+Runnable production-worker coverage:
+`tests/test_closed_product_invalidation.py` verifies persisted queue/watch state,
+restart, active sibling preservation, unresolved native attempts, evidence failure,
+external merge without attribution, evidence hold, reopened/newer generation,
+and persistence failure. The successful closure test also checks the completed
+stage's projected facts and absence of a merge-delivery completion.
+
+Issue #3268 extends the #3209 missing-approval wait. The strict refresh in
+`_create_candidate_from_single` emits one `pr.merge-delivery` result with
+`Outcome.DEFERRED` and the existing pending reason for an exact external merge.
+The worker rechecks local evidence before persisting the wait. Local renewals
+at the 300-second deadline emit no additional results. Other reconciliation
+outcomes still use `_reconcile_closed_product_merge_outcome`. The generic
+dashboard evidence rows show pending integration without implying completion.
+The early-return recorder remains legacy/unscoped when no enclosing execution
+exists; this cadence change does not introduce target-scoped trace coverage.
+`test_external_merge_passive_reads_are_bounded_across_restart` in
+`tests/test_closed_product_invalidation.py` drives that actual emission, asserts
+deferred projected rows and no non-delivery retirement or completed delivery,
+and counts physical authenticated strict reads across unchanged wakes/restart.
+`test_fresh_recheck_releases_only_external_approval_wait` verifies fresh native
+and explicit recheck recovery and independent peer retirement. Run
+`bash scripts/test.sh --ci-tests-only tests/test_closed_product_invalidation.py
+tests/test_specification_product_merge.py` for these production-boundary and
+existing retained-approval safety controls.
+`tests/test_specification_product_merge.py::test_durable_consumer_reevaluates_later_attributable_approval`
+also drives the ordinary worker after restart with a genuinely captured open-PR
+approval becoming available with or without a review event, plus mismatched proof.
+`test_parked_merge_revalidates_changed_evidence` and
+`test_independent_strict_refresh_revokes_only_changed_wait` cover local generation,
+native revision, reopening and independent target behavior in the same selection.
+The shared-version correction preserves the pinned queue SQL schema by retaining
+the in-flight wake marker in existing deferral state. No trace origin, outcome,
+provider route or dashboard schema changes: the marker is scheduling evidence,
+never an approval or delivery result. The unmodified
+`tests/test_issue_dispatch_shared_version_store.py::test_native_queue_footprint_remains_readable_and_writable_by_old_version`
+compares the actual old/current `sqlite_master` tables and exercises old writes.
+`test_processing_recheck_survives_shared_queue_connections_without_schema_change`
+in `tests/test_closed_product_invalidation.py` drives native/operator/CI arrival
+during the real strict-transport worker, cross-connection persistence, restart,
+one-use wake consumption, duplicate and ordinary-hint controls without execution
+or settlement. Independent future retry metadata and other pending outcomes
+retain their existing deadlines.
+
+### Bounded registered-family routing observations (#3192)
+
+Topology observation reuse changes internal read volume, not processing origins,
+admission authority, durable resumption, provider selection or event schemas.
+`AutomationEngine.observe_managed_issue` still emits `issue.specification-intake`
+for each member decision with the same `admission`, `reason` and `plan_id` facts.
+Waiting remains DEFERRED; neither queue projection nor a reused observation
+claims implementation completion. Final workers still emit their own fresh
+sibling-dependency and tracking-parent decisions. No new trace kind or dashboard
+renderer is needed.
+
+`tests/test_managed_family_routing_observation.py::test_reused_observation_preserves_intake_trace_and_mounted_detail`
+drives all five real registered routes with shared evidence, asserts each exact
+waiting stage and mounts each Issue detail through the existing renderer.
+The same file counts adapter reads through ordinary routing, reconciliation and
+the implementation-lane pump, and exercises fresh worker rejection followed by
+valid adoption/prerequisite progress. This provides production-to-view evidence
+for preserving the intake contract; it does not establish HTTP transport savings.
+The existing final-worker mounted regressions continue to cover the independent
+authority stages.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_managed_family_routing_observation.py tests/test_dashboard_observability.py::test_managed_family_wait_reaches_mounted_detail
+```
+
+The #3192 member-receipt correction distinguishes a member's failed eligibility
+read from a failed family topology verification. The production-route regression
+`test_member_receipt_failure_preserves_independent_eligible_sibling` asserts the
+same DEFERRED `issue.specification-intake` facts for the failed child and mounts
+its detail, while preserving the independent sibling's exact eligible lane row.
+Its topology failure/drift controls still remove sibling eligibility. Failure
+scope is internal routing metadata, not a new event fact or schema. Typed native
+cooldowns still follow the existing classification and durable pending-work
+path; no provider or external effect is authorized by sibling queue projection.
+The bounded command above includes these cases.
+
+The projection-drift correction stages native eligibility snapshots before any
+positive lane or presentation publication. A mismatched Objective/revision now
+withdraws the affected family's rows, including earlier members; it cannot leave
+a later stale gate queued. The production registered/lane regressions
+`test_projection_drift_revokes_all_family_rows_before_publication` assert zero
+positive publications or intents during drift, ordinary recovery, and the root's
+existing DEFERRED tracking-intake event. They also retain the prior member-local
+unavailability control. `test_projection_revocation_does_not_consume_another_familys_observation`
+checks scoped revocation without another family's native recheck. This is an
+internal projection-order correction: no new processing origin, event kind,
+fact schema, durable retry, provider route or completion meaning is introduced.
+The final worker and readiness-writer checks remain fresh. The bounded command
+above includes these regressions; the mounted intake and final-worker controls
+continue to cover the unchanged renderer.
+
+The follow-up at draft #3195 head `0376ff4dbe58ab27a8d273e60bd7f4f775446b3e`
+separates the current family decision's exact comparison evidence from cache
+reuse eligibility. Ordinary reconciliation now preserves an independently
+verified sibling when another projection read is unavailable, while a concrete
+Objective/version mismatch still prevents all positive rows and wakes even if
+a prior receipt failure cleared reuse. This restores intended queue outcomes;
+it does not add a trace event, processing origin, provider route, persistence
+format or completion claim. The decision snapshot is ephemeral and never used
+at dispatch/adoption/merge/write authorization. Native request errors propagate
+with their original classification and retry metadata.
+
+`test_reconciliation_keeps_decision_evidence_after_member_failure` in
+`tests/test_managed_family_routing_observation.py` covers both composed failures
+and controls through the real reconciler and real durable stores. It asserts
+exact generations, queue contents, readiness intents, wakes and fresh-gate
+contradictions, using explicit inline thread offloads rather than claiming
+executor-handoff coverage. The typed-error regression in that file verifies
+exception identity and retained sibling progress. The existing mounted intake
+and final-worker regressions still check the unchanged trace/view contract.
+The bounded command above includes the new cases.
+
+The revision-boundary correction at draft #3195 head
+`a1366a7b990e981e13e933ef9441e99c31206778` carries the verified member-delivery
+revision tuple alongside the exact native observation. Local positive projection
+rechecks that tuple and the accepted plan after snapshot staging. A known
+relationship-only invalidation therefore withholds readiness rows/intents and
+wakes even when Issue text/version snapshots still match. It leaves the actual
+durable invalidation and any later generation available for normal processing.
+No new processing origin, provider route, trace event/fact, durable state schema
+or completion meaning is introduced. Initial intake traces and the existing
+mounted renderer remain unchanged; this is a local revocation check over the
+existing delivery journal, not a new authorization receipt or product effect.
+
+`test_reconciliation_rechecks_member_revisions_before_positive_publication` in
+`tests/test_managed_family_routing_observation.py` drives the ordinary reconciler,
+real queue/journal and follow-up claims with early/late signals. It checks rows,
+intents, wakes, unchanged native Issue fields, retryable deferral and later exact
+adopted generations. An unchanged control and the original member-failure/drift
+cases retain their previous outcomes. The bounded command above includes the
+regression; the existing intake and final-worker mounted controls still exercise
+the unchanged view contract. Deterministic offloads do not prove OS scheduling.
+
+Issue #3215 adds diagnostic `codex-exec-cloud` start receipts in the protected
+local-job database, independently of `llm.local-execution` runtime results.
+A UUID means only thread created/attached; absent or rejected UUID evidence
+leaves remote creation unknown. The client emits only this bounded conclusion
+and execution ID in its diagnostic log and failure text. It does not emit a
+completed stage or alter dispatch, admission, delivery, publication or
+continuation authority. Existing production trace stages, schemas and mounted
+view projections therefore stay unchanged; a start receipt must not be counted
+as a successful execution in the dashboard. Run
+`bash scripts/test.sh tests/test_codex_exec_cloud_progress.py tests/test_codex_exec_cloud_routing.py`
+for the receipt producer/readback and existing routing gates. See
+[Cloud CLI receipts](client-features/codex-exec-cloud.md#early-thread-receipts).
+
+For [disconnected streams](client-features/codex-exec-cloud.md#disconnected-streams),
+`observe_local_llm_call` still brackets one adapter invocation. The CLI exit
+stays failed. Only verified history and normal result handling can let the
+adapter return successfully. No new dispatch, async recovery, publication
+event or dashboard schema is introduced. Run
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_history.py::test_supervised_patch`
+to verify the production `llm.local-execution` start and result for the same
+invocation, including completed patch import and stale-input failure.

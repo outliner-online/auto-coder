@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -92,8 +93,8 @@ class PRRepairWorkspaceProducer:
         self._root = (root or default_pr_repair_workspace_root()).resolve()
 
     @staticmethod
-    def _git(cwd: Path, *args: str, check: bool = True) -> str:
-        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    def _git(cwd: Path, *args: str, check: bool = True, umask: int = -1) -> str:
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, umask=umask)
         if check and result.returncode != 0:
             raise PRRepairWorkspaceError(result.stderr.strip() or f"git {' '.join(args)} failed")
         return result.stdout.strip() if result.returncode == 0 else ""
@@ -156,9 +157,7 @@ class PRRepairWorkspaceProducer:
         except OSError as exc:
             if workspace.parent.exists() or workspace.parent.is_symlink():
                 raise PRRepairWorkspaceError("job workspace already exists without a new binding") from exc
-            logger.warning("Workspace ownership evidence unavailable for job {}: {}", record.job_id, exc)
-            workspace.parent.mkdir(parents=True, exist_ok=False)
-            ownership_anchor = ""
+            raise PRRepairWorkspaceError("PR workspace ownership could not be established") from exc
         identity = workspace.parent.stat(follow_symlinks=False)
         try:
             return self._prepare_repository(claim, repository, workspace, authority, ownership_anchor)
@@ -189,6 +188,11 @@ class PRRepairWorkspaceProducer:
 
     def _prepare_repository(self, claim: LocalJobClaim, repository: Path, workspace: Path, authority: RetainedPRRepairClaim, ownership_anchor: str) -> PreparedPRRepairWorkspace:
         record = claim.record
+        from .workspace_ownership import verify_ownership
+
+        protection = workspace.parent.stat(follow_symlinks=False)
+        if not ownership_anchor or not verify_ownership(workspace.parent, ownership_anchor, record.job_id, record.execution_incarnation) or not stat.S_ISDIR(protection.st_mode) or protection.st_uid != os.geteuid() or stat.S_IMODE(protection.st_mode) != 0o700:
+            raise PRRepairWorkspaceError("PR checkout requires a producer-owned private directory")
         with checkout_lock(str(repository)):
             remote = self._git(repository, "remote", "get-url", "origin")
         for ref in (authority.head_ref, authority.base_ref):
@@ -207,14 +211,17 @@ class PRRepairWorkspaceProducer:
         if self._git(workspace, "rev-parse", f"{base_private_ref}^{{commit}}") != authority.base_identity:
             raise PRRepairWorkspaceError("fetched base commit does not match retained B")
         branch = f"repair-{record.target_number}-{record.execution_incarnation[:12]}"
-        self._git(workspace, "switch", "--no-track", "-c", branch, authority.head_sha)
+        # Only the checkout child uses canonical Git materialization permissions.
+        # Its files remain behind the verified 0700 execution directory; neither
+        # the worker's process-wide mask nor existing file permissions change.
+        self._git(workspace, "switch", "--no-track", "-c", branch, authority.head_sha, umask=0o022)
         if self._git(workspace, "rev-parse", "HEAD") != authority.head_sha or self._git(workspace, "status", "--porcelain"):
             raise PRRepairWorkspaceError("private PR workspace source verification failed")
         if not self._store.bind_workspace(
             claim,
             workspace_path=workspace,
             source_commit=authority.head_sha,
-            source_ref=f"{authority.head_ref}@{authority.head_sha};{authority.base_ref}@{authority.base_identity}",
+            source_ref=authority.workspace_source_ref,
             work_branch=branch,
             publication_remote=remote,
             owner_incarnation=authority.upstream_incarnation,

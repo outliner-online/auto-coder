@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, FamilyMember, FamilyPlan, ManagedFamilyAuthority
+from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, FamilyMember, FamilyPlan, ManagedFamilyAuthority, _Issue
 from .objective_evidence import SubmittedIssueText
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher, _checkout_objects, _missing_ref, _sha
@@ -37,10 +37,14 @@ class CandidateFamilyEvidence:
     sibling_contracts: tuple[FamilyContract, ...]
     unconfirmed_siblings: tuple[int, ...] = ()
     submission_request: str = ""
+    # Only used within a review turn. Native timestamps and live text are
+    # neither model inputs nor part of a persisted family receipt.
+    observed_issues: tuple[_Issue, ...] = field(default=(), repr=False, compare=False)
 
     def review_scope(self) -> dict:
         scope = asdict(self)
         scope.pop("submission_request")
+        scope.pop("observed_issues")
         for member in (scope["parent"], *scope["children"]):
             member.pop("submission")
         return scope
@@ -78,7 +82,7 @@ def _integrated_contract(plan: FamilyPlan, number: int, pr: int, head: str, comm
     return FamilyContract(number, s, pr, _sha(head), ref.path, artifact.text)
 
 
-def _remote_publication_pending(publisher: SpecificationCandidatePublisher, repository: str, branch: str) -> bool:
+def remote_publication_pending(publisher: SpecificationCandidatePublisher, repository: str, branch: str) -> bool:
     """A lost create response or existing branch is not an undrafted sibling."""
     if publisher.github.find_pr_by_head_branch_strict(repository, branch) is not None:
         return True
@@ -124,7 +128,7 @@ def _sibling_contracts(authority: ManagedFamilyAuthority, plan: FamilyPlan, sele
             raise FamilyDeferred("The sibling specification role is ambiguous or unavailable")
         binding = current.binding
         if current.disposition is WorkflowBindingDisposition.RESERVED and binding.pr_number is None:
-            if _remote_publication_pending(publisher, s, binding.head_ref):
+            if remote_publication_pending(publisher, s, binding.head_ref):
                 unconfirmed.append(n)
             continue
         if current.disposition is not WorkflowBindingDisposition.CONFIRMED or binding.pr_number is None:
@@ -153,7 +157,19 @@ def _sibling_contracts(authority: ManagedFamilyAuthority, plan: FamilyPlan, sele
     return tuple(dict.fromkeys(evidence)), tuple(unconfirmed)
 
 
-def family_evidence(authority: ManagedFamilyAuthority, repository: str, members: tuple[int, ...], attempt: str, pair: ResolvedSpecificationPair, publisher: SpecificationCandidatePublisher, checkout: Path, *, registering: bool = False) -> CandidateFamilyEvidence | None:
+def family_evidence(
+    authority: ManagedFamilyAuthority,
+    repository: str,
+    members: tuple[int, ...],
+    attempt: str,
+    pair: ResolvedSpecificationPair,
+    publisher: SpecificationCandidatePublisher,
+    checkout: Path,
+    *,
+    registering: bool = False,
+    before_publication: CandidateFamilyEvidence | None = None,
+    require_open: bool = False,
+) -> CandidateFamilyEvidence | None:
     """Match the initial submission or a formally ordered amendment of that exact group."""
     record = authority.store.by_attempt(repository, attempt)
     if record is not None:
@@ -175,7 +191,14 @@ def family_evidence(authority: ManagedFamilyAuthority, repository: str, members:
                 raise FamilyBlocked("The candidate has no registered family group or attributable amendment")
     if group != members or plan.pair != pair:
         raise FamilyBlocked("The candidate members or repository pair differ from the submitted group")
-    authority.verify(plan)
+    if before_publication is not None:
+        if before_publication.plan_id != plan.plan_id or before_publication.selected != members or not before_publication.observed_issues:
+            raise FamilyBlocked("No matching pre-publication family observation")
+        observed = authority.verify(plan, before_publication=before_publication.observed_issues)
+    else:
+        observed = authority.verify(plan, publishing=registering and attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX))
+    if require_open and any(item.number in members and item.state != "open" for item in observed):
+        raise FamilyBlocked("A selected specification member is no longer open")
     try:
         evidence, unconfirmed = _sibling_contracts(authority, plan, members, publisher, checkout)
     except (FamilyBlocked, FamilyDeferred):
@@ -184,4 +207,4 @@ def family_evidence(authority: ManagedFamilyAuthority, repository: str, members:
         raise FamilyBlocked(f"Invalid sibling candidate: {exc}") from exc
     except Exception as exc:
         raise FamilyDeferred(f"Cannot read the submitted sibling specification: {exc}") from exc
-    return CandidateFamilyEvidence(plan.plan_id, repository, pair.specification.canonical_name, plan.root, plan.children, plan.groups, members, evidence, unconfirmed, plan.request_id)
+    return CandidateFamilyEvidence(plan.plan_id, repository, pair.specification.canonical_name, plan.root, plan.children, plan.groups, members, evidence, unconfirmed, plan.request_id, observed)

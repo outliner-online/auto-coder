@@ -60,6 +60,28 @@ class AdversarialValidationAttempt:
 
 
 @dataclass(frozen=True)
+class ClosureReviewTarget:
+    """Exact review inputs for a confirmed approval or a nonblocking operational error."""
+
+    repository: str
+    pr_number: int
+    open_epoch: int
+    head_sha: str
+    base_sha: str
+    contract_identity: str
+    policy_identity: str
+    strong_round_id: str
+    finding_set_revision: int
+
+
+@dataclass(frozen=True)
+class ClosureRecovery:
+    approval: AdversarialValidationAttempt
+    historical_error: AdversarialValidationAttempt | None = None
+    prior_approvals: tuple[AdversarialValidationAttempt, ...] = ()
+
+
+@dataclass(frozen=True)
 class RegisteredAttempt:
     """Read-only view of one durably registered attempt."""
 
@@ -154,24 +176,33 @@ class AdversarialValidationAttemptRepository:
         state["next_sequence"] = next_sequence + 1
         return attempt
 
-    def start(self, pr_number: int, head_sha: str) -> AdversarialValidationAttempt:
+    def start(self, pr_number: int, head_sha: str, *, require_unattempted: bool = False) -> AdversarialValidationAttempt:
         # Starting an attempt participates in the same transition fence as
         # review-thread mutation/publication. Once an attempt has established
         # authority, a newer start cannot appear midway through those effects.
         with self.serialized_transition():
             with self._locked():
                 state = self._read()
+                if require_unattempted:
+                    attempts = state["attempts"]
+                    assert isinstance(attempts, list)
+                    if any(isinstance(item, dict) and item.get("pr_number") == pr_number and item.get("head_sha") == head_sha for item in attempts):
+                        raise RuntimeError("CI recovery cannot repeat an attempted independent review")
                 attempt = self._allocate_locked(state, pr_number, head_sha)
                 self._write(state)
                 return attempt
 
-    def finish(self, attempt_id: str, status: str) -> None:
+    def finish(self, attempt_id: str, status: str, *, closure_review: ClosureReviewTarget | None = None) -> None:
         with self._locked():
             state = self._read()
             attempts = state["attempts"]
             assert isinstance(attempts, list)
             for item in attempts:
                 if isinstance(item, dict) and item.get("id") == attempt_id:
+                    if closure_review is not None and item.get("published") is True and item["status"] == "IN_PROGRESS":
+                        item["closure_review"] = {"target": asdict(closure_review), "status": status, "id": attempt_id, "sequence": item["sequence"]}
+                    # Allocation shares this lock, so ordering survives clock changes.
+                    item["next_sequence_at_finish"] = state["next_sequence"]
                     item["status"] = status
                     item["finished_at"] = time.time()
                     self._write(state)
@@ -208,12 +239,70 @@ class AdversarialValidationAttemptRepository:
             default=0,
         )
 
-    def has_unresolved_attempt_after(self, pr_number: int, head_sha: str, sequence: int) -> bool:
-        """Whether a newer attempt for this head is still running or ended without a clean PASS."""
+    def _later_attempts(self, pr_number: int, head_sha: str, sequence: int) -> list[dict]:
         with self._locked():
-            attempts = self._read()["attempts"]
+            state = self._read()
+        attempts = state["attempts"]
         assert isinstance(attempts, list)
-        return any(isinstance(item, dict) and item.get("pr_number") == pr_number and item.get("head_sha") == head_sha and int(item["sequence"]) > sequence and item.get("status") != "PASS" for item in attempts)
+        # Allocation is repository-wide. Check for missing rows before filtering
+        # so a lost ERROR cannot turn a partial history into an all-PASS one.
+        suffix = [item for item in attempts if item["sequence"] >= sequence]
+        if not suffix or state["next_sequence"] != sequence + len(suffix) or any(item["sequence"] != sequence + offset for offset, item in enumerate(suffix)):
+            raise RuntimeError("Incomplete ordinary review attempt history")
+        if (suffix[0]["pr_number"], suffix[0]["head_sha"]) != (pr_number, head_sha):
+            raise RuntimeError("Closure source belongs to another review target")
+        return [item for item in suffix[1:] if item["pr_number"] == pr_number and item["head_sha"] == head_sha]
+
+    def recovery_candidate(self, pr_number: int, head_sha: str, sequence: int) -> ClosureRecovery | None:
+        """Select a candidate, never authority. Recheck the suffix after review observation."""
+        return self._recovery_candidate(self._later_attempts(pr_number, head_sha, sequence))
+
+    @staticmethod
+    def _recovery_candidate(later: list[dict]) -> ClosureRecovery | None:
+        if not later or later[-1]["status"] != "PASS" or not any(item["status"] == "ERROR" for item in later):
+            return None
+        if any(item["status"] not in {"ERROR", "PASS"} or item.get("published") is not True or not item.get("id") for item in later):
+            return None
+        if len({item["id"] for item in later}) != len(later):
+            return None
+        approval = AdversarialValidationAttempt(later[-1]["id"], later[-1]["sequence"])
+        if all("closure_review" in item for item in later):
+            return ClosureRecovery(approval)
+        # Old attempts have neither field. Never reinterpret a modern refusal
+        # or incomplete write as an older record.
+        if [item["status"] for item in later[:2]] != ["ERROR", "PASS"] or any("closure_review" in item or "next_sequence_at_finish" in item for item in later[:2]):
+            return None
+        for previous, current in zip(later, later[1:]):
+            if not 0 < previous["started_at"] <= previous["finished_at"] < current["started_at"] <= current["finished_at"] < math.inf:
+                return None
+            if "next_sequence_at_finish" in previous and previous["next_sequence_at_finish"] > current["sequence"]:
+                return None
+        for item in later[2:]:
+            boundary = item.get("next_sequence_at_finish")
+            if item["status"] != "PASS" or not item.get("closure_review") or type(boundary) is not int or boundary <= item["sequence"]:
+                return None
+        error = AdversarialValidationAttempt(later[0]["id"], later[0]["sequence"])
+        prior = tuple(AdversarialValidationAttempt(item["id"], item["sequence"]) for item in later[1:-1])
+        return ClosureRecovery(approval, error, prior)
+
+    def has_unresolved_attempt_after(self, target: ClosureReviewTarget, sequence: int, recovery: ClosureRecovery | None = None) -> bool:
+        """Recheck the whole suffix under the transition fence after any remote reads."""
+        later = self._later_attempts(target.pr_number, target.head_sha, sequence)
+        if recovery is None and all(item.get("status") == "PASS" for item in later):
+            return False
+        if recovery is None or target.repository != self.repo_name or recovery != self._recovery_candidate(later):
+            return True
+        if recovery.historical_error is not None:
+            # Only the authenticated legacy pair lacks the modern target binding.
+            later = later[2:]
+        binding = asdict(target)
+        for item in later:
+            expected = {"target": binding, "status": item["status"], "id": item["id"], "sequence": item["sequence"]}
+            if item.get("closure_review") != expected:
+                return True
+            if item["status"] == "ERROR" and not item["sequence"] < item["next_sequence_at_finish"] <= recovery.approval.sequence:
+                return True
+        return False
 
     def latest_sequence(self, pr_number: int, head_sha: str) -> int:
         """Return the newest attempt, including one that is still in progress."""

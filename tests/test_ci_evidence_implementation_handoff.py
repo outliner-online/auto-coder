@@ -41,12 +41,9 @@ def handoff_case(flow_env: Env, monkeypatch: pytest.MonkeyPatch, request: pytest
     native = NativeCI()
     native.run.update(head_sha=flow.head, pull_requests=[{"number": flow.pr, "head": {"sha": flow.head}}])
     native.jobs[0]["head_sha"] = flow.head
-    native.log = "Synthetic functional readiness fixture\nFirefox startup exit=1\nreadiness exit=0\n" + "CI_TEXT_MUST_STAY_LOCAL\n" * 300
+    native.log = "Synthetic functional readiness fixture\nFirefox startup exit=1\nreadiness exit=0\n" + "preview padding\n" * 500 + "CI_TEXT_MUST_STAY_LOCAL\n" + "preview padding\n" * 500
     flow.client.api_for.side_effect = native.api_for
     monkeypatch.setattr(flow, "_ci_results", lambda: lambda repo, pr, config, *_a, **_kw: _check_github_actions_status(repo, pr, config, native))
-    root = flow_env.tmp / "private-ci-files"
-    root.mkdir(mode=0o700)
-    monkeypatch.setenv("AUTO_CODER_LOCAL_CI_EVIDENCE_DIR", str(root))
     finding = {
         "requirement_id": "#2401/REQ-001",
         "finding_identity": "firefox-readiness-exit",
@@ -80,14 +77,14 @@ def handoff_case(flow_env: Env, monkeypatch: pytest.MonkeyPatch, request: pytest
 def test_public_ci_observation_to_implementation_transport(handoff_case: HandoffCase) -> None:
     flow = handoff_case.flow
     actions = flow.run(public_origin=True, thread_gate_enabled=False, on_review=(lambda: setattr(flow, "live_head", "e" * 40)) if handoff_case.condition == "stale" else None)
-    assert flow.model_calls == 1, actions
+    assert flow.model_calls == (2 if handoff_case.condition == "diagnostic" else 1), actions
     evidence = _payload(flow.review_prompts[0])["job_execution_evidence"]
     assert evidence["admitted_head_sha"] == flow.head
     job = evidence["runs"][0]["jobs"][0]
-    assert job["local_file"]["complete"] is True and job["log"] == ""
+    assert job["log_source"] == "complete" and job["search"]["path"]
     assert "CI_TEXT_MUST_STAY_LOCAL" not in flow.review_prompts[0]
     assert "CI_TEXT_MUST_STAY_LOCAL" not in json.dumps(flow.reviews)
-    assert "private-ci-files" not in json.dumps(flow.reviews)
+    assert job["search"]["path"] not in json.dumps(flow.reviews)
     if handoff_case.condition != "actionable":
         assert flow.handoffs == 0, actions
         assert not flow.provider.followups
@@ -100,9 +97,7 @@ def test_public_ci_observation_to_implementation_transport(handoff_case: Handoff
         assert flow.head in handoff_case.message
         assert "Issue #2401 `REQ-001`" in handoff_case.message
         assert "CI_TEXT_MUST_STAY_LOCAL" not in handoff_case.message
-        assert "private-ci-files" not in handoff_case.message
-        assert job["local_file"]["log"] not in handoff_case.message
-        assert job["local_file"]["manifest"] not in handoff_case.message
+        assert job["search"]["path"] not in handoff_case.message
         assert CITATION in handoff_case.message
         assert FACT in handoff_case.message
         assert "A focused regression must assert nonzero readiness after failed startup." in handoff_case.message

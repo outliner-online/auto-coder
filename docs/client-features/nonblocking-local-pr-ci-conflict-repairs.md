@@ -33,6 +33,32 @@ include the retained preparation/authorization diagnostic in the displayed reaso
 Supersession emits the existing admission stage with `admission_status=superseded`,
 the retired job ID, and `provider_started=false`; it does not claim repair success.
 
+## Ordinary CI repair supersession (#3246)
+
+Before ordinary PR admission, the worker compares the retained head and base
+repositories, refs and SHAs with a strict live read of the same open PR. The
+candidate must agree with that read. A webhook worker must still hold the latest
+processing generation. A changed target can retire a pending CI job or a
+RUNNING job preparing its private workspace. Unchanged targets, missing evidence,
+ownership conflicts and entered work remain deferred. Diagnostic text and a
+green check alone cannot establish supersession.
+
+If the runner refuses entry and returns RUNNING work to PENDING just before
+retirement, no provider result will wake the PR. The worker rereads the job once
+under the same slot lock and webhook generation. Only the same pending job and
+implementation execution can retry retirement against the original repair claim.
+This lets the current head reach review on the original webhook. Provider entry
+or a competing claim still prevents retirement.
+
+The retirement and provider-entry writes compete on the same SQLite row.
+Retirement preserves the original claim, runner identity and diagnostic, and
+records the prior state, execution and owner incarnation in the same transaction.
+It creates no result or publication. The slot store releases only that execution
+under the same lifetime owner. Startup and subsequent PR admission replay an
+interrupted release by its recorded identity. Replaying an already released
+execution leaves a successor untouched. The current PR then follows normal CI
+and review gates. Private checkout permissions remain outside this change (#3235).
+
 Retained attachment emits `pr.repair-delegation` with
 `effect=local-pr-repair-admission`, `admission_status=retained`, the original
 backend and job ID, and `execution_restored`. Refused attachment emits `deferred`
@@ -44,3 +70,14 @@ The production runner reconstructs CI repairs from the complete immutable offer,
 A settled envelope for the same head/base/failure evidence is never replayed as a contradictory offer. An ordinary evaluation reports a `deferred` admission naming the settled job, its outcome and diagnostic, and that a new head or `--only <PR> --force` is needed to retry. An explicit `--only <PR> --force` run admits a successor envelope with a deterministic, distinct operation identity (the evidence incarnation is unchanged), and repeated forced runs after further settled attempts receive further distinct identities. Current routing, CI, allowance, and competing-owner gates still apply to the successor. Coverage is in `tests/test_local_pr_repair_job.py`.
 
 Standalone explicit PR processing immediately drives only its accepted job through the production local runner composition. It may wait for that exact job, but it never drains unrelated retained work. Successful H2 publication durably records a repository-scoped PR invalidation before acknowledging the wake, and the handoff remains deferred until fresh PR validation establishes the post-publication outcome.
+
+Before CI provider entry, the runner checks the retained failure generation,
+specification, open head/base target and automation guard.
+Outside explicit checkout, the current REST response must identify the author
+through `user.login`. Missing, malformed or contradictory author evidence stops
+entry before any controller lookup. Bot accounts also need a positive `user.id`.
+Explicit checkout and ordinary local PRs already accepted by the classifier
+need no identity lookup. Only a potential controller bot with local origin
+requires the repository's authenticated identity from the existing GitHub
+client. Missing identity, a failed lookup or a login or account ID mismatch
+leaves that job unentered. Dependency services remain excluded.

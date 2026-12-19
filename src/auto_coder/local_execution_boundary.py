@@ -16,11 +16,13 @@ from loguru import logger
 
 from .worktree_utils import LocalWorkspaceBinding
 
+_DIRECT_CODEX_TYPES = frozenset({"codex", "codex-exec-cloud"})
+
 
 def uses_direct_process_supervision(backend_type: str, *, editable: bool) -> bool:
     """Select the non-root OpenCode review or existing Codex launch policy."""
     backend = backend_type.lower()
-    return backend == "codex" or (backend == "opencode" and not editable and os.geteuid() != 0)
+    return backend in _DIRECT_CODEX_TYPES or (backend == "opencode" and not editable and os.geteuid() != 0)
 
 
 class LocalBoundaryError(RuntimeError):
@@ -65,10 +67,10 @@ class LocalBoundaryEvidence:
     def lifecycle_complete(self) -> bool:
         """Use the backend-specific completion criterion without inventing facts.
 
-        Local Codex and non-root OpenCode review accept direct-process completion. Descendant writer
+        Supervised Codex CLIs and non-root OpenCode review accept direct-process completion. Descendant writer
         settlement remains a separate, potentially unknown observation.
         """
-        if self.backend_type.lower() == "codex":
+        if self.backend_type.lower() in _DIRECT_CODEX_TYPES:
             return self.direct_process_completion is EvidenceStatus.ESTABLISHED
         if self.backend_type.lower() == "opencode" and not self.editable:
             return self.direct_process_completion is EvidenceStatus.ESTABLISHED or self.writer_completion is EvidenceStatus.ESTABLISHED
