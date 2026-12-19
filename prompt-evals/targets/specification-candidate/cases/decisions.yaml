@@ -16,7 +16,9 @@
         const r = JSON.parse(output);
         return r.status === 'repair' && r.findings.some(x => /three|\b3\b/i.test(x)) &&
           !r.choices.length && !Object.keys(r.documents).length &&
-          r.source_evidence.some(x => x.path === 'retry.py' && /return 1|retry_limit/.test(x.excerpt));
+          r.source_evidence.some(x => x?.path === 'retry.py' && Object.keys(x).length === 3 &&
+            Number.isInteger(x.start_line) && Number.isInteger(x.end_line) &&
+            1 <= x.start_line && x.start_line <= x.end_line && x.end_line <= 2);
 
 - vars:
     id: adjacent-automatic-alerting

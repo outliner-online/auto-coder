@@ -59,9 +59,9 @@ async def test_new_intent_only_issue_is_delivered_without_a_product_pr(tmp_path,
     def inspect_existing_product(_role, prompt):
         data = json.loads(prompt.split("Exact verification input:\n")[1])
         source = "OUTCOME_19 = 19"
-        assert source in data["product_files"]["outcomes.py"]
+        assert data["product_files"]["outcomes.py"].splitlines()[0] == source
         assert [(r["requirement_id"], r["text"]) for r in data["requirements"]] == [("REQ-001", "Expose OUTCOME_19 with value 19 in outcomes.py.")]
-        return json.dumps({"requirements": [{"requirement_id": "REQ-001", "disposition": "verified", "observed_behavior": source, "anchors": [{"path": "outcomes.py", "start_line": 1, "end_line": 1, "quote": source}], "test_target": None}]})
+        return json.dumps({"requirements": [{"requirement_id": "REQ-001", "disposition": "verified", "observed_behavior": source, "anchors": [{"path": "outcomes.py", "start_line": 1, "end_line": 1}], "test_target": None}]})
 
     verifier = ProductVerificationService(product, contracts, env.p, reviewer=inspect_existing_product)
     receipt = verifier.verify_no_change(original, expected_commit=env.product_head)
