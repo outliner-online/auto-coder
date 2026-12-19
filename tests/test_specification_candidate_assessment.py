@@ -62,7 +62,7 @@ def subject(tmp_path):
 
 
 def response(status, **changes):
-    return json.dumps({"status": status, "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "retry.py", "excerpt": "return 1"}], **changes})
+    return json.dumps({"status": status, "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "retry.py", "start_line": 2, "end_line": 2}], **changes})
 
 
 def assess(subject, status, **changes):
@@ -329,8 +329,10 @@ def test_plain_text_preamble_fails_the_production_decision_parser(subject):
     "changes",
     [
         {"status": "ready", "choices": [{"label": "Three", "consequence": "Spend less"}]},
-        {"status": "ready", "source_evidence": [{"path": "retry.py", "excerpt": "return 99"}]},
-        {"status": "ready", "source_evidence": [{"path": "../retry.py", "excerpt": "return 1"}]},
+        {"status": "ready", "source_evidence": [{"path": "retry.py", "start_line": 3, "end_line": 3}]},
+        {"status": "ready", "source_evidence": [{"path": "../retry.py", "start_line": 2, "end_line": 2}]},
+        {"status": "ready", "source_evidence": [{"path": "missing.py", "start_line": 1, "end_line": 1}]},
+        {"status": "ready", "source_evidence": [{"path": "retry.py", "start_line": 0, "end_line": 1}]},
         {"status": "ready", "source_evidence": []},
         {"status": "ready", "findings": ["unresolved"]},
         {"status": "written", "documents": {"42": DOC}},
@@ -439,8 +441,20 @@ def test_missing_product_commit_hydrates_only_operator_object_cache(subject, tmp
         return original(args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", local_transport)
-    result = assess(subject, "ready", source_evidence=[{"path": "retry.py", "excerpt": "return 5"}])
+    result = assess(subject, "ready", source_evidence=[{"path": "retry.py", "start_line": 2, "end_line": 2}])
     assert result.status == "ready"
     assert destinations == [checkout]
     assert git(checkout, "cat-file", "-t", new_sha) == "commit"
     assert before == (git(checkout, "rev-parse", "HEAD"), (checkout / ".git/index").read_bytes(), (checkout / "retry.py").read_bytes())
+
+
+@pytest.mark.parametrize("data", [b"", b"a\0b", b"\xff"])
+def test_candidate_nontext_requires_matching_blob_marker(subject, data):
+    checkout = subject["source_checkout"]
+    (checkout / "retry.py").write_bytes(data)
+    git(checkout, "commit", "-qam", "nontext")
+    subject["source_revision"] = git(checkout, "rev-parse", "HEAD")
+    blob = git(checkout, "rev-parse", "HEAD:retry.py")
+    with pytest.raises(ValueError, match="no text anchors"):
+        assess(subject, "ready", source_evidence=[{"path": "retry.py", "start_line": 1, "end_line": 1}])
+    assert assess(subject, "ready", source_evidence=[{"path": "retry.py", "excerpt": "git-blob:" + blob}]).status == "ready"

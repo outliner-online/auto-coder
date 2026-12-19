@@ -95,6 +95,7 @@
         {
           "path": "src/auto_coder/prompts.yaml",
           "keys": [
+            "policies.implementation_review_scope",
             "pr.adversarial_validation_gap_completion"
           ]
         }
@@ -113,6 +114,7 @@
             "pr.adversarial_validation",
             "pr.adversarial_validation_rereview",
             "pr.editable_review_permissions",
+            "policies.implementation_review_scope",
             "policies.objective_requirements_boundary",
             "policies.parent_child_contract_boundary",
             "policies.pr_validation_contract_boundary",

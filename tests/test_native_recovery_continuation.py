@@ -204,6 +204,7 @@ def test_recovery_runs_exact_test_before_first_fresh_provider_call(recovery_fixt
         assert len(_calls(fixture, "prepare")) == 2
         assert len(_calls(fixture, "readiness")) == 1
         assert TOKEN in prompt
+        assert "never add requirements or narrow compliant choices" in prompt
         assert "No target-to-requirement mapping" in prompt
         prompts.append(prompt)
         return _answer()

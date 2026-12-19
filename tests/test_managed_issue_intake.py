@@ -130,7 +130,7 @@ async def test_worker_replays_original_group_after_pair_deferral_and_reviews_tit
             assert data["findings"] == ["The title-only boundary for unrelated processes is missing."]
             documents = deepcopy(drafted_documents)
             documents["17"]["requirements"][0]["text"] += " " + boundary
-            return json.dumps(dict(status="written", documents=documents, findings=[], choices=[], source_evidence=[{"path": "README.md", "excerpt": "Original contents"}]))
+            return json.dumps(dict(status="written", documents=documents, findings=[], choices=[], source_evidence=[{"path": "README.md", "start_line": 1, "end_line": 1}]))
         result = json.loads(default_answer(prompt))
         if data["operation"] == "draft":
             drafted_documents.update(result["documents"])

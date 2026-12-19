@@ -4406,6 +4406,12 @@ def test_ordinary_reviewer_receives_exact_id_authority_without_closure(requireme
     assert result.result == "PASS"
     assert [entry.requirement_id for entry in result.requirement_coverage] == [requirement.requirement_id for requirement in requirements]
     prompt = manager.continue_session.call_args.args[1] if resumed else invoke.call_args.args[0]
+    assert "never add requirements or narrow compliant choices" in prompt
+    assert "Keep optional suggestions outside findings and specification gaps" in prompt
+    assert "explicitly present a separate specification-change proposal" in prompt
+    assert "specification_gaps with the proposal in candidate_options" in prompt
+    assert "independent of the verdict on defined requirements" in prompt
+    assert "An unresolved specification gap still disables automatic merge even on PASS" in prompt
     authority = prompt.split("REQUIREMENT ID AUTHORITY (applies to initial review and rereview):\n", 1)[1]
     assert json.loads(authority.splitlines()[0]) == [requirement.requirement_id for requirement in requirements]
     assert "REQ-NNN only when unique" in authority

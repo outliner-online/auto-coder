@@ -580,6 +580,8 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     assert resumed.local_phase == "pending" and not revalidate
     assert offer.call_count == 2
     delivered_prompts = [call.args[0].prompt for call in offer.call_args_list]
+    assert all("Explicitly refuse any new obligation" in payload for payload in delivered_prompts)
+    assert all("Defer only the affected work" in payload for payload in delivered_prompts)
     assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delivered_prompts)
     assert all("DO NOT REQUEST AGAIN" in payload for payload in delivered_prompts)
     assert all("The A recovery regression passes through the ordinary repair boundary." not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0] for payload in delivered_prompts)

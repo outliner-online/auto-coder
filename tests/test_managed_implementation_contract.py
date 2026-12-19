@@ -267,6 +267,7 @@ def test_retained_conflict_repair_requires_its_original_adoption_and_complete_co
     current = s.contracts().resolve_repair(PRODUCT, 31, s.adoption.adoption_id)
     job = LocalJobOffer(LocalJobKind.PR_MERGE_CONFLICT, PRODUCT, 31, "retained", "codex", "job", adopted_specification_id=s.adoption.adoption_id)
     prompt = LocalConflictRepairJobAdapter._prompt(job, s.github.product_pr, "product.py", current)
+    assert "Explicitly refuse any new obligation" in prompt
     assert current.render() in prompt
     original = LocalReviewRepairRequest(PRODUCT, 31, PRODUCT, "head", s.product_sha, ("finding",), prompt, adopted_specification_id=s.adoption.adoption_id)
     s.adopt("amendment-with-same-content", 72)

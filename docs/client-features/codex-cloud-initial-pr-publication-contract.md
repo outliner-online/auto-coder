@@ -30,5 +30,6 @@ normalizer. Focused regressions live in
 
 Observation regressions distinguish a qualifying PR with an unreadable lifecycle
 (UNKNOWN) from a task URL without the source-Issue closing relationship
-(no matching publication). A task URL alone never establishes task ownership,
+(AMBIGUOUS: no verified publication, and no safe negative publication proof).
+A task URL alone never establishes task ownership,
 regardless of the PR's lifecycle state.

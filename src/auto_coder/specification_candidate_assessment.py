@@ -67,7 +67,7 @@ class CandidateAssessment:
 def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = dict(pairs)
     if len(value) != len(pairs):
-        raise ValueError("Candidate response has duplicate fields")
+        raise ValueError("Review response has duplicate fields")
     return value
 
 
@@ -210,27 +210,46 @@ def _source_preview(checkout: Path, revision: str) -> dict[str, str]:
     return files
 
 
+def verified_source(checkout: Path, revision: str, entry: object, *, candidate: bool = False) -> str:
+    """Resolve evidence only in the commit pinned by the caller."""
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid product source citation")
+    if candidate and entry == {"path": "", "excerpt": "EMPTY TREE"} and not _git(checkout, "ls-tree", revision):
+        return "EMPTY TREE"
+    path = entry.get("path")
+    if not isinstance(path, str) or any(part in {"", ".", ".."} for part in path.split("/")) or any(ord(c) < 32 for c in path):
+        raise ValueError("Invalid product source path")
+    tree = _git(checkout, "ls-tree", "-z", "--full-tree", revision, "--", f":(literal){path}")
+    if tree.count(b"\0") != 1:
+        raise ValueError("Expected exactly one tracked product path")
+    metadata, filename = tree[:-1].split(b"\t", 1)
+    mode, kind, oid = metadata.split()
+    if kind != b"blob" or mode not in (b"100644", b"100755") or filename != path.encode():
+        raise ValueError("Cited product source is not a regular tracked file")
+    blob = oid.decode("ascii")
+    data = _git(checkout, "cat-file", "blob", blob)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = ""
+    if not text or "\0" in text:
+        if candidate and entry == {"path": path, "excerpt": "git-blob:" + blob}:
+            return f"{path} ({blob})"
+        raise ValueError("Binary or empty product files have no text anchors")
+    start, end = entry.get("start_line"), entry.get("end_line")
+    if set(entry) != {"path", "start_line", "end_line"} or type(start) is not int or type(end) is not int or not 1 <= start <= end:
+        raise ValueError("Invalid product source range")
+    lines = text.split("\n")
+    if end > len(lines) - int(text.endswith("\n")) or not any(lines[n].strip() for n in range(start - 1, end)):
+        raise ValueError("Product range must identify existing nonblank source")
+    return f"{path}:{start}-{end} ({blob})"
+
+
 def _source_citations(raw: object, checkout: Path, source_revision: str) -> None:
     if not isinstance(raw, list) or not raw:
         raise ValueError("Candidate response requires checked product source evidence")
     for entry in raw:
-        if not isinstance(entry, dict) or set(entry) != {"path", "excerpt"} or not isinstance(entry["path"], str) or not isinstance(entry["excerpt"], str):
-            raise ValueError("Invalid product source citation")
-        path, excerpt = entry["path"], entry["excerpt"]
-        if not path and excerpt == "EMPTY TREE" and not _git(checkout, "ls-tree", source_revision):
-            continue
-        tree = _git(checkout, "ls-tree", "-z", "--full-tree", source_revision, "--", f":(literal){path}")
-        if not tree:
-            raise ValueError("Cited source path is absent at the recorded product revision")
-        metadata, filename = tree.rstrip(b"\0").split(b"\t", 1)
-        mode, kind, oid = metadata.split()
-        if kind != b"blob" or mode not in (b"100644", b"100755") or filename != path.encode():
-            raise ValueError("Cited product source is not a regular tracked file")
-        # Permit tree evidence for empty and binary files, too.
-        if excerpt == "git-blob:" + oid.decode("ascii"):
-            continue
-        if not excerpt.strip() or excerpt.encode() not in _git(checkout, "cat-file", "blob", oid.decode("ascii")):
-            raise ValueError("Cited excerpt is absent at the recorded product revision")
+        verified_source(checkout, source_revision, entry, candidate=True)
 
 
 @dataclass(frozen=True)

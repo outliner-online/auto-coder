@@ -53,6 +53,9 @@ def _identity(expected: ReviewExecutionInput) -> dict:
 
 def test_strong_prompt_is_independent_and_role_tagged() -> None:
     prompt = build_review_prompt(_input())
+    assert "never add requirements or narrow compliant choices" in prompt
+    assert "explicitly present a separate specification-change proposal" in prompt
+    assert "Preserve required conflict findings against existing guarantees" in prompt
     assert "STRONG_AUDIT" in prompt
     assert "current source and tests" in prompt
     assert "Accepted portable findings (empty for independent STRONG_AUDIT):\n[]" in prompt
@@ -400,3 +403,13 @@ def test_strong_collision_requires_qualified_id_and_preserves_trusted_text_check
     assert result.findings[0].requirement_texts == ("Second.",)
     tampered = replace(result, findings=(replace(result.findings[0], requirement_texts=("First.",)),))
     assert _review_correction_basis(expected, tampered) == (None, "The Strong report does not match a current explicit Requirement")
+
+
+def test_strong_audit_blocked_verification_cannot_grant_closure():
+    expected = _input()
+    payload = {**_identity(expected), "result": "INCONCLUSIVE", "findings": []}
+    result = parse_review_result(json.dumps(payload), expected, "reviewer/model")
+    assert result.diagnostic == ""
+    assert result.verdict == "INCONCLUSIVE"
+    assert result.findings == ()
+    assert not result.grants_closure_evidence

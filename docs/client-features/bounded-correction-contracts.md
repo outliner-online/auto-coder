@@ -115,6 +115,27 @@ Repair attempts stop only when:
 Conversely, an omitted unresolved blocker, missing evidence, or retry exhaustion is never
 converted into `PASS` or permission to merge.
 
+## Current diagnostic evidence at the implementation handoff
+
+The bundle's existing `current_evidence` field is included in the rendered repair
+payload only when its availability is KNOWN and it belongs to the reviewed head.
+Snapshot assembly selects it from a transition at that exact head; older transition
+evidence is not relabeled as current. The renderer caps the diagnostic summary,
+applies the ordinary configured-credential/token redaction policy, and drops rows
+containing local artifact paths, private/non-native URLs or raw timestamped CI
+output. Native GitHub Actions run/attempt/job links for the bound repository and
+compact functional observations can be forwarded without filesystem locators.
+The field is explicitly diagnostic context, not additional correction scope. It
+cannot create a blocker, change qualified Requirements, establish verification,
+renew delivery or authorize a send. Original correction scope, owned concerns,
+observed-progress subsets, target binding and existing sender fences remain in
+force. An unavailable or omitted diagnostic is never a new repair instruction.
+
+This fixes the ordinary cloud bounded-bundle route discarding retained execution
+observations before provider transport. Local validated finding bodies already
+carry their substantive evidence; the same renderer is used for their canonical
+bundle context without changing their admission or delivery rules.
+
 ## Universal Bounded Semantics
 
 The bounded bundle contract governs all repair and rereview pathways:
@@ -127,3 +148,45 @@ The bounded bundle contract governs all repair and rereview pathways:
 When bundle data is absent or stale, actionable delivery is deferred rather than falling
 back to raw comment strings. Unrelated initial provider-instruction slots remain unchanged.
 
+
+## Implementation review cannot add requirements
+
+Ordinary review, focused verification, rereview and Strong Audit must cite the
+currently adopted requirement or applicable pre-existing binding contract for
+each blocker and demonstrate a concrete violation or false success. A verification
+note or prudent technique cannot narrow the permitted solutions. Optional advice
+must stay outside findings and specification gaps and cannot change PASS to
+NEEDS_FIX, affect another verdict or block merge.
+
+For example, disposable searchable copies of redacted evidence may be writable
+when the contract leaves permissions open. Reviewers still check completeness,
+provenance, redaction, original evidence and integrity, along with all applicable
+security policies, CI gates and existing tests.
+
+Implementation and repair agents must explicitly refuse only the added demand,
+identify it and cite the governing requirement in their permitted response.
+Continue valid corrections without silently changing scope. Refer genuine new
+scope for a formal specification amendment or separate Issue. Owners can still
+select or amend requirements through formal specification review.
+
+## Necessary specification changes
+
+When a change is genuinely necessary, reviewers must present a separate
+specification-change proposal for formal owner-authorized adoption or amendment.
+Identify the current requirement or gap, the precise proposed change, concrete
+reasons and evidence, impact, and work that can continue unchanged. Review
+cannot adopt the proposal, require its implementation or turn it into a merge
+gate. A demonstrated violation of a current requirement remains a normal finding.
+
+If a material contradiction, infeasibility or existing safety or quality
+requirement prevents safe continuation, explain the constraint and evidence
+and identify the decision as pending. Ordinary review records the question in
+`specification_gaps` and the proposed change in `candidate_options`. The existing
+gap hold on automatic merge applies even when defined requirements pass.
+Missing evidence alone calls for verification.
+
+Focused review and Strong Audit keep their assigned scope and response formats.
+Use available rationale or evidence for the proposal and `INCONCLUSIVE` where
+supported if verification cannot proceed. Preserve required findings for
+conflicts with existing guarantees. Implementers report the pending decision
+and its basis, defer only affected work and continue valid corrections.
