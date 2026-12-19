@@ -1827,3 +1827,66 @@ def test_review_repair_native_uncertainty_prevents_acknowledged_admission(tmp_pa
     sender.assert_not_called()
     github.resolve_review_thread.assert_not_called()
     github.reply_to_review_thread.assert_not_called()
+
+
+def test_failed_ci_managed_external_feedback_validates_before_reservation(tmp_path, monkeypatch):
+    from auto_coder import pr_processor as processor
+    from auto_coder.canonical_pr_blocker_ledger import CanonicalPRBlockerLedger
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+    from tests.fixtures.review_specification import ReviewSpecifications
+
+    repo = "owner/repo"
+    client = _github_client()
+    specifications = ReviewSpecifications(monkeypatch, tmp_path)
+    specifications.adopt(repo, 5262, 42, "## Requirements\nREQ-001: Preserve empty input.\n")
+    contract = specifications.resolve(client, repo, _pr_data()).managed_contract
+    assert contract is not None
+    ledger = CanonicalPRBlockerLedger(tmp_path / "blockers.sqlite3")
+    path = tmp_path / "repairs.json"
+    prior = {"owner/repo#999:codex-cloud:other:uncertain"}
+    processor._record_review_feedback_state(path, set(), prior)
+    thread = _thread()
+    identity = _review_feedback_identity("owner/repo#5262:codex-cloud:task_e_review5262:", thread, 0)
+    state = ClaimedReviewThreadGateState(unresolved=(thread,), blocking_unresolved=(thread,), has_blocking_unresolved=True)
+
+    def intake(data):
+        return _take_pr_actions(client, repo, data, AutomationConfig(), ProcessedPRResult(pr_data=data))
+
+    with (
+        patch.object(ManagedImplementationContracts, "resolve_pr", return_value=contract),
+        patch.object(processor, "CanonicalPRBlockerLedger", return_value=ledger),
+        patch.object(processor, "_cloud_review_repair_state_path", return_value=path),
+        patch.object(processor, "_get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
+        patch.object(processor, "check_github_actions_and_exit_if_in_progress", return_value=True),
+        patch.object(processor, "_check_github_actions_status", side_effect=authoritative_ci_status(success=False, ids=[1])),
+        patch.object(processor, "_get_claimed_review_thread_state", return_value=state),
+        patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=True) as send,
+        patch.object(processor, "_dispatch_codex_ci_failure_repair") as ci,
+    ):
+        denied = intake({**_pr_data(), "requirement_manifest_revision": "wrong"})
+        assert any("different adopted specification" in action for action in denied), denied
+        send.assert_not_called()
+        assert processor._load_pending_review_feedback(path) == prior
+        assert processor._load_delivered_review_feedback(path) == set()
+        observed_claims = []
+
+        def refuse_capture(*args):
+            observed_claims.append(processor._load_pending_review_feedback(path))
+            raise ValueError("unavailable request evidence")
+
+        with patch.object(processor, "capture_ordinary_request", side_effect=refuse_capture):
+            refused = intake(_pr_data())
+        assert observed_claims == [prior | {identity}]
+        assert any("unavailable request evidence" in action for action in refused), refused
+        send.assert_not_called()
+        assert processor._load_pending_review_feedback(path) == prior
+        assert processor._load_delivered_review_feedback(path) == set()
+        actions = intake(_pr_data())
+        assert send.call_count == 1, actions
+        ci.assert_not_called()
+    (external,) = ledger.get_snapshot("https://api.github.com", repo, 5262).get_blockers_for_alias("github_root_comment", "101")
+    prompt = send.call_args.args[1]
+    assert external.blocker_id in prompt and thread.comments[0].body in prompt
+    assert "Preserve empty input." in prompt
+    assert processor._load_pending_review_feedback(path) == prior
+    assert processor._load_delivered_review_feedback(path) == {identity}

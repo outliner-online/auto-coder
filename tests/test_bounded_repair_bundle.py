@@ -144,7 +144,10 @@ def _admit_test_blocker(
     return snap.blockers[-1]
 
 
-def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger: CanonicalPRBlockerLedger):
+def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger: CanonicalPRBlockerLedger, tmp_path, monkeypatch):
+    from auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+    from tests.fixtures.review_specification import ReviewSpecifications
+
     blocker = _admit_test_blocker(
         tmp_ledger,
         concerns=("reservation", "restart", "publication"),
@@ -197,6 +200,15 @@ def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger
     restored = tmp_ledger.get_repair_bundle(bundle.bundle_id)
     assert restored is not None
     assert restored.blockers[0].outstanding_concerns == handoff.outstanding_concerns
+
+    # Native thread authority cannot admit an observation bundle without its reviewed digest.
+    specs = ReviewSpecifications(monkeypatch, tmp_path)
+    specs.adopt("owner/repo", 10, 10, "## Requirements\nREQ-001: Exercise every recovery boundary.\n")
+    resolution = specs.resolve(None, "owner/repo", {"number": 10})
+    target = ExistingPrRepairTarget("owner/repo", 10, "feature", "main", "current-head")
+    with patch.object(ManagedImplementationContracts, "resolve_pr", return_value=resolution.managed_contract):
+        with pytest.raises(ManagedContractUnavailable, match="different adopted specification"):
+            build_existing_pr_repair_prompt(target, payload, bundle=restored, native_thread_feedback=True)
 
 
 def test_uncertain_observation_does_not_become_a_repair_instruction(tmp_ledger: CanonicalPRBlockerLedger):
@@ -1403,3 +1415,64 @@ class TestAS005ActualAssemblyNotPromptStringUnitTestAlone:
                 requirement_manifest_revision="rev1",
             )
         assert "No open canonical blockers available" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("case", ["current", "location", "manifest", "adoption", "head", "no-scope", "boundary-only"])
+def test_managed_retained_observation(production_flow_env: Env, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    import auto_coder.pr_processor as processor
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+
+    flow = make_flow(production_flow_env, monkeypatch, 8135, "cloud", saved_status=None, auto_status=True)
+    flow.accept_finding()
+    snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    owner = snapshot.get_open_blockers()[0].concern_ids[0]
+    progress = (
+        ("B", "VIOLATED", "CI omits the recovery regression.", "recovery B" if case == "boundary-only" else "Run the recovery regression through CI."),
+        ("D", "PARTIAL", "Dashboard evidence is incomplete.", "Verify the dashboard."),
+    )
+    flow.model_responses = [observation_progress_response(flow.thread_id, owner, progress)]
+    resolution = flow.specifications.resolve(flow.client, REPO, flow.pr_data())
+    contract = resolution.managed_contract
+    monkeypatch.setattr(ManagedImplementationContracts, "resolve_pr", lambda *a, **kw: contract)
+    verifier = MagicMock()
+    verifier.ordinary_verdict.side_effect = lambda *_: "NEEDS_TESTS" if verifier.record_pr.called else None
+    monkeypatch.setattr("auto_coder.specification_product_verification.product_verifier", lambda *a, **kw: verifier)
+    with patch.object(processor, "_dispatch_effective_correction", side_effect=SimulatedCrash):
+        with pytest.raises(SimulatedCrash):
+            flow.run()
+    assert flow.retained().handoff == "PENDING"
+    assert not flow.provider.followups
+    if case == "location":
+        monkeypatch.setattr("auto_coder.adversarial_validator.managed_requirement_manifest_identity", lambda *_: resolution.adopted_identity)
+    elif case == "manifest":
+        manifest = contract.artifact.manifest
+        changed = replace(manifest.requirements[0], text="A different observable outcome.")
+        contract = replace(contract, artifact=replace(contract.artifact, manifest=replace(manifest, requirements=(changed,))))
+    elif case == "adoption":
+        contract = replace(contract, adoption=replace(contract.adoption, adoption_id="different"))
+    elif case == "head":
+        flow.live_head = "f" * 40
+    elif case == "no-scope":
+        contract = replace(contract, artifact=replace(contract.artifact, manifest=replace(contract.artifact.manifest, requirements=())))
+    actions = flow.run()
+    if case != "current":
+        assert not flow.provider.followups, actions
+        assert flow.model_calls == 1
+        if case in {"location", "manifest", "adoption", "boundary-only"}:
+            assert flow.retained().handoff == "WAITING"
+            assert actions[-1] == "No new corrective task was sent for PR #8135: No currently demonstrated actionable concerns are available for repair"
+        else:
+            assert flow.retained().handoff == "PENDING"
+            reason = "live PR target changed" if case == "head" else "adopted specification has no requirements"
+            assert reason in actions[-1]
+        return
+    assert len(flow.provider.followups) == 1, actions
+    requested = flow.handoff_text().split("**CURRENT OUTSTANDING CORRECTIONS:**")[1].split("\n\n**")[0]
+    assert "Run the recovery regression through CI." in requested
+    assert _observation_identity("#2401/REQ-001", "recovery-b") in requested
+    assert _observation_identity("#2401/REQ-001", "recovery-d") not in requested
+    assert "dashboard" not in requested.lower()
+    assert flow.retained().handoff == "DISPATCHED"
+    flow.run()
+    assert flow.model_calls == 1
+    assert len(flow.provider.followups) == 1

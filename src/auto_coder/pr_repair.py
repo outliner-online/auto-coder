@@ -84,6 +84,7 @@ def build_existing_pr_repair_prompt(
     details: str,
     *,
     bundle: Optional[Any] = None,
+    native_thread_feedback: bool = False,
     github_client: Any = None,
 ) -> str:
     """Render a PR-repair follow-up prompt that enforces the same-PR invariant.
@@ -118,8 +119,14 @@ def build_existing_pr_repair_prompt(
     contract = ManagedImplementationContracts(github_client).resolve_pr(target.repo_name, target.pr_number, require_managed=bool(target.adopted_specification_id))
     if target.adopted_specification_id and (contract is None or contract.adoption.adoption_id != target.adopted_specification_id):
         raise ManagedContractUnavailable("The adopted specification changed after the repair was requested")
-    if contract is not None and bundle is not None and bundle.requirement_manifest_revision and bundle.requirement_manifest_revision != IssueOracleResolution(managed_contract=contract).adopted_identity:
-        raise ManagedContractUnavailable("The bounded repair belongs to a different adopted specification")
+    # Native thread intake can authorize canonical comments without a
+    # requirement observation. Never extend that exception to reviewed scope.
+    native_only = native_thread_feedback and bundle is not None and not bundle.requirement_manifest_revision and not any(b.outstanding_concerns or b.addressed_concerns or b.uncertain_concern_ids for b in bundle.blockers)
+    if contract is not None and bundle is not None and not native_only:
+        from .adversarial_validator import managed_requirement_manifest_identity
+
+        if bundle.requirement_manifest_revision != managed_requirement_manifest_identity(IssueOracleResolution(managed_contract=contract)):
+            raise ManagedContractUnavailable("The bounded repair belongs to a different adopted specification")
     if contract is not None:
         details = render_prompt("pr.adopted_repair_context", contract=contract.render(), details=details, include_header=False)
     return _render_existing_pr_repair(target, details)

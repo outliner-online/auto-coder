@@ -370,6 +370,7 @@ class TwoTierGateInputs:
     base_sha: str
     head_repository: str = ""
     head_ref: str = ""
+    resolution: Optional[IssueOracleResolution] = None
 
 
 def _two_tier_gate_inputs(
@@ -428,7 +429,7 @@ def _two_tier_gate_inputs(
     if not head_sha or not base_sha:
         raise RuntimeError("PR head/base identity is unavailable for required strong audit")
     head = pr_data.get("head") or {}
-    return TwoTierGateInputs(TwoTierPrGate(repo_name), contract, policy, head_sha, base_sha, str((head.get("repo") or {}).get("full_name") or ""), str(head.get("ref") or ""))
+    return TwoTierGateInputs(TwoTierPrGate(repo_name), contract, policy, head_sha, base_sha, str((head.get("repo") or {}).get("full_name") or ""), str(head.get("ref") or ""), resolution)
 
 
 def _ensure_review_base_commit(worktree: str, base_sha: str) -> None:
@@ -766,9 +767,9 @@ def _review_correction_requirements_current(github_client: Any, repo_name: str, 
         if resolution.error:
             return False
         if resolution.managed_contract is not None:
-            from .adversarial_validator import _requirement_manifest_identity, build_issue_requirement_manifest
+            from .adversarial_validator import managed_requirement_manifest_identity
 
-            approved = _requirement_manifest_identity(build_issue_requirement_manifest(resolution).requirements, resolution.adopted_identity)
+            approved = managed_requirement_manifest_identity(resolution)
             if basis["contract_identity"] != approved:
                 return False
         requirements: dict[str, str] = {}
@@ -1022,7 +1023,16 @@ def _current_ordinary_correction_inputs(github_client: Any, repo_name: str, meta
     return context
 
 
-def _ordinary_target_binding(github_client: Any, repo_name: str, pr_number: int, ordinary: OrdinaryCorrectionEvidence, config: AutomationConfig) -> Tuple[str, str, str, str]:
+def _bind_managed_repair(pr_data: dict, resolution: IssueOracleResolution) -> None:
+    from .adversarial_validator import managed_requirement_manifest_identity
+
+    if resolution.managed_contract is None:
+        raise RuntimeError("The managed repair contract is unavailable")
+    pr_data["adopted_specification_id"] = resolution.managed_contract.adoption.adoption_id
+    pr_data["requirement_manifest_revision"] = managed_requirement_manifest_identity(resolution)
+
+
+def _ordinary_target_binding(github_client: Any, repo_name: str, pr_number: int, ordinary: OrdinaryCorrectionEvidence, config: AutomationConfig, *, repair_data: Optional[dict] = None) -> Tuple[str, str, str, str]:
     """Observe current target authority without enabling an optional Strong tier.
 
     Evidence captured with the Strong policy requires that policy to remain
@@ -1042,6 +1052,14 @@ def _ordinary_target_binding(github_client: Any, repo_name: str, pr_number: int,
             or (supplied.validation_snapshot, supplied.requirement_manifest_identity) != (current.validation_snapshot, current.requirement_manifest_identity)
         ):
             raise _OrdinaryCorrectionInputsChanged("the ordinary Requirements or validation snapshot changed or lacks a retained invocation binding")
+        if repair_data is not None and current.adopted_specification_id:
+            repair_data.update(adopted_specification_id=current.adopted_specification_id, requirement_manifest_revision=current.requirement_manifest_identity)
+    elif repair_data is not None and inputs.resolution and (inputs.resolution.error or inputs.resolution.managed_unavailable):
+        raise RuntimeError(inputs.resolution.error or "The managed repair contract is unavailable")
+    elif repair_data is not None and (inputs.contract.adopted_identity or (inputs.resolution and inputs.resolution.managed_contract)):
+        if inputs.resolution is None or (inputs.contract.adopted_identity and inputs.resolution.adopted_identity != inputs.contract.adopted_identity):
+            raise RuntimeError("The managed repair contract is unavailable or changed")
+        _bind_managed_repair(repair_data, inputs.resolution)
     return metadata["head"]["sha"], metadata["base"]["sha"], inputs.contract.identity if inputs is not None else ordinary.contract_identity, inputs.policy.identity if inputs is not None else ordinary.policy_identity
 
 
@@ -6799,7 +6817,11 @@ def _dispatch_effective_correction(
             registered = attempts.get(ordinary.attempt_id)
             if registered is None or (registered.sequence, registered.pr_number, registered.head_sha) != (ordinary.attempt_sequence, pr_number, head_sha) or attempts.latest_sequence(pr_number, head_sha) != ordinary.attempt_sequence:
                 raise RuntimeError("the producing ordinary attempt no longer has current handoff authority")
-            current_head, current_base, current_contract, current_policy = _ordinary_target_binding(github_client, repo_name, pr_number, ordinary, config)
+            if repair_only_thread_ids is not None:
+                # Stale intake bypasses the coordinator. Reuse the fenced target
+                # read and discard any caller-supplied contract metadata.
+                pr_data = {**pr_data, "adopted_specification_id": "", "requirement_manifest_revision": ""}
+            current_head, current_base, current_contract, current_policy = _ordinary_target_binding(github_client, repo_name, pr_number, ordinary, config, repair_data=pr_data if repair_only_thread_ids is not None else None)
             snapshot = bridge.cycle.snapshot(pr_number)
             strong = snapshot.accepted_strong_round
             if (
@@ -7606,11 +7628,10 @@ def _coordinate_pr_review(
         managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
         managed_verdict = None
         if managed is not None:
-            from .issue_context import IssueOracleResolution
             from .specification_product_verification import product_verifier
 
-            pr_data = {**pr_data, "adopted_specification_id": managed.adoption.adoption_id, "requirement_manifest_revision": IssueOracleResolution(managed_contract=managed).adopted_identity}
-
+            pr_data = dict(pr_data)
+            _bind_managed_repair(pr_data, IssueOracleResolution(managed_contract=managed))
             verifier = product_verifier(github_client, config=config)
             managed_verdict = verifier.ordinary_verdict(managed, pr_number, scope.head_sha, scope.base_sha)
             if not _is_pr_adversarial_validation_enabled(config, repo_name):
@@ -13234,39 +13255,17 @@ def _deliver_cloud_review_thread_feedback(
             deferred=True,
             retry_not_before=retained_wait.retry_not_before,
         )
-    with _cloud_review_delivery_lock:
-        try:
-            from .pr_no_commit_recovery import review_repair_state_lock
-
-            with review_repair_state_lock(state_path):
-                # Recheck under the same cross-process lock as reservation. A
-                # concurrent invocation may have claimed these IDs since observation.
-                if provider == "codex-cloud" and pending_identities & (_load_pending_review_feedback(state_path) | _load_delivered_review_feedback(state_path)):
-                    return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a concurrent follow-up holds the delivery reservation"], wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
-                _record_review_feedback_state(state_path, delivered, pending_identities)
-        except OSError as exc:
-            return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a durable delivery reservation could not be recorded: {exc}"])
-
     if github_client is None:
-        with _cloud_review_delivery_lock:
-            _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: an authoritative current PR lookup is unavailable"])
     try:
         live_metadata = github_client.get_pull_request_repair_metadata_strict(repo_name, pr_number)
     except Exception as exc:
-        with _cloud_review_delivery_lock:
-            try:
-                _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
-            except OSError:
-                pass
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: current PR head/branch could not be verified: {exc}"])
     live_pr_data = dict(pr_data)
     live_pr_data["head"] = {"ref": live_metadata.head_ref, "sha": live_metadata.head_sha}
     live_pr_data["base"] = {"ref": live_metadata.base_ref}
     target = resolve_existing_pr_repair_target(repo_name, live_pr_data)
     if not target:
-        with _cloud_review_delivery_lock:
-            _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: current PR head/base branch metadata is unavailable"])
 
     canonical_pending = [(thread, comment, identity) for thread, comment, identity in pending if comment.body.startswith(("### Auto-Coder adversarial finding", "### Auto-Coder material test-oracle gap"))]
@@ -13307,44 +13306,69 @@ def _deliver_cloud_review_thread_feedback(
 
     # Reuse verified immutable source bytes only within this canonical render;
     # the existing native target and provider admission rechecks remain fresh.
-    with reuse_verified_implementation_artifacts() if provider == "codex-cloud" and canonical_pending and matched_bids and snapshot is not None else nullcontext():
-        if matched_bids and snapshot is not None:
-            from .ordinary_repair_proposal import ordinary_requirement_texts
+    try:
+        with reuse_verified_implementation_artifacts() if provider == "codex-cloud" and canonical_pending and matched_bids and snapshot is not None else nullcontext():
+            if matched_bids and snapshot is not None:
+                from .ordinary_repair_proposal import ordinary_requirement_texts
 
-            bundle_to_bind = build_repair_handoff_bundle(
-                snapshot=snapshot,
-                repo_name=repo_name,
-                pr_number=pr_number,
-                head_branch=target.head_branch,
-                base_branch=target.base_branch,
-                reviewed_head_sha=target.head_sha,
-                requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
-                target_blocker_ids=sorted(matched_bids),
-                requirement_texts=ordinary_requirement_texts(repo_name, pr_number, github_client, target) if provider == "codex-cloud" and canonical_pending else None,
-            )
-            val_res = validate_repair_handoff_bundle(bundle_to_bind, target.head_sha, pr_data.get("requirement_manifest_revision", ""), snapshot)
-            if not val_res.is_valid:
-                return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: bundle {bundle_to_bind.bundle_id} is stale ({val_res.reason})"])
+                bundle_to_bind = build_repair_handoff_bundle(
+                    snapshot=snapshot,
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    head_branch=target.head_branch,
+                    base_branch=target.base_branch,
+                    reviewed_head_sha=target.head_sha,
+                    requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
+                    target_blocker_ids=sorted(matched_bids),
+                    requirement_texts=ordinary_requirement_texts(repo_name, pr_number, github_client, target) if provider == "codex-cloud" and canonical_pending else None,
+                )
+                val_res = validate_repair_handoff_bundle(bundle_to_bind, target.head_sha, pr_data.get("requirement_manifest_revision", ""), snapshot)
+                if not val_res.is_valid:
+                    return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: bundle {bundle_to_bind.bundle_id} is stale ({val_res.reason})"])
 
-        from .ordinary_repair_proposal import render_ordinary_repair
+            from .ordinary_repair_proposal import render_ordinary_repair
 
-        rendered = render_ordinary_repair(target, pending, bundle_to_bind, github_client)
-    if bundle_to_bind is not None:
-        ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered.rendered_scope)
-    prompt = rendered.message
-    if provider == "codex-cloud":
-        # An admission failure before entering the native sender must not consume
-        # a one-use receipt left by an earlier invocation of the same request.
-        client.consume_followup_rejection(task_id, tuple(sorted(pending_identities)))
-    ordinary_request = capture_ordinary_request(repo_name, target, pending, prompt, bundle_to_bind, ledger, pr_data, task_id, snapshot) if provider == "codex-cloud" else None
+            rendered = render_ordinary_repair(target, pending, bundle_to_bind, github_client)
+    except Exception as exc:
+        return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: cannot prepare review feedback: {exc}"])
+
+    # Claim only validated work. A failed render must not leave a pending
+    # receipt or release another invocation's unconfirmed delivery.
+    with _cloud_review_delivery_lock:
+        try:
+            from .pr_no_commit_recovery import review_repair_state_lock
+
+            with review_repair_state_lock(state_path):
+                # Recheck under the same cross-process lock as reservation. A
+                # concurrent invocation may have claimed these IDs since observation.
+                if pending_identities & (_load_pending_review_feedback(state_path) | _load_delivered_review_feedback(state_path)):
+                    return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a concurrent follow-up holds the delivery reservation"], wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+                _record_review_feedback_state(state_path, delivered, pending_identities)
+        except OSError as exc:
+            return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a durable delivery reservation could not be recorded: {exc}"])
+
+    try:
+        if bundle_to_bind is not None:
+            ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered.rendered_scope)
+        prompt = rendered.message
+        if provider == "codex-cloud":
+            # An admission failure before entering the native sender must not consume
+            # a one-use receipt left by an earlier invocation of the same request.
+            client.consume_followup_rejection(task_id, tuple(sorted(pending_identities)))
+        ordinary_request = capture_ordinary_request(repo_name, target, pending, prompt, bundle_to_bind, ledger, pr_data, task_id, snapshot) if provider == "codex-cloud" else None
+        attribution_error = _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
+    except ControllerIdentityHistoryError:
+        raise
+    except Exception as exc:
+        attribution_error = f"review preparation failed before transport: {exc}"
+    if attribution_error:
+        with _cloud_review_delivery_lock:
+            _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities, require_current_authority=True)
+        return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
+
     from .codex_cloud_client import CodexFollowupFenceNotSent
 
     try:
-        attribution_error = _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
-        if attribution_error:
-            with _cloud_review_delivery_lock:
-                _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
-            return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
         with _pr_automation_client_scope(github_client):
             accepted = _send_followup_with_quota_admission(
                 client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, final_authority_check=selected_origin.source_authority, ordinary_review_no_send_proof=provider == "codex-cloud", ordinary_request=ordinary_request

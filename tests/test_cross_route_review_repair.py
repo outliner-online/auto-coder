@@ -71,8 +71,9 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
         managed = specifications.revisions[REPO, PR].managed_contract
         assert managed is not None
         monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts.resolve_pr", lambda self, repository, pr_number, **kw: managed if (repository, pr_number) == (REPO, PR) else None)
-        pr["adopted_specification_id"] = managed.adoption.adoption_id
-        pr["requirement_manifest_revision"] = IssueOracleResolution(managed_contract=managed).adopted_identity
+        resolution = IssueOracleResolution(managed_contract=managed)
+        processor._bind_managed_repair(pr, resolution)
+        assert pr["requirement_manifest_revision"] != resolution.adopted_identity
         assert "adopted_specification_id" not in github.get_pull_request_metadata_strict.return_value
     github.add_comment_to_pr.side_effect = RuntimeError("403: optional notice refused")
     unknown = case.startswith("unknown")
@@ -135,8 +136,9 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
         specifications.adopt(REPO, PR, 42, "## Objective\nPreserve saved state.\n\n## Requirements\nREQ-001: Preserve saved state across restarts.\n")
         managed = specifications.revisions[REPO, PR].managed_contract
         assert managed is not None and managed.adoption.adoption_id != pr["adopted_specification_id"]
-        pr["adopted_specification_id"] = managed.adoption.adoption_id
-        pr["requirement_manifest_revision"] = IssueOracleResolution(managed_contract=managed).adopted_identity
+        resolution = IssueOracleResolution(managed_contract=managed)
+        processor._bind_managed_repair(pr, resolution)
+        assert pr["requirement_manifest_revision"] != resolution.adopted_identity
 
     client = reconstruct()
     if case == "other_task":

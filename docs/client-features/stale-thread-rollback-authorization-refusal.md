@@ -122,6 +122,10 @@ verified through the production adapter rather than pre-normalized mock rows.
 `_dispatch_effective_correction` with `repair_only_thread_ids`. The normal
 attempt/accepted-cycle fences, target/base/contract/policy binding, accepted
 source projection and effective decision are reacquired before any handoff.
+For managed repairs this same target check supplies the current adoption and
+ordered requirement manifest digest. Repair-only intake discards caller-supplied
+identities. A missing contract or changed manifest cannot authorize the prior
+observation, even when its requirement number and PR head still match.
 Corrections use exact accepted canonical IDs and the ordinary observation's
 retained causal owner aliases, never shared requirement prose, paragraph
 matching or the legacy text/root fallback. Each selected owner must have exactly

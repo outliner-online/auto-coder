@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from auto_coder.adversarial_validator import build_adversarial_validation_context, run_adversarial_validation, validation_input_identity
+from auto_coder.adversarial_validator import build_adversarial_validation_context, managed_requirement_manifest_identity, run_adversarial_validation, validation_input_identity
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.issue_context import resolve_issue_oracles
 from auto_coder.managed_implementation_contract import ManagedContractUnavailable
@@ -69,6 +69,7 @@ def test_ordinary_strong_repair_and_restart_use_complete_actual_adopted_revision
     assert result.review_input_context_identity == validation_input_identity(ordinary)
 
     a = _two_tier_gate_inputs(env.github, PRODUCT, pr)
+    assert managed_requirement_manifest_identity(a.resolution) == ordinary.requirement_manifest_identity
     strong = build_review_prompt(ReviewExecutionInput(ReviewMode.STRONG_AUDIT, "round", "attempt", a.head_sha, a.base_sha, a.contract, a.policy, "keep.py retains input", env.github.get_pr_diff(), PRODUCT, 31))
     assert DOCUMENT in strong and env.adoption.commit in strong and "/pull/70" in strong
 
@@ -84,6 +85,7 @@ def test_ordinary_strong_repair_and_restart_use_complete_actual_adopted_revision
     env.adopt("successor", 71)
     current = context(env)
     b = _two_tier_gate_inputs(env.github, PRODUCT, pr)
+    assert managed_requirement_manifest_identity(b.resolution) == current.requirement_manifest_identity
     assert ordinary.issue_requirements == current.issue_requirements
     assert a.contract.requirements_text == b.contract.requirements_text
     assert a.contract.identity != b.contract.identity and a.head_sha == b.head_sha
