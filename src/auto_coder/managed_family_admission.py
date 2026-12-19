@@ -109,6 +109,9 @@ class FamilyRoutingPass:
         else:
             self._observations.pop(plan, None)
 
+    def _receipts(self, store: ManagedFamilyStore, plan: FamilyPlan) -> _FamilyReceipts:
+        return _FamilyReceipts(store.work, plan)
+
     def observe_issue(self, repository: str, number: int, snapshot: dict[str, Any], *, plan: FamilyPlan | None = None) -> bool:
         """A newly supplied strict snapshot can revoke, never refresh, evidence."""
         unchanged = True
@@ -263,13 +266,16 @@ class _FamilyReceipts:
         missing = [str(n) for n in member.dependencies if not self.delivered(n)]
         if missing:
             return FamilyAdmission("waiting", "Awaiting verified product delivery of " + ", ".join("#" + n for n in missing), plan.plan_id)
-        native = github.get_issue_dispatch_snapshot_strict(self.repository, number)
-        if native.get("id") != member.native_id or native.get("number") != number or "pull_request" in native:
-            raise FamilyBlocked("The submitted implementation Issue identity has changed")
-        if native.get("state") != "open":
+        if not self._native_open(github, number, member.native_id):
             return FamilyAdmission("waiting", "The submitted implementation Issue is no longer open", plan.plan_id)
         generation = adopted_implementation_generation(plan, number, state.adopted)
         return FamilyAdmission("eligible", "Adopted child contract and prerequisite deliveries are current", plan.plan_id, generation, member.native_id, state.adopted.adoption_id)
+
+    def _native_open(self, github: Any, number: int, native_id: int) -> bool:
+        native = github.get_issue_dispatch_snapshot_strict(self.repository, number)
+        if native.get("id") != native_id or native.get("number") != number or "pull_request" in native:
+            raise FamilyBlocked("The submitted implementation Issue identity has changed")
+        return native.get("state") == "open"
 
 
 def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> dict[int, FamilyAdmission]:
@@ -335,7 +341,8 @@ def _family_gate(github: Any, repository: str, issue: int, *, work: WorkStateSto
             routing_pass.invalidate()
         return _failure(exc, plan.plan_id if plan is not None else "")
     try:
-        return _FamilyReceipts(store.work, plan).gate(github, issue)
+        receipts = routing_pass._receipts(store, plan) if routing_pass is not None else _FamilyReceipts(store.work, plan)
+        return receipts.gate(github, issue)
     except Exception as exc:
         if routing_pass is not None:
             routing_pass.invalidate()

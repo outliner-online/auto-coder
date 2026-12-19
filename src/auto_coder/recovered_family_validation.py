@@ -10,8 +10,26 @@ from typing import Iterator
 
 from .entity_invalidation import DurableInvalidationQueue, EntityIdentity
 from .managed_family import FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
-from .managed_family_admission import FamilyRoutingPass, _family_gate, _RoutingObservation, managed_family_gate
+from .managed_family_admission import FamilyRoutingPass, _family_gate, _FamilyReceipts, _matches_issue, _RoutingObservation, managed_family_gate
 from .specification_repository import workflow_repository_client
+
+
+class _RecoveredReceipts(_FamilyReceipts):
+    """Read member state from the same verified graph as its relationships."""
+
+    def __init__(self, store: ManagedFamilyStore, plan: FamilyPlan, phase: _RecoveredFamilyPhase) -> None:
+        super().__init__(store.work, plan)
+        self.phase = phase
+        self.store = store
+
+    def _native_open(self, github, number: int, native_id: int) -> bool:
+        observation = self.phase.verify(github, self.store, self.plan)
+        if number != self.phase.issue:
+            raise FamilyDeferred("Recovered publication member changed")
+        for member in observation.issues:
+            if member.number == number and member.native_id == native_id:
+                return member.state == "open"
+        raise FamilyDeferred("Recovered publication member unavailable")
 
 
 class _RecoveredFamilyPhase(FamilyRoutingPass):
@@ -35,6 +53,9 @@ class _RecoveredFamilyPhase(FamilyRoutingPass):
         self.work_path: Path | None = None
         self.failed = False
 
+    def _receipts(self, store: ManagedFamilyStore, plan: FamilyPlan) -> _FamilyReceipts:
+        return _RecoveredReceipts(store, plan, self)
+
     def _identity(self, plan: FamilyPlan) -> tuple[tuple[str, ...], int]:
         p, s = plan.pair.implementation, plan.pair.specification
         keys = tuple(workflow_repository_client(self.github, repo).authority_key_for(repo, required_permissions=permissions) for repo, permissions in ((p.canonical_name, {"issues": "read"}), (p.canonical_name, {"contents": "read"}), (s.canonical_name, {"contents": "read"})))
@@ -48,8 +69,10 @@ class _RecoveredFamilyPhase(FamilyRoutingPass):
 
     def _current(self, store: ManagedFamilyStore, plan: FamilyPlan) -> None:
         store.require_current(plan)
-        if self.observation is None or self.failed or not self.current or self.plan != plan or self.work_path != store.work.path or self._identity(plan) != (self.authorities, self.read_generation) or self._fence(plan) != self.observation.fence:
-            raise FamilyDeferred("Recovered publication family validation changed or expired")
+        if not self.current:
+            raise FamilyDeferred("Recovered publication family validation deadline expired")
+        if self.observation is None or self.failed or self.plan != plan or self.work_path != store.work.path or self._identity(plan) != (self.authorities, self.read_generation) or self._fence(plan) != self.observation.fence:
+            raise FamilyDeferred("Recovered publication family validation invalidated")
 
     def verify(self, github, store: ManagedFamilyStore, plan: FamilyPlan):
         if self.failed or github is not self.github:
@@ -76,6 +99,10 @@ class _RecoveredFamilyPhase(FamilyRoutingPass):
             store = ManagedFamilyStore()
             self._current(store, self.plan)
             ManagedFamilyAuthority(self.github, store=store).verify(self.plan, before_publication=self.observation.issues)
+            # The target may change while the remaining siblings are read.
+            latest = self.github.get_issue_dispatch_snapshot_strict(self.repository, self.issue, fresh=True)
+            if not _matches_issue(self.observation.issues, self.repository, self.issue, latest):
+                raise FamilyDeferred("Recovered publication target revision changed during closing validation")
             gate = _family_gate(self.github, self.repository, self.issue, work=store.work, routing_pass=self)
             if gate is None or not gate.eligible:
                 raise FamilyDeferred(gate.reason if gate is not None else "Recovered publication family disappeared")

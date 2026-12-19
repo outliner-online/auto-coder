@@ -73,7 +73,8 @@ provider attribution or cause a synthetic task link to be written.
 
 Each recovered-origin invocation bounds its repeated managed-family checks to one
 private synchronous validation phase. Two native topology scans establish the
-initial stable snapshot; identical nested checks reuse only that topology while
+initial stable snapshot. Nested checks reuse the verified relationships and
+the exact member’s native identity and open state from that snapshot while
 rereading local plan, member eligibility, adoption and ownership. Reuse requires
 the same client, repository/Issue, submitted plan, authority namespaces, native
 read generation and all members' durable delivery revisions. The fixed interval
@@ -93,6 +94,15 @@ No state, result, operator receipt or provider evidence is rewritten by reuse.
 through its real CI/review routing gate using a six-node submitted family and a
 controlled primary-quota oracle. It counts strict controller Issue adapters and
 HTTP GETs independently and reports other native authority namespaces separately.
+Each proof uses 48 initial and 25 closing Issue reads. The last read confirms
+the target revision after all siblings have been scanned. Across three independent
+proofs the fixture uses 219 instead of 231 Issue reads. With 1.1 seconds per
+Issue request and other operations held constant at zero elapsed time, the
+closing interval costs 27.5 seconds. Repeating four interim reads would take
+31.9 seconds including the last eligibility check. At 1.3 seconds per request
+the independent closing scan alone exceeds the deadline and still defers.
+These are simulated transport timings. A deadline expiry is reported separately
+from an invalidated observation. Neither diagnostic includes Issue content.
 Run it with `bash scripts/test.sh --ci-tests-only
 tests/test_recovered_pr_family_validation.py`.
 
