@@ -127,3 +127,45 @@ The bounded bundle contract governs all repair and rereview pathways:
 When bundle data is absent or stale, actionable delivery is deferred rather than falling
 back to raw comment strings. Unrelated initial provider-instruction slots remain unchanged.
 
+
+## Implementation review cannot add requirements
+
+Ordinary review, focused verification, rereview and Strong Audit must cite the
+currently adopted requirement or applicable pre-existing binding contract for
+each blocker and demonstrate a concrete violation or false success. A verification
+note or prudent technique cannot narrow the permitted solutions. Optional advice
+must stay outside findings and specification gaps and cannot change PASS to
+NEEDS_FIX, affect another verdict or block merge.
+
+For example, disposable searchable copies of redacted evidence may be writable
+when the contract leaves permissions open. Reviewers still check completeness,
+provenance, redaction, original evidence and integrity, along with all applicable
+security policies, CI gates and existing tests.
+
+Implementation and repair agents must explicitly refuse only the added demand,
+identify it and cite the governing requirement in their permitted response.
+Continue valid corrections without silently changing scope. Refer genuine new
+scope for a formal specification amendment or separate Issue. Owners can still
+select or amend requirements through formal specification review.
+
+## Necessary specification changes
+
+When a change is genuinely necessary, reviewers must present a separate
+specification-change proposal for formal owner-authorized adoption or amendment.
+Identify the current requirement or gap, the precise proposed change, concrete
+reasons and evidence, impact, and work that can continue unchanged. Review
+cannot adopt the proposal, require its implementation or turn it into a merge
+gate. A demonstrated violation of a current requirement remains a normal finding.
+
+If a material contradiction, infeasibility or existing safety or quality
+requirement prevents safe continuation, explain the constraint and evidence
+and identify the decision as pending. Ordinary review records the question in
+`specification_gaps` and the proposed change in `candidate_options`. The existing
+gap hold on automatic merge applies even when defined requirements pass.
+Missing evidence alone calls for verification.
+
+Focused review and Strong Audit keep their assigned scope and response formats.
+Use available rationale or evidence for the proposal and `INCONCLUSIVE` where
+supported if verification cannot proceed. Preserve required findings for
+conflicts with existing guarantees. Implementers report the pending decision
+and its basis, defer only affected work and continue valid corrections.

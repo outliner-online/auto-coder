@@ -100,6 +100,51 @@ def test_adopted_execution_ignores_old_label_selection_and_issue_body():
     values = dict(repository="org/product", issue_number=17, branch="main", contract="Adopted REQ-001: Validate the input.", navigation="org/specs@adopted", local=True, publication_head="")
     original = render_prompt("issue.adopted_implementation", **values)
     changed = render_prompt("issue.adopted_implementation", **values, issue_body="REQ-999: Publish a conflicting change.", labels=["urgent"], label_prompt_mappings={"urgent": "issue.urgent"}, label_priorities=["urgent"])
+    assert "Explicitly refuse any new obligation" in original
     assert original == changed
     assert values["contract"] in original and values["navigation"] in original
     assert "REQ-999" not in changed
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "pr.adversarial_validation_fresh_followup",
+        "pr.adversarial_validation_native_recovery",
+        "pr.adversarial_verification_probe_followup",
+        "pr.adversarial_validation_target_correction",
+        "pr.adversarial_validation_evidence_completion",
+        "pr.adversarial_validation_gap_completion",
+        "pr.adversarial_validation_observation_completion",
+        "pr.adversarial_validation_followup",
+        "pr.local_repair_verification",
+        "pr.reviewer_ci_repeat_evidence_only",
+    ],
+)
+def test_focused_review_preserves_scope(key):
+    prompt = render_prompt(key)
+    assert "currently adopted requirement or an applicable pre-existing binding contract" in prompt
+    assert "concrete violation or false success" in prompt
+    assert "never change PASS to NEEDS_FIX, affect any verdict or block merge" in prompt
+    assert "current requirement or gap, precise proposed change, concrete reason and evidence, impact, and what can continue unchanged" in prompt
+    assert "Review cannot adopt the proposal, demand its implementation or make it a merge gate" in prompt
+    assert "material contradiction, infeasibility or existing safety or quality requirement" in prompt
+    assert "Use INCONCLUSIVE where permitted when a decision prevents verification" in prompt
+    assert "demonstrated violation of a current requirement remains a normal finding" in prompt
+
+
+@pytest.mark.parametrize("key", ["pr.action", "pr.local_review_correction", "pr.adversarial_validation_fix", "pr.existing_pr_repair", "codex_cloud.continuation", "codex_cloud.scoped_registered_correction", "codex_cloud.scoped_accepted_correction"])
+def test_repair_refuses_only_review_added_scope(key):
+    prompt = render_prompt(key)
+    assert "Explicitly refuse any new obligation" in prompt
+    assert "Report the conflicting demand and cite the governing adopted REQ" in prompt
+    assert "Continue valid in-scope corrections" in prompt
+    assert "report the pending decision, existing constraint and evidence" in prompt
+    assert "Defer only the affected work" in prompt
+
+
+def test_formal_specification_selection_remains_separate():
+    prompt = render_prompt("specification_candidate.assess")
+    assert "never add requirements" not in prompt
+    assert "Explicitly refuse" not in prompt
+    assert "separate specification-change proposal" not in prompt

@@ -164,6 +164,7 @@ def test_pending_scope_partial_result_is_visible_and_not_repeated_after_restart(
     invoke.assert_called_once()
     publish.assert_called_once()
     prompt = invoke.call_args.args[0]
+    assert "never add requirements or narrow compliant choices" in prompt
     assert "Verify ONLY" in prompt
     assert "NOT a new PR-wide adversarial validation" in prompt
     assert "ADDRESSED requires a committed focused regression test" in prompt

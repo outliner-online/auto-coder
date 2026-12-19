@@ -964,6 +964,8 @@ def test_managed_production_entry_resolves_persists_and_delivers_configured_pair
     assert contract.adoption.pair == configured_pair
     assert contract.render() in prompt
     assert contract.navigation() in prompt
+    assert "Explicitly refuse any new obligation" in prompt
+    assert "report the pending decision, existing constraint and evidence" in prompt
     assert f"Implement the adopted change for {REPO} Issue #2 against the product target branch main." in prompt
     assert routine_client.fire_routine.call_args.kwargs["base_branch"] == "main"
 
