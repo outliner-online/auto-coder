@@ -18,11 +18,27 @@ class SupervisorStore:
     def __init__(self, path: Path) -> None:
         self.path = path
 
+    @staticmethod
+    def initial_state() -> dict[str, Any]:
+        return {"schema_version": 1, "operations": {}, "worker": None, "stopped": False}
+
+    def is_pristine(self) -> bool:
+        # read() also supplies defaults for a missing file. Require the exact
+        # durable encoding, rejecting duplicate keys and lookalike JSON types.
+        try:
+            info = self.path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return False
+            expected = (json.dumps(self.initial_state(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+            return info.st_size == len(expected) and self.path.read_bytes() == expected
+        except OSError:
+            return False
+
     def read(self) -> dict[str, Any]:
         try:
             value = json.loads(self.path.read_text())
         except FileNotFoundError:
-            return {"schema_version": 1, "operations": {}, "worker": None, "stopped": False}
+            return self.initial_state()
         if not isinstance(value, dict) or value.get("schema_version") != 1:
             raise ValueError("invalid supervisor state")
         selected = value.get("selected_runtime_id")

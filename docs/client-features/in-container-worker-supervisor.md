@@ -123,6 +123,14 @@ verified staged runtime or healthy worker.
 The narrow `RECOVER_PREVIOUS` exception can replace the exact confirmed-exited
 failed child without a graceful receipt; ordinary `START` remains blocked.
 
+With first-boot launch disabled, a fresh Supervisor persists its empty journal
+under the runtime locks before serving requests. On SIGTERM that exact pristine
+journal, with no child handle, management socket or terminal receipt, allows
+exit without a worker stop operation. The journal remains in place so the next
+Supervisor waits for explicit START even if automatic startup is enabled.
+Missing or changed evidence does not qualify. Explicit stop requests and
+existing UNKNOWN effects retain their normal handling.
+
 When Docker sends PID 1 SIGTERM for a manual container stop, the Supervisor
 requests the same cooperative drain and waits for the child to exit; it does not
 force the worker to meet an observation timeout. Host-side container stop
