@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from scripts.plan_ci_shards import _collect
 from auto_coder.ci_duration_profile import BatchOrigin, DurationSample, ExecutionOrigin, ProfileIdentity
 from auto_coder.ci_duration_profile import _digest as native_digest
 from auto_coder.ci_duration_profile import _utc
-from auto_coder.ci_shard_plan import SOURCE_SHARD_CAP, SOURCE_TARGET_MS, TARGET_MS, ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
+from auto_coder.ci_shard_plan import SOURCE_POLICY, SOURCE_SHARD_CAP, SOURCE_TARGET_MS, TARGET_MS, ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -725,6 +726,86 @@ def test_source_bootstrap_never_accepts_unverified_estimates(tmp_path: Path, fai
     assert weights == {}
     assert evidence["status"] == "unavailable" and evidence["reason"]
     assert evidence["digest"] is None
+
+
+@pytest.mark.parametrize("defect", ["changed-weight", "duplicate-base-node", "invalid-weight", "node-count", "digest"])
+def test_unverified_source_supplement_cannot_change_estimates(tmp_path: Path, defect: str) -> None:
+    from auto_coder.ci_shard_plan import _snapshot_estimates
+
+    base_node, new_node = "tests/test_a.py::test_old", "tests/test_b.py::test_new"
+    baseline = {base_node: 2.5}
+    snapshot, provenance = _bootstrap_snapshot(tmp_path, baseline)
+    metadata = json.loads(provenance.read_bytes())
+    additions = {base_node if defect == "duplicate-base-node" else new_node: -2.0 if defect == "invalid-weight" else 45.0}
+    combined = baseline | additions
+    metadata["source_supplement"] = {
+        "estimates_seconds": additions,
+        "combined_nodes": 5 if defect == "node-count" else len(combined),
+        "combined_sha256": "0" * 64 if defect == "digest" else _digest(combined).removeprefix("sha256:"),
+    }
+    if defect == "changed-weight":
+        additions[new_node] += 1
+    provenance.write_text(json.dumps(metadata), encoding="utf-8")
+    estimates, evidence = _snapshot_estimates(snapshot, provenance)
+    assert not estimates
+    assert evidence["status"] == "unavailable" and evidence["digest"] is None and evidence["reason"]
+
+
+def test_source_planner_bootstraps_recovery_cases_and_prefers_compatible_native_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Collect the actual recovery cases and plan them with the workflow's bootstrap pair."""
+    files = ("tests/test_management_recovery_integration.py", "tests/test_management_self_update_failures.py")
+    project, context_path, context = _project(tmp_path, source="", tracked={name: (ROOT / name).read_bytes() for name in files})
+    context = replace(context, pytest_args=("-m", "not opencode_live"), profile_id=SOURCE_POLICY)
+    context_path.write_text(json.dumps(context.json()), encoding="utf-8")
+    profile, inventory = _inventory(project, context_path, context, monkeypatch)
+    snapshot = ROOT / "tests/data/pr-test-durations.json"
+    provenance = ROOT / "tests/data/pr-test-durations.provenance.json"
+    supplement = json.loads(provenance.read_bytes())["source_supplement"]
+    measured = set(supplement["estimates_seconds"])
+    recovery = [node for node in inventory if node in measured and node.startswith(files[0] + "::")]
+    assert len(recovery) == 13 and len(measured) == 14 and measured.issubset(inventory)
+    assert measured.isdisjoint(json.loads(snapshot.read_bytes()))
+
+    native, foreign = tmp_path / "native.json", tmp_path / "foreign.json"
+    _history(native, profile, (recovery[0],), seconds=2)
+    _history(foreign, dict(profile, configuration_digest="sha256:" + "f" * 64), (recovery[0],), seconds=900)
+    for label, history in (("cold", None), ("partial", native), ("incompatible", foreign)):
+        path = tmp_path / f"{label}.json"
+        result = _run(
+            project,
+            str(ROOT / "scripts/plan_ci_shards.py"),
+            "--context",
+            str(context_path),
+            "--duration-policy",
+            SOURCE_POLICY,
+            "--bootstrap-duration-snapshot",
+            str(snapshot),
+            "--bootstrap-duration-provenance",
+            str(provenance),
+            *(("--duration-profile", str(history)) if history else ()),
+            "--output",
+            str(path),
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--",
+            *context.pytest_args,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        plan, raw = read_plan(path)
+        assert plan.inventory == inventory == tuple(node for shard in plan.shards for node in shard)
+        semantic = json.loads(raw)["semantic"]
+        assert semantic["snapshot_source"] == {"status": "matched", "digest": "sha256:" + supplement["combined_sha256"], "reason": None}
+        assert semantic["duration_source"]["status"] == ("matched" if history == native else "unavailable")
+        if history == foreign:
+            assert "incompatible historical profile" in semantic["duration_source"]["reason"]
+        rows = {entry["nodeid"]: entry for entry in semantic["estimates"]}
+        assert sum(rows[node]["estimated_ms"] for node in recovery) == (544_369 if history == native else 588_244)
+        assert rows[recovery[0]]["estimated_ms"] == (2_000 if history == native else 45_875)
+        for node in measured:
+            matched = history == native and node == recovery[0]
+            assert rows[node]["provenance"] == ("native_p95" if matched else "snapshot_exact")
+            assert rows[node]["sample_count"] == int(matched)
+        assert sum(bool(set(shard).intersection(recovery)) for shard in plan.shards) >= 2
 
 
 def test_source_exact_priority_same_file_and_source_only_floor(tmp_path: Path) -> None:

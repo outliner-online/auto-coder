@@ -143,7 +143,7 @@ Python major/minor match. Obsolete nodes are ignored. Under the default general
 consumer policy, every unmeasured current node receives a positive estimate of
 `max(1 second, maximum P95 of measured current nodes)`; with no measured current
 nodes every estimate is 1 second. The source-specific policy below adds its
-tracked-snapshot bootstrap and five-second floor.
+tracked-snapshot bootstrap and a one-second default for files with no measurements.
 Fallback provenance is explicitly labeled. Missing, corrupt, stale or foreign
 history is diagnostic and **never changes the required inventory**.
 
@@ -203,13 +203,16 @@ The complete-source workflow opts in to `--duration-policy source-required-v1`,
 passing `tests/data/pr-test-durations.json` together with the tracked provenance
 document. Both are optional advisory estimation inputs. The planner checks the
 snapshot's exact raw SHA-256, node count, `not opencode_live` selector and
-seconds unit, rejects duplicate keys and invalid durations, and accepts only
-current-collected node IDs. The source revision recorded by the historical
-inter-result snapshot is not a native profile identity and need not equal HEAD.
+seconds unit. The companion's optional `source_supplement.estimates_seconds`
+can add estimates for missing nodes. The planner rejects overlapping keys,
+duplicate keys and invalid durations. It verifies the combined count and
+SHA-256 over canonical merged JSON before using the weights. Only currently
+collected nodes participate. See [source duration estimates](pr-test-duration-balancing.md)
+for measurement sources and replay results.
 
 Estimates use validated exact-node native P95 first, exact-node snapshot duration
 second, the largest exact native/snapshot duration of **other current nodes in
-the same test file** third, and a minimum five-second source-only floor last
+the same test file** third, and a one-second default last
 (or a higher explicitly supplied cold-start estimate). Positive durations are
 rounded upward to milliseconds; valid zero-second historical measurements get
 a conservative positive millisecond. Every estimate records its provenance.
