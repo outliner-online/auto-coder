@@ -8052,7 +8052,7 @@ class AutomationEngine:
         if self.config.review_without_merge_pr_url:
             return ProductMergeOutcome("pending", "Review without merge does not reconcile product delivery")
 
-        result = product_merge_policy(self.github).reconcile(repo_name, pr_number)
+        result = product_merge_policy(self.github).reconcile(repo_name, pr_number, observe_external=True)
         if result.permitted_to_finalize:
             if result.decision is not None:
                 from .managed_work_settlement import reconcile_managed_delivery

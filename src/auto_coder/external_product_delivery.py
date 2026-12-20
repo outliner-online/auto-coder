@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from .managed_implementation_contract import ManagedContractUnavailable
 from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, OperationStatus
 from .specification_artifact import SpecificationArtifactReference
 from .specification_product_evidence import ProductRevision, check_product_navigation, full_sha
@@ -133,7 +134,13 @@ def settle_external(policy: ProductMergePolicy, expected: ExternalDelivery, *, a
     merged = datetime.fromisoformat(native["merged_at"].replace("Z", "+00:00"))
     if not merged.tzinfo or datetime.fromisoformat(native["updated_at"].replace("Z", "+00:00")) > merged:
         raise WorkConflict("Cannot date product metadata to the merge")
-    contract = policy.contracts.current(repo, issue, expected_adoption_id=adopted.adoption_id)
+    try:
+        contract = policy.contracts.current(repo, issue, expected_adoption_id=adopted.adoption_id)
+    except ManagedContractUnavailable:
+        # The active-contract reader rejects even an identical concurrent winner.
+        if policy.work.work(repo, issue).terminal:
+            return policy.work.record_external_delivery(state, target, expected.result, apply=False)
+        raise
     check_product_navigation(contract, native)
     prove_integration(policy.github, expected, service._target_commit(target, adopted), native, evidence)
     latest_pr = service._product_pr(binding, target, adopted)
