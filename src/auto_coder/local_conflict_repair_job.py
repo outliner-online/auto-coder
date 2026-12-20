@@ -93,14 +93,15 @@ class LocalConflictRepairJobAdapter:
         return allowed
 
     @staticmethod
-    def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    def _git(root: Path, *args: str, umask: int = -1) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, umask=umask)
 
-    def _prepare_merge(self, root: Path, base_sha: str) -> MergePreparation:
+    @classmethod
+    def _prepare_merge(cls, root: Path, base_sha: str) -> MergePreparation:
         # A merge writes identity-bearing metadata even with --no-commit on
         # some Git versions. Keep the deterministic controller identity local
         # to this invocation instead of mutating repository configuration.
-        merge = self._git(
+        merge = cls._git(
             root,
             "-c",
             "user.name=Auto-Coder",
@@ -110,8 +111,11 @@ class LocalConflictRepairJobAdapter:
             "--no-commit",
             "--no-ff",
             base_sha,
+            # Like checkout, merge can materialize new files inside the
+            # producer-owned 0700 directory. Preserve exact Git tree modes.
+            umask=0o022,
         )
-        merge_head = self._git(root, "rev-parse", "--verify", "MERGE_HEAD^{commit}")
+        merge_head = cls._git(root, "rev-parse", "--verify", "MERGE_HEAD^{commit}")
         if merge_head.returncode or merge_head.stdout.strip() != base_sha:
             detail = merge.stderr.strip() or merge_head.stderr.strip()
             raise PRRepairWorkspaceError(f"merge attempt lacks retained base lineage: {detail}")
@@ -122,7 +126,7 @@ class LocalConflictRepairJobAdapter:
         if merge.returncode and not conflicted:
             raise PRRepairWorkspaceError("merge failed without an observable conflict")
         if conflicted:
-            staged = self._git(root, "add", "-A")
+            staged = cls._git(root, "add", "-A")
             if staged.returncode:
                 raise PRRepairWorkspaceError(staged.stderr.strip() or "failed to retain conflict snapshot")
             staged_inspection = inspect_conflicts(root)

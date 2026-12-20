@@ -10,6 +10,7 @@ import pytest
 from auto_coder.github_pending_work import PendingReason, PendingWorkPersistenceError, PendingWorkScheduler, PendingWorkStore
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
+from auto_coder.local_conflict_repair_job import LocalConflictRepairJobAdapter
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore, PRRepairAdmission
 from auto_coder.local_job_runner import LocalJobRunner
 from auto_coder.local_pr_repair_recovery import (
@@ -96,7 +97,7 @@ def completed_job(
     git(prepared.workspace, "config", "user.email", "test@example.com")
     git(prepared.workspace, "config", "user.name", "Test")
     if kind is LocalJobKind.PR_MERGE_CONFLICT:
-        subprocess.run(["git", "merge", "--no-commit", "--no-ff", base], cwd=prepared.workspace, check=True, capture_output=True)
+        assert not LocalConflictRepairJobAdapter._prepare_merge(prepared.workspace, base).conflicted
     elif edit:
         (prepared.workspace / "feature.txt").write_text("repaired\n" * round_number)
     manifest = producer.capture_result(
