@@ -832,7 +832,7 @@ def test_hint_context_preserves_late_spec_and_adjacent_summary_before_cleanup(tm
 
 
 @pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("case", ["positive", "linux-size", "large-named", "wrong-selector", "unknown-source", "stale-context", "precheckout", "fork", "missing", "duplicate", "skipped", "drift", "wrong-step", "failed", "wrong-attempt", "replay", "omitted-test"])
+@pytest.mark.parametrize("case", ["positive", "linux-size", "large-named", "search-only", "wrong-selector", "unknown-source", "stale-context", "precheckout", "fork", "missing", "duplicate", "skipped", "drift", "wrong-step", "failed", "wrong-attempt", "replay", "omitted-test"])
 def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
     monkeypatch.setattr(sys.modules[__name__], "REPOSITORY", "outliner-online/outliner")
     api = NativeCI()
@@ -885,12 +885,12 @@ def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
     if case == "wrong-step":
         job["steps"][-1]["name"] = "Cleanup"
     context = _context()
-    if case in {"linux-size", "large-named", "wrong-selector", "unknown-source", "stale-context"}:
+    if case in {"linux-size", "large-named", "search-only", "wrong-selector", "unknown-source", "stale-context"}:
         selector = api.run["path"] + "::" + job["name"]
         context = replace(context, adopted_specification_id="adopted", product_head_sha="b" * 40 if case == "stale-context" else HEAD, hosted_selector=selector + "x" if case == "wrong-selector" else selector)
         if case == "unknown-source":
             api.run.pop("head_repository")
-        size = 2_288_958 if case == "large-named" else 449567
+        size = {"large-named": 2_288_958, "search-only": 4 * 1024**2 + 1}.get(case, 449567)
         offset = api.log.rindex("\n", 0, api.log.index("AC_TEST_START")) + 1
         output = "2026-12-11T02:33:13Z Installing runner dependencies\n"
         count, remainder = divmod(size - len(api.log), len(output))
@@ -918,7 +918,7 @@ def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
         assert item["search"]["sha256"] == hashlib.sha256(api.log).hexdigest()
         assert item["preview_truncated"] and item["checkout"] == "standalone_head"
 
-    inspect = inspect_archive if case in {"linux-size", "large-named", "wrong-selector", "stale-context"} else None
+    inspect = inspect_archive if case in {"linux-size", "large-named", "search-only", "wrong-selector", "stale-context"} else None
     result, prompt, _ = _review(api, tmp_path, context=context, inspect=inspect, backend="muse" if inspect else "codex")
     if inspect:
         assert len(seen) == 1 and not seen[0].exists()
@@ -1046,12 +1046,12 @@ def test_log_search_limits_and_unavailable(tmp_path, case):
     if case in ("unsafe", "too-many", "compressed", "archive"):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("../escape" if case == "unsafe" else "0_Environment verification.txt", "line\n" * 900000 if case == "compressed" else "a")
+            archive.writestr("../escape" if case == "unsafe" else "0_Environment verification.txt", ("line" * 255 + "end\n") * 40961 if case == "compressed" else "a")
             for index in range(2000 if case == "too-many" else 1):
                 archive.writestr(str(index), "b")
         api.archive = buf.getvalue()
     elif case == "oversized":
-        api.log = "A\n" * 2100000
+        api.log = ("A" * 1023 + "\n") * 40961
     elif case == "bad-utf8":
         api.log = b"abc\xff"
     elif case == "broken-zip":
@@ -1120,6 +1120,38 @@ def test_epoch_fenced_during_file_handoff_removes_every_path(tmp_path, monkeypat
     api = NativeCI()
     _review(api, tmp_path, inspect=inspect)
     assert api.downloads == [(10, 1)] and api.run_reads == 2
+
+
+@pytest.mark.parametrize("size", [4 * 1024**2 + 1, 40 * 1024**2, 40 * 1024**2 + 1])
+def test_searchable_job_byte_boundary(size):
+    from auto_coder.ci_review_logs import ReviewLogs
+
+    api = NativeCI()
+    prefix = "start\nAuthorization: Bearer privatecredential\n"
+    suffix = "\nend\n"
+    padding = size - len(prefix + suffix)
+    api.log = prefix + ("output " * 146 + "x\n") * (padding // 1024) + "x" * (padding % 1024) + suffix
+    assert len(api.log.encode()) == size
+    logs = ReviewLogs()
+    try:
+        with ci_read_phase("searchable-job-limit"):
+            status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+            evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD, review_logs=logs)
+        run = evidence.runs[0]
+        job = run.jobs[0]
+        assert api.downloads == [(10, 1)]
+        assert (run.run_id, run.run_attempt, run.associated_head_sha, job.job_id) == ("10", 1, HEAD, 100)
+        assert (job.checkout, job.checkout_sha) == ("unknown", "")
+        assert len(job.log) <= 4000 and "privatecredential" not in job.log
+        if size > 40 * 1024**2:
+            assert job.log_source == "over_budget" and job.search is None
+            assert evidence.disposition == "partial"
+        else:
+            assert job.log_source == "complete" and job.search is not None
+            assert job.preview_truncated and job.log.endswith(suffix)
+            assert Path(job.search.path).read_text() == api.log.replace("Authorization: Bearer privatecredential", "[REDACTED]")
+    finally:
+        logs.clear()
 
 
 def test_searchable_jobs_share_compact_preview_without_extra_downloads(tmp_path):

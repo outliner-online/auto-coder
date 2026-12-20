@@ -172,7 +172,10 @@ have the same actual-byte and elapsed bounds and no additional redirect allowanc
 Accepting the exact receiver host changes no processing outcome, trace schema or
 dashboard decision: its foreign transfer still emits no GitHub quota receipt.
 
-The archive producer uses the existing 4 MiB job limit for both source and redacted files. Only
+Ordinary searchable review accepts up to 40 MiB (41,943,040 bytes) per job
+for both the source and the redacted file. The named hosted proof limit remains
+4 MiB, including when the same archive supplies searchable review files.
+Archive transfer, aggregate expansion and artifact limits still apply. Only
 complete, decoded, redacted logs within those limits can become searchable
 files or supply checkout proof. For an over-limit root, an inline preview may
 retain separately bounded source head/tail windows after the full member stream
