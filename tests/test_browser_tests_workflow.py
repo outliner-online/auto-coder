@@ -87,6 +87,7 @@ def test_source_and_browser_tests_have_independent_browser_prerequisites():
 REAL_BROWSER_MODULES = (
     "tests/test_dashboard_adjudication_browser.py",
     "tests/test_dashboard_detail_scroll_stability.py",
+    "tests/test_dashboard_probe_admission.py",
     "tests/test_dashboard_slots_scroll_stability.py",
     "tests/test_management_oauth_browser.py",
 )
