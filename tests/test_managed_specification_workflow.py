@@ -454,9 +454,10 @@ async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monk
         assert native.names(17) == {"review-ready", "implementation-ready", "keep-me"}
         native.fail_remove = False
         await retry(env)
-        assert native.writes == [("add", 17), ("remove", 17), ("remove", 17)]
+        assert native.writes == [("add", 17), ("remove", 17), ("add", 7), ("remove", 7), ("remove", 17), ("remove", 7)]
     else:
-        assert native.writes == ([("add", 17)] if label_failure else [("add", 17), ("remove", 17)])
+        assert native.writes == ([("add", 17), ("add", 7)] if label_failure else [("add", 17), ("remove", 17), ("add", 7), ("remove", 7)])
+    assert native.names(7) == ({"review-ready", "keep-me"} if label_failure is True else {"spec-adopted", "keep-me"})
     assert native.names(17) == ({"review-ready", "keep-me"} if label_failure is True else {"implementation-ready", "keep-me"})
     if label_failure is not True:
         from copy import deepcopy
