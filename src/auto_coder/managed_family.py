@@ -148,8 +148,10 @@ def _digest(plan: FamilyPlan, previous: str | None) -> str:
 
 
 class ManagedFamilyStore:
-    def __init__(self, work: WorkStateStore | None = None) -> None:
-        self.work = work or WorkStateStore()
+    def __init__(self, work: WorkStateStore | None = None, *, existing: bool = False) -> None:
+        self.work = work or WorkStateStore(existing=existing)
+        if existing:
+            return
         with self.work._transaction(write=True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS managed_publication_closures(plan TEXT PRIMARY KEY, revision TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('held','settled')))")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_management_requests(request TEXT PRIMARY KEY, scope TEXT NOT NULL)")

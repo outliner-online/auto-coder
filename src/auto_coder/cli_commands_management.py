@@ -239,3 +239,53 @@ def management_amend_specification(repo: str, issue: int, request_id: str, expec
     except Exception as exc:
         raise click.ClickException("Amendment unavailable: " + redact_string(str(exc))) from exc
     click.echo(json.dumps(asdict(result), sort_keys=True))
+
+
+@management_group.command("recover-external-delivery")
+@click.option("--repo", required=True, metavar="OWNER/REPO")
+@click.option("--issue", required=True, type=click.IntRange(min=1))
+@click.option("--pr", required=True, type=click.IntRange(min=1))
+@click.option("--head", required=True)
+@click.option("--result", required=True)
+@click.option("--target", required=True)
+@click.option("--expected-generation", required=True, type=click.IntRange(min=1))
+@click.option("--expected-specification", required=True, help="Exact adopted specification integration SHA.")
+@click.option("--apply", is_flag=True, help="Commit only the proven delivery to the local work store.")
+@click.option("--dependent", multiple=True, type=click.IntRange(min=1), help="Read a direct dependent's admission after settlement.")
+def recover_external_delivery(repo: str, issue: int, pr: int, head: str, result: str, target: str, expected_generation: int, expected_specification: str, apply: bool, dependent: tuple[int, ...]) -> None:
+    """Prove one already merged product PR. Defaults to dry-run."""
+    import json
+    import re
+    from dataclasses import asdict
+
+    from .external_product_delivery import ExternalDelivery, settle_external
+    from .managed_family import ManagedFamilyStore
+    from .managed_family_admission import _FamilyReceipts
+    from .managed_implementation_contract import ManagedImplementationContracts
+    from .security_utils import redact_string
+    from .specification_product_merge import ProductMergePolicy
+    from .specification_product_verification import ProductVerificationService
+    from .specification_work_state import WorkStateStore
+    from .util.gh_cache import create_controller_client
+
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*", repo):
+            raise ValueError("Expected OWNER/REPO")
+        expected = ExternalDelivery(repo, issue, pr, head, result, target, expected_generation, expected_specification)
+        work = WorkStateStore(existing=True)
+        github = create_controller_client(repo)
+        policy = ProductMergePolicy(ProductVerificationService(github, ManagedImplementationContracts(github, work=work)))
+        before = work.work(repo, issue)
+        plan = ManagedFamilyStore(work, existing=True).for_issue(repo, issue) if dependent else None
+        if dependent and (not plan or any(issue not in plan.member(n).dependencies for n in dependent)):
+            raise ValueError("Expected direct dependents of the selected work")
+        decision = settle_external(policy, expected, apply=apply)
+        status = "already-delivered" if before.terminal else "applied" if apply else "dry-run"
+        click.echo(json.dumps({"status": status, "expected": asdict(expected), "receipt": asdict(decision), "recorded": work.work(repo, issue).terminal == decision}, sort_keys=True))
+        if plan:
+            receipts = _FamilyReceipts(work, plan)
+            for n in dependent:
+                gate = receipts.gate(github, n)
+                click.echo(json.dumps({"dependent": n, "admission": gate.status, "reason": gate.reason}, sort_keys=True))
+    except Exception as exc:
+        raise click.ClickException("External delivery evidence unavailable: " + redact_string(str(exc))) from exc
