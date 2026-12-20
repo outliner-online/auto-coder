@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import sys
 import time
@@ -170,6 +172,38 @@ def test_dead_unentered_conflict_workspace_is_disposed_during_recovery(tmp_path:
         assert store.discover_unentered_workspace_reclamations() == ()
     finally:
         runner.close(wait=True)
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o077])
+def test_clean_merge_materializes_canonical_modes_in_private_workspace(tmp_path: Path, mask: int, _use_real_commands) -> None:
+    root, head, _ = history(tmp_path, conflict=False)
+    tool = root / "run.sh"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    git(root, "add", "run.sh")
+    git(root, "commit", "-m", "include executable on base")
+    git(root, "push", "origin", "main")
+    base = git(root, "rev-parse", "HEAD").stdout.strip()
+    store, claim, _, instance = adapter(tmp_path, root, head, base, None)
+    prepared = instance._workspaces.prepare(claim, PRRepairSource(root))
+    workspace = prepared.workspace
+    # Exercise the actual merge in an isolated worker without changing pytest's mask.
+    worker = """
+import sys
+from pathlib import Path
+from auto_coder.local_conflict_repair_job import LocalConflictRepairJobAdapter
+before = next(line for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("Umask:"))
+assert int(before.split()[1], 8) == int(sys.argv[3])
+assert not LocalConflictRepairJobAdapter._prepare_merge(Path(sys.argv[1]), sys.argv[2]).conflicted
+assert before in Path("/proc/self/status").read_text().splitlines()
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    subprocess.run([sys.executable, "-c", worker, str(workspace), base, str(mask)], check=True, env=env, umask=mask)
+    assert stat.S_IMODE(workspace.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE((workspace / "base.txt").stat().st_mode) == 0o644
+    assert stat.S_IMODE((workspace / "run.sh").stat().st_mode) == 0o755
+    assert git(workspace, "rev-parse", "MERGE_HEAD").stdout.strip() == base
+    assert store.get(claim.record.job_id).provider_entered is False
 
 
 def test_clean_merge_records_controller_result_without_editor_entry(tmp_path: Path, _use_real_commands) -> None:

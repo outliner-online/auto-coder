@@ -15,8 +15,11 @@ files, or stale remote-tracking refs. Foreign-head inputs and incomplete legacy
 admission records fail closed. The workspace binding is persisted before an
 adapter may enter a provider.
 
-Checkout materializes Git's canonical regular and executable permissions
-(`0644` and `0755`) using a `0022` mask only in the Git checkout subprocess.
+Checkout and conflict preparation materialize Git's canonical regular and
+executable permissions (`0644` and `0755`) using a `0022` mask in the Git
+checkout and merge subprocesses. This includes files introduced or replaced
+by the retained base. The finalizer compares their exact modes to the staged
+tree, including when recovering a push after a lost receipt.
 Before doing so, the producer requires its ownership anchor and an owned `0700`
 execution directory. The parent worker's mask (including `0077`), controller
 checkout permissions, and private directory protection remain unchanged. Source
