@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional
 
 from .automation_config import AutomationConfig
 from .implementation_slots import ImplementationSlotRepository
+from .issue_destination import IssueDestination, Selection
 from .issue_dispatch import AdapterOutcome, CandidateHandoff, DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 from .issue_stage_routing import ImplementationRetryRequest
 from .label_manager import LabelManagerContext
@@ -63,6 +64,12 @@ class OrdinaryIssueAdapterComposition:
     def __init__(self, dispatch_guard: Optional[IssueDispatchGuard] = None) -> None:
         self._dispatch_guard = dispatch_guard or IssueDispatchGuard()
 
+    @staticmethod
+    def _targeted_dispatch(request: OrdinaryIssueAdapterInput, destination: IssueDestination) -> IssueDispatchExecution:
+        """Hold explicit targets until a route can carry and verify them end to end."""
+        reason = f"Deferred issue #{request.identity.issue_number}: implementation route cannot yet verify Target-Branch {destination.branch}"
+        return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=reason), [reason])
+
     def dispatch(self, request: OrdinaryIssueAdapterInput) -> IssueDispatchExecution:
         from .cli_helpers import build_backend_manager
         from .cloud_manager import CloudManager
@@ -90,6 +97,25 @@ class OrdinaryIssueAdapterComposition:
             reason = f"Deferred issue #{issue_number}: adopted implementation contract unavailable: {exc}"
             return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=reason), [reason])
         implementation_branch = baseline.pair.implementation.target_branch
+        # Existing effects retain their original owner. A released read deferral
+        # can lead to a new effect, so it still needs destination admission.
+        if request.candidate_names and (retained is None or retained.read_deferral is not None):
+
+            def prior_work() -> bool:
+                from .local_job_handoff import LocalJobStore
+
+                if contracts.work.retained_implementation_work(request.repo_name, issue_number):
+                    return True
+                jobs = request.local_job_store or LocalJobStore()
+                return bool(jobs.issue_job_evidence(request.repo_name, issue_number))
+
+            destination = self._dispatch_guard.resolve_destination(request.identity, request.issue_data.get("body") or "", implementation_branch, request.github_client, prior_work)
+            if destination.state != Selection.SELECTED or (not destination.explicit and destination.branch != implementation_branch):
+                reason = destination.diagnostic or f"Recorded Issue destination {destination.branch} differs from the admitted implementation branch"
+                diagnostic = f"Deferred issue #{issue_number}: {reason}"
+                return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic), [diagnostic])
+            if destination.explicit:
+                return self._targeted_dispatch(request, destination)
         llm_config = get_llm_config(repo_name=request.repo_name)
         candidates: List[CandidateHandoff] = []
         followup = request.config.cloud_followup
