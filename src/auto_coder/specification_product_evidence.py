@@ -84,7 +84,7 @@ def product_pr(github: GitHubClient, contract: ManagedImplementationContract, nu
         or base_repo.get("full_name") != repo
         or (product.repository_id is not None and base_repo.get("id") != product.repository_id)
         or head.get("ref") != binding.head_ref
-        or head_repo.get("full_name") != binding.head_repository
+        or not product.matches_pr_head(binding.head_repository, head_repo)
     ):
         raise ValueError("Native product PR no longer identifies the registered open head and base")
     return ProductRevision(repo, adopted.issue_number, product.target_branch, full_sha(head.get("sha")), full_sha(base.get("sha")), number, binding.binding_id), pr

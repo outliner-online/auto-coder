@@ -6,7 +6,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,15 @@ class ResolvedRepositoryIdentity:
     canonical_name: str
     repository_id: Optional[int]
     target_branch: str
+
+    def matches_pr_head(self, registered_name: str, native: Mapping[str, object]) -> bool:
+        """A same-repository head shares the product ID. A fork has its own ID."""
+        if native.get("full_name") != registered_name:
+            return False
+        if registered_name.casefold() != self.canonical_name.casefold() or self.repository_id is None:
+            return True
+        head_id = native.get("id")
+        return type(head_id) is int and head_id == self.repository_id
 
 
 @dataclass(frozen=True)
