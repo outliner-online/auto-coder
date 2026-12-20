@@ -14,7 +14,7 @@ from importlib import metadata
 from pathlib import Path
 
 from .ci_probe_profile import required_profile
-from .ci_shard_plan import SOURCE_POLICY, VerifiedPlan, _digest, _git, _object, _tracked_hash
+from .ci_shard_plan import SOURCE_POLICY, VerifiedPlan, _canonical, _git, _object, _tracked_hash
 from .source_ci_evidence import SOURCE_EVENTS, SOURCE_JOB, WORKFLOW_NAME, WORKFLOW_PATH, SourceEvidenceError
 
 EXECUTION_SCHEMA = "source-ci-execution-v2"
@@ -196,7 +196,7 @@ def measure_runtime() -> dict[str, object]:
         "python": platform.python_version(),
         "python_implementation": sys.implementation.name,
         "uv": _version("uv", "--version"),
-        "packages_sha256": _digest(packages_host),
+        "packages_sha256": digest(_canonical(packages_host)),
         "chromium": chromium,
         "fixture": fixture,
         "fixture_packages_sha256": digest(packages.encode()),

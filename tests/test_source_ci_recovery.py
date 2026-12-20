@@ -14,6 +14,7 @@ from argparse import Namespace
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -97,6 +98,39 @@ def _runtime():
         "runner": os.environ["RUNNER_NAME"],
         "image_id": "sha256:" + os.environ["GITHUB_RUN_ATTEMPT"] * 64,
     }
+
+
+def test_measured_package_digests_match_the_native_execution_contract(monkeypatch):
+    """Exercise the real metadata serialization and hand it to the aggregate verifier."""
+    checkout = "3" * 40
+    for name, value in {
+        "GITHUB_SHA": checkout,
+        "AUTOCODER_FRESH_TEST_BASE_IMAGE": "auto-coder:management-fixture-" + checkout[:12],
+        "AUTO_CODER_CI_PROBE_PROFILE": "none",
+        "AUTO_CODER_CI_PROBE_OWNERSHIP": "0",
+        "RUNNER_NAME": "GitHub Actions 91",
+        "RUNNER_ARCH": "X64",
+        "RUNNER_OS": "Linux",
+        "ImageOS": "ubuntu24",
+        "ImageVersion": "20261218.1.0",
+    }.items():
+        monkeypatch.setenv(name, value)
+    platform = source_ci_contract.platform
+    monkeypatch.setattr(platform, "freedesktop_os_release", lambda: {"ID": "ubuntu", "VERSION_ID": "24.04"})
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(platform, "release", lambda: "6.8.0-azure")
+    monkeypatch.setattr(platform, "python_version", lambda: "3.12.16")
+    browser = MagicMock()
+    browser.return_value.__enter__.return_value.chromium.launch.return_value.version = "149.0.1.0"
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", browser)
+    versions = {"image": "sha256:" + "f" * 64, "run": "fixture packages", "--version": "uv 0.7.22"}
+    monkeypatch.setattr(source_ci_contract, "_version", lambda *args: versions[args[1]])
+
+    actual = source_ci_contract.measure_runtime()
+    material = source_ci_contract.validate_runtime(actual, checkout, ["tests/test_example.py::test_example"])
+    packages = sorted((dist.name, dist.version) for dist in source_ci_contract.metadata.distributions())
+    assert material["packages_sha256"] == digest(_canonical(packages))
+    assert material["fixture_packages_sha256"] == digest(b"fixture packages")
 
 
 class Actions(FakeGitData):
