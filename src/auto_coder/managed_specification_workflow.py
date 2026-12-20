@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .automation_config import AutomationConfig
-from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, family_inspection_allowed
 from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
@@ -269,6 +269,8 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
     request_failure: Exception | None = None
     revoked = False
     for number in plan.member_numbers:
+        if not family_inspection_allowed():
+            return False
         routing.remove(routing_repository, REVIEW_STAGE, number)
         gate = gates[number]
         if not gate.eligible:
@@ -279,6 +281,8 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
         except Exception as exc:
             if routing_pass is not None:
                 routing_pass.invalidate()
+            if not family_inspection_allowed():
+                return False
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             if isinstance(exc, GitHubRequestError) or _reconciliation_request_error(exc) is not None:
                 # Preserve native cooldown/transport handling without discarding
@@ -296,6 +300,8 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
         projections.append((number, gate, snapshot))
+    if not family_inspection_allowed():
+        return False
     if revoked or (decision is not None and any(gate.eligible for gate in gates.values()) and not decision.publication_current(engine.github, routing_pass)):
         # The exact revision boundary survives member-local cache eviction.
         # A known change on any member revokes all gates before publication;
@@ -308,6 +314,8 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
             raise request_failure
         return False
     for number, gate, snapshot in projections:
+        if not family_inspection_allowed():
+            return False
         routing.reconcile(implementation_classification(routing_repository, number, gate.generation, engine._issue_refill_priority(snapshot), True, (), family_parent_number=plan.root.issue if plan.tracking else None))
         try:
             ManagedReadinessProjection(engine.github).schedule(plan, number, gate)

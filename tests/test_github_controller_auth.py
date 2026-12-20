@@ -641,3 +641,53 @@ def test_diagnostic_traceback_does_not_expose_wire_credentials(tmp_path: Path, f
     assert observed_jwt[0] not in rendered
     assert minted_secret not in rendered
     assert captured.value.stage in {"github_api", "repository_grant"}
+
+
+@pytest.mark.parametrize("drain_at", ["discovery", "admission", "mint"])
+def test_startup_mint_boundary(tmp_path, scoped_app, drain_at):
+    from threading import Event
+
+    from auto_coder.util.github_request_outcome import DeliveryCertainty, cancel_github_reads_when
+
+    _, _, requests, scopes, reply = scoped_app
+    draining = Event()
+    admitted, observed = [], []
+
+    def send(request):
+        if request.method == "POST" and drain_at == "mint":
+            draining.set()
+        return reply(request)
+
+    def admit(context):
+        admitted.append(context)
+        if context.method == "POST" and drain_at == "admission":
+            draining.set()
+
+    def observe(outcome):
+        observed.append(outcome)
+        if drain_at == "discovery" and outcome.status == 200 and outcome.context.endpoint_template.endswith("/installation"):
+            draining.set()
+
+    provider = app_provider(tmp_path, send)
+    configure_github_request_boundary(admit, observe)
+    try:
+        with cancel_github_reads_when(lambda _: draining.is_set(), interrupt_in_flight=True):
+            if drain_at == "mint":
+                accepted = provider.credential_for(REPO, {})
+                assert observed[-1].status == 201
+                assert observed[-1].delivery is DeliveryCertainty.HTTP_RESPONSE_RECEIVED
+            else:
+                with pytest.raises(ControllerAuthError, match="github_api"):
+                    provider.credential_for(REPO, {})
+                assert requests == [("GET", "/app"), ("GET", f"/repos/{REPO}/installation")]
+                if drain_at == "admission":
+                    assert observed[-1].delivery is DeliveryCertainty.DEFINITELY_NOT_SENT
+        assert draining.is_set()
+        assert len(admitted) == (2 if drain_at == "discovery" else 3)
+        assert [a.attempt_id for a in admitted] == [o.context.attempt_id for o in observed]
+        recovered = provider.credential_for(REPO, {})
+        if drain_at == "mint":
+            assert recovered is accepted
+        assert scopes == [{}]
+    finally:
+        configure_github_request_boundary()
