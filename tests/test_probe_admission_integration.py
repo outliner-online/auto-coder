@@ -123,14 +123,21 @@ def test_concurrent_duplicate_release_uses_one_process_and_one_grant(repository,
 def test_observed_task_denial_rejects_zero_exit_without_changing_classification(repository, supported_probe):
     request = _request("""import threading
 stop = threading.Event()
-for _ in range(40):
-    try:
-        threading.Thread(target=stop.wait, daemon=True).start()
-    except RuntimeError:
-        break
-else:
-    raise AssertionError("task ceiling was not enforced")
-stop.set()
+workers = []
+try:
+    for _ in range(40):
+        worker = threading.Thread(target=stop.wait, daemon=False)
+        try:
+            worker.start()
+        except RuntimeError:
+            break
+        workers.append(worker)
+    else:
+        raise AssertionError("task ceiling was not enforced")
+finally:
+    stop.set()
+    for worker in workers:
+        worker.join()
 """)
     result, _, reviewer = _review(repository, request=request, config=supported_probe.config)
     receipt = result.verification_execution
