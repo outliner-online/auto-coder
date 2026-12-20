@@ -95,8 +95,18 @@ It retrieves issues and error-related PRs from GitHub to build and fix the appli
   the PR's diff; there is no baseline/error-count allowance.
 * All unified source jobs check out `github.sha`: the synthetic merge commit on
   pull requests, the committed main revision on push, and the selected revision
-  on manual runs. There is no additional PR-head suite. The source aggregate
-  requires quality, planning and every shard to succeed on the same attempt.
+  on manual runs. There is no additional PR-head suite.
+* To recover the required source check in the original run, choose **Re-run
+  failed jobs**. The matrix retains the original sealed assignment and runs
+  the whole failed shards. The required aggregate rechecks quality, planning,
+  native job history, execution conditions, receipts and coverage. Its summary
+  lists actual producing attempts separately from the evaluating attempt.
+  Use **Re-run all jobs** for a fresh generation when evidence is unavailable,
+  changed or unsupported, including when rolling back selective recovery.
+* New tested-source publication still requires a successful main push with
+  quality, planning, all actual source shards and the aggregate in one attempt.
+  A mixed-attempt green check cannot publish. For details see
+  [tested source references](docs/client-features/tested-source-references.md).
 * `Test Source for Runtime` excludes only tests marked `opencode_live`
   (`-m "not opencode_live"`), installs and preflights real Chromium, and prepares
   the Python-only management fixture. `Browser Tests` is a separate, independently

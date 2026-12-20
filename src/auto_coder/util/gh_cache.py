@@ -62,6 +62,7 @@ logger = get_logger(__name__)
 IMPLEMENTATION_READY_LABEL = "implementation-ready"
 _ORIGINAL_HTTPX_GET = httpx.get
 _ATTEMPT_LOG_PATH = re.compile(r"/repos/[^/?#]+/[^/?#]+/actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*/logs")
+_ARTIFACT_ZIP_PATH = re.compile(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/artifacts/[1-9][0-9]*/zip")
 
 
 class AttemptArchiveBudgetExceeded(ValueError):
@@ -95,12 +96,13 @@ def _attempt_download_diagnostics() -> Iterator[None]:
             sink.removeFilter(redactor)
 
 
-def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes: int, max_seconds: float, admission_hook: AdmissionHook | None, observation_hook: ObservationHook | None, subsystem: str) -> bytes:
+def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes: int, max_seconds: float, admission_hook: AdmissionHook | None, observation_hook: ObservationHook | None, subsystem: str, artifact: bool = False) -> bytes:
     """One governed API redirect and one credential-free bounded storage read."""
     if type(max_bytes) is not int or max_bytes <= 0 or not 0 < max_seconds <= 300:
         raise ValueError("Invalid attempt archive transfer budget")
     origin = httpx.URL(url)
-    if origin.scheme != "https" or origin.host != "api.github.com" or origin.port not in (None, 443) or origin.userinfo or origin.query or origin.fragment or not _ATTEMPT_LOG_PATH.fullmatch(origin.path):
+    path = _ARTIFACT_ZIP_PATH if artifact else _ATTEMPT_LOG_PATH
+    if origin.scheme != "https" or origin.host != "api.github.com" or origin.port not in (None, 443) or origin.userinfo or origin.query or origin.fragment or not path.fullmatch(origin.path):
         raise ValueError("Invalid native attempt archive endpoint")
     deadline = time.monotonic() + max_seconds
 
@@ -240,6 +242,13 @@ class GitHubGitDataClient:
             # Original source evidence for public repositories can be read
             # without provisioning a credential to a replaceable manager.
             self._headers.pop("Authorization")
+
+    def download_actions_artifact(self, artifact_id: int, *, max_bytes: int) -> bytes:
+        """Fetch an immutable Actions ZIP using the bounded credential-free storage transport."""
+        if type(artifact_id) is not int or artifact_id <= 0:
+            raise ValueError("Invalid Actions artifact ID")
+        with _attempt_download_diagnostics():
+            return _download_attempt_archive(f"{self._base}/actions/artifacts/{artifact_id}/zip", self._headers, max_bytes=max_bytes, max_seconds=self._timeout, admission_hook=None, observation_hook=None, subsystem="git-data", artifact=True)
 
     def same_repository(self, historical_repository: str) -> bool:
         """Prove a retained name identifies this repository without following redirects."""

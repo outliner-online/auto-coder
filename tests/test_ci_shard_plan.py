@@ -56,11 +56,14 @@ def _run(directory: Path, *args: str, record: Path | None = None, env_patch: dic
     return subprocess.run([sys.executable, *args], cwd=directory, env=env, text=True, capture_output=True, timeout=90, check=False)
 
 
-def _project(tmp_path: Path, source: str = TEST_SOURCE, harness: tuple[str, ...] = ("tests/conftest.py",)) -> tuple[Path, Path, ShardContext]:
+def _project(tmp_path: Path, source: str = TEST_SOURCE, harness: tuple[str, ...] = ("tests/conftest.py",), *, tracked: dict[str, bytes] | None = None) -> tuple[Path, Path, ShardContext]:
     project = tmp_path / "project"
     (project / "tests").mkdir(parents=True)
     (project / "tests/test_sample.py").write_text(source, encoding="utf-8")
     (project / "tests/conftest.py").write_text("", encoding="utf-8")
+    for name, content in (tracked or {}).items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_bytes(content)
     (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     (project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\nmarkers = ["slow: marker excluded by the CI profile"]\n', encoding="utf-8")
     for arguments in (("init", "-q"), ("config", "user.name", "CI Test"), ("config", "user.email", "ci@example.invalid"), ("add", "-A"), ("commit", "-qm", "test base")):

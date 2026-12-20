@@ -37,7 +37,7 @@ phase measurements use the source workflow's separate optional duration cache.
 
 `scripts/source_ci_runtime.py report` uses
 `src/auto_coder/source_ci_metrics.py` to reconstruct the former four-way
-assignments on the same current inventory. When complete current-attempt receipts
+assignments on the same current inventory. When complete selected native receipts
 are verified, the report compares both assignments using those current native
 pytest phase measurements. This is an assignment comparison, not a second
 execution of the retired workflow or a measured before/after speedup. Queue,
@@ -45,5 +45,5 @@ setup and actual workflow durations are reported separately when available.
 
 Neither bootstrap estimates nor a successful comparison qualify source tests.
 The required result comes from the complete planned execution and verified
-current-attempt evidence, as described in
+evidence from each actual producing attempt in the sealed generation, as described in
 [tested source references](tested-source-references.md).

@@ -60,9 +60,9 @@ def test_unsuccessful_matrix_keeps_optional_diagnostic_prerequisites_available()
     for action in ("actions/checkout@", "astral-sh/setup-uv@", "actions/setup-python@"):
         assert any(str(step.get("uses", "")).startswith(action) for step in prerequisites), action
     assert any(step.get("run") == "uv sync --locked --extra test" for step in prerequisites)
-    assert any(step.get("name") == "Download current-attempt immutable source plan" for step in prerequisites)
-    assert any(step.get("name") == "Download current-attempt native shard receipts and timing" for step in prerequisites)
-    verification = next(i for i, step in enumerate(steps) if step.get("name") == "Verify exact current-attempt shard evidence")
+    assert any(step.get("name") == "Download sealed complete-source plan" for step in prerequisites)
+    assert any(step.get("name") == "Download current-attempt failure diagnostics" for step in prerequisites)
+    verification = next(i for i, step in enumerate(steps) if step.get("name") == "Verify exact sealed source executions")
     assert rejection < verification
     assert steps[rejection]["run"] == "exit 1"
     assert "continue-on-error" not in steps[rejection]
@@ -122,8 +122,9 @@ def assert_required_workflow_profile(workflow: object) -> None:
         "if": "needs.source-quality.result != 'success' || needs.source-plan.result != 'success' || needs.complete-source-shard.result != 'success'",
         "run": "exit 1",
     }
-    aggregate = next(step for step in complete["steps"] if step.get("name") == "Verify exact current-attempt shard evidence")
+    aggregate = next(step for step in complete["steps"] if step.get("name") == "Verify exact sealed source executions")
     assert aggregate["run"].startswith("uv run python scripts/check_source_test_shards.py ")
+    assert "--mode verify" in aggregate["run"]
     assert "if" not in aggregate
     assert "continue-on-error" not in aggregate
     assert "|| true" not in aggregate["run"]
@@ -200,6 +201,10 @@ class FakeGitData:
                 {
                     "id": 17,
                     "run_attempt": self.current_attempt,
+                    "repository": {"full_name": "owner/repo"},
+                    "event": "push",
+                    "head_branch": "main",
+                    "run_started_at": _iso(0),
                     "workflow_id": 23,
                     "head_sha": self.source_sha,
                     "path": WORKFLOW_PATH,
@@ -227,7 +232,41 @@ class FakeGitData:
             )
         if method == "GET" and "/attempts/" in path and path.endswith("/jobs?per_page=100"):
             attempt = int(path.split("/attempts/", 1)[1].split("/", 1)[0])
-            jobs = [{"name": name, "status": self.job_outcomes[name][0], "conclusion": self.job_outcomes[name][1], "run_attempt": attempt} for name in REQUIRED_JOBS if name != self.missing_job]
+            workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / WORKFLOW_PATH).read_text(encoding="utf-8"))
+            jobs = []
+            for index, (key, definition) in enumerate(workflow["jobs"].items(), 1):
+                name = "Complete source tests (1/1)" if key == "complete-source-shard" else definition["name"]
+                if name == self.missing_job:
+                    continue
+                status, conclusion = self.job_outcomes.get(name, ("completed", "success"))
+                started = {"complete-source-shard": 3, "complete-source-tests": 5}.get(key, 1)
+                steps = []
+                for step in definition["steps"]:
+                    if "name" not in step:
+                        continue
+                    label = step["name"].replace("${{ steps.final.outputs.publication }}", str(attempt))
+                    if label.startswith("Seal source plan "):
+                        label = "Seal source plan 21 " + "a" * 64
+                    elif label.startswith("Seal source shard "):
+                        label = "Seal source shard 22 " + "b" * 64 + " " + "c" * 64
+                    steps.append({"name": label, "status": "completed", "conclusion": "success", "started_at": _iso(started), "completed_at": _iso(started)})
+                jobs.append(
+                    {
+                        "name": name,
+                        "id": index,
+                        "run_id": 17,
+                        "run_attempt": attempt,
+                        "run_url": "https://api.github.com/repos/owner/repo/actions/runs/17",
+                        "check_run_url": f"https://api.github.com/repos/owner/repo/check-runs/{index}",
+                        "workflow_name": WORKFLOW_NAME,
+                        "head_sha": self.source_sha,
+                        "started_at": _iso(started),
+                        "completed_at": _iso(started + 1),
+                        "status": status,
+                        "conclusion": conclusion,
+                        "steps": steps,
+                    }
+                )
             return GitDataResponse(200, {"total_count": len(jobs), "jobs": jobs})
         if method == "GET" and path.startswith("git/ref/tags/"):
             if self.ref_read_exception and self.ref is not None:
@@ -814,7 +853,7 @@ def test_workflows_keep_source_authority_independent_from_legacy_image_publish()
     assert masked_fixture_remote.creates == 0
 
     disabled_validator = deepcopy(workflow)
-    validator = next(step for step in disabled_validator["jobs"]["complete-source-tests"]["steps"] if step.get("name") == "Verify exact current-attempt shard evidence")
+    validator = next(step for step in disabled_validator["jobs"]["complete-source-tests"]["steps"] if step.get("name") == "Verify exact sealed source executions")
     validator["if"] = "false"
     disabled_validator_remote = FakeGitData()
     with pytest.raises(AssertionError):

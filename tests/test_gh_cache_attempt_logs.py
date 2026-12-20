@@ -39,7 +39,7 @@ class ArchiveStream(httpx.SyncByteStream):
         self.closed = True
 
 
-def _transport(monkeypatch, stream, *, location=SIGNED, native_status=302, foreign_status=200, headers=None, clock=None):
+def _transport(monkeypatch, stream, *, location=SIGNED, native_status=302, foreign_status=200, headers=None, clock=None, path=PATH):
     sent, admitted, observed = [], [], []
     eager = MagicMock()
     monkeypatch.setattr(gh_cache, "get_caching_client", lambda *args, **kwargs: eager)
@@ -47,7 +47,7 @@ def _transport(monkeypatch, stream, *, location=SIGNED, native_status=302, forei
     def handler(request):
         sent.append(request)
         if request.url.host == "api.github.com":
-            assert request.url.path == PATH
+            assert request.url.path == path
             native_headers = {"set-cookie": "native-session=native-cookie; Secure; Path=/"}
             if location is not None:
                 native_headers["location"] = location
@@ -65,6 +65,18 @@ def _transport(monkeypatch, stream, *, location=SIGNED, native_status=302, forei
         monkeypatch.setattr(gh_cache.time, "monotonic", lambda: clock[0])
     api = gh_cache.get_ghapi_client("native-controller-secret", admission_hook=lambda context: admitted.append(context), observation_hook=observed.append, subsystem="adversarial-ci-evidence")
     return api, sent, admitted, observed, eager
+
+
+def test_actions_artifact_transport_uses_native_id_and_never_forwards_credentials(monkeypatch):
+    stream = ArchiveStream([b"PK\x03\x04", b"archive"])
+    _, sent, _, _, _ = _transport(monkeypatch, stream, path="/repos/owner/repo/actions/artifacts/391/zip")
+    client = gh_cache.GitHubGitDataClient("native-secret", "owner/repo")
+    assert client.download_actions_artifact(391, max_bytes=11) == b"PK\x03\x04archive"
+    assert len(sent) == 2 and sent[0].headers["authorization"] == "Bearer native-secret"
+    assert "authorization" not in sent[1].headers and "cookie" not in sent[1].headers and stream.closed
+    with pytest.raises(ValueError, match="artifact ID"):
+        client.download_actions_artifact(False, max_bytes=11)
+    assert len(sent) == 2
 
 
 def _assert_one_governed_send(sent, admitted, observed, eager, *, foreign=True):

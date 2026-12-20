@@ -16,6 +16,7 @@ from typing import Literal
 from .build_identity import resolve_build_identity
 from .logger_config import get_logger
 from .source_ci_evidence import SourceEvidenceError, verify_current_source_attempt
+from .source_ci_history import require_publishable_attempt
 from .util.gh_cache import GitDataResponse, GitHubGitDataClient
 
 logger = get_logger(__name__)
@@ -188,6 +189,16 @@ class TestedSourcePublisher:
                 observed[str(name)] += 1
         if any(count != 1 for count in observed.values()):
             raise TestedSourceError("required workflow job evidence is missing or duplicated")
+        if not recorded_attempt:
+            try:
+                require_publishable_attempt(run, jobs, self.repository)
+            except (SourceEvidenceError, TypeError, ValueError) as error:
+                raise TestedSourceError(f"Exact main-push publication refused: {error}") from error
+            # A newer attempt can start during even the final Jobs lookup.
+            # Recheck the latest run after that lookup, before either write.
+            latest = _object(self.client.request("GET", run_path), "latest workflow run readback")
+            if any(latest.get(key) != run.get(key) for key in (*expected, "event", "head_branch", "run_started_at", "repository")):
+                raise TestedSourceError("Exact main-push publication refused: source run changed during verification")
 
     def read(self, source_sha: str) -> TestedSourceReadback | None:
         name = tag_name(source_sha)
@@ -244,6 +255,9 @@ class TestedSourcePublisher:
         if tag_response.status != 201 or not isinstance(tag_response.data, dict):
             raise TestedSourceError("tag object creation is unavailable; publication outcome is uncertain")
         oid = _require_sha(tag_response.data.get("sha"), "created tag object oid")
+        # A new attempt can be admitted while the tag object is being created.
+        # Revalidate before making any ref visible.
+        self.verify_run(record)
         try:
             ref_response = self.client.request("POST", "git/refs", {"ref": f"refs/tags/{name}", "sha": oid})
         except RuntimeError:

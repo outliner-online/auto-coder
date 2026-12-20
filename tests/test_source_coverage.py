@@ -98,7 +98,7 @@ def test_workflow_measures_and_combines_only_verified_complete_source_coverage()
         assert measurement["env"]["COVERAGE_FILE"].startswith("${{ runner.temp }}/")
         assert "--cov-report=" in measurement["run"]
     steps = workflow["jobs"]["complete-source-tests"]["steps"]
-    verification = next(i for i, step in enumerate(steps) if step.get("name") == "Verify exact current-attempt shard evidence")
+    verification = next(i for i, step in enumerate(steps) if step.get("name") == "Verify exact sealed source executions")
     combining = next(i for i, step in enumerate(steps) if "scripts/combine_source_coverage.py" in step.get("run", ""))
     upload = next(i for i, step in enumerate(steps) if step.get("name") == "Upload combined source coverage")
     assert verification < combining < upload

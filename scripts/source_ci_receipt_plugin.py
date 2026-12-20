@@ -103,10 +103,12 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     plan = adapter.plan
     origin = plan.context.origin
     try:
-        # Never relabel work from an earlier attempt or a different job.
+        # A legacy or maintenance plan remains strictly same-attempt. Only a
+        # native v2 plan paired with an observed execution can cross attempts.
+        sealed = origin.get("workflow") == WORKFLOW_NAME and "execution_contract" in origin
         if (
             os.environ.get("GITHUB_RUN_ID") != origin.get("run_id")
-            or os.environ.get("GITHUB_RUN_ATTEMPT") != origin.get("run_attempt")
+            or (not sealed and os.environ.get("GITHUB_RUN_ATTEMPT") != origin.get("run_attempt"))
             or os.environ.get("GITHUB_WORKFLOW") != origin.get("workflow")
             or origin.get("workflow") not in (WORKFLOW_NAME, "Qualify Legacy Maintenance Source")
             or os.environ.get("GITHUB_JOB") != SOURCE_JOB
@@ -138,6 +140,18 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             "reports": state.reports,
             "native_exit_status": int(session.exitstatus),
         }
+        if sealed:
+            from auto_coder.source_ci_contract import NATIVE_RECEIPT, PlanSeal, digest, env_number
+            from auto_coder.source_ci_qualification import canonical_document, validate_observation
+
+            raw = (state.path.parent / "conditions.json").read_bytes()
+            observation = canonical_document(raw, "source execution")
+            check = env_number("SOURCE_CHECK_RUN_ID")
+            validate_observation(observation, plan, PlanSeal.from_environment(), adapter.shard, env_number("GITHUB_RUN_ATTEMPT"), check)
+            coverage = state.path.parent / "coverage/coverage.db"
+            if coverage != Path(os.environ["COVERAGE_FILE"]) or coverage.is_symlink() or not coverage.is_file() or not coverage.stat().st_size:
+                raise ValueError("Native invocation did not produce its required coverage")
+            payload.update(schema_version=NATIVE_RECEIPT, conditions_sha256=digest(raw), check_run_id=check, coverage_sha256=digest(coverage.read_bytes()))
         payload["complete"] = receipt_complete(payload, plan, adapter.shard)
         _publish(state.path, payload)
         if not payload["complete"]:

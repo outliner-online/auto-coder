@@ -36,7 +36,7 @@ def _time(value: object, label: str) -> datetime:
     return result.astimezone(timezone.utc)
 
 
-def _native_phases(executed: tuple[str, ...], reports: object) -> bool:
+def _native_phases(executed: tuple[str, ...], reports: object, *, ordered: bool) -> bool:
     """Accept native prerequisite skips/xfails, but never invent a PASS phase."""
     if not isinstance(reports, list):
         return False
@@ -67,7 +67,9 @@ def _native_phases(executed: tuple[str, ...], reports: object) -> bool:
                 return False
         else:
             return False
-    return True
+    # The sealed producer runs one serial invocation. Each assigned node has
+    # one contiguous setup, optional call (only omitted on setup skip), teardown.
+    return not ordered or reports == [node[phase] for node in phases.values() for phase in PHASES if phase in node]
 
 
 def receipt_complete(payload: dict[str, object], plan: VerifiedPlan, shard: int) -> bool:
@@ -79,13 +81,14 @@ def receipt_complete(payload: dict[str, object], plan: VerifiedPlan, shard: int)
         executed = _strings(payload.get("executed"), "executed", allow_empty=False)
     except ValueError:
         return False
-    return collected == plan.inventory and assigned == selected == executed == plan.shards[shard - 1] and type(payload.get("native_exit_status")) is int and payload["native_exit_status"] == 0 and _native_phases(executed, payload.get("reports"))
+    sealed = plan.context.origin.get("workflow") == WORKFLOW_NAME and "execution_contract" in plan.context.origin
+    return collected == plan.inventory and assigned == selected == executed == plan.shards[shard - 1] and type(payload.get("native_exit_status")) is int and payload["native_exit_status"] == 0 and _native_phases(executed, payload.get("reports"), ordered=sealed)
 
 
-def validate_receipt(payload: dict[str, object], plan: VerifiedPlan, shard: int, run_id: int, attempt: int, *, job: dict[str, object] | None = None, workflow_name: str = WORKFLOW_NAME) -> None:
+def validate_receipt(payload: dict[str, object], plan: VerifiedPlan, shard: int, run_id: int, attempt: int, *, job: dict[str, object] | None = None, workflow_name: str = WORKFLOW_NAME, schema: str = RECEIPT_SCHEMA) -> None:
     origin = plan.context.origin
     expected = {
-        "schema_version": RECEIPT_SCHEMA,
+        "schema_version": schema,
         "repository": plan.context.repository,
         "source_sha": plan.context.checkout_sha,
         "profile": plan.profile,
@@ -123,7 +126,7 @@ def _object_response(client: GitHubGitDataClient, path: str, label: str) -> dict
     return _object(response.data, label)
 
 
-def _all_pages(client: GitHubGitDataClient, path: str, key: str) -> list[dict[str, object]]:
+def _all_pages(client: GitHubGitDataClient, path: str, key: str, *, limit: int = 10_000) -> list[dict[str, object]]:
     """Read every Actions API page; never mistake a first page for all jobs."""
     collected: list[dict[str, object]] = []
     expected: int | None = None
@@ -133,7 +136,7 @@ def _all_pages(client: GitHubGitDataClient, path: str, key: str) -> list[dict[st
         suffix = "?per_page=100" if page == 1 else f"?per_page=100&page={page}"
         payload = _object_response(client, path + suffix, key)
         total = payload.get("total_count")
-        if type(total) is not int or total < 0 or total > 10_000 or (expected is not None and total != expected):
+        if type(total) is not int or total < 0 or total > limit or (expected is not None and total != expected):
             raise SourceEvidenceError(f"Actions {key} total_count unavailable or inconsistent")
         expected = total
         value = payload.get(key)
@@ -231,5 +234,16 @@ def verify_source_job_evidence(client: GitHubGitDataClient, plan: VerifiedPlan, 
             parsed = _object(payload, "receipt")
         except (OSError, UnicodeError, ValueError) as error:
             raise SourceEvidenceError(f"unreadable receipt for shard {number}") from error
-        validate_receipt(parsed, plan, number, run_id, attempt, job=job_by_name[f"Complete source tests ({number}/{len(plan.shards)})"], workflow_name=workflow_name)
+        job = job_by_name[f"Complete source tests ({number}/{len(plan.shards)})"]
+        schema = RECEIPT_SCHEMA
+        if workflow_name == WORKFLOW_NAME and "execution_contract" in plan.context.origin:
+            # Operator-supplied original receipts remain strictly same-attempt.
+            # They can never enable selective qualification by themselves.
+            from .source_ci_contract import NATIVE_RECEIPT
+            from .source_ci_history import check_id
+
+            schema = NATIVE_RECEIPT
+            if parsed.get("check_run_id") != check_id(job, plan.context.repository):
+                raise SourceEvidenceError("Receipt does not match the native shard check")
+        validate_receipt(parsed, plan, number, run_id, attempt, job=job, workflow_name=workflow_name, schema=schema)
     return plan

@@ -8,7 +8,8 @@ pull requests, main pushes and manual runs. It replaces the ordinary four-way
 `PR Tests` workflow and its supervised runner.
 The source selection excludes only `opencode_live` and retains native retry,
 assertion, marker and fixture behavior. The planner alone never authorizes
-PASS, and no changed-file omission or outcome reuse is performed.
+PASS. The full inventory is always required. The source aggregate can recover
+verified successes within the same run and sealed plan generation.
 
 ## Profile context and real collection
 
@@ -58,7 +59,12 @@ native Actions event and `head_sha` must match them. A PR's `run_head_sha` is
 its branch head, while its tested checkout and event SHA identify the simulated
 merge commit. Push and manual events require all three SHA values to match.
 The receipt plugin checks the producing job's event name and event SHA along
-with its workflow, job, run and attempt. These fields remain optional for
+with its workflow, job, run and actual producing attempt. The source workflow
+seals the planner's check run, repository ID, workflow ref and revision and
+tracked input digests in `origin.execution_contract`. The native upload ID
+and ZIP digest bind the entire file including that origin. A new planning
+job starts a fresh generation even for the same semantic digest.
+These fields remain optional for
 generic planner consumers, but current source proofs cannot omit them or fall
 back to the former PR-head interpretation.
 
@@ -166,7 +172,7 @@ incomplete source execution. The plan itself is never success authority.
 Native skips, xfails, failures and interruptions retain their pytest semantics.
 
 The source aggregate requires successful quality, plan and shard dependencies
-before its current-attempt Actions/receipt verification. It then combines
+before verifying Actions history and actual producing receipts. It then combines
 readable, nonempty coverage databases from every planned shard and uploads the
 combined database, HTML, XML and text reports. Missing or invalid coverage,
 failed report generation or failed required upload also fails the aggregate;
@@ -228,8 +234,8 @@ source estimate type is a test-selection, cached-outcome or PASS authority.
 The source profile's twenty-eight-shard contiguous allocation uses a 300-second
 estimated-work target. This rebalances independent work more evenly after
 Actions evidence showed that test-command time, rather than queue or setup,
-dominated the slowest complete-source jobs. The fixed
-current-attempt plan and native receipt aggregate remain unchanged. Estimated
+dominated the slowest complete-source jobs. The plan stays fixed throughout
+failed-only retries of a run. Estimated
 pytest work excludes runner queue, fixture/browser setup, external stalls and
 observed critical path. Prior timing improvements are projections until verified
 in independent Actions runs. Unselected general and Supervisor callers retain
