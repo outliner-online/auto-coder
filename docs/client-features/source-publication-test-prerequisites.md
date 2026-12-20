@@ -36,8 +36,9 @@ running the unchanged complete test selection. It does not ignore dirty source,
 relax identity validation, or treat fixture preparation as browser verification.
 
 The source workflow prepares these prerequisites independently in every shard
-of its immutable dynamic plan. The required aggregate uses read-only Actions
-access to verify every planned shard's exact current-attempt result before it can
-supply the unchanged publication-facing job name. This does not make a PR run
-publishable, mix attempts, or change the exact main-push revision required by the
-publisher.
+of its immutable dynamic plan. A failed-only retry repeats the same fixture and
+browser checks for each shard it runs. The required aggregate verifies the
+actual producing jobs and compares their measured execution conditions with the
+original observations for those shards. New tested-source publication still
+requires the complete successful qualification in one main-push attempt.
+See [tested source references](tested-source-references.md) for recovery steps.

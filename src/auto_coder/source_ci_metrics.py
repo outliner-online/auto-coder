@@ -10,6 +10,7 @@ from typing import cast
 
 from .ci_shard_plan import VerifiedPlan, _object
 from .source_ci_evidence import PLAN_JOB_NAME, _all_pages, _artifact_name, _time
+from .source_ci_qualification import selected_contributions
 from .util.gh_cache import GitHubGitDataClient
 
 
@@ -50,21 +51,30 @@ def build_report(client: GitHubGitDataClient, plan: VerifiedPlan, artifacts_root
     planned = _object(plan.context.origin, "plan.origin")
     shards: list[dict[str, object]] = []
     native_ms: dict[str, float] = {}
+    producers = selected_contributions(artifacts_root, plan) if verified and "execution_contract" in planned else []
+    original_jobs = {attempt: jobs}
     for number, selected in enumerate(plan.shards, 1):
         name = f"Complete source tests ({number}/{len(plan.shards)})"
-        matching = [job for job in jobs if job.get("name") == name]
+        producer = int(str(producers[number - 1]["attempt"])) if producers else attempt
+        if producer not in original_jobs:
+            original_jobs[producer] = _all_pages(client, f"actions/runs/{run_id}/attempts/{producer}/jobs", "jobs", limit=100)
+        matching = [job for job in original_jobs[producer] if job.get("name") == name]
         if len(matching) != 1:
             continue
         job = matching[0]
+        if producers and job.get("id") != producers[number - 1]["job_id"]:
+            raise ValueError("Native timing history conflicts with the selected producer")
+        if not verified and job.get("started_at") and _time(job["started_at"], "job start") < _time(run_info["run_started_at"], "attempt start"):
+            continue  # A retained alias supplies no current timing.
         test_steps = [step for step in cast(list[dict[str, object]], job.get("steps", [])) if step.get("name") == "Run complete required source selection"]
         native_step = test_steps[0] if len(test_steps) == 1 else None
         queue_seconds = _seconds(job["started_at"], job["created_at"]) if job.get("started_at") and job.get("created_at") else None
         runner_seconds = _seconds(job["completed_at"], job["started_at"]) if job.get("completed_at") and job.get("started_at") else None
         setup_seconds = _seconds(native_step["started_at"], job["started_at"]) if native_step is not None and native_step.get("started_at") and job.get("started_at") else None
         test_seconds = _seconds(native_step["completed_at"], native_step["started_at"]) if native_step is not None and native_step.get("completed_at") and native_step.get("started_at") else None
-        shards.append({"shard": number, "nodes": len(selected), "queue_seconds": queue_seconds, "setup_seconds": setup_seconds, "test_seconds": test_seconds, "runner_work_seconds": runner_seconds})
+        shards.append({"shard": number, "producing_attempt": producer, "job_id": job["id"], "nodes": len(selected), "queue_seconds": queue_seconds, "setup_seconds": setup_seconds, "test_seconds": test_seconds, "runner_work_seconds": runner_seconds})
         if verified:
-            path = artifacts_root / _artifact_name(run_id, attempt, number) / "receipt.json"
+            path = artifacts_root / _artifact_name(run_id, producer, number) / "receipt.json"
             receipt = json.loads(path.read_text(encoding="utf-8"))
             for entry in receipt["reports"]:
                 native_ms[entry["nodeid"]] = native_ms.get(entry["nodeid"], 0.0) + entry["duration_ms"]
@@ -75,6 +85,8 @@ def build_report(client: GitHubGitDataClient, plan: VerifiedPlan, artifacts_root
     last_completed = max((_time(job["completed_at"], "job completion") for job in all_required if job.get("completed_at")), default=None)
     end_to_end = _seconds(last_completed.isoformat(), run_info["run_started_at"]) if last_completed is not None and all(job.get("completed_at") for job in all_required) and len(all_required) == len(plan.shards) + 3 else None
     elapsed = round((datetime.now(timezone.utc) - _time(run_info["run_started_at"], "run start")).total_seconds(), 3)
+    current = [shard for shard in shards if shard["producing_attempt"] == attempt]
+    complete = len(shards) == len(plan.shards)
     result: dict[str, object] = {
         "schema_version": "source-ci-metrics-v1",
         "repository": plan.context.repository,
@@ -88,8 +100,8 @@ def build_report(client: GitHubGitDataClient, plan: VerifiedPlan, artifacts_root
         "ten_minute_target_seconds": 600,
         "estimated_work_budget_seconds": 420,
         "shards": shards,
-        "native_test_critical_path_seconds": max((cast(float, shard["test_seconds"]) for shard in shards if shard["test_seconds"] is not None), default=None),
-        "total_runner_work_seconds": round(sum(cast(float, shard["runner_work_seconds"]) for shard in shards if shard["runner_work_seconds"] is not None), 3),
+        "native_test_critical_path_seconds": max((cast(float, shard["test_seconds"]) for shard in current), default=None) if complete and all(s["test_seconds"] is not None for s in current) else None,
+        "total_runner_work_seconds": round(sum(cast(float, shard["runner_work_seconds"]) for shard in current), 3) if complete and all(s["runner_work_seconds"] is not None for s in current) else None,
         "end_to_end_required_check_seconds": end_to_end,
         "end_to_end_so_far_seconds": elapsed,
     }

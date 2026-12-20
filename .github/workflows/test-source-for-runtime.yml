@@ -60,6 +60,9 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       count: ${{ steps.matrix.outputs.count }}
+      planning_attempt: ${{ steps.matrix.outputs.planning_attempt }}
+      artifact_id: ${{ steps.plan.outputs.artifact-id }}
+      artifact_digest: ${{ steps.plan.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -81,8 +84,10 @@ jobs:
           restore-keys: |
             source-duration-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'tests/conftest.py') }}-
       - name: Bind exact source, inventory and attempt
+        env:
+          SOURCE_CHECK_RUN_ID: ${{ job.check_run_id }}
         run: >-
-          uv run python scripts/source_ci_runtime.py --log-dir "$RUNNER_TEMP/source-plan/logs" context
+          uv run python scripts/source_ci_runtime.py --log-dir "$RUNNER_TEMP/source-plan/logs" context --seal
           --repository '${{ github.repository }}'
           --source-sha '${{ github.sha }}'
           --event-sha '${{ github.sha }}'
@@ -110,12 +115,16 @@ jobs:
           uv run python scripts/source_ci_runtime.py --log-dir "$RUNNER_TEMP/source-plan/logs" matrix
           --plan "$RUNNER_TEMP/source-plan/plan.json" --github-output "$GITHUB_OUTPUT"
       - name: Retain immutable source plan even on failure
+        id: plan
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/source-plan/
           if-no-files-found: warn
+      # Record the authenticated uploader outputs on the native job timeline.
+      - name: Seal source plan ${{ steps.plan.outputs.artifact-id }} ${{ steps.plan.outputs.artifact-digest }}
+        run: test -n '${{ steps.plan.outputs.artifact-id }}' && test -n '${{ steps.plan.outputs.artifact-digest }}'
 
   complete-source-shard:
     name: Complete source tests (${{ matrix.shard }}/${{ needs.source-plan.outputs.count }})
@@ -126,6 +135,9 @@ jobs:
     # Keep Chromium's tested Ubuntu ABI stable during the 26.04 rollout.
     runs-on: ubuntu-24.04
     env:
+      SOURCE_PLAN_ATTEMPT: ${{ needs.source-plan.outputs.planning_attempt }}
+      SOURCE_PLAN_ID: ${{ needs.source-plan.outputs.artifact_id }}
+      SOURCE_PLAN_DIGEST: ${{ needs.source-plan.outputs.artifact_digest }}
       PLAYWRIGHT_BROWSERS_PATH: /tmp/auto-coder-playwright-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
       AUTO_CODER_REQUIRE_BROWSER: "1"
       AUTO_CODER_IMMEDIATE_TEST_FAILURES: "1"
@@ -143,11 +155,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync --locked --dev --extra test
-      - name: Download this attempt's immutable complete-source plan
-        uses: actions/download-artifact@v8
-        with:
-          name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/source-plan
+      - name: Download sealed complete-source plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          uv run python scripts/check_source_test_shards.py --mode fetch
+          --repository '${{ github.repository }}'
+          --run-id '${{ github.run_id }}'
+          --run-attempt '${{ github.run_attempt }}'
+          --source-sha '${{ github.sha }}'
+          --plan "$RUNNER_TEMP/source-plan/plan.json"
       - name: Provision rootless probe input tests
         env:
           SHARD: ${{ matrix.shard }}
@@ -156,11 +174,12 @@ jobs:
           import os
           from pathlib import Path
           from auto_coder.ci_shard_plan import read_plan
-          from scripts.probe_test_profile import required_profile
+          from auto_coder.ci_probe_profile import required_profile
           plan, _ = read_plan(Path(os.environ["RUNNER_TEMP"]) / "source-plan/plan.json")
           print(required_profile(plan.shards[int(os.environ["SHARD"]) - 1]))
           PYTHON
           )
+          echo "AUTO_CODER_CI_PROBE_PROFILE=$required" >> "$GITHUB_ENV"
           if [ "$required" = none ]; then exit 0; fi
           if [ "$required" = owned ]; then
             echo "AUTO_CODER_CI_PROBE_OWNERSHIP=1" >> "$GITHUB_ENV"
@@ -198,9 +217,19 @@ jobs:
           fi
       - name: Verify real headless Chromium
         run: uv run python scripts/browser_preflight.py
+      - name: Observe source execution conditions
+        id: conditions
+        env:
+          SOURCE_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          uv run python scripts/source_ci_runtime.py --log-dir "$RUNNER_TEMP/source-shard/logs" observe
+          --plan "$RUNNER_TEMP/source-plan/plan.json"
+          --shard ${{ matrix.shard }}
+          --output "$RUNNER_TEMP/source-shard/conditions.json" --github-output "$GITHUB_OUTPUT"
       - name: Run complete required source selection
         shell: bash scripts/run_probe_profile.sh {0}
         env:
+          SOURCE_CHECK_RUN_ID: ${{ job.check_run_id }}
           COVERAGE_FILE: ${{ runner.temp }}/source-shard/coverage/coverage.db
           AUTO_CODER_CI_TIMING_DIR: ${{ runner.temp }}/source-shard/timing
         run: >-
@@ -215,17 +244,25 @@ jobs:
         continue-on-error: true
         run: uv run python scripts/summarize_ci_timing.py "$RUNNER_TEMP/source-shard/timing" --output "$RUNNER_TEMP/source-shard/timing/summary.json"
       - name: Retain shard diagnostics
+        id: shard
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: source-test-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/source-shard/
           if-no-files-found: warn
+      - name: Seal source shard ${{ steps.shard.outputs.artifact-id }} ${{ steps.shard.outputs.artifact-digest }} ${{ steps.conditions.outputs.digest }}
+        if: always() && steps.shard.outcome == 'success' && steps.conditions.outcome == 'success'
+        run: test -n '${{ steps.shard.outputs.artifact-id }}' && test -n '${{ steps.shard.outputs.artifact-digest }}'
 
   complete-source-tests:
     name: Complete source tests with Chromium
     if: always()
     needs: [source-quality, source-plan, complete-source-shard]
+    env:
+      SOURCE_PLAN_ATTEMPT: ${{ needs.source-plan.outputs.planning_attempt }}
+      SOURCE_PLAN_ID: ${{ needs.source-plan.outputs.artifact_id }}
+      SOURCE_PLAN_DIGEST: ${{ needs.source-plan.outputs.artifact_digest }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -239,12 +276,20 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync --locked --extra test
-      - name: Download current-attempt immutable source plan
-        uses: actions/download-artifact@v8
-        with:
-          name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/source-plan
-      - name: Download current-attempt native shard receipts and timing
+      - name: Download sealed complete-source plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          uv run python scripts/check_source_test_shards.py --mode fetch
+          --repository '${{ github.repository }}'
+          --run-id '${{ github.run_id }}'
+          --run-attempt '${{ github.run_attempt }}'
+          --source-sha '${{ github.sha }}'
+          --plan "$RUNNER_TEMP/source-plan/plan.json"
+      - name: Download current-attempt failure diagnostics
+        if: always() && (needs.source-quality.result != 'success' || needs.source-plan.result != 'success' || needs.complete-source-shard.result != 'success')
+        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           pattern: source-test-shard-${{ github.run_id }}-${{ github.run_attempt }}-*
@@ -252,11 +297,13 @@ jobs:
       - name: Reject an unsuccessful matrix dependency
         if: needs.source-quality.result != 'success' || needs.source-plan.result != 'success' || needs.complete-source-shard.result != 'success'
         run: exit 1
-      - name: Verify exact current-attempt shard evidence
+      - name: Verify exact sealed source executions
+        id: verify
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_CHECK_RUN_ID: ${{ job.check_run_id }}
         run: >-
-          uv run python scripts/check_source_test_shards.py
+          uv run python scripts/check_source_test_shards.py --mode verify
           --repository '${{ github.repository }}'
           --run-id '${{ github.run_id }}'
           --run-attempt '${{ github.run_attempt }}'
@@ -336,3 +383,19 @@ jobs:
             ${{ runner.temp }}/source-duration-work/
             ${{ runner.temp }}/source-history-new/
           if-no-files-found: ignore
+      - name: Recheck native history after coverage upload
+        id: final
+        env:
+          SOURCE_QUALIFICATION_SHA: ${{ steps.verify.outputs.evidence }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          uv run python scripts/check_source_test_shards.py --mode final
+          --repository '${{ github.repository }}'
+          --run-id '${{ github.run_id }}'
+          --run-attempt '${{ github.run_attempt }}'
+          --source-sha '${{ github.sha }}'
+          --plan "$RUNNER_TEMP/source-plan/plan.json"
+          --artifacts "$RUNNER_TEMP/source-artifacts"
+      - name: Complete source proof ${{ steps.final.outputs.publication }}
+        run: test -n '${{ steps.final.outputs.publication }}'

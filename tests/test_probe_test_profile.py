@@ -4,8 +4,12 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
-from scripts.probe_test_profile import required_profile
+
+from auto_coder.ci_probe_profile import required_profile
+from auto_coder.source_ci_contract import validate_runtime
+from auto_coder.source_ci_evidence import SourceEvidenceError
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,6 +33,7 @@ def test_only_the_relevant_source_shard_gets_a_delegated_runner():
     steps = {step.get("name"): step for step in workflow["jobs"]["complete-source-shard"]["steps"]}
     selection = steps["Provision rootless probe input tests"]["run"]
     assert "required_profile(plan.shards[" in selection
+    assert 'echo "AUTO_CODER_CI_PROBE_PROFILE=$required" >> "$GITHUB_ENV"' in selection
     assert 'echo "AUTO_CODER_CI_PROBE_OWNERSHIP=1" >> "$GITHUB_ENV"' in selection
     runner = steps["Run complete required source selection"]
     assert runner["shell"] == "bash scripts/run_probe_profile.sh {0}"
@@ -43,3 +48,39 @@ def test_script_keeps_ordinary_tests_in_their_original_leaf(tmp_path):
     assert result.returncode == 3
     assert result.stdout == Path("/proc/self/cgroup").read_text() + env["TEST_VALUE"]
     assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("profile", "node"),
+    [
+        ("none", "tests/test_other.py::test_case"),
+        ("inputs", "tests/test_probe_input_runtime.py::test_case"),
+        ("owned", "tests/test_probe_process_owner.py::test_case"),
+    ],
+)
+def test_qualification_requires_the_provisioned_tools_for_the_assignment(monkeypatch, profile, node):
+    from tests.test_source_ci_recovery import _runtime
+
+    checkout = "a" * 40
+    monkeypatch.setenv("GITHUB_SHA", checkout)
+    monkeypatch.setenv("RUNNER_NAME", "runner")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    observation = _runtime()
+    material = observation["material"]
+    material["probe_profile"] = profile
+    material["probe_ownership"] = "1" if profile == "owned" else "0"
+    required = {
+        "none": {},
+        "inputs": {"bubblewrap": "bubblewrap 0.8.0"},
+        "owned": {"bubblewrap": "bubblewrap 0.8.0", "systemd": "systemd 255"},
+    }[profile]
+    material.update(required)
+    assert validate_runtime(observation, checkout, [node]) == material
+    for field in (*required, "probe_profile", "probe_ownership"):
+        incomplete = material.copy()
+        incomplete.pop(field)
+        with pytest.raises(SourceEvidenceError):
+            validate_runtime(dict(observation, material=incomplete), checkout, [node])
+    material.update(probe_profile="none" if profile != "none" else "inputs")
+    with pytest.raises(SourceEvidenceError, match="provisioning"):
+        validate_runtime(observation, checkout, [node])

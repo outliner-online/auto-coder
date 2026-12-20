@@ -1,7 +1,8 @@
 # Tested source references
 
-Every successful push-triggered `Test Source for Runtime` run on `main` can
-publish one immutable annotated tag named `auto-coder-tested-<full-source-SHA>`.
+A successful push-triggered `Test Source for Runtime` run on `main` with
+all required work performed in one attempt can publish one immutable
+annotated tag named `auto-coder-tested-<full-source-SHA>`.
 This workflow is independent of Docker image publication and incorporates the
 quality, CLI smoke and coverage responsibilities of the retired `PR Tests`
 workflow. It uses Python 3.12 and the locked `uv.lock` input, checks repository
@@ -149,44 +150,96 @@ outside the worktree under each job's temporary directory, alongside the
 shard's receipt and diagnostics; the collection-only database is not a test
 coverage result.
 
-The plan artifact is immutable and unique to workflow run and planning attempt.
-Each shard downloads that exact plan, validates the full current post-selector
-collection before selecting its assigned nodes and writes an invocation-owned
-`source-ci-shard-receipt-v1`. The receipt contains the complete ordered
-collection, assigned/selected/executed nodes, native setup/call/teardown
-reports, native pytest exit status, timestamps, profile, plan and producing
-run/attempt identity. A missing receipt or write failure blocks qualification.
-Native failure or teardown error cannot become success; legitimate prerequisite
-skips and xfails retain their native outcomes instead of being relabeled PASS.
+### Recover a failed required source check
 
-`Complete source tests with Chromium` remains the publication-facing aggregate.
-It requires successful `source-quality`, `source-plan` and
-`complete-source-shard` dependencies. It fails unless complete paginated
-Actions jobs/artifacts contain the exact planning job, one native
-completed-success job with all mandatory steps per planned shard, and one
-matching immutable native receipt per shard. The gate
-compares actual source checkout, ordered inventory and digest, profile, plan
-digest, run, planning attempt, producing invocation and job timestamps. It
-rejects stale or foreign plans, missing/duplicated/failed/mixed-plan results,
-and a latest API alias representing a previously produced successful job under
-a new attempt ID. Failed-only reruns cannot qualify if their plan or retained
-shards were produced in an earlier attempt: rerun the complete source workflow
-on one attempt. A failed current execution never borrows historical success.
+1. Open the original **Test Source for Runtime** run in Actions. Choose
+   **Re-run failed jobs**. This is an operator action. There is no automatic
+   retry. GitHub schedules the failed matrix jobs and their dependent
+   aggregate. It retains successful jobs, including quality and planning when
+   they passed. Every rerun shard executes its full original assignment,
+   including previously passing tests in that shard.
+2. Read the **Complete source tests with Chromium** summary. It distinguishes
+   the planning attempt, the evaluating attempt and each shard's actual
+   producing attempt, job ID and artifact ID. For example, if only B fails
+   among A, B and C, attempt 2 can qualify A from 1, B from 2 and C from 1.
+   The required coverage artifact `source-coverage-<run>-<attempt>` contains
+   `qualification.json` with the run, tested SHA, workflow, plan and inventory
+   digests, native conclusions, invocation IDs and exact artifact digests.
+3. If evidence is unavailable, expired, ambiguous or incompatible, use
+   **Re-run all jobs**. This creates a fresh plan generation with its own
+   complete inventory and mandatory work. Use this path after rollback,
+   for a run using the old producer, or if a cancelled, skipped, incomplete
+   or receipt-less shard was not rerun. A run that predates this workflow
+   cannot adopt selective recovery. A different run always starts over.
+4. For **new tested-source publication**, use one full successful main-push
+   attempt. A required check recovered across attempts can satisfy its CI
+   check but cannot publish a ref. On the original main push, choose
+   **Re-run all jobs** and wait for **Publish Tested Source**. A PR or manual
+   run cannot substitute for a main push.
 
-After native receipt verification, the aggregate requires readable, nonempty
-coverage data from every shard in that same plan and attempt. Missing, empty
-or invalid shard coverage fails the aggregate. It combines the data into a
-coverage database, HTML report, XML report and text summary, and uploads the
-required `source-coverage-<run>-<attempt>` artifact. Complete shard coverage
-means every planned shard contributes data; it does not assert 100% code
-coverage or introduce a percentage threshold. Coverage reports cannot replace
-successful native test receipts or quality checks.
+### Source execution evidence
 
-Historical eligible unsharded and fixed-four-shard annotations still require
-their originally recorded quality/aggregate Jobs and unchanged annotation
-schema, workflow ID, exact SHA/lock/version; the new receipt gate applies only
-to the current source-execution aggregate. No `Publish Beta`, OCI routing,
-branch-protection or merge-authority change is made.
+The planner seals the ordered, disjoint assignment and complete inventory
+before the matrix starts. Its outputs retain the planning attempt, native
+upload artifact ID and SHA-256 of the entire ZIP, including origin fields.
+Shards fetch by ID, verify the digest and require the actual clean
+`github.sha` checkout, repository ID, workflow ref and revision, tracked
+harness, selector, lock, profile and event bindings. Changing a duration
+profile cannot rebalance a retained plan. A newly executed planner starts a
+new generation even if the assignment happens to be identical.
+
+GitHub can report a run as queued while some matrix jobs have already
+started. A running shard can still read the verified plan for that exact
+attempt or its retained planner. A queued run cannot qualify the aggregate.
+Qualification requires an in-progress run and its active aggregate check.
+
+The native `source-ci-shard-receipt-v2` includes collected, assigned,
+selected and executed nodes in order, setup/call/teardown outcomes, exit
+status, invocation and check-run identity, times and coverage digest. Native
+skips and xfails retain their original meaning. Before executing tests, each
+shard records its Ubuntu version and runner image, CPU architecture, kernel,
+Python and uv versions, installed distributions, launched headless Chromium
+version and verified management fixture configuration. The fixture's
+installed package set and interpreter are compared across executions.
+The physical runner and immutable image ID are recorded for provenance.
+Individual host names, temporary paths and invocation timestamps do not
+have to match across attempts. The assigned tests determine each shard's probe
+profile. Input and ownership shards record the installed bubblewrap version.
+Ownership shards also record the systemd version. The aggregator checks
+this profile against the original assignment before accepting a result.
+
+The aggregate requires successful quality, plan and matrix dependencies.
+It reads each attempt's complete native job inventory and the run's paginated
+artifact inventory with read-only Actions permission. GitHub can return a
+retained job with a new API ID. Its original execution timestamps, runner,
+steps and result must match the preceding actual execution. A later actual
+failure, cancellation, skip, unfinished job or incomplete upload blocks
+qualification even when a prior PASS exists.
+
+For each shard the aggregate requires the latest successful actual job and
+its complete receipt. It authenticates the producer through native check
+identity, mandatory steps and upload outputs. It verifies the actual ZIP
+bytes and pre-test observation digest, comparing material conditions for
+that specific shard with the original execution. A legacy receipt cannot
+bootstrap recovery. Native history is rechecked during adjudication and
+after the required coverage upload. The current bounds are ten attempts per
+generation, 100 jobs per attempt, 2,000 artifacts in the run, 64 MiB per
+archive and 512 MiB of selected shard archives. Exceeding a bound requires
+a complete retry or a fresh run.
+
+The coverage combiner reads the nonempty database from each exact producing
+artifact and verifies its receipt digest. It uploads the combined database,
+HTML, XML and text summary with the qualification record. Missing, stale or
+invalid coverage, report failure or failed required upload blocks success.
+There is no coverage-percentage threshold.
+
+The publisher independently verifies a successful main push and every native
+quality, planning, shard and aggregate job in that attempt, including the
+aggregate's final same-attempt proof step. It rejects aliases and checks again
+before exposing a new ref. Historical eligible unsharded and fixed-four-shard
+annotations still use their original recorded job requirements, schema,
+workflow ID, SHA, lock and version. The separate legacy maintenance workflow,
+Beta and OCI routes, merge authority and branch protection are unchanged.
 
 The workflow optionally restores a profile-scoped native timing snapshot from
 immutable Actions cache, generates explicit per-shard JSONL batch manifests,
@@ -199,13 +252,43 @@ update or staging step cannot publish an unchanged restored profile as a new
 snapshot. Failed history restore, update or upload is diagnostic; missing
 mandatory plan or receipt always fails. A `source-ci-metrics-v1` artifact
 distinguishes queue, setup, test-step shard critical path, total runner work,
-and end-to-end required-check latency (only when finished). It reconstructs
+and end-to-end required-check latency (only when finished). Missing metrics
+are unavailable. Rows identify the producing attempts. Current runner-work
+totals and new timing batches exclude retained jobs. It reconstructs
 the previous four-way `duration_based_chunks` assignments for the **same new
 inventory**, using the old checked-in duration snapshot, and compares them
 using the newly observed native test phases. This counterfactual excludes
 queue/setup and is not a separately measured old CI run. Ten minutes is an
 observational target, not a test timeout or guarantee; a complete real-source
 Actions execution is required before claiming an actual speedup.
+
+### Controlled failed-only recovery measurement
+
+Run `bash scripts/test.sh --ci-tests-only -s -q
+tests/test_source_ci_recovery.py` to repeat the comparison. The test creates
+a clean six-node checkout and uses real pytest collection, the source planner,
+the receipt plugin, the required aggregate commands and coverage reports.
+On attempt 1 the first node in the middle two-node shard fails. Two
+independent retries start from that same failed state on the same local
+runner. The selective retry executes both middle nodes and records producers
+`[1, 2, 1]`. The complete retry plans again and executes all six nodes,
+recording `[2, 2, 2]`. Both qualify the same inventory.
+
+One local measurement on 2026-12-20 yielded the following seconds from
+starting recovery after the failed check to the green aggregate. Jobs run
+serially in this experiment, so elapsed time also measures total runner work.
+
+| Retry | Queue | Planning | Shard setup | Native tests | Aggregate and coverage | Elapsed | Runner work |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Failed jobs | 0 | <0.001 | 0.126 | 1.363 | 1.035 | 2.525 | 2.525 |
+| All jobs | 0 | 3.939 | 0.463 | 4.804 | 0.943 | 10.153 | 10.153 |
+
+The local harness supplies controlled Actions responses, job timelines,
+artifact storage, quality status and hosted environment observations. Setup
+includes plan verification and recording observations. Queueing, operator
+delay, hosted installations, real network uploads and parallel matrix
+scheduling are outside this comparison. These numbers describe the local
+regression and do not predict hosted CI latency.
 
 The eighteen-shard ceiling responds to hosted runs where independent pytest
 work, rather than setup, was the critical path. In the qualifying run
@@ -388,7 +471,8 @@ receipt validation. Planning diagnostics distinguish snapshot estimates from
 native observations, runner queue, preparation and measured critical path.
 
 The source aggregate prepares its exact checkout, Python/uv environment and
-current-attempt plan/shard downloads before rejecting unsuccessful dependencies.
+sealed plan and available current-attempt failure diagnostics before rejecting
+unsuccessful dependencies.
 This keeps the existing always-run optional timing diagnostics supplied with
 their required tools and inputs when a shard fails or is cancelled. The same
 dependency rejection remains before qualification; failed, cancelled, skipped
