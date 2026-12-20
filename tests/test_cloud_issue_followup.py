@@ -95,8 +95,13 @@ class NativeHistory:
 
         rows = [entry({"user": {"id": "user", "content": {"values": [{"text": {"text": request}}]}}})]
         if check:
+            empty = check == "empty_check"
+            if empty:
+                check = "completed"
             execution = request.split("Controller follow-up execution: ")[1].splitlines()[0]
             command = {"id": "cmd", "command": f"AUTO_CODER_LOCAL_CHECK={execution} bash scripts/test.sh tests/test_example.py", "status": {"completed": 2, "failed": 3, "declined": 4}[check], "exit_code": 0 if check == "completed" else 1}
+            if empty:
+                command["command"] = f"AUTO_CODER_LOCAL_CHECK={execution} # no check ran"
             rows.append(history.Entry.serialize(history.Entry(turn_id=key)) + CommandEntry.serialize(CommandEntry(item={"command": command})))
         rows.append(entry({"agent": {"id": "agent", "text": answer, "phase": {"final": 1}}}))
         self.rows[key] = rows
@@ -149,8 +154,14 @@ def test_native_paged_request_and_final(monkeypatch):
 def test_marked_local_check():
     check = "AUTO_CODER_LOCAL_CHECK=new bash scripts/test.sh tests/test_example.py"
     assert _marked_check(f"/bin/bash -lc '{check}'", "new")
+    assert _marked_check("AUTO_CODER_LOCAL_CHECK=new CI=1 python -m unittest", "new")
     for command in ["echo " + check, check + " || true", check + "; exit 0", check.replace("new", "old")]:
         assert not _marked_check(command, "new")
+
+
+@pytest.mark.parametrize("suffix", ["# no command", "VAR=value", "VAR=value # comment", "> /dev/null", "/usr/bin/true", "/bin/echo ok", "''", "bash -c true"])
+def test_empty_local_check_is_not_evidence(suffix):
+    assert not _marked_check(f"AUTO_CODER_LOCAL_CHECK=new {suffix}", "new")
 
 
 def test_development_followup_cli_reaches_single_issue(monkeypatch, tmp_path):

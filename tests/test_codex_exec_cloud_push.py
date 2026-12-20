@@ -553,7 +553,7 @@ def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pen
         (None, True),
         ("stage_advanced", False),
         *[(case, True) for case in ("stage_advanced", "stage_missing", "stage_diverged", "stage_readback", "stage_finalizer", "stage_branch", "stage_pr")],
-        *[(case, True) for case in ("fetch_advanced", "pending_intake", "lost_reply", "lost_ui", "uncertain", "ui", "foreign", "stale_attempt", "stale_source", "stale_contract", "occupied", "competing", "missing_checks", "failed", "declined", "absent")],
+        *[(case, True) for case in ("fetch_advanced", "pending_intake", "lost_reply", "lost_ui", "uncertain", "ui", "foreign", "stale_attempt", "stale_source", "stale_contract", "occupied", "competing", "missing_checks", "failed", "declined", "empty_check", "absent")],
     ],
 )
 def test_issue_test_only_push_reaches_controller_publication(client, repo, tmp_path, monkeypatch, race, followup):  # noqa: F811
@@ -672,11 +672,11 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
                 from tests.test_codex_exec_cloud_client import SECOND_THREAD_ID
 
                 return _stream_results(_result(dict(THREAD, thread_id=SECOND_THREAD_ID), _message("CANNOT_FIX"), DONE))(*args, **kwargs)
-            if race in ("ui", "missing_checks", "failed", "declined", "absent"):
+            if race in ("ui", "missing_checks", "failed", "declined", "empty_check", "absent"):
                 reply = "PUSHED_COMMIT: " + base + "\n" + SUMMARY
                 if race != "missing_checks":
                     reply += " [local checks passed | hosted pending: .github/workflows/product.yml::Hosted platform tests]"
-                history("ui2", "Explain again" if race == "ui" else prompt, reply, None if race in ("absent", "ui") else race if race in ("failed", "declined") else "completed")
+                history("ui2", "Explain again" if race == "ui" else prompt, reply, None if race in ("absent", "ui") else race if race in ("failed", "declined", "empty_check") else "completed")
                 return _stream_results(_result(THREAD, _message(reply), DONE))(*args, **kwargs)
         assert sentinel not in prompt
         assert sentinel not in repr(args)
@@ -802,7 +802,7 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
                 "uncertain": (TimeoutError, "dispatch uncertain"),
                 "foreign": (LocalContinuationError, "different thread"),
                 "ui": (RuntimeError, "matching native turn"),
-                **{case: (RuntimeError, "successful native local check") for case in ("failed", "declined", "absent")},
+                **{case: (RuntimeError, "successful native local check") for case in ("failed", "declined", "empty_check", "absent")},
                 "missing_checks": (RuntimeError, "local check confirmation"),
                 "stale_contract": (ValueError, "source, contract or execution"),
                 "stale_attempt": (ValueError, "attempt is stale"),
@@ -812,13 +812,13 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
             }[race]
             with pytest.raises(error, match=pattern):
                 producer.execute(admitted, source, invoke)
-            if race in {"lost_reply", "lost_ui", "uncertain", "foreign", "ui", "missing_checks", "failed", "declined", "absent"}:
+            if race in {"lost_reply", "lost_ui", "uncertain", "foreign", "ui", "missing_checks", "failed", "declined", "empty_check", "absent"}:
                 cli.assert_called_once()
                 reopened = LocalJobStore(store.path)
                 assert not reopened.claim(admitted.record.job_id).acquired
                 with sqlite3.connect(store.path) as db:
                     assert db.execute("SELECT readback_commit FROM cloud_issue_sends").fetchall() == [(base if race == "lost_reply" else None,)]
-                    assert db.execute("SELECT thread_id,native_turn FROM cloud_issue_sends").fetchall() == [(THREAD_ID, "late" if race == "lost_reply" else "ui2" if race in ("missing_checks", "failed", "declined", "absent") else None)]
+                    assert db.execute("SELECT thread_id,native_turn FROM cloud_issue_sends").fetchall() == [(THREAD_ID, "late" if race == "lost_reply" else "ui2" if race in ("missing_checks", "failed", "declined", "empty_check", "absent") else None)]
             else:
                 cli.assert_not_called()
             assert store.get(old.job_id) == old
