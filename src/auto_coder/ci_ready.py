@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -99,11 +99,53 @@ class ReadyVerdict:
 
 
 _MAX = 2**63 - 1
-_TABLES = {"ci_ready_source", "ci_ready_streams", "ci_ready_events", "ci_ready_states", "ci_ready_receipts"}
+_SCHEMA = (
+    "CREATE INDEX ci_ready_head_history ON ci_webhook_deliveries(repository,head_sha)",
+    """CREATE TABLE ci_ready_source (
+        version INTEGER PRIMARY KEY CHECK(version=1), seed TEXT NOT NULL, total_events INTEGER NOT NULL)""",
+    """CREATE TABLE ci_ready_streams (
+        repository TEXT PRIMARY KEY, watermark INTEGER NOT NULL)""",
+    """CREATE TABLE ci_ready_events (
+        repository TEXT NOT NULL, sequence INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+        occurred_at TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL,
+        PRIMARY KEY(repository, sequence), UNIQUE(repository, pr_number, head_sha))""",
+    """CREATE TABLE ci_ready_receipts (
+        repository TEXT NOT NULL, delivery_id TEXT NOT NULL, pr_number INTEGER NOT NULL,
+        operation TEXT NOT NULL, PRIMARY KEY(repository, delivery_id, pr_number))""",
+    """CREATE TABLE ci_ready_states (
+        repository TEXT NOT NULL, pr_number INTEGER NOT NULL, token TEXT NOT NULL,
+        phase TEXT NOT NULL, head_sha TEXT NOT NULL, branch TEXT NOT NULL, generation INTEGER NOT NULL,
+        receipt_count INTEGER NOT NULL, position INTEGER NOT NULL, head_count INTEGER NOT NULL,
+        head_position INTEGER NOT NULL, start_position INTEGER, sequence INTEGER, delivery_id TEXT, verified_at TEXT,
+        PRIMARY KEY(repository, pr_number))""",
+)
+
+
+def _schema_seed(db: sqlite3.Connection) -> str | None:
+    """Recognize only the complete worker-owned DDL, including the native index."""
+    objects = {row[0] for row in db.execute("SELECT sql FROM sqlite_master WHERE lower(name) GLOB 'ci_ready_*'")}
+    if not objects:
+        return None
+    if objects != set(_SCHEMA):
+        raise ReadyUnavailable()
+    row = db.execute("SELECT seed,total_events FROM ci_ready_source WHERE version=1").fetchone()
+    if not row or not re.fullmatch("[0-9a-f]{32}", row[0]) or row[1] != db.execute("SELECT COUNT(*) FROM ci_ready_events").fetchone()[0]:
+        raise ReadyUnavailable()
+    return row[0]
+
+
+def _deadline(db: sqlite3.Connection, seconds: float) -> Callable[[], bool]:
+    deadline = time.monotonic() + seconds
+
+    def expired() -> bool:
+        return time.monotonic() > deadline
+
+    db.set_progress_handler(expired, 5000)
+    return expired
 
 
 @contextmanager
-def _database(path: Path, *, write: bool = False, identity: tuple[int, int] | None = None) -> Iterator[sqlite3.Connection]:
+def _database(path: Path, *, write: bool = False, identity: tuple[int, int] | None = None, seed: str | None = None) -> Iterator[sqlite3.Connection]:
     """Always reopen the native file. A reader cannot create, repair or migrate."""
     try:
         info = path.stat()
@@ -113,12 +155,13 @@ def _database(path: Path, *, write: bool = False, identity: tuple[int, int] | No
             raise ReadyUnavailable()
         uri = path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=0.1 if write else 0)) as db, db:
-            deadline = time.monotonic() + 0.25
-            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 5000)
+            _deadline(db, 0.25)
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            if seed is not None and _schema_seed(db) != seed:
+                raise ReadyUnavailable()
             yield db
-            if not os.path.samestat(info, path.stat()):
+            if not ci_ready_enabled() or not os.path.samestat(info, path.stat()):
                 raise ReadyUnavailable()
     except ReadyUnavailable:
         raise
@@ -126,13 +169,13 @@ def _database(path: Path, *, write: bool = False, identity: tuple[int, int] | No
         raise ReadyUnavailable("Worker decision storage unavailable") from exc
 
 
-def _source(db: sqlite3.Connection, repository: str) -> ReadyPage:
-    if {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'ci_ready_*'")} != _TABLES:
+def _source(db: sqlite3.Connection, repository: str, seed: str | None) -> ReadyPage:
+    # Bound handles already validated the seed in this same transaction.
+    if seed is None:
+        seed = _schema_seed(db)
+    if not seed or not repository:
         raise ReadyUnavailable()
-    seed = db.execute("SELECT seed, total_events FROM ci_ready_source WHERE version=1").fetchone()
-    if not seed or not re.fullmatch("[0-9a-f]{32}", seed[0]) or not repository or seed[1] != db.execute("SELECT COUNT(*) FROM ci_ready_events").fetchone()[0]:
-        raise ReadyUnavailable()
-    source_id = uuid5(UUID(hex=seed[0]), repository).hex
+    source_id = uuid5(UUID(hex=seed), repository).hex
     row = db.execute("SELECT watermark FROM ci_ready_streams WHERE repository=?", (repository,)).fetchone()
     watermark = row[0] if row else 0
     # A missing interior row, a missing tail or an orphan stream is a gap.
@@ -197,20 +240,21 @@ def _unchanged(db: sqlite3.Connection, state: sqlite3.Row) -> bool:
 class CIReadyReader:
     """Read bounded committed worker events without triggering evaluation."""
 
-    def __init__(self, repository: str, path: Path | None = None, *, identity: tuple[int, int] | None = None) -> None:
+    def __init__(self, repository: str, path: Path | None = None, *, identity: tuple[int, int] | None = None, seed: str | None = None) -> None:
         self.repository = repository
         self.path = path or invalidation_path()
         self._identity = identity
+        self._seed = seed
 
     def watermark(self) -> ReadyPage:
-        with _database(self.path, identity=self._identity) as db:
-            return _source(db, self.repository)
+        with _database(self.path, identity=self._identity, seed=self._seed) as db:
+            return _source(db, self.repository, self._seed)
 
     def read(self, source_id: str, after: int, limit: int = 50) -> ReadyPage:
         if type(limit) is not int or not 1 <= limit <= 50 or type(after) is not int or not 0 <= after <= _MAX:
             raise ReadyUnavailable()
-        with _database(self.path, identity=self._identity) as db:
-            stream = _source(db, self.repository)
+        with _database(self.path, identity=self._identity, seed=self._seed) as db:
+            stream = _source(db, self.repository, self._seed)
             if stream.source_id != source_id or after > stream.watermark:
                 raise ReadyUnavailable()
             events = tuple(_event(row) for row in db.execute("SELECT * FROM ci_ready_events WHERE repository=? AND sequence>? ORDER BY sequence LIMIT ?", (self.repository, after, limit)))
@@ -219,8 +263,8 @@ class CIReadyReader:
             return ReadyPage(source_id, stream.watermark, events)
 
     def current(self, source_id: str, event: ReadyEvent) -> bool:
-        with _database(self.path, identity=self._identity) as db:
-            if _source(db, self.repository).source_id != source_id or event.repository != self.repository or type(event.sequence) is not int or type(event.pr_number) is not int:
+        with _database(self.path, identity=self._identity, seed=self._seed) as db:
+            if _source(db, self.repository, self._seed).source_id != source_id or event.repository != self.repository or type(event.sequence) is not int or type(event.pr_number) is not int:
                 raise ReadyUnavailable()
             known = db.execute("SELECT * FROM ci_ready_events WHERE repository=? AND sequence=?", (self.repository, event.sequence)).fetchone()
             if known is None or _event(known) != event:

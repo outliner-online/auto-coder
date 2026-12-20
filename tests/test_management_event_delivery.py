@@ -268,9 +268,11 @@ def test_redacted_acknowledgement_and_unknown_send(joined, caplog):
 
 @pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep")
 def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event_receiver, tmp_path, monkeypatch, worker_ci):
+    import hashlib
+
     from auto_coder.entity_invalidation import DurableInvalidationQueue
     from auto_coder.management.app import create_management_app
-    from tests.ci_ready_support import publish_ready
+    from tests.ci_ready_support import finish_install, populated_queue, publish_ready
     from tests.test_ci_ready_worker import BRANCH_READS, HEAD, INVENTORY, REPO, _deliver, _process
     from tests.test_management_mcp import _mcp
     from tests.test_management_runtime_mcp import _call
@@ -280,7 +282,15 @@ def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event
     policy.write_text(policy.read_text().replace("fixture/beta", REPO))
     engine, wire, effects = worker_ci
     receiver = event_receiver
-    with _live_ready(tmp_path, monkeypatch, "a", {}, target_id=TARGET, repository=REPO) as (_, worker, relay, db, _):
+    history = tmp_path / "a" / "invalidations.sqlite3"
+    populated_queue(history, REPO, monkeypatch)
+    monkeypatch.setenv("AUTO_CODER_CI_READY_ENABLED", "1")
+    installed = DurableInvalidationQueue(history)
+    finish_install(installed)
+    initial = installed.readiness.reader(REPO).watermark()
+    assert initial.watermark == 0
+    registry = {}
+    with _live_ready(tmp_path, monkeypatch, "a", registry, target_id=TARGET, repository=REPO) as (_, worker, relay, db, _):
 
         def reload_app():
             return TestClient(create_management_app(settings, grants, worker_clients={TARGET: worker, "release": release}), base_url=settings.oauth.canonical_issuer)
@@ -299,6 +309,11 @@ def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event
         publish_ready(db, REPO, 43, "3" * 40)
         engine.invalidations = DurableInvalidationQueue(db)
         source = relay.watermark()
+        native = engine.invalidations.readiness.reader(REPO).watermark()
+        assert native == ReadyPage(initial.source_id, 2, ())
+        scoped_id = hashlib.sha256(f"{registry[TARGET].binding_digest}\n{native.source_id}".encode()).hexdigest()[:32]
+        assert source == ReadyPage(scoped_id, 2, ())
+        assert source.source_id != native.source_id
         assert _deliver(engine).status_code == 200
         assert _deliver(engine).status_code == 200
         assert wire.sent == []
