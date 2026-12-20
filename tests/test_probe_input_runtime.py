@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from scripts.prepare_probe_runtime import build_runtime
 
-from auto_coder.probe_input_runtime import InputsUnavailable, NetworkUnavailable, ProbeInputs, prepare_inputs, tree_digest
+from auto_coder.probe_input_runtime import InputsUnavailable, NetworkUnavailable, ProbeInputs, prepare_inputs, snapshot_digest, tree_digest
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
@@ -75,6 +75,7 @@ print(subject.VALUE)
         with prepare_inputs(inputs, repository=repo, runtime=runtime[0]) as launch:
             assert launch.receipt.source_digest == hashlib.sha256(source).hexdigest()
             assert launch.receipt.commit == inputs.commit
+            assert launch.receipt.snapshot_digest == snapshot_digest(repo, inputs.commit)
             process = launch.release(launch.receipt, launch.network)
             output, errors = process.communicate(timeout=10)
             assert (process.returncode, output, errors) == (0, b"42\n", b"")

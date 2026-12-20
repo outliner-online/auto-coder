@@ -1,8 +1,9 @@
 # Preparing private Python inputs for verification probes
 
 The internal `probe_input_runtime.prepare_inputs` context manager implements
-the `rootless-python-inputs-v1` preparation profile. This opt-in boundary
-remains separate from ordinary review. It accepts an admitted local Git
+the `rootless-python-inputs-v1` preparation profile. Ordinary review uses it
+through [classified probe admission](adversarial-verification-probes.md)
+with process ownership and resource limits. It accepts an admitted local Git
 repository, a full commit ID, exact UTF-8 Python bytes, a synthetic byte
 fixture and a controller-approved runtime digest. Keep paths, repository
 identity, invocation identity and runtime selection under controller control.

@@ -73,11 +73,13 @@ from .validation_runners import (
     verification_execution_metadata,
 )
 from .verification_probes import (
+    ProbeContext,
     VerificationProbeProtocolError,
     VerificationProbeRequest,
     VerificationProbeSubject,
     format_verification_probe_capabilities,
     parse_verification_probe_request,
+    probe_evidence_current,
     run_verification_probe,
 )
 from .verification_reporting import verification_report_lines
@@ -2115,12 +2117,26 @@ def validation_snapshot_is_current(
     config: AutomationConfig,
     github_client: Any,
     expected_snapshot: str,
+    *,
+    expected_context_identity: str = "",
 ) -> bool:
     """Reconfirm every authoritative validation input without using caches."""
     if not expected_snapshot:
         return False
     try:
         pr_number = int(pr_data.get("number", 0))
+        if expected_context_identity:
+            # Probe admission binds the actual PR prose and revisions as well
+            # as the diff. Never pair fresh file data with cached metadata.
+            client = github_client if github_client is not None else GitHubClient.get_instance()
+            strict_getter = getattr(client, "get_pull_request_metadata_strict", None)
+            if not callable(strict_getter):
+                return False
+            current = strict_getter(repo_name, pr_number)
+            if not isinstance(current, dict) or current.get("number") != pr_number or "title" not in current or "body" not in current:
+                return False
+            refreshed = build_adversarial_validation_context(repo_name, current, config, client, bypass_cache=True, strict_issue_context=True)
+            return not refreshed.requirement_manifest_error and not refreshed.evidence_retrieval_error and refreshed.validation_snapshot == expected_snapshot and validation_input_identity(refreshed) == expected_context_identity
         getter = getattr(type(github_client), "get_pull_request_metadata_strict", None)
         if callable(getter):
             live_pr_data = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
@@ -5749,11 +5765,10 @@ def run_adversarial_validation(
         try:
             if execution_cwd is None:
                 raise VerificationProbeProtocolError("temporary programs require the admitted private execution worktree")
-            if not set(probe_request.requirement_ids).issubset(requirement.requirement_id for requirement in context.issue_requirements):
-                raise VerificationProbeProtocolError("temporary program references unknown authoritative Requirement IDs")
-            if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
-                raise RuntimeError("repository/PR/head/base/Requirements snapshot is stale before temporary execution")
-            verify_execution_target("temporary-program invocation")
+            from .review_capture.context import get_active_review_context
+
+            probe_cwd = execution_cwd
+            probe_context_identity = validation_input_identity(context)
             subject = VerificationProbeSubject(
                 repo_name,
                 pr_number,
@@ -5762,22 +5777,46 @@ def run_adversarial_validation(
                 context.validation_snapshot,
                 tuple(requirement.requirement_id for requirement in context.issue_requirements),
             )
+
+            def probe_context() -> ProbeContext:
+                review = get_active_review_context()
+                return ProbeContext(
+                    tuple((item.requirement_id, item.text) for item in context.issue_requirements),
+                    context.pr_title,
+                    context.pr_body,
+                    followup.attempt_id if followup else closure_input.attempt_id if closure_input else None,
+                    review.review_id if review else None,
+                )
+
+            def probe_snapshot_current() -> bool:
+                return validation_input_identity(context) == probe_context_identity and validation_snapshot_is_current(repo_name, pr_data, config, github_client, subject.validation_snapshot, expected_context_identity=probe_context_identity)
+
+            def execute_probe(request: VerificationProbeRequest) -> DynamicCheckExecution:
+                verify_execution_target("temporary-program invocation")
+                return run_verification_probe(request, subject, config, probe_cwd, read_context=probe_context, snapshot_current=probe_snapshot_current)
+
             verification_state("execution")
-            probe_execution = run_verification_probe(probe_request, subject, config, execution_cwd)
+            probe_execution = execute_probe(probe_request)
             observe_execution(probe_execution, "execution")
             retain_evidence(result)
             if probe_execution.target_selection_error:
                 result = probe_failure("verification_probe_protocol_error", probe_execution.target_selection_error)
+            elif probe_execution.started is False and probe_execution.probe and probe_execution.probe.release_attempted is False:
+                result = verification_failure(
+                    "verification_probe_admission_refused",
+                    probe_execution.probe.non_execution_reason or "unavailable",
+                    verdict="INCONCLUSIVE",
+                    summary="Temporary verification was not executed. Its requested observation remains unresolved.",
+                    phase="admission",
+                )
             elif probe_execution.capability_error:
                 result = probe_failure("verification_probe_capability_unavailable", probe_execution.capability_error)
             elif probe_execution.verification_error:
                 result = probe_failure("verification_probe_evidence_rejected", probe_execution.verification_error)
-            elif probe_execution.completed is not True or probe_execution.execution_outcome != "completed":
+            elif not probe_execution.probe or probe_execution.probe.usable is not True or probe_execution.completed is not True or probe_execution.execution_outcome != "completed":
                 result = probe_failure("verification_probe_execution_incomplete", f"Observed program outcome: {probe_execution.execution_outcome}")
             else:
                 verify_execution_target("temporary-program follow-up invocation")
-                if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
-                    raise RuntimeError("repository/PR/head/base/Requirements snapshot changed after temporary execution")
                 verification_state("adjudication")
                 followup_prompt = (
                     render_prompt(
@@ -5789,6 +5828,9 @@ def run_adversarial_validation(
                         validation_snapshot=context.validation_snapshot,
                         requirement_manifest=requirement_manifest,
                         probe_purpose=probe_request.purpose,
+                        probe_target=probe_request.target_code,
+                        probe_behavior=probe_request.intended_behavior,
+                        probe_observation=probe_request.expected_observation,
                         probe_requirement_ids=json.dumps(probe_request.requirement_ids),
                         probe_source=probe_request.source,
                         verification_execution=dynamic_check_execution_metadata(probe_execution),
@@ -5816,9 +5858,10 @@ def run_adversarial_validation(
                         response_check=lambda answer: check_reviewer_response(answer, result.test_oracle_gaps),
                     )
                     verify_execution_target("temporary-program follow-up completion")
-                    if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
-                        verification_state("evidence_verification", adjudication_status)
-                        raise RuntimeError("repository/PR/head/base/Requirements snapshot changed during temporary-program adjudication")
+                    if not probe_snapshot_current() or not probe_evidence_current(probe_execution, probe_request, subject, config, probe_cwd, probe_context()):
+                        probe_execution.probe = replace(probe_execution.probe, usable=False)
+                        verification_state("evidence_verification", "failed")
+                        raise RuntimeError("Temporary verification inputs or effective policy changed during adjudication")
                     used_backend, used_type, used_model = manager_identity()
                     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
                     followup_result = _parse_reviewer_response("verification_probe_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance, context.issue_requirements, retained_observations)
@@ -5851,7 +5894,8 @@ def run_adversarial_validation(
                     exc.dynamic_check_execution = probe_execution
                     raise
                 except Exception as exc:
-                    result = probe_failure("verification_probe_adjudication_failed", str(exc))
+                    category = "verification_probe_evidence_rejected" if verification_phase == "evidence_verification" else "verification_probe_adjudication_failed"
+                    result = probe_failure(category, str(exc))
         except ReviewChangesProduced as exc:
             if probe_execution is not None:
                 exc.dynamic_check_execution = probe_execution

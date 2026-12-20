@@ -19,7 +19,7 @@ import re
 import time
 import types
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, Tuple, Union, get_args, get_origin, get_type_hints
@@ -397,6 +397,8 @@ def _decode(annotation: object, value: object) -> object:
 
 def serialize_ordinary_result(result: "AdversarialValidationResult", *, include_closure: bool = False) -> str:
     """Serialize normalized ordinary evidence without process-local authority objects."""
+    if result.verification_probe is not None:
+        result = replace(result, result="INCONCLUSIVE" if result.result.strip().upper() == "PASS" else result.result, verification_probe=None, raw_response="")
     retained_controller_fields = {"correction_reference_context", "native_recovery_request", "native_recovery_opening_token"}
     return json.dumps(_plain({item.name: getattr(result, item.name) for item in fields(result) if (item.repr or item.name in retained_controller_fields) and (include_closure or item.name != "closure_assessment")}), sort_keys=True)
 
@@ -408,13 +410,23 @@ def deserialize_ordinary_result(payload: str) -> "AdversarialValidationResult":
     projection) are left unset; the caller re-derives them from their owning stores.
     """
     from .adversarial_validator import AdversarialValidationResult
+    from .validation_runners import original_probe_adjudicated
 
     raw = json.loads(payload)
     if not isinstance(raw, dict) or not isinstance(raw.get("result"), str):
         raise ValueError("Retained ordinary result is not a normalized result object")
+    # Treat a source-bearing legacy/interrupted record as a pending request.
+    # Never reconstruct a request from disk, even if the stored model label is PASS.
+    if raw.pop("verification_probe", None) is not None:
+        raw["raw_response"] = ""
+        if raw["result"].strip().upper() == "PASS":
+            raw["result"] = "INCONCLUSIVE"
     restored = _decode(AdversarialValidationResult, raw)
     if not isinstance(restored, AdversarialValidationResult):
         raise ValueError("Retained ordinary result could not be restored")
+    receipt = restored.verification_execution
+    if restored.result.strip().upper() == "PASS" and receipt and (receipt.execution_kind == "probe" or receipt.probe is not None) and not original_probe_adjudicated(receipt):
+        return replace(restored, result="INCONCLUSIVE")
     return restored
 
 

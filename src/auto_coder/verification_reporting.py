@@ -74,6 +74,15 @@ def verification_report_lines(result: AdversarialValidationResult) -> list[str]:
         if receipt.source_digest:
             lines.append(f"- Program source SHA-256: {_markdown(receipt.source_digest)}; request SHA-256: {_markdown(receipt.request_digest)}.")
         if receipt.execution_kind == "probe":
+            candidate = receipt.probe
+            if candidate is not None:
+                lines.append(
+                    f"- Independent classification {_markdown(candidate.classification)} ({_markdown(candidate.classification_reason)}). "
+                    f"Preparation started={_state(candidate.preparation_started)}, release attempted={_state(candidate.release_attempted)}, "
+                    f"resource denial={_state(candidate.limit_denied)}, descendants settled={_state(candidate.settled)}, evidence usable={_state(candidate.usable)}."
+                )
+                if candidate.non_execution_reason:
+                    lines.append(f"- No confirmed program start ({_markdown(candidate.non_execution_reason)}).")
             lines.append(f"- Output capture: stdout EOF={_state(receipt.stdout_complete)}, truncated={_state(receipt.stdout_truncated)}; stderr EOF={_state(receipt.stderr_complete)}, truncated={_state(receipt.stderr_truncated)}; policy violation={_state(receipt.policy_violation)}.")
         if receipt.metadata_truncated or receipt.command_omitted_count:
             lines.append(f"- Metadata is bounded; truncated={_state(receipt.metadata_truncated)}; omitted command arguments={receipt.command_omitted_count}.")
@@ -117,6 +126,20 @@ def verification_trace_facts(result: AdversarialValidationResult) -> dict[str, o
                 "verification_metadata_truncated": receipt.metadata_truncated,
             }
         )
+        candidate = receipt.probe
+        if candidate is not None:
+            facts.update(
+                {
+                    "probe_classification": _text(candidate.classification),
+                    "probe_classification_reason": _text(candidate.classification_reason),
+                    "probe_non_execution_reason": _text(candidate.non_execution_reason),
+                    "probe_preparation_started": candidate.preparation_started if candidate.preparation_started is not None else "unknown",
+                    "probe_release_attempted": candidate.release_attempted if candidate.release_attempted is not None else "unknown",
+                    "probe_limit_denied": candidate.limit_denied if candidate.limit_denied is not None else "unknown",
+                    "probe_settled": candidate.settled if candidate.settled is not None else "unknown",
+                    "probe_usable": candidate.usable if candidate.usable is not None else "unknown",
+                }
+            )
         preparation = receipt.preparation
         if preparation is not None:
             facts.update(
