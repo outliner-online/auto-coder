@@ -202,6 +202,20 @@ invalidation, plus real page errors and malformed identity. The ordinary 103-row
 movement example returns 102 distinct observations; discovery does not reconstruct
 an item omitted by the server's offset movement or claim an atomic snapshot.
 
+## Tracking parent specification adoption
+
+Ordinary reconciliation replaces a submitted tracking parent's `review-ready`
+with `spec-adopted` once every current child has a verified adoption in the
+accepted plan. Separate specification PRs count only after adoption. A merge,
+review approval or partial group cannot complete the transition. The controller
+reads back the added label before removing the submission label and rechecks
+the current family and submission history between writes. The durable label
+task can resume after interruption independently of child dispatch.
+
+This display label never submits work or admits the parent to implementation.
+The parent stays open until delivery and cleanup complete. Child prerequisites
+and standalone readiness continue to apply independently.
+
 ## Native implementation readiness presentation
 
 For the specification-repository workflow, `review-ready` is an owner submission

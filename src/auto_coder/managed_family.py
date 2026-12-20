@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -411,6 +411,8 @@ class _Issue:
     state: str
     dependencies: tuple[int, ...]
 
+    review_ready: bool = field(default=False, compare=False)
+
     @property
     def declaration_status(self) -> BlockedByDeclarationStatus:
         return parse_blocked_by_declaration(self.body, parse_parent_declaration(self.body).status).status
@@ -574,7 +576,9 @@ class ManagedFamilyAuthority:
                 incoming[n] = frozenset(native)
                 evidence[n] = IssueEvidence(n, repo, IssueType.ISSUE, IssueState.CLOSED if raw["state"] == "closed" else IssueState.OPEN, root, body, incoming[n])
             title = raw.get("title")
-            issues.append(_Issue(n, issue_id, body, updated, title if isinstance(title, str) else None, raw["state"], deps))
+            labels = raw.get("labels")
+            review_ready = isinstance(labels, list) and any((item.get("name") if isinstance(item, dict) else item) == "review-ready" for item in labels)
+            issues.append(_Issue(n, issue_id, body, updated, title if isinstance(title, str) else None, raw["state"], deps, review_ready))
         graph = evaluate_family_graph(evidence, root, repo)
         for result in graph.results.values():
             if result.is_valid_graph is GraphValidity.INVALID:

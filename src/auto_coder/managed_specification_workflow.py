@@ -247,7 +247,7 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
     from .automation_engine import _reconciliation_request_error
     from .issue_stage_routing import IMPLEMENTATION_STAGE, REVIEW_STAGE, implementation_classification
     from .logger_config import get_logger
-    from .managed_family_admission import family_routing_decision
+    from .managed_family_admission import family_routing_decision, parent_presentation
     from .managed_readiness_projection import ManagedReadinessProjection
     from .util.github_request_outcome import GitHubRequestError
 
@@ -314,6 +314,16 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
             engine._wake_pending_work()
         except Exception as exc:
             get_logger(__name__).warning("Optional readiness intent persistence failed for {}#{}: {}", repository, number, redact_string(str(exc)))
+    submitted_parent = plan.tracking and decision is not None and decision.observation is not None and any(issue.number == plan.root.issue and issue.state == "open" and issue.review_ready for issue in decision.observation.issues)
+    if submitted_parent and not request_failure and all(gates[n].status not in {"blocked", "deferred"} for n in plan.member_numbers):
+        try:
+            projector = ManagedReadinessProjection(engine.github)
+            parent = parent_presentation(projector.plans.work, plan, gates[plan.root.issue])
+            if parent.generation:
+                projector.schedule(plan, plan.root.issue, parent)
+                engine._wake_pending_work()
+        except Exception as exc:
+            get_logger(__name__).warning("Optional parent presentation deferred for {}#{}: {}", repository, plan.root.issue, redact_string(str(exc)))
     if request_failure is not None:
         raise request_failure
     return plan.tracking and all(gates[n].status == "terminal" for n in plan.member_numbers)
