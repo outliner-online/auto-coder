@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Protocol
 
@@ -189,7 +189,7 @@ class IssueLocalJobAdapter:
         return LocalJobExecutionResult(InvocationOutcome.COMPLETED, checkpoint.result_reference)
 
     def invoke(self, job: LocalJobRecord) -> LocalJobExecutionResult:
-        return self.invoke_at_provider_entry(job, lambda: True)
+        return self.invoke_at_provider_entry(job, lambda: self._store.mark_provider_entered(LocalJobClaim(job, True)))
 
     def recover_resume_result(self, job: LocalJobRecord) -> LocalJobExecutionResult | None:
         """Recover settled provider edits that may not yet have reached handoff."""
@@ -300,6 +300,11 @@ class IssueLocalJobAdapter:
             if not mark_provider_entered():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
             entered = True
+            # Only the entry flag may have changed since workspace authorization.
+            # Bind the durable post-checkpoint record for Cloud delivery checks.
+            entered_job = self._store.get(job.job_id)
+            if entered_job is None or entered_job != replace(observed_job, provider_entered=True):
+                raise RuntimeError("Issue job authority changed during provider entry")
             config = get_llm_config(repo_name=job.repository)
             model = config.get_model_for_backend(job.backend_name) or ""
             manager = build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model})
@@ -311,7 +316,7 @@ class IssueLocalJobAdapter:
             try:
                 if job.cloud_predecessor and manager.get_current_backend_identity()[:2] != (job.backend_name, "codex-exec-cloud"):
                     raise RuntimeError("Refusing a different Cloud follow-up backend")
-                with bind_muse_job_observation(self._store, observed_job, observed_job.runner_owner, authorize_entry=self.authorize_provider_entry):
+                with bind_muse_job_observation(self._store, entered_job, entered_job.runner_owner, authorize_entry=self.authorize_provider_entry):
                     return manager._run_llm_cli(prompt)
             finally:
                 reset_local_llm_start_callback(notification_token)
