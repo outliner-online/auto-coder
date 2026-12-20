@@ -4536,6 +4536,29 @@ tests/test_ordinary_discussion_revalidation.py`. Existing
 there is no new event schema or dashboard behavior.
 
 
+For #3346, a later published PASS can omit the same finding as the pending
+closure. The existing `pr.review-thread-closure` stage reports the exact
+unfinished thread at `effect-confirmation`. The next ordinary admission
+reports `saved-discussion-reassessment` on `pr.adversarial-validation` with
+the selected thread and examined head. The dashboard can display both
+events using its existing fields. Only subsequent effect confirmation
+counts as settlement. Run `bash scripts/test.sh
+tests/test_completed_discussion_revalidation_recovery.py -k advanced_slot`
+to exercise the production stages and restart gates. In the mixed case
+only the missing thread is marked. Previously covered siblings can appear
+in the review input without another native resolution. If another writer
+changes the decision before the retry is spent, the coordinator records
+the existing review wait and starts no reviewer. The reassessment event
+describes input selection and does not prove that a reviewer started.
+
+A transient head failure after that review uses the existing
+`validation-result-retained` and `validation-result-resumed` events on
+`pr.adversarial-validation`. Both identify the reassessment attempt.
+The earlier saved approval owns the spent request until acceptance.
+Only the later publication and thread confirmation demonstrate settlement.
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py
+-k "advanced_slot and deferred"` for the restart and competing-owner cases.
+
 The PR2745 qualification also repairs a test-harness scheduling precondition:
 `test_large_unread_prompt_does_not_block_cancellation` uses real cooperative
 sleep while exercising the actual four-MiB unread prompt, real process and

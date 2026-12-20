@@ -873,8 +873,11 @@ def _retained_closure_successor(repo_name: str, pr_number: int, inputs: TwoTierG
 
 
 def _closure_discussion_binding(repo_name: str, pr_number: int, inputs: TwoTierGateInputs, source: ClosureEvidenceRecord) -> AdversarialValidationResult:
+    return _select_discussion_binding(source, _retained_closure_successor(repo_name, pr_number, inputs, source))
+
+
+def _select_discussion_binding(source: ClosureEvidenceRecord, retained: Optional[RetainedDecision]) -> AdversarialValidationResult:
     original = replace(restore_ordinary_result(source), attempt_sequence=source.attempt_sequence)
-    retained = _retained_closure_successor(repo_name, pr_number, inputs, source)
     if retained is None or retained.ordinary_correction is None:
         return original
     result = retained.ordinary_correction.restore()
@@ -1527,39 +1530,122 @@ def _saved_review_request(
     return SavedReviewRequest(github_client, repo_name, pr_data, head_sha, force, config, actions, processing_status)
 
 
-def _confirmed_marker_binding(client: Any, retained: RetainedDecision) -> bool:
+def _closure_discussion_scope(source: ClosureEvidenceRecord, thread: ReviewThread) -> str:
+    """Bind a request to the accepted source and authenticated root, leaving replies open for reassessment."""
+    if not thread.id or not thread.comments or thread.comments_truncated or not isinstance(thread.is_resolved, bool):
+        raise DecisionRetentionError("Incomplete closure discussion")
+    root = thread.comments[0]
+    return hashlib.sha256(json.dumps([source.source_id, source.closure_id, thread.id, root.database_id, root.author_id, root.author_login, root.body]).encode()).hexdigest()
+
+
+def _current_discussion_successor(inputs: TwoTierGateInputs, source: ClosureEvidenceRecord) -> Optional[RetainedDecision]:
+    retained = _retained_closure_successor(source.repository, source.pr_number, inputs, source)
+    if retained is None or retained.ordinary_correction is None or not retained.ordinary_correction.requires_strong_policy:
+        return None
+    ordinary = retained.ordinary_correction
+    if (retained.repository, retained.pr_number, retained.head_sha, retained.base_sha, retained.reopen_epoch, retained.finding_set_revision, retained.attempt_id, retained.attempt_sequence) != (
+        source.repository,
+        source.pr_number,
+        source.head_sha,
+        source.base_sha,
+        source.open_epoch,
+        source.finding_set_revision,
+        ordinary.attempt_id,
+        ordinary.attempt_sequence,
+    ):
+        return None
+    if retained.next_action != "NONE" or retained.blocker_ids or retained.pending_closure_source_identities or retained.pending_reconciliation_source_identities:
+        return None
+    if inputs.gate.closure_evidence().attempts.latest_published_sequence(source.pr_number, source.head_sha) != retained.attempt_sequence:
+        return None
+    return retained
+
+
+def _discussion_admission_identity(owner: RetainedDecision, proposal: DeferredPRValidation) -> str:
+    """Bind immutable proposal bytes to the exact decision after spending its key."""
+    semantic = replace(proposal.semantic_identity(), discussion_admission="")
+    return hashlib.sha256(json.dumps([asdict(owner), asdict(semantic)], sort_keys=True).encode()).hexdigest()
+
+
+def _confirmed_marker_binding(client: Any, retained: RetainedDecision, *, restoring: bool = False) -> tuple[bool, tuple[str, ...]]:
     """A preserved marker can outlive its complete, accepted assessment."""
     ordinary = retained.ordinary_correction
     if not retained.discussion_revalidation_preserves_authority or ordinary is None or retained.status != "PASS" or not ordinary.requires_strong_policy:
-        return False
+        return False, ()
     repository, number = retained.repository, retained.pr_number
     observer = _ClosureTargetObserver(client, repository, number)
-    observed = observer()
+    try:
+        observed = observer()
+    except _OrdinaryDiscussionChanged:
+        # A changed sibling needs reassessment too. Still validate the scoped
+        # request against the live target before admitting either discussion.
+        if not retained.closure_discussion_scopes or observer.inputs is None:
+            raise
+        live = observer.inputs
+        observed = ObservedTarget(live.head_sha, live.base_sha, live.contract, live.policy)
     inputs = observer.inputs
     if inputs is None:
         raise DecisionRetentionError("Strong closure target unavailable")
-    closure = inputs.gate.state.snapshot(number).accepted_closure
+    snapshot = inputs.gate.state.snapshot(number)
+    closure = snapshot.accepted_closure
+    if retained.closure_discussion_scopes and (snapshot.pending_effect != "CLOSURE_PUBLICATION" or closure is None or not closure.source_identity):
+        raise DecisionRetentionError("Pending closure discussion lost its owning closure")
     if closure is None or not closure.source_identity:
-        return False
+        return False, ()
     evidence = inputs.gate.closure_evidence()
     view = evidence.inspect(closure.source_identity)
     if view.state is not EvidenceState.ACCEPTED or view.record is None:
         raise DecisionRetentionError("Accepted closure evidence unavailable")
-    bound = _closure_discussion_binding(repository, number, inputs, view.record)
+    resolved: set[str] = set()
+    if retained.closure_discussion_scopes:
+        if restoring:
+            # The proposal itself is the unresolved attempt. Check its owning
+            # generation for input collection only, never for dependent effects.
+            source = view.record
+            strong = snapshot.accepted_strong_round
+            if (
+                snapshot.closed
+                or snapshot.active_claim
+                or snapshot.requires_new_strong_round
+                or strong is None
+                or (strong.round_id, snapshot.open_epoch, snapshot.finding_set_revision) != (source.round_id, source.open_epoch, source.finding_set_revision)
+                or (observed.head_sha, observed.base_sha, observed.contract.identity, observed.policy.identity) != (source.head_sha, source.base_sha, source.contract_identity, source.policy_identity)
+                or closure.closure_id != source.closure_id
+                or evidence.attempts.latest_published_sequence(number, source.head_sha) != retained.attempt_sequence
+            ):
+                raise DecisionRetentionError("Deferred discussion target changed")
+        else:
+            allowed, reason = evidence.dependent_effects_allowed(closure.source_identity, lambda: observed)
+            if not allowed or _current_discussion_successor(inputs, view.record) != retained:
+                raise DecisionRetentionError(reason or "Closure discussion target changed")
+        threads = client.get_pr_review_threads_strict(repository, number)
+        resolved = {thread.id for thread in threads if thread.is_resolved is True}
+        for thread_id, scope in retained.closure_discussion_scopes.items():
+            matches = [thread for thread in threads if thread.id == thread_id]
+            if len(matches) != 1 or _closure_discussion_scope(view.record, matches[0]) != scope:
+                raise DecisionRetentionError("Closure discussion root changed")
+    # Rebuild the same sibling inputs from the spent owner. The unpublished
+    # proposal never supplies evidence to the closure binding selector.
+    bound = _select_discussion_binding(view.record, retained) if restoring else _closure_discussion_binding(repository, number, inputs, view.record)
     addressed = {item.thread_id for item in bound.thread_dispositions if item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest}
-    if not set(retained.discussion_revalidation_thread_ids) <= addressed:
-        return False
+    pending = set(retained.discussion_revalidation_thread_ids)
+    if restoring or observer.discussion_changed or not pending <= addressed:
+        # A replacement must cover every previously addressed sibling. Supply
+        # resolved siblings as review context without scheduling native effects.
+        if retained.closure_discussion_scopes:
+            return False, tuple(sorted((addressed - pending) & resolved))
+        return False, ()
     registered = evidence.attempts.get(ordinary.attempt_id)
     if registered is None or (registered.pr_number, registered.head_sha, registered.sequence) != (number, ordinary.head_sha, ordinary.attempt_sequence):
         raise DecisionRetentionError("Producing ordinary attempt unavailable")
     if (ordinary.head_sha, ordinary.base_sha, ordinary.contract_identity, ordinary.policy_identity) != (inputs.head_sha, inputs.base_sha, inputs.contract.identity, inputs.policy.identity):
-        return False
+        return False, ()
     if (bound.attempt_id, bound.attempt_sequence) != (ordinary.attempt_id, ordinary.attempt_sequence) or evidence.attempts.latest_sequence(number, inputs.head_sha) != ordinary.attempt_sequence:
-        return False
+        return False, ()
     allowed, reason = evidence.dependent_effects_allowed(closure.source_identity, lambda: observed)
     if not allowed:
         raise DecisionRetentionError(reason)
-    return True
+    return True, ()
 
 
 def _resume_closure_before_admission(
@@ -1571,6 +1657,7 @@ def _resume_closure_before_admission(
     actions: List[str],
     processing_status: Optional[ProcessedPRResult],
     config: AutomationConfig,
+    deferred_owner: Optional[RetainedDecision] = None,
 ) -> Tuple[Optional[RetainedClosureResumption], bool]:
     pr_number = int(pr_data["number"])
     guard = _pr_automation_decision(github_client, repo_name, pr_number)
@@ -1586,6 +1673,9 @@ def _resume_closure_before_admission(
         reason = f"retained ordinary discussion is unavailable: {exc}"
         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
         return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
+    if deferred_owner is not None and retained != deferred_owner:
+        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "Deferred discussion owner changed")
+        return None, True
     # Fresh validation has no retained settlement effect, but the established
     # resumption service must still run: it owns accepted-Strong-finding repair,
     # publication recovery, and the other pre-admission gates that are not
@@ -1618,12 +1708,23 @@ def _resume_closure_before_admission(
         return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
     if needs_revalidation:
         try:
-            if _confirmed_marker_binding(github_client, retained):
+            verified, context_ids = _confirmed_marker_binding(github_client, retained, restoring=deferred_owner is not None)
+            if verified:
                 EffectiveDecisionStore(repo_name).clear_verified_discussion_markers(retained)
             else:
-                return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason="an unfinished discussion reassessment remains"), False
+                return (
+                    RetainedClosureResumption(
+                        revalidate=True,
+                        discussion_changed=True,
+                        revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids),
+                        scoped_decision=retained if retained.closure_discussion_scopes else None,
+                        discussion_context_ids=context_ids,
+                        reason="an unfinished discussion reassessment remains",
+                    ),
+                    False,
+                )
         except _OrdinaryDiscussionChanged as exc:
-            return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason=str(exc)), False
+            return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), scoped_decision=retained if retained.closure_discussion_scopes else None, reason=str(exc)), False
         except Exception as exc:
             _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, f"Retained discussion verification pending: {exc}")
             return None, True
@@ -1798,6 +1899,7 @@ def _invalidate_retained_discussion_authority(repo_name: str, pr_number: int, th
         prior_discussion_bindings=[],
         pending_closure_source_identities=[],
         pending_reconciliation_source_identities=[],
+        closure_discussion_scopes={},
         discussion_revalidation_thread_ids=sorted(pending),
         discussion_revalidation_preserves_authority=False,
         next_action=EffectiveNextAction.NONE.value,
@@ -2064,7 +2166,7 @@ class _GitHubClosureThreadTransport:
         expected = self.discussion_digest
         threads = self.client.get_pr_review_threads_strict(self.payload.repository, self.payload.pr_number)
         matches = [thread for thread in threads if thread.id == self.thread.id]
-        if len(matches) != 1 or not isinstance(matches[0].is_resolved, bool):
+        if len(matches) != 1 or not isinstance(matches[0].is_resolved, bool) or matches[0].comments_truncated or not matches[0].comments or matches[0].comments[0] != self.thread.comments[0]:
             raise ValueError("Exact finding discussion is unavailable")
         login = controller_author_set_for_client(self.client, self.payload.repository)
         actual = substantive_discussion_digest(matches[0], login)
@@ -2084,12 +2186,36 @@ class _GitHubClosureThreadTransport:
         if view.record is None or view.state is not EvidenceState.ACCEPTED:
             raise ValueError("Closure target or accepted evidence is unavailable")
         bound = _closure_discussion_binding(self.payload.repository, self.payload.pr_number, inputs, view.record)
-        if bound.attempt_sequence <= view.record.attempt_sequence:
-            if expected:
-                raise _OrdinaryDiscussionChanged("The original finding discussion changed")
-            return False
+        original = bound.attempt_sequence <= view.record.attempt_sequence
+        if original and expected:
+            raise _OrdinaryDiscussionChanged("The original finding discussion changed")
         _assert_ordinary_discussion_current(self.client, self.payload.repository, self.payload.pr_number, bound)
-        return any(item.thread_id == self.thread.id and item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest == actual for item in bound.thread_dispositions)
+        if not expected:
+            # A bare successor may omit a valid sibling. It cannot replace
+            # that sibling's evidence, but it can carry a missing input.
+            source = view.record
+            retained = _current_discussion_successor(inputs, source)
+            if retained is None or retained.ordinary_correction is None:
+                if original:
+                    return False
+                raise ValueError("Current published discussion successor is unavailable")
+            successor = retained.ordinary_correction.restore()
+            if not original and successor != bound:
+                raise ValueError("Current published discussion successor changed")
+            # The immutable effect still belongs to its original producer. Only
+            # attach input selection to the exact published successor we read.
+            if (
+                successor.allows_auto_merge
+                and not any(item.thread_id == self.thread.id for item in successor.thread_dispositions)
+                and (source.repository, source.pr_number, source.source_id, source.closure_id) == (self.payload.repository, self.payload.pr_number, closure.source_identity, self.payload.round_id)
+                and (source.attempt_id, source.attempt_sequence) == (self.payload.ordinary_attempt_id, self.payload.ordinary_attempt_sequence)
+                and [item.status for item in source.dispositions if item.finding_id == self.finding.finding_id] == [self.finding.status]
+                and (not retained.discussion_revalidation_thread_ids or retained.discussion_revalidation_preserves_authority)
+                and self.authorize()
+                and self.new_effect_authorizer()
+            ):
+                EffectiveDecisionStore(source.repository).add_pending_discussion_markers(retained, (self.thread.id,), closure_scope=_closure_discussion_scope(source, matches[0]))
+        return not original and any(item.thread_id == self.thread.id and item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest == actual for item in bound.thread_dispositions)
 
     def reconcile(self, operation: EffectOperation) -> EffectAttempt:
         try:
@@ -6753,12 +6879,19 @@ def _replay_saved_nonpass_review(
 
 
 def _retain_effective_decision(
-    repo_name: str, pr_data: Dict[str, Any], head_sha: str, application: DecisionApplication, closure_input: Optional[ReviewExecutionInput] = None, ordinary_evidence: Optional[OrdinaryCorrectionEvidence] = None, ordinary_authority: Optional[OrdinaryCorrectionEvidence] = None
+    repo_name: str,
+    pr_data: Dict[str, Any],
+    head_sha: str,
+    application: DecisionApplication,
+    closure_input: Optional[ReviewExecutionInput] = None,
+    ordinary_evidence: Optional[OrdinaryCorrectionEvidence] = None,
+    ordinary_authority: Optional[OrdinaryCorrectionEvidence] = None,
+    expected: Optional[RetainedDecision] = None,
 ) -> None:
     """Durably retain the accepted decision and its outstanding work before any dependent effect."""
     base_sha = str((pr_data.get("base") or {}).get("sha") or "")
     ordinary = ordinary_evidence or retain_ordinary_correction(application.ordinary_result or application.result, application.projection, closure_input, ordinary_authority)
-    EffectiveDecisionStore(repo_name).retain(build_retained_record(application.decision, application.projection, head_sha, base_sha, ordinary))
+    EffectiveDecisionStore(repo_name).retain(build_retained_record(application.decision, application.projection, head_sha, base_sha, ordinary), expected=expected)
 
 
 def _approval_authority_for(
@@ -7623,6 +7756,7 @@ def _coordinate_pr_review(
 
     record_independent_review(repo_name, pr_number, scope.head_sha, "entered")
     validation_admission = runtime.admission
+    gate_decision: Optional[RetainedDecision] = None
     actions.append(f"All GitHub Actions checks passed for PR #{pr_number}")
 
     # Check if AUTO_MERGE is enabled before attempting merge
@@ -7699,6 +7833,7 @@ def _coordinate_pr_review(
     adv_enabled = _is_pr_adversarial_validation_enabled(config, repo_name)
     deferred_store = DeferredPRValidationStore(repo_name)
     deferred_result: Optional[DeferredPRValidation] = None
+    deferred_owner: Optional[RetainedDecision] = None
     if adv_enabled:
         try:
             deferred_result = deferred_store.load(pr_number)
@@ -7726,7 +7861,21 @@ def _coordinate_pr_review(
                     return actions
                 else:
                     try:
-                        if _reconcile_deferred_validation_publication(github_client, deferred_result, pending_attempts, config):
+                        if deferred_result.discussion_admission:
+                            saved = EffectiveDecisionStore(repo_name).load(pr_number)
+                            if saved is None or (saved.attempt_id, saved.attempt_sequence) != (deferred_result.attempt_id, deferred_result.attempt_sequence):
+                                if (
+                                    saved is None
+                                    or not saved.closure_discussion_scopes
+                                    or registered is None
+                                    or registered.status != "AWAITING_ACCEPTANCE"
+                                    or deferred_result.attempt_sequence <= saved.attempt_sequence
+                                    or deferred_result.discussion_admission != _discussion_admission_identity(saved, deferred_result)
+                                ):
+                                    _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, "Deferred discussion admission changed")
+                                    return actions
+                                deferred_owner = saved
+                        if deferred_owner is None and _reconcile_deferred_validation_publication(github_client, deferred_result, pending_attempts, config):
                             actions.append(f"Reconciled the already-published adversarial review for PR #{pr_number} from attempt {deferred_result.attempt_sequence}; no review was resubmitted")
                             deferred_store.remove(deferred_result.attempt_id)
                             deferred_result = None
@@ -7810,7 +7959,8 @@ def _coordinate_pr_review(
                         if managed is not None and current_status != managed_verdict:
                             current_status = None
                         current_head_unreviewed = current_status is None
-                        _gate_resumption, gate_resume_stop = _resume_closure_before_admission(github_client, repo_name, pr_data, head_sha_for_gate, force_adversarial_validation, actions, processing_status, config)
+                        _gate_resumption, gate_resume_stop = _resume_closure_before_admission(github_client, repo_name, pr_data, head_sha_for_gate, force_adversarial_validation, actions, processing_status, config, deferred_owner)
+                        gate_decision = _gate_resumption.scoped_decision if _gate_resumption is not None else None
                         if gate_resume_stop:
                             return actions
                         if _gate_resumption is not None and (_gate_resumption.discussion_changed or (_gate_resumption.ordinary_pass_retained and any(thread.revalidation_discussion for thread in claimed_thread_state.claimed))):
@@ -8331,8 +8481,11 @@ def _coordinate_pr_review(
             # and publication work resume from the durable sources with no model
             # call, and a legacy PASS with closure still outstanding is routed to
             # one combined (closure-aware) ordinary revalidation.
-            resumption, resume_stop = _resume_closure_before_admission(github_client, repo_name, pr_data, head_sha, force_adversarial_validation, actions, processing_status, config)
+            resumption, resume_stop = _resume_closure_before_admission(github_client, repo_name, pr_data, head_sha, force_adversarial_validation, actions, processing_status, config, deferred_owner)
             if resume_stop:
+                return actions
+            if gate_decision is not None and (resumption is None or resumption.scoped_decision != gate_decision):
+                _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "Scoped discussion decision changed during admission")
                 return actions
             retained_reuse: Optional[ClosureEvidenceRecord | OrdinaryCorrectionEvidence] = None
             if resumption is not None:
@@ -8348,7 +8501,7 @@ def _coordinate_pr_review(
                 if resumption.retained_record is not None:
                     prior = resumption.retained_record.restore() if isinstance(resumption.retained_record, OrdinaryCorrectionEvidence) else restore_ordinary_result(resumption.retained_record)
                     selected = tuple(sorted(set(selected).union(item.thread_id for item in prior.thread_dispositions if item.status == "ADDRESSED")))
-                rebound = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config, revalidate_resolved_thread_ids=selected)
+                rebound = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config, revalidate_resolved_thread_ids=selected + resumption.discussion_context_ids)
                 if rebound.lookup_error:
                     actions.append(f"Current discussion could not be collected for independent validation: {rebound.lookup_error}")
                     return actions
@@ -8401,6 +8554,10 @@ def _coordinate_pr_review(
             repeat_evidence_changed = repeat_continuation_due(github_client, repo_name, pr_number, head_sha)
             saved_review_revalidation = saved_review_revalidation or repeat_evidence_changed
             reuse_assessment = _assess_saved_review_state(repo_name, pr_data, head_sha, published_status or recovery_status, claimed_review_threads, force_adversarial_validation, github_client, config)
+            scoped_decision = resumption.scoped_decision if resumption is not None else None
+            if scoped_decision is not None and deferred_owner is None and not reuse_assessment.recovery_key.startswith("discussion-revalidation-v1:"):
+                _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reuse_assessment.reason or "Scoped discussion admission is no longer current")
+                return actions
             if reuse_assessment.action == SAVED_REVIEW_WAIT and deferred_result is None and not repeat_evidence_changed:
                 _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reuse_assessment.reason)
                 return actions
@@ -8543,7 +8700,7 @@ def _coordinate_pr_review(
                 # From here onward only this attempt's validated result may
                 # drive the decision; a saved same-head verdict is history.
                 published_status = None
-                discussion_only: set[str] = set()
+                discussion_only = set(resumption.discussion_context_ids) if resumption is not None else set()
                 if resumption is not None and resumption.revalidate and not resumption.discussion_changed and retained_reuse is None:
                     try:
                         bridge, target = _accepted_state_inputs(repo_name, pr_data, head_sha)
@@ -8584,12 +8741,20 @@ def _coordinate_pr_review(
                     except Exception as exc:
                         _defer_validation_result(deferred_store, pending_candidate, actions, processing_status, runtime, exc)
                         return actions
+                    if deferred_owner is not None and (deferred_result is None or deferred_store.load(pr_number) != deferred_result or EffectiveDecisionStore(repo_name).load(pr_number) != deferred_owner):
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "Deferred discussion inputs or owner changed")
+                        return actions
+                    # Dropping a deferred result does not grant a new admission.
+                    # Its saved assessment may already have spent this discussion.
+                    if deferred_result is None and reuse_assessment.action == SAVED_REVIEW_WAIT and not repeat_evidence_changed:
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reuse_assessment.reason)
+                        return actions
                 if retained_reuse is not None and attempt_repository.latest_sequence(pr_number, head_sha) != retained_reuse.attempt_sequence:
                     retained_reuse = None  # a newer attempt exists: its own verdict governs, never the older retained result
                 # Reusing the retained result consumes its existing attempt; no new attempt is registered.
                 if retained_reuse is None and deferred_result is None and reuse_assessment.recovery_key:
                     try:
-                        recovery_admitted = EffectiveDecisionStore(repo_name).spend_reconciliation(pr_number, reuse_assessment.recovery_key, head_sha, str((pr_data.get("base") or {}).get("sha") or ""))
+                        recovery_admitted = EffectiveDecisionStore(repo_name).spend_reconciliation(pr_number, reuse_assessment.recovery_key, head_sha, str((pr_data.get("base") or {}).get("sha") or ""), expected=scoped_decision)
                     except DecisionRetentionError as exc:
                         actions.record_disposition(ReviewDisposition.OPERATIONAL_FAILURE)
                         actions.append(f"Legacy ordinary recovery for PR #{pr_number} could not be retained: {exc}; no reviewer was invoked")
@@ -8599,8 +8764,10 @@ def _coordinate_pr_review(
                             processing_status.outcome = PRProcessingOutcome.FAILED
                         return actions
                     if not recovery_admitted:
-                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "the versioned legacy recovery has already been admitted")
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "the recovery was already admitted or its saved decision changed")
                         return actions
+                    if scoped_decision is not None:
+                        scoped_decision = recovery_admitted
                     if reuse_assessment.recovery_key.startswith("discussion-binding-recovery-v1:"):
                         retained_discussion = EffectiveDecisionStore(repo_name).load(pr_number)
                         _record_pr_stage(
@@ -8878,23 +9045,24 @@ def _coordinate_pr_review(
                 checkpoint = val_result.reviewer_session_checkpoint
                 if not resuming_deferred and retained_reuse is None and checkpoint is not None and checkpoint.evidence_validation_snapshot and val_result.review_input_context_identity:
                     try:
-                        deferred_result = deferred_store.retain(
-                            DeferredPRValidation.from_result(
-                                repository=repo_name,
-                                pr_number=pr_number,
-                                head_sha=head_sha,
-                                base_sha=str((pr_data.get("base") or {}).get("sha") or ""),
-                                attempt_id=attempt.attempt_id,
-                                attempt_sequence=attempt.sequence,
-                                review_id=active_review_id or "",
-                                policy_identity=proposal_policy_identity,
-                                thread_snapshot=thread_snapshot,
-                                validation_snapshot=checkpoint.evidence_validation_snapshot,
-                                context_identity=proposal_context_identity,
-                                input_snapshot=val_result.review_input_context_identity,
-                                result=val_result,
-                            )
+                        proposal = DeferredPRValidation.from_result(
+                            repository=repo_name,
+                            pr_number=pr_number,
+                            head_sha=head_sha,
+                            base_sha=str((pr_data.get("base") or {}).get("sha") or ""),
+                            attempt_id=attempt.attempt_id,
+                            attempt_sequence=attempt.sequence,
+                            review_id=active_review_id or "",
+                            policy_identity=proposal_policy_identity,
+                            thread_snapshot=thread_snapshot,
+                            validation_snapshot=checkpoint.evidence_validation_snapshot,
+                            context_identity=proposal_context_identity,
+                            input_snapshot=val_result.review_input_context_identity,
+                            result=val_result,
                         )
+                        if scoped_decision is not None:
+                            proposal = replace(proposal, discussion_admission=_discussion_admission_identity(scoped_decision, proposal))
+                        deferred_result = deferred_store.retain(proposal)
                     except DeferredPRValidationStateError as exc:
                         if native_continuation is not None:
                             runtime.active_attempt_status = "AWAITING_ACCEPTANCE"
@@ -9086,7 +9254,9 @@ def _coordinate_pr_review(
                             effective_application = None  # an unconfirmed checkpoint write must not be overwritten by the precomputed decision
                     if effective_application is not None:
                         try:
-                            _retain_effective_decision(repo_name, pr_data, head_sha, effective_application, closure_input=closure_input, ordinary_authority=ordinary_authority)
+                            if deferred_owner is not None and (deferred_store.load(pr_number) != deferred_result or attempt_repository.get(attempt.attempt_id) != registered):
+                                raise DecisionRetentionError("Deferred discussion proposal changed before acceptance")
+                            _retain_effective_decision(repo_name, pr_data, head_sha, effective_application, closure_input=closure_input, ordinary_authority=ordinary_authority, expected=scoped_decision)
                         except DecisionRetentionError as exc:
                             actions.record_disposition(ReviewDisposition.OPERATIONAL_FAILURE)
                             actions.append(f"Effective review decision for PR #{pr_number} could not be retained: {exc}; no dependent review effect was emitted")

@@ -56,6 +56,22 @@ unavailable or conflicting publication evidence continues to wait. An absent
 publication still goes through the existing fresh-input and publication guards.
 The diagnostic audit never supplies publication or merge authority.
 
+## Deferred discussion reassessment
+
+A review admitted for a missing Strong discussion can finish before the
+controller can verify the head. Its proposal binds the immutable review,
+attempt and checkpoint to the complete decision that spent the retry,
+including the accepted closure’s scoped marker. The retry deadline and
+diagnostic reason can change without changing that binding.
+
+After the deadline the latest unpublished attempt awaiting acceptance can
+resume on that exact owner. The controller reconstructs the marked discussion
+and any previously covered sibling inputs, verifies the evaluated context
+and compares the owner under the decision write lock. Replacement or
+invalidation stops the stale handoff. Restoration spends no further retry
+and runs no reviewer. The published decision and normal effect checks
+remain necessary before the closure can settle.
+
 ## Diagnostics
 
 The existing `pr.adversarial-validation` stage distinguishes:
