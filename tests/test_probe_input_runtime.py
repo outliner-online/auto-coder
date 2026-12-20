@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import select
 import socket
 import subprocess
 from dataclasses import replace
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 from scripts.prepare_probe_runtime import build_runtime
 
-from auto_coder.probe_input_runtime import InputsUnavailable, ProbeInputs, prepare_inputs, tree_digest
+from auto_coder.probe_input_runtime import InputsUnavailable, NetworkUnavailable, ProbeInputs, prepare_inputs, tree_digest
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
@@ -74,11 +75,11 @@ print(subject.VALUE)
         with prepare_inputs(inputs, repository=repo, runtime=runtime[0]) as launch:
             assert launch.receipt.source_digest == hashlib.sha256(source).hexdigest()
             assert launch.receipt.commit == inputs.commit
-            process = launch.release(launch.receipt)
+            process = launch.release(launch.receipt, launch.network)
             output, errors = process.communicate(timeout=10)
             assert (process.returncode, output, errors) == (0, b"42\n", b"")
             with pytest.raises(InputsUnavailable):
-                launch.release(launch.receipt)
+                launch.release(launch.receipt, launch.network)
     assert peer.read_text() == "secret"
 
 
@@ -86,11 +87,132 @@ def test_wrong_identity_never_releases(admitted, runtime):
     repo, inputs = admitted
     with prepare_inputs(inputs, repository=repo, runtime=runtime[0]) as launch:
         with pytest.raises(InputsUnavailable):
-            launch.release(replace(launch.receipt, source_digest="0" * 64))
+            launch.release(replace(launch.receipt, source_digest="0" * 64), launch.network)
         with pytest.raises(InputsUnavailable):
-            launch.release(launch.receipt)
+            launch.release(launch.receipt, launch.network)
         assert launch._process.poll() is None
         assert launch._process.communicate(timeout=5)[0] == b""
+
+
+@pytest.mark.parametrize("family,address", [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")])
+def test_private_services_overlap_host_and_peer_abort(admitted, runtime, family, address):
+    repo, inputs = admitted
+    with socket.socket(family) as host:
+        host.settimeout(5)
+        host.bind((address, 0))
+        host.listen()
+        host.set_inheritable(True)
+        # A full output pipe is a barrier. Neither process can perform its
+        # final exchange until the controller drains its output.
+        source = f"""
+import fcntl, os, socket, subject
+assert subject.VALUE == 42
+family, endpoint = {int(family)}, {host.getsockname()!r}
+assert socket.if_nameindex() == [(1, 'lo')]
+with socket.socket(family) as client:
+    client.settimeout(2)
+    assert client.connect_ex(endpoint) != 0
+with socket.socket(family) as server:
+    server.bind(endpoint)
+    server.listen()
+    print('private', flush=True)
+    block = b'!' * (fcntl.fcntl(1, fcntl.F_GETPIPE_SZ) + 1)
+    assert os.write(1, block) == len(block)
+    with socket.socket(family) as client:
+        client.settimeout(2)
+        client.connect(endpoint)
+        client.sendall(b'local')
+        with server.accept()[0] as conn:
+            assert conn.recv(5) == b'local'
+print('done')
+""".encode()
+
+        def start(launch):
+            process = launch.release(launch.receipt, launch.network)
+            assert select.select([process.stdout], [], [], 10)[0]
+            assert os.read(process.stdout.fileno(), 8) == b"private\n"
+            return process
+
+        def controller_exchange():
+            with socket.socket(family) as client:
+                client.settimeout(5)
+                client.connect(host.getsockname())
+                client.sendall(b"host")
+                with host.accept()[0] as conn:
+                    assert conn.recv(4) == b"host"
+
+        inputs = replace(inputs, source=source)
+        with prepare_inputs(inputs, repository=repo, runtime=runtime[0]) as first:
+            peer = start(first)
+            with prepare_inputs(replace(inputs, invocation="probe-2"), repository=repo, runtime=runtime[0]) as second:
+                assert second.network.namespace != first.network.namespace
+                aborted = start(second)
+                controller_exchange()
+                assert peer.poll() is aborted.poll() is None
+            assert aborted.returncode != 0
+            controller_exchange()
+            assert peer.poll() is None
+            output, errors = peer.communicate(timeout=10)
+            assert (peer.returncode, output.lstrip(b"!"), errors) == (0, b"done\n", b"")
+
+
+def test_network_receipt_cannot_be_replayed_or_downgraded(admitted, runtime):
+    repo, inputs = admitted
+    with prepare_inputs(inputs, repository=repo, runtime=runtime[0]) as first:
+        with prepare_inputs(inputs, repository=repo, runtime=runtime[0]) as second:
+            assert first.receipt == second.receipt
+            assert first.network.namespace != second.network.namespace
+            for launch, invalid in ((first, second.network), (second, replace(second.network, profile="shared"))):
+                with pytest.raises(NetworkUnavailable):
+                    launch.release(launch.receipt, invalid)
+                with pytest.raises(InputsUnavailable, match="consumed"):
+                    launch.release(launch.receipt, launch.network)
+                assert launch._process.communicate(timeout=5)[0] == b""
+
+
+def test_controller_loses_network_observation_before_release(admitted, runtime, monkeypatch):
+    repo, inputs = admitted
+    with prepare_inputs(inputs, repository=repo, runtime=runtime[0]) as launch:
+        readlink = os.readlink
+
+        def unavailable(path, *args, **kwargs):
+            if str(path) == f"/proc/{launch.network.child_pid}/ns/net":
+                raise PermissionError
+            return readlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "readlink", unavailable)
+        with pytest.raises(NetworkUnavailable, match="observe"):
+            launch.release(launch.receipt, launch.network)
+        assert launch._process.communicate(timeout=5)[0] == b""
+
+
+@pytest.mark.parametrize("fault", ["creation", "shared", "interpreter"])
+def test_failed_network_preparation_stops_before_release(admitted, runtime, monkeypatch, fault):
+    from auto_coder import probe_input_runtime
+
+    repo, inputs = admitted
+    launched = []
+    popen = subprocess.Popen
+
+    def inject_fault(argv, **kwargs):
+        if argv[0] != "/usr/bin/bwrap":
+            return popen(argv, **kwargs)
+        assert "--unshare-net" in argv
+        if fault == "creation":
+            argv[argv.index("--unshare-net")] = "--invalid-namespace-option"
+        elif fault == "shared":
+            argv.remove("--unshare-net")
+        else:
+            argv[-1] = argv[-1].replace("print(json.dumps", "ready['namespaces'].pop('net')\nprint(json.dumps")
+        launched.append(popen(argv, **kwargs))
+        return launched[-1]
+
+    monkeypatch.setattr(probe_input_runtime.subprocess, "Popen", inject_fault)
+    with pytest.raises(NetworkUnavailable):
+        with prepare_inputs(inputs, repository=repo, runtime=runtime[0]):
+            pytest.fail("network failure reached release")
+    assert len(launched) == 1
+    assert launched[0].poll() is not None
 
 
 @pytest.mark.parametrize("failure", ["runtime", "redirect", "missing", "launcher", "snapshot"])
