@@ -82,7 +82,10 @@ is 30 seconds after initial verification and includes the closing verification;
 it never renews on reuse. Before returning origin, an independent native graph
 scan must exactly match the initial snapshot, member eligibility is reread, and
 the current local receipts, assignment and exact native PR head/base are checked
-again. Changed, expired, incomplete or unavailable evidence supplies no origin.
+again. The original deadline, plan, authority, reader generation and member
+delivery revisions must still hold after the final native PR read and local
+receipt checks. This last check does not scan the graph again or extend the
+window. Changed, expired, incomplete or unavailable evidence supplies no origin.
 
 This phase accepts no supplied snapshot or authorization flag. It does not cross
 provenance invocations: attribution, task projection, another ingress and effect

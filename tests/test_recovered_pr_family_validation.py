@@ -347,3 +347,33 @@ def test_recovered_family_deadline(publication_ingress, six_node_family, monkeyp
     if not progresses:
         assert "deadline expired" in str(result.actions_taken)
     assert family_phase._phase.get() is None
+
+
+@pytest.mark.parametrize("change", ["deadline", "generation", "delivery"])
+def test_recovered_family_fence_covers_last_pr_read(publication_ingress, six_node_family, monkeypatch, change):
+    native = publication_ingress.native
+    original = native.get_issue_publication_pr_strict
+    changed = []
+
+    def read(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if six_node_family.wire.total() == 73 and not changed:
+            changed.append(change)
+            if change == "generation":
+                native.admitted._issue_read_generation["owner/repo"] = 1
+            elif change == "delivery":
+                family_phase._phase.get().journal.invalidate(EntityIdentity("owner/repo", "issue", 42), "late-family", "issues", "edited")
+            else:
+                phase = family_phase._phase.get()
+                phase._expires = phase._clock() - 1
+        return result
+
+    def prepare():
+        monkeypatch.setattr(native, "get_issue_publication_pr_strict", read)
+
+    result, admissions = run_processing(publication_ingress, six_node_family, monkeypatch, budget=300, prepare=prepare)
+    assert changed == [change]
+    assert admissions == []
+    assert ("deadline expired" if change == "deadline" else "validation invalidated") in str(result.actions_taken)
+    assert six_node_family.wire.total() == 73
+    assert family_phase._phase.get() is None
