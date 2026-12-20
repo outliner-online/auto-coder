@@ -11,5 +11,43 @@
   "snapshot_sha256": "ab8d5bb9994f8809aca59b7295421578790236d8db97e6fe2cc39ab9f4f00528",
   "source_revision": "1f28e2cacfaa016e8513402cf82ed8b61a9ff250",
   "source_run": "https://github.com/kitamura-tetsuo/auto-coder/actions/runs/41246415733",
+  "source_supplement": {
+    "attempt": 1,
+    "combined_nodes": 9385,
+    "combined_sha256": "ba560ee1037fab873f454eab81006af69a10753201d2fd6ee56039d71e2f52aa",
+    "estimates_seconds": {
+      "tests/test_management_recovery_integration.py::test_missing_child_ledger_is_not_recreated_by_owner_or_reconstruction[recovery]": 36.113,
+      "tests/test_management_recovery_integration.py::test_real_cli_refuses_live_stale_missing_corrupt_listener_and_changed_runtime[recovery_plain]": 42.987,
+      "tests/test_management_recovery_integration.py::test_real_local_cli_competing_recoveries_and_authenticated_readback[recovery]": 45.875,
+      "tests/test_management_recovery_integration.py::test_real_local_cli_competing_recoveries_and_authenticated_readback[recovery_installed]": 52.448,
+      "tests/test_management_recovery_integration.py::test_real_owner_crash_and_replay_never_launch_twice[recovery-after_effect]": 38.764,
+      "tests/test_management_recovery_integration.py::test_real_owner_crash_and_replay_never_launch_twice[recovery-after_launch]": 40.813,
+      "tests/test_management_recovery_integration.py::test_real_owner_crash_and_replay_never_launch_twice[recovery-before_claim]": 38.685,
+      "tests/test_management_recovery_integration.py::test_real_self_update_effect_waits_for_recovery_observation[recovery_installed]": 73.865,
+      "tests/test_management_recovery_integration.py::test_real_start_failure_or_missing_authenticated_proof_never_retries[recovery_plain-bind_race]": 40.412,
+      "tests/test_management_recovery_integration.py::test_real_start_failure_or_missing_authenticated_proof_never_retries[recovery_plain-startup_failure]": 39.36,
+      "tests/test_management_recovery_integration.py::test_real_start_failure_or_missing_authenticated_proof_never_retries[recovery_plain-unverified_readiness]": 67.705,
+      "tests/test_management_recovery_integration.py::test_reconstructed_owner_does_not_replace_missing_claimed_mailbox[recovery]": 35.658,
+      "tests/test_management_recovery_integration.py::test_running_owner_does_not_recreate_missing_handoff_evidence[recovery]": 35.559,
+      "tests/test_management_self_update_failures.py::test_real_installed_candidate_startup_exception_restores_exact_previous_once[recovery_installed]": 98.62
+    },
+    "jobs": [
+      {
+        "artifact_id": 17350884625,
+        "job_id": 156102086564,
+        "receipt_sha256": "1e56535cba8fe5d9e23a0b1fe3b6c93d5a7bdce8389dc96be4b70a41df096bcd",
+        "shard": 16
+      },
+      {
+        "artifact_id": 17351398781,
+        "job_id": 156102086514,
+        "receipt_sha256": "f09ad687390f92589830f71a55e9182af6bf14b159d8d9bbd66bd6639ffebe44",
+        "shard": 18
+      }
+    ],
+    "normalization": "For the recovery fixture, sum passed pytest setup, call and teardown durations from each native receipt and round up to whole milliseconds. Store as seconds for advisory planning only.",
+    "source_revision": "aa99e291aefaf018b9a72ba82c2e585af28f9f8c",
+    "source_run": "https://github.com/outliner-online/auto-coder/actions/runs/50589966081"
+  },
   "unit": "seconds"
 }

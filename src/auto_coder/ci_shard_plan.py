@@ -300,7 +300,7 @@ SNAPSHOT_SELECTOR = "not opencode_live"
 
 
 def _snapshot_estimates(snapshot_path: Path | None, provenance_path: Path | None) -> tuple[dict[str, int], dict[str, object]]:
-    """Validate advisory inter-result weights without using them as test inventory."""
+    """Validate advisory bootstrap weights without using them as test inventory."""
     unavailable: dict[str, object] = {"status": "unavailable", "digest": None, "reason": "no tracked snapshot/provenance supplied"}
     if snapshot_path is None or provenance_path is None:
         return {}, unavailable
@@ -315,6 +315,17 @@ def _snapshot_estimates(snapshot_path: Path | None, provenance_path: Path | None
         data = _object(json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_constant), "duration snapshot")
         if isinstance(provenance.get("nodes"), bool) or not isinstance(provenance.get("nodes"), int) or provenance.get("nodes") != len(data):
             raise ShardPlanError("snapshot node count differs from provenance")
+        # Keep the historical file intact for the four-way comparison. The
+        # source planner may fill missing exact nodes with reviewed measurements.
+        if "source_supplement" in provenance:
+            supplement = _object(provenance["source_supplement"], "source supplement")
+            additions = _object(supplement.get("estimates_seconds"), "supplement estimates")
+            if not additions or additions.keys() & data.keys():
+                raise ShardPlanError("source supplement must provide only new node IDs")
+            data.update(additions)
+            fingerprint = hashlib.sha256(_canonical(data)).hexdigest()
+            if _number(supplement.get("combined_nodes"), "combined_nodes") != len(data) or supplement.get("combined_sha256") != fingerprint:
+                raise ShardPlanError("combined snapshot node count or SHA-256 differs from provenance")
         weights: dict[str, int] = {}
         for node, seconds in data.items():
             _string(node, "snapshot node ID")
