@@ -705,6 +705,45 @@ def test_repacked_native_receipt_preserves_allowed_pytest_outcomes(retry, tmp_pa
     assert retry.gate(tmp_path, "verify") == 0
 
 
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_dispatched_shard_can_read_the_verified_plan_while_siblings_are_queued(retry, tmp_path, monkeypatch, attempt):
+    # GitHub may continue reporting the whole run and attempt as queued
+    # while individual matrix cells are already running on available hosts.
+    retry.current_attempt = attempt
+    retry.runs[attempt].update(status="queued", conclusion=None)
+    retry.jobs[attempt][2].update(status="in_progress", conclusion=None, completed_at=None)
+    retry.jobs[attempt][3].update(status="queued", conclusion=None, started_at=None, completed_at=None)
+    retry.activate(monkeypatch, 2)
+    assert retry.gate(tmp_path, "fetch") == 0
+    assert (tmp_path / "plan.json").read_bytes() == retry.plan_bytes
+
+
+def test_queued_run_cannot_qualify_even_with_every_shard_successful(retry, tmp_path, capsys):
+    assert retry.gate(tmp_path, "fetch") == 0
+    retry.runs[2].update(status="queued")
+    assert retry.gate(tmp_path, "verify") == 1
+    assert "superseded native workflow attempt" in capsys.readouterr().err
+    assert not (tmp_path / "artifacts/qualification.json").exists()
+
+
+@pytest.mark.parametrize("defect", ["prior-queued", "unknown", "contradictory", "expired", "replaced"])
+def test_queued_dispatch_still_requires_a_current_attempt_and_sealed_planner(retry, tmp_path, monkeypatch, defect):
+    retry.activate(monkeypatch, 2)
+    retry.runs[2].update(status="queued")
+    if defect == "prior-queued":
+        retry.runs[1].update(status="queued", conclusion=None)
+    elif defect == "unknown":
+        retry.runs[2].update(status="unknown")
+    elif defect == "contradictory":
+        retry.runs[2].update(conclusion="cancelled")
+    elif defect == "expired":
+        retry.artifacts[int(retry.seal["SOURCE_PLAN_ID"])]["expired"] = True
+    else:
+        retry.invalidate = True
+    assert retry.gate(tmp_path, "fetch") == 1
+    assert not (tmp_path / "plan.json").exists()
+
+
 @pytest.mark.parametrize("defect", ["checkout", "workflow", "tampered-plan", "missing-seal", "planner-attempt", "relabelled-plan", "legacy-plan", "replacement-plan"])
 def test_shards_refuse_plan_drift_before_native_dispatch(retry, tmp_path, defect, monkeypatch):
     retry.activate(monkeypatch, 2)

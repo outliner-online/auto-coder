@@ -168,13 +168,20 @@ def _alias(job: Job, prior: Job) -> bool:
     return all(key in job and job[key] == prior.get(key) for key in stable)
 
 
-def _run_identity(run: Job, plan: VerifiedPlan, run_id: int, attempt: int, current: bool) -> None:
+def _run_identity(run: Job, plan: VerifiedPlan, run_id: int, attempt: int, current: bool, *, fetching_plan: bool = False) -> None:
     origin = plan.context.origin
     repository = _object(run.get("repository"), "native repository")
     contract = _object(origin["execution_contract"], "execution contract")
-    expected = {"id": run_id, "run_attempt": attempt, "head_sha": origin["run_head_sha"], "event": origin["event_name"], "path": WORKFLOW_PATH, "status": "in_progress" if current else "completed"}
+    expected = {"id": run_id, "run_attempt": attempt, "head_sha": origin["run_head_sha"], "event": origin["event_name"], "path": WORKFLOW_PATH}
+    # With limited runner capacity GitHub can report a queued run even
+    # after matrix jobs have started. Only reading the plan can use that
+    # state. The aggregate still needs its own active attempt and check.
+    statuses: tuple[str, ...] = ("in_progress",) if current else ("completed",)
+    if current and fetching_plan:
+        statuses = ("queued", "in_progress")
     if (
         any(type(run.get(key)) is not type(value) or run.get(key) != value for key, value in expected.items())
+        or run.get("status") not in statuses
         or repository.get("full_name") != plan.context.repository
         or repository.get("id") != contract["repository_id"]
         or (current and run.get("conclusion") is not None)
@@ -214,7 +221,7 @@ def _executions(client: GitHubGitDataClient, plan: VerifiedPlan, seal: PlanSeal,
         raise SourceEvidenceError("Source generation exceeds the bounded attempt history")
     base = f"actions/runs/{run_id}"
     current = _object_response(client, base, "latest native run")
-    _run_identity(current, plan, run_id, attempt, True)
+    _run_identity(current, plan, run_id, attempt, True, fetching_plan=aggregate_check is None)
     workflow_id = positive(current.get("workflow_id"), "native workflow ID")
     shard_names = [shard_name(number, len(plan.shards)) for number in range(1, len(plan.shards) + 1)]
     required = (PLAN_JOB_NAME,) if aggregate_check is None else (QUALITY, PLAN_JOB_NAME, AGGREGATE, *shard_names)
@@ -224,7 +231,7 @@ def _executions(client: GitHubGitDataClient, plan: VerifiedPlan, seal: PlanSeal,
     previous_start = previous_end = None
     for n in range(seal.attempt, attempt + 1):
         run = _object_response(client, f"{base}/attempts/{n}", "native run attempt")
-        _run_identity(run, plan, run_id, n, n == attempt)
+        _run_identity(run, plan, run_id, n, n == attempt, fetching_plan=aggregate_check is None)
         started = _time(run.get("run_started_at"), "attempt start")
         if run.get("workflow_id") != workflow_id or (previous_start and started <= previous_start) or (previous_end and started < previous_end) or (n == attempt and run["run_started_at"] != current.get("run_started_at")):
             raise SourceEvidenceError(f"Conflicting native workflow history at attempt {n}")
@@ -280,11 +287,11 @@ def _executions(client: GitHubGitDataClient, plan: VerifiedPlan, seal: PlanSeal,
     return current, executions, records
 
 
-def _unchanged(client: GitHubGitDataClient, plan: VerifiedPlan, run_id: int, attempt: int, current: Job) -> None:
+def _unchanged(client: GitHubGitDataClient, plan: VerifiedPlan, run_id: int, attempt: int, current: Job, *, fetching_plan: bool = False) -> None:
     # A newer attempt can be admitted while the paginated job and artifact
     # reads are in flight. Bracket every adjudication with latest-run reads.
     latest = _object_response(client, f"actions/runs/{run_id}", "latest native run")
-    _run_identity(latest, plan, run_id, attempt, True)
+    _run_identity(latest, plan, run_id, attempt, True, fetching_plan=fetching_plan)
     if latest.get("workflow_id") != current["workflow_id"] or latest.get("run_started_at") != current["run_started_at"]:
         raise SourceEvidenceError("Native run changed during source adjudication")
 
@@ -299,7 +306,7 @@ def verify_planner(client: GitHubGitDataClient, plan: VerifiedPlan, seal: PlanSe
     """Admit only the actual planner's own sealed upload before native dispatch."""
     current, executions, _ = _executions(client, plan, seal, run_id, attempt, None)
     _require_plan_upload({_artifact_name(run_id, seal.attempt): artifact}, plan, seal, executions[PLAN_JOB_NAME][-1])
-    _unchanged(client, plan, run_id, attempt, current)
+    _unchanged(client, plan, run_id, attempt, current, fetching_plan=True)
 
 
 def history(client: GitHubGitDataClient, plan: VerifiedPlan, seal: PlanSeal, run_id: int, attempt: int, aggregate_check: int) -> History:

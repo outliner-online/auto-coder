@@ -188,6 +188,11 @@ harness, selector, lock, profile and event bindings. Changing a duration
 profile cannot rebalance a retained plan. A newly executed planner starts a
 new generation even if the assignment happens to be identical.
 
+GitHub can report a run as queued while some matrix jobs have already
+started. A running shard can still read the verified plan for that exact
+attempt or its retained planner. A queued run cannot qualify the aggregate.
+Qualification requires an in-progress run and its active aggregate check.
+
 The native `source-ci-shard-receipt-v2` includes collected, assigned,
 selected and executed nodes in order, setup/call/teardown outcomes, exit
 status, invocation and check-run identity, times and coverage digest. Native
