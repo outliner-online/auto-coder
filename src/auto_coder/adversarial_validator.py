@@ -50,6 +50,7 @@ from .prompt_loader import render_prompt
 from .requirement_contract import is_explicit_test_deliverable, unique_requirement_aliases
 from .review_capture import validation_evidence
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
+from .reviewer_followup import GAP_INSTRUCTION, FollowupRefused, ReviewerFollowup, ReviewTarget, is_gap_type_error
 from .reviewer_session_registry import RecoveredFileEvidence, RequirementObservation, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
 from .security_utils import redact_string
 from .trace_logger import get_trace_logger
@@ -4393,6 +4394,57 @@ def _manifest_input(context: AdversarialValidationContext) -> validation_evidenc
     return validation_evidence.ManifestInput(mode=context.requirement_manifest_mode, entries=[(requirement.requirement_id, requirement.text) for requirement in context.issue_requirements], validation_snapshot=context.validation_snapshot)
 
 
+def _strict_review_object(response: str) -> dict:
+    """Preserve all structured fields, rejecting ambiguous or lossy comparisons."""
+    for extract in (extract_codex_jsonl_message, extract_claude_jsonl_result, extract_muse_jsonl_result):
+        detected, message, error = extract(response)
+        if detected:
+            if error or message is None:
+                raise ValueError("Malformed review event stream")
+            response = message
+            break
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*(\{.*\})\s*```\s*", response, re.DOTALL)
+
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("Ambiguous review object")
+        return value
+
+    value = json.loads(fenced.group(1) if fenced else response, object_pairs_hook=unique)
+    if not isinstance(value, dict) or "verification_probe" in value:
+        raise ValueError("Expected a retained review object")
+    return value
+
+
+def _expected_gap_correction(response: str, recorded: Sequence[TestOracleGap]) -> str:
+    expected = _strict_review_object(response)
+    gaps = expected.get("test_oracle_gaps")
+    if not isinstance(gaps, list):
+        raise ValueError("Missing structured gap list")
+    changed = False
+    for item in gaps:
+        if not isinstance(item, dict):
+            raise ValueError("Malformed gap")
+        if isinstance(item.get("gap_id", ""), str):
+            continue
+        changed = True
+        scope = [item.get(key) for key in ("requirement_id", "authoritative_boundary", "invariant")]
+        if not all(isinstance(part, str) and part.strip() for part in scope):
+            raise ValueError("Cannot prove gap identity from incomplete scope")
+        identity = _stable_test_oracle_gap_id(*(str(part) for part in scope))
+        matches = [gap for gap in recorded if _stable_test_oracle_gap_id(gap.requirement_id, gap.authoritative_boundary, gap.invariant) == identity]
+        if len(matches) == 1:
+            item["gap_id"] = matches[0].gap_id
+        elif matches or any(gap.gap_id == identity for gap in recorded) or str(item.get("status", "OPEN")).strip().upper() != "OPEN":
+            raise ValueError("Ambiguous recorded gap")
+        else:
+            del item["gap_id"]
+    if not changed:
+        raise ValueError("No non-string gap identity")
+    return json.dumps(expected, sort_keys=True, allow_nan=False)
+
+
 def _parse_reviewer_response(
     stage: str,
     response: str,
@@ -4906,6 +4958,8 @@ def run_adversarial_validation(
     accepted_finding_bridge: Optional[AcceptedFindingBridge] = None,
     native_recovery_continuation: NativeRecoveryContinuation | None = None,
     ci_repeat_evidence_only: bool = False,
+    followup: ReviewerFollowup | None = None,
+    _retained_reply: tuple[str, str] | None = None,
 ) -> AdversarialValidationResult:
     """Run strong-model adversarial validation on a green PR.
 
@@ -4930,6 +4984,9 @@ def run_adversarial_validation(
     """
     pr_number = pr_data.get("number", 0)
     head_sha = str((pr_data.get("head") or {}).get("sha") or pr_data.get("head_sha") or "")
+
+    if followup is not None and followup.spent():
+        return AdversarialValidationResult(result="ERROR", summary="Reviewer follow-up already reserved or delivered", diagnostic_category="reviewer_followup_spent")
 
     if native_recovery_continuation is not None and (not isinstance(native_recovery_continuation, NativeRecoveryContinuation) or not isinstance(native_recovery_continuation.request, NativeRecoveryRequest) or not isinstance(native_recovery_continuation.readiness, NativeTestReadiness)):
         return AdversarialValidationResult(result="INCONCLUSIVE", summary="Native recovery requires its exact controller request and live readiness", diagnostic_category="native_recovery_admission_rejected")
@@ -5310,6 +5367,7 @@ def run_adversarial_validation(
 
     backend_name, backend_type, model_name = manager_identity()
     stored_session = registry.get(repo_name, pr_number, backend_name, backend_type, model_name) if backend_name else None
+    retained_registry_state = asdict(stored_session) if followup is not None and stored_session else None
     if stored_session is not None and stored_session.adopted_specification_id != context.adopted_specification_id:
         stored_session = None
     # A local session can be resumed only while this manager still owns the
@@ -5422,7 +5480,7 @@ def run_adversarial_validation(
 
     try:
         repeat_service = repeat_service_hint or configured_repeat_service(github_client, repo_name, pr_number, head_sha, context.validation_snapshot, tuple(requirement.requirement_id for requirement in context.issue_requirements))
-        repeat_packets = repeat_service.resume(allow_send=not ci_repeat_evidence_only) if native_recovery_continuation is None else []
+        repeat_packets = repeat_service.resume(allow_send=not ci_repeat_evidence_only) if native_recovery_continuation is None and _retained_reply is None else []
         repeat_owner = repeat_service.retained_reviewer() if ci_repeat_evidence_only else None
         if ci_repeat_evidence_only:
             if not repeat_packets or repeat_owner is None or manager_identity() != (repeat_owner.backend_name, repeat_owner.backend_type, repeat_owner.model_name):
@@ -5454,7 +5512,13 @@ def run_adversarial_validation(
     # turn can replace that request before its actual native result exists.
     response = ""
     was_resumed = False
-    if native_recovery_continuation is None:
+    if _retained_reply is not None:
+        expected_binding, response = _retained_reply
+        if hashlib.sha256(prompt.encode()).hexdigest() != expected_binding or native_recovery_continuation is not None or ci_repeat_evidence_only:
+            raise FollowupRefused("Retained review inputs changed")
+        check_reviewer_response(response)
+        was_resumed = True
+    elif native_recovery_continuation is None:
         with ProgressStage("Adversarial validation"):
             verify_execution_target("LLM invocation")
             if ci_repeat_evidence_only:
@@ -5517,8 +5581,99 @@ def run_adversarial_validation(
             dynamic_check_requested=native_recovery_continuation.request.requested_target,
         )
     )
+    bounded_turn = _retained_reply is not None
+    if followup is not None and (followup._authorize is not None or is_gap_type_error(result)) and native_recovery_continuation is None and not repeat_packets and not bounded_turn:
+        target = ReviewTarget(repo_name, pr_number, head_sha, followup.attempt_id)
+        retained_id = getattr(backend_manager, "_last_session_id", None)
+        reviewer = (used_backend, used_type, used_model)
+        provider = backend_manager.provider_manager.get_last_used_provider_name(used_backend)
+        if not isinstance(retained_id, str):
+            retained_id = ""
+        original = replace(result)
+        prompt_digest = hashlib.sha256(prompt.encode()).hexdigest()
+
+        def deliver(principal: str, instruction: str, validate: Callable[[str], AdversarialValidationResult]) -> AdversarialValidationResult:
+            if not retained_id.strip() or not reviewer[0]:
+                raise FollowupRefused("Missing reviewer session")
+            if reviewer[1].lower() in CLOUD_BACKEND_TYPES or getattr(backend_manager._get_or_create_client(reviewer[0]), "supports_retained_local_continuation", False) is not True:
+                raise FollowupRefused("Unsupported reviewer continuation")
+            if not backend_manager.has_retained_local_session(retained_id):
+                raise FollowupRefused("Reviewer workspace no longer retained")
+
+            def current() -> bool:
+                verify_execution_target("reviewer follow-up")
+                if manager_identity() != reviewer or backend_manager.get_last_session_id() != retained_id or not backend_manager.has_retained_local_session(retained_id):
+                    return False
+                if backend_manager.provider_manager.get_current_provider_name(reviewer[0]) != provider:
+                    return False
+                if not context.validation_snapshot or github_client is None:
+                    return False
+                live = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+                if live.get("state") != "open" or live.get("number") != pr_number or live.get("head", {}).get("sha") != head_sha:
+                    return False
+                refreshed = build_adversarial_validation_context(repo_name, live, config, github_client, bypass_cache=True)
+                if refreshed.requirement_manifest_error or refreshed.evidence_retrieval_error or validation_input_identity(refreshed) != validation_input_identity(context) or refreshed.adopted_specification_id != context.adopted_specification_id:
+                    return False
+                stored = registry.get(repo_name, pr_number, *reviewer)
+                return project_accepted_findings(bridge, projection_target, claimed_review_threads) == accepted_projection and (asdict(stored) if stored else None) == retained_registry_state
+
+            def send() -> str:
+                backend_manager.authorize_retained_local_session_reuse(retained_id)
+                answer = backend_manager.continue_session(retained_id, instruction, is_noedit=not pr_review_designated(), single_delivery=True)
+                check_reviewer_response(answer)
+                return answer
+
+            binding = json.dumps([reviewer, provider, retained_id, context.adopted_specification_id, context.validation_snapshot, prompt_digest])
+            return followup._deliver(target, principal, instruction, binding, original, current, send, validate)
+
+        def resume(principal: str, instruction: str) -> AdversarialValidationResult:
+            def validate(answer: str) -> AdversarialValidationResult:
+                return run_adversarial_validation(
+                    repo_name,
+                    pr_data,
+                    config,
+                    github_client=github_client,
+                    backend_manager=backend_manager,
+                    session_registry=registry,
+                    claimed_review_threads_section=claimed_review_threads_section,
+                    claimed_review_threads=claimed_review_threads,
+                    execution_cwd=execution_cwd,
+                    defer_session_persistence=True,
+                    ci_status=ci_status,
+                    read_initial_ci_status=read_initial_ci_status,
+                    refresh_ci_status=refresh_ci_status,
+                    closure_input=closure_input,
+                    accepted_finding_bridge=bridge,
+                    _retained_reply=(prompt_digest, answer),
+                )
+
+            return deliver(principal, instruction, validate)
+
+        if followup._authorize is not None:
+            followup._resume = resume
+        if is_gap_type_error(original):
+            try:
+                expected = _expected_gap_correction(response, canonical_recorded_gaps)
+
+                def corrected(answer: str) -> AdversarialValidationResult:
+                    if json.dumps(_strict_review_object(answer), sort_keys=True, allow_nan=False) != expected:
+                        raise FollowupRefused("Correction changed review content or gap identity")
+                    return _parse_reviewer_response("gap_id_correction", answer, canonical_recorded_gaps, closure_input, reviewer_provenance, context.issue_requirements, retained_observations)
+
+                candidate = deliver("automatic-gap-id", GAP_INSTRUCTION, corrected)
+                if candidate.result != "ERROR":
+                    bounded_turn = True
+                    result = candidate
+                    response = candidate.raw_response
+            except (ReviewChangesProduced, WorkspaceHandoffError, ReviewCheckInterrupted):
+                raise
+            except Exception as exc:
+                logger.warning("Gap ID correction unavailable for attempt {}: {}", target.attempt_id, type(exc).__name__)
+
     if repeat_packets and any(packet["status"] == "assertion_failure" for packet in repeat_packets) and result.result not in {"NEEDS_FIX", "NEEDS_TESTS"}:
         return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Actual CI assertion failure requires the independent reviewer's non-pass assessment", diagnostic_category="reviewer_ci_evidence_pending", diagnostic_reason=json.dumps(repeat_packets, sort_keys=True)))
+    if bounded_turn and (result.verification_probe is not None or result.dynamic_check_requested):
+        return retain_evidence(AdversarialValidationResult(result="ERROR", summary="Reviewer follow-up cannot request another execution", diagnostic_category="reviewer_followup_limit"))
     current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
     _log_contextual_parse_diagnostics(result, response, backend_manager, pr_number, "initial")
     result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
@@ -5534,7 +5689,7 @@ def run_adversarial_validation(
         ),
         accepted_gap_ids,
     )
-    if native_recovery_continuation is None:
+    if native_recovery_continuation is None and not bounded_turn:
         result = _complete_changed_file_evidence(
             result,
             context,
@@ -5547,6 +5702,7 @@ def run_adversarial_validation(
             response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
             boundaries=retained_observations,
         )
+    if native_recovery_continuation is None:
         result = _apply_coverage_and_verdict_precedence(result, context)
     current_run_recovered_evidence = [replace(entry, requirement_ids=list(entry.requirement_ids)) for entry in result.evidence_recovery if entry.status in {"RECOVERED", "IRRELEVANT"} and (entry.path in context.unverified_files or entry.provenance == "REUSED_EQUIVALENT")]
 
@@ -6113,7 +6269,11 @@ def run_adversarial_validation(
         if native_recovery_continuation is None and not probe_terminal and not verification_terminal and result.result not in {"ERROR", "EXHAUSTED"}
         else ()
     )
-    if completion_gap_ids:
+    if completion_gap_ids and bounded_turn:
+        result.result = "BLOCKED"
+        result.diagnostic_category = "test_oracle_gap_completion_failed"
+        result.diagnostic_reason = "Bounded follow-up omitted current evidence for: " + ", ".join(completion_gap_ids)
+    elif completion_gap_ids:
         completion_gaps = [gap for gap in canonical_recorded_gaps if gap.gap_id in completion_gap_ids]
         completion_prompt = render_prompt(
             "pr.adversarial_validation_gap_completion",
@@ -6228,7 +6388,7 @@ def run_adversarial_validation(
         observations_prebound = True
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
         _record_bounded_observation_deferrals(result.requirement_observations, retained_observations, selected_observations)
-        if native_recovery_continuation is not None:
+        if native_recovery_continuation is not None or bounded_turn:
             # The original focused execution and one final adjudication spend
             # this continuation. Independent observation budgets do not reset.
             selected_observations = []
@@ -6572,6 +6732,8 @@ def run_adversarial_validation(
         result.reviewer_session_registry = registry
         if not defer_session_persistence:
             registry.save(checkpoint)
+            if followup is not None and not checkpoint.last_head_sha:
+                retained_registry_state = asdict(checkpoint)
 
     discussion_digests = {thread.thread_id: thread.discussion_evidence_digest for thread in claimed_review_threads}
     result.thread_dispositions = [

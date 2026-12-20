@@ -736,7 +736,7 @@ class BackendManager(LLMBackendManagerBase):
         backend_type = str(getattr(config, "backend_type", "") or backend_name)
         return backend_name, backend_type, str(getattr(client, "model_name", "") or "")
 
-    def continue_session(self, session_id: str, prompt: str, is_noedit: bool = False) -> str:
+    def continue_session(self, session_id: str, prompt: str, is_noedit: bool = False, *, single_delivery: bool = False) -> str:
         """Ask the current client to continue an opaque session explicitly.
 
         Every explicit continuation is fail-closed. A fresh task or another
@@ -767,6 +767,7 @@ class BackendManager(LLMBackendManagerBase):
                 temp_env_cls=contextlib.nullcontext,
                 session_id=session_id,
                 requested_noedit=is_noedit,
+                single_delivery=single_delivery,
             )
             self._last_continue_session_resumed = True
             return str(output)
@@ -843,6 +844,7 @@ class BackendManager(LLMBackendManagerBase):
         temp_env_cls: Callable[[Dict[str, str]], Any],
         session_id: Optional[str] = None,
         requested_noedit: bool = False,
+        single_delivery: bool = False,
     ) -> str:
         """
         Execute a backend client while honoring provider rotation rules.
@@ -1173,7 +1175,7 @@ class BackendManager(LLMBackendManagerBase):
                         except Exception as e:
                             logger.warning(f"Failed to record review interaction failure: {e}")
 
-                    if isinstance(exc, AutoCoderUsageLimitError) and not checkpoint_started:
+                    if isinstance(exc, AutoCoderUsageLimitError) and not checkpoint_started and not single_delivery:
                         if backend_has_providers and provider_count > 1 and provider_attempts < provider_count - 1:
                             if not new_work_allowed():
                                 raise
