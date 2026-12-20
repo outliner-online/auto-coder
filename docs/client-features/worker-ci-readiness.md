@@ -36,3 +36,52 @@ an unrelated completion, a changed head or base, or an invalidated claim
 also suppress readiness. The optional evaluator preserves the ordinary
 PR route and its diagnostics. Wire-level regression coverage lives in
 `tests/test_ci_ready_evaluation.py` and `tests/test_pr_ci_diagnostic_reads.py`.
+
+## Worker activation and retention
+
+Set `AUTO_CODER_CI_READY_ENABLED=1` only on the intended worker. The default
+is off. Continue using the worker's existing authenticated GitHub webhook
+and credentials. No subscription, dashboard request or management operation
+enables worker evaluation. Keep the native invalidation database on persistent
+storage. Its location follows `AUTO_CODER_INVALIDATION_DB` and otherwise
+defaults to `~/.auto-coder/entity-invalidations.sqlite3`.
+
+An accepted CI webhook first commits the existing delivery record and watch
+obligations. When enabled, the worker also retains the minimum operation
+fields needed to correlate a completion. SHA-only receipts still require
+the queue's existing PR routing. The active processing claim takes the newly
+promoted rows once. Even a claim stopped before ordinary CI consumes that
+opportunity. A timer, scan or reconnect cannot spend it later.
+
+The worker compares the active claim and its unique token, the persistent
+PR delivery journal, the raw head delivery journal and the pending CI batch.
+The final comparison, event insertion and positive decision share one short
+SQLite writer transaction. All GitHub work takes place outside that transaction.
+Each repository, PR and head receives one immutable event ID, UTC occurrence
+time and 1-based position. A same-head positive after a rerun uses that same
+record, including after a clean restart. A new head receives its own position.
+
+An accepted invalidation fences delivery immediately, including before a CI
+batch becomes due. The ordinary strict PR path also revokes a superseded,
+retargeted, closed, merged or confirmed absent subject before author filtering.
+A fresh positive is necessary for release. Loss of operation evidence, native
+history, event continuity or the open worker's database identity prevents
+confirmation. Keep the entire SQLite database and journal together during
+recovery. Recreating a lost database starts a new source and invalidates old
+cursors. There is no subscriber replay of a lost history.
+
+## Local delivery view
+
+The private worker reader exposes a repository-bound source and high-water
+position, ordered pages of at most 50 retained events, and a check of one
+exact event. Pages include fenced events so a consumer can retain unresolved
+work. Registration starts at the current watermark. A known stale event
+returns false. An unknown event, mismatched cursor or unavailable history
+raises `ReadyUnavailable`. Readers open SQLite read-only and make no network
+request. The worker never receives a subscription credential.
+
+The PR detail stage `pr.ci-readiness` reports a local retention result.
+Callback acknowledgement and confirmation from a client are independent.
+See `tests/test_ci_ready_store.py` for concurrency, recovery and failure
+controls, and `tests/test_ci_ready_worker.py` for signed HTTP intake, wire
+cost, acceptance during final verification and the mounted dashboard.

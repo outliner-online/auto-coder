@@ -10,6 +10,8 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
 
 from .automation_engine import AutomationEngine
+from .ci_ready import ci_ready_enabled
+from .ci_ready_evaluation import completion_from_delivery
 from .dashboard import init_dashboard
 from .dashboard_adjudication import init_dashboard_adjudication
 from .decomposition_validation_lifecycle import DECOMPOSITION_FINDINGS_MARKER
@@ -261,6 +263,10 @@ async def process_github_payload(
         attempt = container.get("run_attempt")
         job_id = container.get("id") if event_type == "workflow_job" else None
         conclusion = container.get("conclusion")
+        completion = None
+        source = payload.get("repository")
+        if ci_ready_enabled() and isinstance(source, Mapping) and source.get("full_name") == repo_name and head_sha:
+            completion = completion_from_delivery(repo_name, delivery_id, event_type or "", action if isinstance(action, str) else None, container)
         delivery = CIWebhookDelivery(
             repo_name,
             delivery_id,
@@ -273,6 +279,7 @@ async def process_github_payload(
             attempt if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0 else None,
             str(job_id) if isinstance(job_id, int) and not isinstance(job_id, bool) and job_id > 0 else None,
             conclusion if isinstance(conclusion, str) else None,
+            completion=completion,
         )
         try:
             accepted = await asyncio.to_thread(

@@ -9,7 +9,8 @@ import httpx
 import pytest
 
 from auto_coder.automation_config import AutomationConfig
-from auto_coder.ci_ready_evaluation import ReadinessEvaluation, ReadyBatch, ReadyTarget, completion_from_delivery
+from auto_coder.ci_ready import ReadyBatch, ReadyTarget
+from auto_coder.ci_ready_evaluation import ReadinessEvaluation, completion_from_delivery
 from auto_coder.github_ci_observer import ci_read_phase, end_ci_read_phase
 from auto_coder.pr_progress_policy import CIEvidenceState, ProgressPhase, PRProgressInputs, PRProgressScope, select_pr_progress
 from auto_coder.util.gh_cache import GitHubClient
@@ -240,3 +241,12 @@ def test_branch_refusal_allows_an_independent_pr_without_retry(ready_wire):
     wire.pr["number"] = 8
     assert evaluate(client, number=8)[-1] is not None
     assert wire.sent[-1] == ("pulls/8", 1)
+
+
+def test_truncated_second_check_page_cannot_be_treated_as_a_complete_inventory(ready_wire):
+    client, wire = ready_wire
+    wire.checks.extend({**CHECK, "id": i + 1000, "name": f"extra-{i}"} for i in range(100))
+    wire.partial = "checks"
+    _, progress, _, verdict = evaluate(client)
+    assert progress.ci_state is CIEvidenceState.UNAVAILABLE and verdict is None
+    assert wire.sent == INVENTORY + [(f"commits/{HEAD}/check-runs", 2)]

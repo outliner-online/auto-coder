@@ -29,6 +29,8 @@ from .adversarial_validation_scheduler import AdversarialValidationScheduler
 from .automation_config import AutomationConfig, Candidate, CandidateProcessingResult, ExplicitTargetOutcome, ProcessResult, PRProcessingOutcome
 from .backend_manager import LLMBackendManager, get_llm_backend_manager, run_llm_prompt
 from .candidate_queue import CandidateQueue
+from .ci_ready import ci_ready_enabled
+from .ci_ready_evaluation import worker_readiness
 from .claude_followup_waits import get_claude_followup_wait_store
 from .codex_retry_reconciliation import CodexRetryReconciler
 from .decomposition_analyzer import DecompositionIssue
@@ -8226,13 +8228,15 @@ class AutomationEngine:
 
             jules_mode = is_cloud_mode_enabled(repo_name=repo_name) or is_jules_mode_enabled(repo_name=repo_name)
 
-        return self._process_single_candidate_unified(
-            repo_name,
-            candidate,
-            self.config,
-            jules_mode=jules_mode,
-            origin=origin,
-        )
+        readiness = worker_readiness(self.invalidations.readiness, candidate.ready_target, candidate.invalidation_generation) if ci_ready_enabled() and candidate.type == "pr" and candidate.ready_target is not None and candidate.invalidation_generation is not None else nullcontext()
+        with readiness:
+            return self._process_single_candidate_unified(
+                repo_name,
+                candidate,
+                self.config,
+                jules_mode=jules_mode,
+                origin=origin,
+            )
 
     def _future_issue_admission_deferral(self, repo_name: str, issue_number: int) -> PendingObligation | None:
         """Return the target's retained admission deadline while it is closed."""
@@ -9374,6 +9378,7 @@ class AutomationEngine:
 
             if target_type == "pr":
                 # Get PR data
+                readiness = self.invalidations.readiness if propagate_errors and ci_ready_enabled() else None
                 # repo = self.github.get_repository(repo_name)
                 # pr = repo.get_pull(number)
                 if propagate_errors:
@@ -9385,6 +9390,8 @@ class AutomationEngine:
                         pr = self.github.get_pull_request_metadata_strict(repo_name, number)
                     except httpx.HTTPStatusError as error:
                         if error.response.status_code == 404:
+                            if readiness is not None:
+                                readiness.observe(repo_name, number, None)
                             if self.config.development_pr_admission is not None:
                                 raise DevelopmentAdmissionRefused("Admitted development PR is absent or unavailable") from error
                             if self.config.review_without_merge_pr_url:
@@ -9404,6 +9411,7 @@ class AutomationEngine:
                         raise
                 else:
                     pr = self.github.get_pull_request(repo_name, number)
+                ready_target = readiness.observe(repo_name, number, pr) if readiness is not None else None
                 if self.config.development_pr_admission is not None:
                     self.config.development_pr_admission.require(repo_name, number, pr)
                 pr_data = self.github.get_pr_details(pr) if pr else None
@@ -9452,6 +9460,7 @@ class AutomationEngine:
                     branch_name=branch_name,
                     related_issues=related_issues,
                     approval_wait_key=approval_wait_key,
+                    ready_target=ready_target,
                 )
             elif target_type == "issue":
                 if propagate_errors:

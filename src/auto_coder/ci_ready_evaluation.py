@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .ci_observation import CheckObservation, CIObservationSnapshot, NativeCheckRun, WorkflowObservation
+from .ci_ready import Completion, ReadyBatch, ReadyEvent, ReadyTarget, ReadyVerdict
+from .ci_ready_store import CIReadyStore
 from .github_ci_observer import has_ci_read_phase, is_current_ci_observation
 from .logger_config import get_logger
 from .pr_progress_policy import CIEvidenceState, ProgressRoute, PRProgressDecision
@@ -16,44 +20,6 @@ from .util.gh_cache import GitHubClient
 
 logger = get_logger(__name__)
 _ACCEPTED = {"success", "neutral", "skipped"}
-
-
-@dataclass(frozen=True)
-class ReadyTarget:
-    repository: str
-    pr_number: int
-    head_sha: str
-    branch: str
-
-    @classmethod
-    def from_pr(cls, repository: str, number: int, pr: Mapping) -> ReadyTarget | None:
-        """Use the canonical base repository from a strict open PR read."""
-        if type(pr.get("number")) is not int or pr.get("number") != number or number <= 0 or pr.get("state") != "open" or pr.get("merged") is not False:
-            return None
-        head, base = pr.get("head"), pr.get("base")
-        if not isinstance(head, Mapping) or not isinstance(base, Mapping):
-            return None
-        sha, branch, origin = head.get("sha"), base.get("ref"), base.get("repo")
-        if not isinstance(origin, Mapping) or origin.get("full_name") != repository or not isinstance(branch, str) or not branch.strip():
-            return None
-        if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
-            return None
-        return cls(repository, number, sha, branch)
-
-
-@dataclass(frozen=True)
-class Completion:
-    """A native delivery may identify an operation. Its result is never sufficient."""
-
-    delivery_id: str
-    kind: str
-    operation: int
-    context: str
-    publisher: int | None
-    conclusion: str
-    run_id: int | None = None
-    run_attempt: int | None = None
-    job_id: int | None = None
 
 
 def completion_from_delivery(repository: str, delivery_id: str, kind: str, action: str | None, data: Mapping) -> Completion | None:
@@ -81,21 +47,6 @@ def completion_from_delivery(repository: str, delivery_id: str, kind: str, actio
             if match and int(match[1]) < 2**63:
                 return Completion(delivery_id, kind, int(match[1]), name, 15368, conclusion, run, attempt, operation)
     return None
-
-
-@dataclass(frozen=True)
-class ReadyBatch:
-    target: ReadyTarget
-    generation: int
-    token: str
-    completions: tuple[Completion, ...]
-
-
-@dataclass(frozen=True)
-class ReadyVerdict:
-    batch: ReadyBatch
-    completion: Completion
-    verified_at: str
 
 
 def _matches_check(completion: Completion, check: NativeCheckRun, snapshot: CIObservationSnapshot) -> bool:
@@ -184,3 +135,47 @@ class ReadinessEvaluation:
         if ReadyTarget.from_pr(target.repository, target.pr_number, final) != target:
             return None
         return ReadyVerdict(self.batch, completion, datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"))
+
+
+@dataclass(frozen=True)
+class ReadinessObservation:
+    status: str
+    event: ReadyEvent | None = None
+
+
+_active: ContextVar[tuple[CIReadyStore, ReadinessEvaluation] | None] = ContextVar("ci_readiness", default=None)
+
+
+@contextmanager
+def worker_readiness(store: CIReadyStore | None, target: ReadyTarget, generation: int) -> Iterator[None]:
+    """Limit the optional observer to one ordinary, claimed single-PR handler."""
+    active = None
+    try:
+        if store is not None and (batch := store.take(target, generation)):
+            active = store, ReadinessEvaluation(batch, store.current)
+    except Exception as exc:
+        logger.warning("CI readiness admission unavailable ({})", type(exc).__name__)
+    token = _active.set(active)
+    try:
+        yield
+    finally:
+        _active.reset(token)
+
+
+def observe_readiness(client: GitHubClient, repository: str, pr: Mapping, progress: PRProgressDecision, snapshot: CIObservationSnapshot | None) -> ReadinessObservation | None:
+    active = _active.get()
+    if active is None:
+        return None
+    store, evaluation = active
+    target = evaluation.batch.target
+    try:
+        if ReadyTarget.from_pr(repository, target.pr_number, pr) != target:
+            return ReadinessObservation("changed")
+        verdict = evaluation.decide(client, progress, snapshot)
+        if verdict is None:
+            return ReadinessObservation("unconfirmed")
+        event = store.publish(verdict)
+        return ReadinessObservation("retained", event) if event is not None else ReadinessObservation("superseded")
+    except Exception as exc:
+        logger.warning("CI readiness retention unavailable ({})", type(exc).__name__)
+        return ReadinessObservation("unavailable")

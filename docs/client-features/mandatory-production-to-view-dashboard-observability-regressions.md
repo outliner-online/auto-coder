@@ -1,5 +1,13 @@
 # Mandatory production-to-view dashboard observability regressions
 
+The opt-in worker decision for required CI adds `pr.ci-readiness` to the
+existing PR detail view. `tests/test_ci_ready_worker.py` follows a signed
+delivery into the real handler and mounted projection and checks suppressed
+and unavailable outcomes. The stage reports only local retention. Callback
+acknowledgement and client confirmation remain separate. See
+[`worker-ci-readiness.md`](worker-ci-readiness.md) for activation and
+`docs/dashboard-observability.md` for the trace contract and bounded command.
+
 Exact manual Issue publication recovery and automatic remote-head deferral retain
 `issue.local-publication-finalization`. The generic detail view projects actual
 completed/deferred outcomes; association never implies review, CI or merge

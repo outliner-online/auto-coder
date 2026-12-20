@@ -15,6 +15,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
+from .ci_ready import Completion
+from .ci_ready_store import CIReadyStore
 from .issue_provider_deferral import IssueProviderReadDeferral
 from .logger_config import get_logger
 
@@ -179,6 +181,7 @@ class CIWebhookDelivery:
     run_attempt: Optional[int] = None
     job_id: Optional[str] = None
     conclusion: Optional[str] = None
+    completion: Optional[Completion] = None
 
 
 class DurableInvalidationQueue:
@@ -398,6 +401,7 @@ class DurableInvalidationQueue:
             pass  # Optional negative-reuse indexing cannot gate queue initialization.
         self._reconcile_ci_correlations()
         self._queue_path = path.absolute()
+        self.readiness = CIReadyStore.open(self._queue_path)
         self._ci_waits_available = str(path) != ":memory:" and bool(self._with_ci_waits(lambda _: True, initialize=True))
 
     def _with_ci_waits(self, operation: Callable[[sqlite3.Connection], _WaitResult], *, initialize: bool = False) -> Optional[_WaitResult]:
@@ -699,7 +703,9 @@ class DurableInvalidationQueue:
                     evict_github_entity_cache(delivery.repository, "pr", number)
             except Exception as exc:
                 logger.debug(f"Failed to evict locally routed CI PR cache: {exc}")
-            return True
+        if self.readiness is not None and delivery.completion is not None:
+            self.readiness.retain(delivery.repository, delivery.pull_request_numbers, delivery.completion)
+        return True
 
     def ci_recovery_signal_state(self, repository: str, head_sha: str) -> tuple[bool, bool]:
         """Report delivered event capability and a retained cancellation signal.
@@ -1269,6 +1275,10 @@ class DurableInvalidationQueue:
                 )
                 if cursor.rowcount == 0:
                     return InvalidationTransition(False, None)
+            elif identity.entity_type == "pr" and self.readiness is not None:
+                # Keep this fence and the native queue upsert atomic. It runs
+                # first so even an optional SQL failure cannot roll back work.
+                self.readiness.fence_local(self._connection, identity.repository, identity.number)
             existing = self._connection.execute(
                 "SELECT state FROM entity_invalidations WHERE repository = ? AND entity_type = ? AND entity_number = ?",
                 (identity.repository, identity.entity_type, identity.number),
@@ -1409,7 +1419,9 @@ class DurableInvalidationQueue:
             )
             if cursor.rowcount and identity.entity_type == "pr":
                 self._clear_ci_wait(identity.repository, identity.number)
-            return cursor.rowcount == 1
+        if cursor.rowcount and identity.entity_type == "pr" and self.readiness is not None:
+            self.readiness.begin(identity.repository, identity.number, claim.generation)
+        return cursor.rowcount == 1
 
     @contextmanager
     def latest_processing_claim(self, claim: ClaimedInvalidation) -> Iterator[bool]:

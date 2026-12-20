@@ -1891,6 +1891,25 @@ regression `test_new_nonpassing_ci_observation_after_validation_blocks_merge` in
 `tests/test_adversarial_validation_pr_flow.py` proves that a validator-accepted
 replacement observation is applied again at the outer merge gate.
 
+The opt-in worker readiness observer (#3326, #3329) adds the
+`pr.ci-readiness` stage under an ordinary PR execution only for a claimed
+webhook batch with a candidate completion. The existing PR detail renderer
+shows `required CI readiness`. Facts identify the PR, examined head and
+local status. A retained decision has a stable opaque event ID and
+`completed` outcome. A changed target, unconfirmed decision or superseded
+publication is `skipped`. Failed retention is `unknown`. The stage says
+nothing about delivery, a client wake, review, CI dispatch or merge.
+Missing diagnostics supply no evidence. The existing best-effort PR recorder
+keeps the original processing route independent of trace availability.
+
+`bash scripts/test.sh --ci-tests-only tests/test_ci_ready_worker.py` drives
+signed HTTP intake through strict PR creation, the ordinary handler and
+mounted detail projection. It also counts actual governed requests, exercises
+an accepted head change during final verification and checks that neither
+unavailable storage nor a branch refusal changes the original review route.
+`bash scripts/test.sh --ci-tests-only tests/test_ci_ready_store.py` covers
+the distinct native ledger, restart, concurrency and lost-history boundaries.
+
 Ordinary entry no longer emits a diagnostic-only CI observation (#3125).
 The duplicate legacy `CI Status` summary is also absent. The retained production
 observer still emits `pr.ci-observation` with exact head, cycle, invalidation
