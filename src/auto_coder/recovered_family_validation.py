@@ -52,6 +52,7 @@ class _RecoveredFamilyPhase(FamilyRoutingPass):
         self.read_generation: int | None = None
         self.work_path: Path | None = None
         self.failed = False
+        self.confirmed = False
 
     def _receipts(self, store: ManagedFamilyStore, plan: FamilyPlan) -> _FamilyReceipts:
         return _RecoveredReceipts(store, plan, self)
@@ -107,6 +108,7 @@ class _RecoveredFamilyPhase(FamilyRoutingPass):
             if gate is None or not gate.eligible:
                 raise FamilyDeferred(gate.reason if gate is not None else "Recovered publication family disappeared")
             self._current(store, self.plan)
+            self.confirmed = True
 
     def invalidate(self, plan: FamilyPlan | None = None) -> None:
         self.failed = True
@@ -117,18 +119,23 @@ _phase: ContextVar[_RecoveredFamilyPhase | None] = ContextVar("recovered_publica
 
 
 @contextmanager
-def recovered_publication_family_phase(github, repository: str, issue: int) -> Iterator[None]:
+def recovered_publication_family_phase(github, repository: str, issue: int) -> Iterator[_RecoveredFamilyPhase | None]:
     """Create evidence internally; callers cannot supply a snapshot or verdict."""
     capable = callable(getattr(github, "authority_key_for", None)) and hasattr(github, "_issue_read_lock") and hasattr(github, "_issue_read_generation")
     if not capable:
         # Lightweight ports retain every original independent native check.
-        yield
+        yield None
         return
     phase = _RecoveredFamilyPhase(github, repository, issue)
     token = _phase.set(phase)
     try:
-        yield
-        phase.confirm()
+        yield phase
+        # The final native PR read can block or invalidate the reader after
+        # the closing graph scan. Never renew the proof at this boundary.
+        if phase.plan is not None:
+            if not phase.confirmed:
+                raise FamilyDeferred("Recovered publication closing validation unavailable")
+            phase._current(ManagedFamilyStore(), phase.plan)
     finally:
         phase.invalidate()
         _phase.reset(token)

@@ -241,7 +241,7 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
     from .managed_implementation_contract import reuse_verified_implementation_artifacts
     from .recovered_family_validation import recovered_publication_family_phase
 
-    with recovered_publication_family_phase(github, repository, record.target_number), reuse_verified_implementation_artifacts():
+    with recovered_publication_family_phase(github, repository, record.target_number) as phase, reuse_verified_implementation_artifacts():
         contract = current_job_contract(github, record)
         current = contracts.resolve_pr(repository, number, require_managed=True)
         if current is None or current.adoption != contract.adoption or current.binding != role:
@@ -286,26 +286,28 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
             origin = "operator-recovery-continuation"
         if current_job_contract(github, record) != contract or contracts.resolve_pr(repository, number, require_managed=True) != current:
             raise ValueError("Manual publication managed assignment changed during validation")
-    if slots.owner_incarnation(owner) != record.owner_incarnation or slots.implementation_generation(owner) != record.owner_generation:
-        raise ValueError("Manual publication owner changed during validation")
-    snapshot = slots.snapshot()
-    if not isinstance(snapshot, ImplementationSlotSnapshot) or not any(item.owner == owner and number in item.implementation_prs for item in snapshot.owners):
-        raise ValueError("Manual publication owner association changed during validation")
-    # The closing native family scan is an independent observation. Recheck
-    # local authority after it, before exposing any non-Jules provenance.
-    state = contracts.work.work(repository, record.target_number)
-    identity = IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt)
-    if (
-        state.terminal
-        or state.adopted != contract.adoption
-        or contracts.dispatch_guard.inspect(identity, import_legacy=False) != admission
-        or store.get(record.job_id) != record
-        or contracts.work.implementation_attempt_adoption(repository, record.target_number, record.upstream_attempt, record.upstream_incarnation) != contract.adoption.adoption_id
-    ):
-        raise ValueError("Manual publication authority changed during closing validation")
-    if CodexPrAttributionRepository(repository).get(number).disposition is not AttributionDisposition.UNRESOLVED:
-        raise ValueError("Manual publication provider provenance changed during validation")
-    validate_publication_receipts(store, record, number)
-    if native_head() != observed or ledger.get_by_pr(number).binding != role or store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") != receipt or store.get_execution_result_artifact(record.job_id, record.execution_incarnation) != artifact:
-        raise ValueError("Manual publication identity changed during provenance validation")
+        if phase is not None:
+            phase.confirm()
+        if slots.owner_incarnation(owner) != record.owner_incarnation or slots.implementation_generation(owner) != record.owner_generation:
+            raise ValueError("Manual publication owner changed during validation")
+        snapshot = slots.snapshot()
+        if not isinstance(snapshot, ImplementationSlotSnapshot) or not any(item.owner == owner and number in item.implementation_prs for item in snapshot.owners):
+            raise ValueError("Manual publication owner association changed during validation")
+        # The closing native family scan is an independent observation. Recheck
+        # local authority after it, before exposing any non-Jules provenance.
+        state = contracts.work.work(repository, record.target_number)
+        identity = IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt)
+        if (
+            state.terminal
+            or state.adopted != contract.adoption
+            or contracts.dispatch_guard.inspect(identity, import_legacy=False) != admission
+            or store.get(record.job_id) != record
+            or contracts.work.implementation_attempt_adoption(repository, record.target_number, record.upstream_attempt, record.upstream_incarnation) != contract.adoption.adoption_id
+        ):
+            raise ValueError("Manual publication authority changed during closing validation")
+        if CodexPrAttributionRepository(repository).get(number).disposition is not AttributionDisposition.UNRESOLVED:
+            raise ValueError("Manual publication provider provenance changed during validation")
+        validate_publication_receipts(store, record, number)
+        if native_head() != observed or ledger.get_by_pr(number).binding != role or store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") != receipt or store.get_execution_result_artifact(record.job_id, record.execution_incarnation) != artifact:
+            raise ValueError("Manual publication identity changed during provenance validation")
     return f"{origin}:{record.job_id}"
