@@ -211,6 +211,7 @@ from .review_thread_validation import (
     retry_pending_stale_review_thread_rollbacks,
     substantive_discussion_digest,
 )
+from .reviewer_followup import ReviewerFollowup
 from .reviewer_session_registry import ReviewerSessionRegistry
 from .runtime_locks import LockAcquisitionTimeout, ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
@@ -8818,6 +8819,7 @@ def _coordinate_pr_review(
                                             read_initial_ci_status=lambda: _check_github_actions_status(repo_name, pr_data, config, github_client),
                                             refresh_ci_status=lambda: _refresh_adversarial_ci_status(repo_name, pr_data, config, github_client),
                                             closure_input=closure_input,
+                                            followup=ReviewerFollowup(attempt_repository, attempt.attempt_id),
                                             **native_arguments,
                                         )
                                         observed_validation_result = val_result

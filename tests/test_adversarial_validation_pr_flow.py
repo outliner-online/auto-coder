@@ -3713,7 +3713,12 @@ class TestAdversarialValidationPRFlow:
             read_initial_ci_status=ANY,
             refresh_ci_status=ANY,
             closure_input=None,
+            followup=ANY,
         )
+        channel = mock_run_validation.call_args.kwargs["followup"]
+        registered = channel.attempts.get(channel.attempt_id)
+        assert channel.attempts.repo_name == "owner/repo"
+        assert (registered.pr_number, registered.head_sha) == (100, current_sha)
         mock_merge_pr.assert_called_once()
 
     @pytest.mark.usefixtures("merge_specification")
