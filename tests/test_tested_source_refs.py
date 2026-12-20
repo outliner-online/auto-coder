@@ -982,3 +982,62 @@ def test_image_verification_cli_consumes_exact_recorded_main_push(tmp_path, monk
         with pytest.raises(SourceEvidenceError, match=reason):
             publication_main()
     assert remote.requests and {method for method, _ in remote.requests} == {"GET"}
+
+
+@pytest.mark.parametrize("branch", ["release/20260907T174912JST-r42", "main"])
+def test_push_profile_and_publication_for_identical_commit(branch, monkeypatch, tmp_path):
+    from pathlib import PurePosixPath
+
+    workflow = yaml.safe_load(Path(WORKFLOW_PATH).read_text())
+    assert any(PurePosixPath(branch).match(pattern) for pattern in workflow["on"]["push"]["branches"])
+    for job in workflow["jobs"].values():
+        checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+        assert checkout["with"]["ref"] == "${{ github.sha }}"
+    evidence = FakeShardEvidence(tmp_path)
+    assert evidence.event_name == "push" and evidence.source_sha == SHA
+    assert run_production_aggregate_decision(monkeypatch, workflow, "success", evidence) == ("completed", "success")
+    publisher_config = yaml.safe_load(Path(".github/workflows/publish-tested-source.yml").read_text())
+    gate = publisher_config["jobs"]["publish-tested-source"]["if"]
+    event = {"event": "push", "head_branch": branch, "head_sha": SHA}
+    conditions = [condition.split(" == ") for condition in gate.split(" && ")]
+    assert all(event[key.removeprefix("github.event.workflow_run.")] == value.strip("'") for key, value in conditions) == (branch == "main")
+    beta = yaml.safe_load(Path(".github/workflows/publish-beta.yml").read_text())
+    assert beta["on"] == {"workflow_dispatch": None}
+    assert beta["jobs"]["build-tested-artifact"]["if"] == "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+
+
+@pytest.mark.parametrize("defect", ["none", "repository", "workflow_id", "path", "pull_request", "workflow_dispatch", "main", "other-commit", "cancelled", "pending", "attempt", "missing", "failed", "mixed", "wrong-job-sha", "wrong-run", "partial"])
+def test_maintenance_attempt_readback(defect):
+    from auto_coder.maintenance_push import verify_push
+
+    repo, branch = "owner/repo", "release/20260907T174912JST-r42"
+    result = {"repository": {"full_name": repo}, "id": 17, "run_attempt": 2, "workflow_id": 42, "path": WORKFLOW_PATH, "name": "Test Source for Runtime", "event": "push", "head_branch": branch, "head_sha": SHA, "status": "completed", "conclusion": "success"}
+    jobs = [{"name": name, "run_id": 17, "run_attempt": 2, "head_sha": SHA, "head_branch": branch, "status": "completed", "conclusion": "success"} for name in sorted(REQUIRED_JOBS)]
+    result.update(
+        {
+            "repository": {"repository": {"full_name": "other/repo"}},
+            "workflow_id": {"workflow_id": 43},
+            "path": {"path": "other"},
+            "pull_request": {"event": "pull_request"},
+            "workflow_dispatch": {"event": "workflow_dispatch"},
+            "main": {"head_branch": "main"},
+            "other-commit": {"head_sha": OTHER_SHA},
+            "cancelled": {"conclusion": "cancelled"},
+            "pending": {"status": "in_progress"},
+            "attempt": {"run_attempt": 1},
+        }.get(defect, {})
+    )
+    jobs[0].update({"failed": {"conclusion": "failure"}, "mixed": {"run_attempt": 1}, "wrong-job-sha": {"head_sha": OTHER_SHA}, "wrong-run": {"run_id": 18}}.get(defect, {}))
+    if defect == "missing":
+        jobs.pop()
+
+    class Actions:
+        def request(self, method, path):
+            assert method == "GET"
+            return GitDataResponse(200, {"actions/workflows/test-source-for-runtime.yml": {"path": WORKFLOW_PATH, "id": 42}, "actions/runs/17/attempts/2": result, "actions/runs/17/attempts/2/jobs?per_page=100": {"total_count": len(jobs) + int(defect == "partial"), "jobs": jobs}}[path])
+
+    if defect == "none":
+        assert verify_push(Actions(), repo, branch, SHA, 17, 2) == f"https://github.com/{repo}/actions/runs/17/attempts/2"
+    else:
+        with pytest.raises(SourceEvidenceError):
+            verify_push(Actions(), repo, branch, SHA, 17, 2)
