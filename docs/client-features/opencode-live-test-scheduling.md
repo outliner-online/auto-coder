@@ -124,3 +124,33 @@ Actions run; the subsequent measured runs are reported above.
 This changes test orchestration only. Production processing origins, admission
 gates, provider routing, structured trace events, and dashboard projections are
 unchanged, so no dashboard observability update is required.
+
+## Early scheduling of long container checks
+
+For #3002, [job 156042181464](https://github.com/outliner-online/auto-coder/actions/runs/50570842683/job/156042181464)
+on attempt 1 queued for 7 seconds and ran for 690 seconds. Setup occupied
+94 seconds including 72 seconds preparing the image. The live command took
+593 seconds. All 34 tests passed in a single job with four workers and no
+workflow rerun or reported retry-exhaustion skips. Successful internal CLI
+retries have no separate timestamps, so their elapsed time remains inside
+the measured calls.
+
+The runtime authentication case took 229.27 seconds and finished only
+18 seconds before the final test. The controlled-provider task took
+161.80 seconds. Both run in independent containers with separate local
+provider instances. The first two-case experiment
+([job 156046181610](https://github.com/outliner-online/auto-coder/actions/runs/50572103245/job/156046181610))
+queued for 40 seconds and took 828 seconds. Setup took 92 seconds including
+66 seconds for the image. The test command took 731 seconds. All 34 cases
+passed. Authentication finished earlier, but the private repository
+checkpoint took 138.79 seconds at the end, with two workers already idle.
+These measurements did not demonstrate an overall improvement.
+
+The revised schedule starts all three independent container checks early.
+In the dedicated live profile, pytest places them at zero-based positions
+0, 2 and 4 after marker selection.
+The pinned load scheduler initially assigns two consecutive items to each
+worker even with a maximum scheduling chunk of one. These positions start
+different workers. All remaining items keep their relative order, including
+new cases and parameterized profiles. The existing completeness check,
+image preparation, native exits, retries and upload paths remain in force.
