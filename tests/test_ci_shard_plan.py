@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -16,7 +18,7 @@ from scripts.plan_ci_shards import _collect
 from auto_coder.ci_duration_profile import BatchOrigin, DurationSample, ExecutionOrigin, ProfileIdentity
 from auto_coder.ci_duration_profile import _digest as native_digest
 from auto_coder.ci_duration_profile import _utc
-from auto_coder.ci_shard_plan import SOURCE_SHARD_CAP, ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
+from auto_coder.ci_shard_plan import SOURCE_SHARD_CAP, SOURCE_TARGET_MS, TARGET_MS, ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -190,15 +192,162 @@ def test_more_than_twelve_groups_binary_searches_smallest_capacity() -> None:
     assert Counter(node for group in shards for node in group["nodeids"]) == Counter(inventory)
 
 
-def test_source_cap_allows_eighteen_groups_without_changing_generic_plans() -> None:
-    inventory = tuple(f"test.py::test_{position}" for position in range(18))
+def test_source_cap_allows_twenty_eight_groups_without_changing_generic_plans() -> None:
+    inventory = tuple(f"test.py::test_{position}" for position in range(SOURCE_SHARD_CAP))
     estimates = [{"nodeid": node, "estimated_ms": 420_000} for node in inventory]
 
     source_shards, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP)
 
-    assert len(source_shards) == 18
+    assert len(source_shards) == SOURCE_SHARD_CAP
     assert capacity == 420_000 and not limited
     assert Counter(node for group in source_shards for node in group["nodeids"]) == Counter(inventory)
+
+
+def test_source_target_rebalances_independent_work_across_twenty_eight_shards() -> None:
+    inventory = tuple(f"test.py::test_{position}" for position in range(SOURCE_SHARD_CAP))
+    estimates = [{"nodeid": node, "estimated_ms": 300_000} for node in inventory]
+
+    source_shards, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=SOURCE_TARGET_MS)
+
+    assert len(source_shards) == SOURCE_SHARD_CAP
+    assert capacity == SOURCE_TARGET_MS and not limited
+    assert Counter(node for group in source_shards for node in group["nodeids"]) == Counter(inventory)
+
+
+def test_source_cli_produces_twenty_eight_complete_assignments(tmp_path: Path) -> None:
+    source = """\
+import pytest
+
+@pytest.mark.parametrize("value", range(28))
+def test_parameterized(value):
+    assert value >= 0
+"""
+    project, context_path, context = _project(tmp_path, source=source)
+    inventory = tuple(f"tests/test_sample.py::test_parameterized[{position}]" for position in range(SOURCE_SHARD_CAP))
+    snapshot, provenance = _bootstrap_snapshot(tmp_path, {node: 300.0 for node in inventory})
+    plan_path = tmp_path / "source-plan.json"
+    completed = _run(
+        project,
+        str(ROOT / "scripts/plan_ci_shards.py"),
+        "--context",
+        str(context_path),
+        "--duration-policy",
+        "source-required-v1",
+        "--bootstrap-duration-snapshot",
+        str(snapshot),
+        "--bootstrap-duration-provenance",
+        str(provenance),
+        "--output",
+        str(plan_path),
+        "--log-dir",
+        str(tmp_path / "logs"),
+        "--",
+        *context.pytest_args,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    verified, raw_plan = read_plan(plan_path)
+    payload = json.loads(raw_plan)
+    semantic = payload["semantic"]
+    assert verified.inventory == inventory
+    assert semantic["budget_ms"] == SOURCE_TARGET_MS
+    assert semantic["shard_cap"] == SOURCE_SHARD_CAP
+    assert semantic["effective_capacity_ms"] == SOURCE_TARGET_MS
+    assert not semantic["capacity_limited"]
+    assert verified.shards == tuple((node,) for node in inventory)
+
+
+def test_source_cap_splits_the_observed_cap_limited_critical_work() -> None:
+    """The raised cap must change a workload for which eighteen was ineffective."""
+    inventory = tuple(f"test.py::test_{position}" for position in range(28))
+    estimates = [{"nodeid": node, "estimated_ms": 300_000} for node in inventory]
+
+    previous, previous_capacity, previous_limited = allocate(inventory, estimates, shard_cap=18, target_ms=SOURCE_TARGET_MS)
+    rebalanced, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=SOURCE_TARGET_MS)
+
+    assert previous_limited and previous_capacity == 600_000
+    assert len(previous) == 14
+    assert not limited and capacity == SOURCE_TARGET_MS
+    assert len(rebalanced) == SOURCE_SHARD_CAP
+    assert [node for shard in rebalanced for node in shard["nodeids"]] == list(inventory)
+
+
+def test_recorded_source_plan_rebalances_the_observed_native_critical_shard() -> None:
+    evidence_path = ROOT / "tests/data/complete-source-cap-rebalance-48342478537.json.gz"
+    provenance_path = ROOT / "tests/data/complete-source-cap-rebalance-48342478537.provenance.json"
+    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    assert hashlib.sha256(evidence_path.read_bytes()).hexdigest() == provenance["gzip_sha256"]
+    evidence = json.loads(gzip.decompress(evidence_path.read_bytes()))
+    assert evidence["source_run"] == {
+        "repository": provenance["repository"],
+        "run_id": provenance["run_id"],
+        "run_attempt": provenance["run_attempt"],
+        "artifact": provenance["artifact"],
+        "timing_artifact": provenance["timing_artifact"],
+    }
+
+    plan = evidence["plan"]
+    verified = verify_plan(plan)
+    semantic = plan["semantic"]
+    inventory = verified.inventory
+    estimates = semantic["estimates"]
+    previous_420, capacity_420, limited_420 = allocate(inventory, estimates, shard_cap=18, target_ms=TARGET_MS)
+    previous_300, capacity_300, limited_300 = allocate(inventory, estimates, shard_cap=18, target_ms=SOURCE_TARGET_MS)
+    rebalanced, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=SOURCE_TARGET_MS)
+
+    assert limited_420 and limited_300
+    assert capacity_420 == capacity_300 == 565_985
+    assert previous_420 == previous_300 == semantic["shards"]
+    assert limited and capacity < capacity_300
+    assert rebalanced != previous_300
+    assert Counter(node for shard in rebalanced for node in shard["nodeids"]) == Counter(inventory)
+
+    observed = evidence["observed_shard"]["native_duration_ms"]
+    assert set(observed) == set(previous_300[evidence["observed_shard"]["id"] - 1]["nodeids"])
+    prior_critical_ms = sum(observed.values())
+    rebalanced_observed_ms = [sum(observed.get(node, 0.0) for node in shard["nodeids"]) for shard in rebalanced if any(node in observed for node in shard["nodeids"])]
+    assert max(rebalanced_observed_ms) <= prior_critical_ms * 0.60
+
+
+def test_source_plan_verification_replays_only_bound_policy_targets(tmp_path: Path) -> None:
+    project, context_path, context = _project(tmp_path)
+    snapshot, provenance = _bootstrap_snapshot(tmp_path, {})
+    plan_path = tmp_path / "source-plan.json"
+    completed = _run(
+        project,
+        str(ROOT / "scripts/plan_ci_shards.py"),
+        "--context",
+        str(context_path),
+        "--duration-policy",
+        "source-required-v1",
+        "--bootstrap-duration-snapshot",
+        str(snapshot),
+        "--bootstrap-duration-provenance",
+        str(provenance),
+        "--output",
+        str(plan_path),
+        "--log-dir",
+        str(tmp_path / "logs"),
+        "--",
+        *context.pytest_args,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    payload = json.loads(plan_path.read_text(encoding="utf-8"))
+    semantic = payload["semantic"]
+    semantic["budget_ms"] = TARGET_MS
+    estimates = semantic["estimates"]
+    shards, capacity, limited = allocate(tuple(semantic["inventory"]), estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=TARGET_MS)
+    semantic["shards"] = shards
+    semantic["effective_capacity_ms"] = capacity
+    semantic["capacity_limited"] = limited
+    payload["digest_sha256"] = _digest(semantic)
+    assert verify_plan(payload).inventory == tuple(semantic["inventory"])
+
+    semantic["budget_ms"] = 360_000
+    payload["digest_sha256"] = _digest(semantic)
+    with pytest.raises(ShardPlanError, match="plan budget/cap altered"):
+        verify_plan(payload)
 
 
 def test_external_control_paths_preserve_fresh_unsharded_config_and_selection(tmp_path: Path) -> None:
@@ -629,9 +778,11 @@ def test_source_policy_actual_cli_full_collection_and_native_outcomes(tmp_path: 
     assert Counter(verified.inventory) == Counter(selected)
     payload = json.loads(plan.read_text())["semantic"]
     assert payload["duration_policy"] == "source-required-v1"
+    assert payload["budget_ms"] == SOURCE_TARGET_MS
     assert payload["snapshot_source"]["status"] == "matched"
     assert payload["duration_source"]["status"] == "unavailable"
-    assert set(payload["inventory"]) == set(selected) and len(verified.shards) <= 18
+    assert payload["shard_cap"] == SOURCE_SHARD_CAP
+    assert set(payload["inventory"]) == set(selected) and len(verified.shards) <= SOURCE_SHARD_CAP
     assert payload["estimates"][2]["estimated_ms"] == 800000
     assert any(shard["over_budget_nodes"] for shard in payload["shards"])
     assert Counter(node for shard in verified.shards for node in shard) == Counter(selected)
