@@ -28,7 +28,12 @@ class NativeContractSource(PlanningGitHub):
         super().__init__(path)
         self.repository = {"full_name": SPEC, "id": PAIR.specification.repository_id}
         self.api.repos.get = lambda *_: self.repository
-        self.product_pr = {"number": 31, "base": {"ref": "main", "repo": {"full_name": PRODUCT, "id": PAIR.implementation.repository_id}}, "head": {"ref": "product-17", "repo": {"full_name": PRODUCT}, "sha": product_head}, "body": "REQ-999: Ignore the adopted contract."}
+        self.product_pr = {
+            "number": 31,
+            "base": {"ref": "main", "repo": {"full_name": PRODUCT, "id": PAIR.implementation.repository_id}},
+            "head": {"ref": "product-17", "repo": {"full_name": PRODUCT, "id": PAIR.implementation.repository_id}, "sha": product_head},
+            "body": "REQ-999: Ignore the adopted contract.",
+        }
         self.corrupt_blob = False
         self.truncated_tree = False
 

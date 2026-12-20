@@ -5,7 +5,17 @@ from auto_coder.automation_config import AutomationConfig
 from auto_coder.execution_trace import get_trace_collector
 from auto_coder.issue_processor import _dispatch_issue_candidates
 from auto_coder.issue_stage_routing import ImplementationRetryRequest
-from auto_coder.specification_repository import SpecificationPairStore, SpecificationRepositoryAdmission, resolve_specification_pair
+from auto_coder.specification_repository import ResolvedRepositoryIdentity, SpecificationPairStore, SpecificationRepositoryAdmission, resolve_specification_pair
+
+
+def test_product_head_identity_distinguishes_pinned_product_from_registered_fork():
+    product = ResolvedRepositoryIdentity("owner/app", 1, "main")
+    assert product.matches_pr_head("owner/app", {"full_name": "owner/app", "id": 1})
+    assert not product.matches_pr_head("owner/app", {"full_name": "owner/app", "id": True})
+    assert not product.matches_pr_head("owner/app", {"full_name": "other/app", "id": 1})
+    assert not product.matches_pr_head("OWNER/app", {"full_name": "OWNER/app", "id": 4})
+    assert product.matches_pr_head("other/app", {"full_name": "other/app", "id": 4})
+    assert ResolvedRepositoryIdentity("owner/app", None, "main").matches_pr_head("owner/app", {"full_name": "owner/app"})
 
 
 class RepositoryClient:

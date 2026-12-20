@@ -469,6 +469,16 @@ def test_hosted_followup_requires_current_native_job(tmp_path, monkeypatch, repa
     env.github.get_check_runs_for_ref_strict = lambda *_: [required, check]
     assert env.verifier().current_pass(accepted.verification_id).target.sha == head
     assert policy.capture_approval(PRODUCT, 31, head) == "implementation:" + contract.binding.binding_id
+    # A matching name and SHA cannot transfer the hosted proof to a different repository.
+    with monkeypatch.context() as changed:
+        head_repo = env.github.pr["head"]["repo"]
+        changed.delitem(head_repo, "id")
+        assert env.verifier().current_pass(accepted.verification_id) is None
+        changed.setitem(head_repo, "id", 999)
+        assert env.verifier().current_pass(accepted.verification_id) is None
+        with pytest.raises(WorkConflict, match="Native product PR no longer identifies"):
+            policy.capture_approval(PRODUCT, 31, head)
+        assert env.verifier().record_pr(contract, 31, ctx, result).status == "pending"
     for stale in (replace(job, run="99"), replace(job, attempt=2)):
         result.hosted_jobs = (stale,)
         late = env.verifier().record_pr(contract, 31, ctx, result)

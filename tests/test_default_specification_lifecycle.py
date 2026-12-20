@@ -41,7 +41,7 @@ class AdoptedProduct(ProductScenario):
             "number": 31,
             "title": "Expose outcome 17",
             "base": {"ref": "main", "repo": {"full_name": PRODUCT, "id": PAIR.implementation.repository_id}},
-            "head": {"ref": "product-17", "repo": {"full_name": PRODUCT}},
+            "head": {"ref": "product-17", "repo": {"full_name": PRODUCT, "id": PAIR.implementation.repository_id}},
         }
         self.github = ProductGit(self, family.github)
         self.github._credential_for = self.credential

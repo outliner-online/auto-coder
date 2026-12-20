@@ -187,7 +187,7 @@ def test_history_distinguishes_proven_non_delivery_from_ambiguous_deferral(tmp_p
         assert env.reopen().work.cancel(PRODUCT, 17, "cancel", "Merge was conclusively rejected").kind == "cancelled"
 
 
-@pytest.mark.parametrize("fault", ["missing-verification", "wrong-adoption", "spec-path", "spec-repository", "wrong-role", "wrong-base", "replaced-repository", "wrong-head"])
+@pytest.mark.parametrize("fault", ["missing-verification", "wrong-adoption", "spec-path", "spec-repository", "wrong-role", "wrong-base", "replaced-repository", "replaced-head-repository", "wrong-head"])
 def test_clean_observations_cannot_substitute_for_qualified_product_verification(tmp_path, fault):
     env = FinalizationScenario(tmp_path)
     proof = env.proof()
@@ -205,6 +205,8 @@ def test_clean_observations_cannot_substitute_for_qualified_product_verification
         env.github.pr["base"]["ref"] = "planned"
     elif fault == "replaced-repository":
         env.github.pr["base"]["repo"]["id"] = 555
+    elif fault == "replaced-head-repository":
+        env.github.pr["head"]["repo"]["id"] = 555
     else:
         env.github.pr["head"]["sha"] = env.github.base
     with pytest.raises(WorkConflict):

@@ -113,7 +113,7 @@ class ProductFinalizationService:
             or (base.get("repo") or {}).get("full_name") != target.repository
             or (adopted.pair.implementation.repository_id is not None and (base.get("repo") or {}).get("id") != adopted.pair.implementation.repository_id)
             or base.get("ref") != target.branch
-            or (head.get("repo") or {}).get("full_name") != binding.head_repository
+            or not adopted.pair.implementation.matches_pr_head(binding.head_repository, head.get("repo") or {})
             or head.get("ref") != binding.head_ref
             or head.get("sha") != target.sha
         ):

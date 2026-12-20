@@ -525,6 +525,9 @@ overflow beyond the 250-commit ceiling for complete PR history at merge.
 This bounds proof work even after operator budget extensions. All ordinary
 automation stops and repair allowances still apply.
 
+For a same-repository PR with a pinned product repository ID, both the base
+and head must report that ID on native PR readback. A missing or conflicting
+head ID leaves verification pending even if the name, ref and SHA match.
 The repaired head needs its own exact checkout and named job. The existing
 current-pass check revalidates the native workflow attempt and successful
 check before merge approval. This local lookup adds no GitHub reads, wake,

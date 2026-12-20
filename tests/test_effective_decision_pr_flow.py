@@ -608,7 +608,7 @@ class Flow:
             body = f"Fixes #2401\nhttps://claude.ai/code/{self.task_id}"
         if self.spec_navigation:
             body += "\n" + self.spec_navigation
-        return {"number": self.pr, "body": body, "labels": [], "merged": False, "changed_files": 1, "head": {"repo": {"full_name": REPO}, "ref": "feature-branch", "sha": self.head}, "base": {"repo": {"full_name": REPO, "id": 31}, "ref": "main", "sha": self.env.base}}
+        return {"number": self.pr, "body": body, "labels": [], "merged": False, "changed_files": 1, "head": {"repo": {"full_name": REPO, "id": 31}, "ref": "feature-branch", "sha": self.head}, "base": {"repo": {"full_name": REPO, "id": 31}, "ref": "main", "sha": self.env.base}}
 
     # -- execution -----------------------------------------------------
 
