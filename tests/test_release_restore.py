@@ -26,6 +26,10 @@ class GitHubState:
         self.calls.append((method, path, payload))
         if (method, path) == ("GET", "actions/runs/42"):
             return GitDataResponse(200, {"created_at": "2026-09-07T08:49:12Z"})
+        if method == "GET" and path.startswith("git/ref/heads/"):
+            ref = path.replace("git/ref/", "refs/", 1)
+            tip = self.refs.get(ref)
+            return GitDataResponse(200, {"ref": ref, "object": {"type": "commit", "sha": tip}}) if tip else GitDataResponse(404, {})
         if method == "GET" and path.startswith("git/ref/tags/"):
             name = path.removeprefix("git/ref/tags/")
             sha = self.refs.get(name)

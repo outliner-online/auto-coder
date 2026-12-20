@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -108,6 +109,7 @@ class ReleasePromotion:
         self.registry.require_equal(digest, tested, "tested beta")
         self.registry.ensure_history(self.image, source_sha, digest)
         record = self.catalog.prepare(new_record(self.repository, self.run_id, requested_at, source_sha, digest, self.memo))
+        self._maintenance_branch(record, create=True)
         before = self._channel_or_unavailable()
         try:
             self.registry.set_release(self.image, digest)
@@ -125,8 +127,51 @@ class ReleasePromotion:
             return PromotionOutcome(record, "already catalogued", release)
         # Prepared recovery is publication-only; it can never move the channel.
         self._validate_bindings(record, require_current=True)
+        self._maintenance_branch(record, create=False)
         release = self._publish_or_confirm(record)
         return PromotionOutcome(record, "publication recovered", release, record.digest)
+
+    @staticmethod
+    def _branch_name(record: ReleaseCatalogRecord) -> str:
+        return "release/" + record.release_tag.removeprefix("release-")
+
+    def _maintenance_branch(self, record: ReleaseCatalogRecord, *, create: bool) -> None:
+        branch = self._branch_name(record)
+        ref = f"refs/heads/{branch}"
+        path = f"git/ref/heads/{branch}"
+        error = f"promotion incomplete: cannot verify maintenance branch {branch} at {record.source_sha}"
+        try:
+            response = self.client.request("GET", path)
+            if create and response.status == 404:
+                try:
+                    self.client.request("POST", "git/refs", {"ref": ref, "sha": record.source_sha})
+                except RuntimeError:
+                    # A lost response may follow a committed create. Never retry the write.
+                    pass
+                response = self.client.request("GET", path)
+            data = response.data
+            if response.status != 200 or not isinstance(data, dict) or data.get("ref") != ref:
+                raise ReleasePromotionError(error)
+            obj = data.get("object")
+            if not isinstance(obj, dict) or obj.get("type") != "commit":
+                raise ReleasePromotionError(error)
+            tip = obj.get("sha")
+            if tip == record.source_sha:
+                return
+            if create or not isinstance(tip, str) or not re.fullmatch("[0-9a-f]{40}", tip):
+                raise ReleasePromotionError(error)
+            # Compare immutable commits, never the moving branch name.
+            comparison = self.client.request("GET", f"compare/{record.source_sha}...{tip}")
+            result = comparison.data
+            if comparison.status == 200 and isinstance(result, dict) and result.get("status") == "ahead":
+                base = result.get("merge_base_commit")
+                if isinstance(base, dict) and base.get("sha") == record.source_sha:
+                    return
+        except ReleasePromotionError:
+            raise
+        except RuntimeError as exc:
+            raise ReleasePromotionError(error) from exc
+        raise ReleasePromotionError(error)
 
     def _validate_bindings(self, record: ReleaseCatalogRecord, require_current: bool) -> None:
         if self.catalog.read(record.release_tag) != record:
@@ -204,6 +249,7 @@ class ReleasePromotion:
                 f"Promotion requested (JST): `{record.release_tag.split('-r', 1)[0].removeprefix('release-')}`",
                 "GitHub shows publication time separately from the original request time.",
                 f"Source SHA: `{record.source_sha}`",
+                f"Maintenance Target-Branch: `{self._branch_name(record)}` (starts at `{record.source_sha}`)",
                 f"Copyable catalog tag: `{record.release_tag}`",
                 f"Image digest: `{record.digest}`",
                 f"Immutable image: `{record.image}:release-{record.source_sha}`",

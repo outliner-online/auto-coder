@@ -24,8 +24,12 @@ class GitHubState:
 
     def request(self, method: str, path: str, payload: dict[str, object] | None = None) -> GitDataResponse:
         self.calls.append((method, path, payload))
-        if (method, path) == ("GET", "actions/runs/42"):
+        if method == "GET" and path in {"actions/runs/42", "actions/runs/43"}:
             return GitDataResponse(200, {"created_at": "2026-09-07T08:49:12Z"})
+        if method == "GET" and path.startswith("git/ref/heads/"):
+            ref = path.replace("git/ref/", "refs/", 1)
+            tip = self.refs.get(ref)
+            return GitDataResponse(200, {"ref": ref, "object": {"type": "commit", "sha": tip}}) if tip else GitDataResponse(404, {})
         if method == "GET" and path.startswith("git/ref/tags/"):
             name = path.removeprefix("git/ref/tags/")
             sha = self.refs.get(name)
@@ -178,3 +182,104 @@ def test_production_cli_preserves_memo_from_workflow_environment(monkeypatch: py
     annotation = github.tags[github.refs[TAG]]["message"]
     assert isinstance(annotation, str)
     assert memo == json.loads(annotation)["memo"]
+
+
+BRANCH = "release/20260907T174912JST-r42"
+REF = "refs/heads/" + BRANCH
+PATH = "git/ref/heads/" + BRANCH
+
+
+@pytest.mark.parametrize("mode", ["normal", "lost", "refused", "unavailable", "wrong-ref", "tag", "collision"])
+def test_confirm_exact_maintenance_head_before_distribution_and_publication(mode):
+    timeline = []
+
+    class Remote(GitHubState):
+        def request(self, method, path, payload=None):
+            if path == "git/refs" and payload["ref"] == REF:
+                assert payload == {"ref": REF, "sha": SHA}
+                timeline.append("create")
+                if mode == "refused":
+                    return GitDataResponse(403, {})
+                super().request(method, path, payload)
+                if mode == "lost":
+                    raise RuntimeError("lost reply")
+                return GitDataResponse(201, {})
+            if path == "releases":
+                timeline.append("publish")
+            response = super().request(method, path, payload)
+            if path == PATH and timeline:
+                if mode == "unavailable":
+                    raise RuntimeError("unavailable")
+                if mode == "wrong-ref":
+                    response.data["ref"] += "-other"
+                if mode == "tag":
+                    response.data["object"]["type"] = "tag"
+                timeline.append("readback")
+            return response
+
+    class Channel(RegistryState):
+        def set_release(self, image, digest):
+            timeline.append("channel")
+            super().set_release(image, digest)
+
+    github = Remote()
+    registry = Channel()
+    promotion = ReleasePromotion(github, registry, "owner/repo", 42, 1, "memo")
+    if mode == "collision":
+        github.refs[REF] = "d" * 40
+    if mode not in {"normal", "lost"}:
+        with pytest.raises(ReleasePromotionError, match="incomplete"):
+            promotion.execute()
+        assert "channel" not in timeline and "publish" not in timeline
+        assert not registry.writes and not github.releases
+        if mode == "collision":
+            assert github.refs[REF] == "d" * 40 and not timeline
+        return
+    promotion.execute()
+    assert timeline == ["create", "readback", "channel", "publish"]
+    assert github.refs[REF] == SHA
+    assert f"Maintenance Target-Branch: `{BRANCH}` (starts at `{SHA}`)" in github.releases[TAG]["body"]
+    second = ReleasePromotion(github, registry, "owner/repo", 43, 1, "again").execute()
+    assert second.record.source_sha == SHA
+    assert github.refs[REF.replace("r42", "r43")] == SHA
+
+
+@pytest.mark.parametrize("status", ["ahead", "diverged", "missing", "unavailable", "wrong-base"])
+def test_publication_recovery_requires_proven_descendant_and_never_changes_branch(status):
+    tip = "e" * 40
+
+    class Remote(GitHubState):
+        def request(self, method, path, payload=None):
+            if path == f"compare/{SHA}...{tip}":
+                assert method == "GET"
+                if status == "unavailable":
+                    return GitDataResponse(503, {})
+                return GitDataResponse(200, {"status": "ahead" if status == "wrong-base" else status, "merge_base_commit": {"sha": tip if status == "wrong-base" else SHA}})
+            return super().request(method, path, payload)
+
+    github = Remote(fail_release_write=True)
+    registry = RegistryState()
+    with pytest.raises(ReleasePromotionError, match="channel changed"):
+        ReleasePromotion(github, registry, "owner/repo", 42, 1, "memo").execute()
+    github.fail_release_write = False
+    github.calls.clear()
+    registry.writes.clear()
+    if status == "missing":
+        del github.refs[REF]
+    else:
+        github.refs[REF] = tip
+    replay = ReleasePromotion(github, registry, "owner/repo", 42, 2, "ignored")
+    if status == "ahead":
+        assert replay.execute().result == "publication recovered"
+        assert github.refs[REF] == tip
+        del github.refs[REF]
+        github.releases[TAG]["body"] = "Legacy publication"
+        github.calls.clear()
+        assert replay.execute().result == "already catalogued"
+        assert all(path != PATH for _, path, _ in github.calls)
+    else:
+        with pytest.raises(ReleasePromotionError, match="incomplete"):
+            replay.execute()
+        assert not github.releases
+    assert all(method == "GET" for method, _, _ in github.calls)
+    assert not registry.writes
