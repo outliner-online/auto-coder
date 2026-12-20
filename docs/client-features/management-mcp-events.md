@@ -134,10 +134,12 @@ return `-32602`. An invalid or unverified callback returns `-32015`
 (`CallbackEndpointError`) with a redacted reason. A failed challenge cannot
 activate a subscription.
 
-The service is optional in `create_management_app`. Provisioning a
-subscription service through `event_factory` enables the protocol for
-eligible readers. It creates no public route, operation tool, diagnostic
-API or polling schedule. To exercise the HTTP lifecycle against a local TLS
+For [worker-backed delivery](ci-ready-delivery.md), opt in on both the
+worker and management, reload and rediscover the target. With delivery
+disabled the production service omits event methods. Tests can provide a
+subscription service through `event_factory` without starting delivery.
+This adds no public route, operation tool or GitHub polling schedule.
+To exercise the HTTP lifecycle against a local TLS
 receiver, run the focused tests below. A verified callback demonstrates
 endpoint control. Confirming a conversation wake requires a subscribed
 client and a real worker decision.
