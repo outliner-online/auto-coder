@@ -26,6 +26,7 @@ from .accepted_finding_bridge import (
     ProjectionTarget,
 )
 from .adversarial_validator import AdversarialValidationFinding, AdversarialValidationResult, RequirementCoverageEntry
+from .ordinary_correction_references import qualified_requirements
 from .reviewer_session_registry import TestOracleGap
 
 
@@ -251,12 +252,15 @@ def derive_effective_review_decision(
         if ordinary_inputs_settled and raw_status == "NEEDS_FIX"
         else ()
     )
+    # Missing test protection can be demonstrated even if the behavior itself
+    # is unverified. Only the test route may use this manifest-bound evidence.
+    unverified = {entry.requirement_id for entry in result.requirement_coverage if entry.status == "UNVERIFIED"} if raw_status == "NEEDS_TESTS" else set()
     ordinary_gaps = (
         tuple(
             gap
             for gap in result.open_test_oracle_gaps
             if not accepted_identities.intersection((gap.gap_id, gap.correction_identity.removeprefix("canonical:")))
-            and gap.requirement_id in covered
+            and (gap.requirement_id in covered or (gap.requirement_id in unverified and gap.requirement_text.strip() and qualified_requirements((gap.requirement_id,))[0].issue_number > 0))
             and all((gap.gap_id, gap.authoritative_boundary, gap.invariant, gap.plausible_incorrect_implementation, gap.why_tests_still_pass, gap.material_consequence, gap.focused_regression_scenario))
         )
         if ordinary_inputs_settled and raw_status in {"NEEDS_FIX", "NEEDS_TESTS"}

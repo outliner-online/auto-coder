@@ -2841,3 +2841,49 @@ def test_initial_hold_is_resolved_before_publication(flow_env: Env, monkeypatch:
     if outcome != "ESTABLISHED":
         flow.run()
         assert (flow.model_calls, len(flow.reviews), flow.handoffs) == (2, 1, int(outcome == "VIOLATED"))
+
+
+@pytest.mark.parametrize("case", ["evidenced", "coverage_only", "unqualified", "incomplete", "unknown"])
+def test_unverified_requirement_focused_test_handoff(flow_env: Env, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """An uncovered requirement can have independently demonstrated missing test protection."""
+    flow = make_flow(flow_env, monkeypatch, 6227, "cloud", saved_status=None, auto_status=True, provider_name="codex-cloud")
+    raw = json.loads(ordinary_response("none", result="NEEDS_TESTS"))
+    raw["summary"] = "A negative control for losing an accepted finding is missing."
+    raw["thread_dispositions"] = []
+    raw["requirement_coverage"][0].update(status="UNVERIFIED", evidence="Preservation across restart could not be verified.")
+    gap = {
+        "requirement_id": "#2401/REQ-001",
+        "anchor_path": "src/state.py",
+        "anchor_line": 40,
+        "status": "OPEN",
+        "authoritative_boundary": "src/state.py",
+        "invariant": "Accepted findings survive restart.",
+        "plausible_incorrect_implementation": "Only retain the finding in process memory.",
+        "why_tests_still_pass": "The fixture reads from the original process.",
+        "material_consequence": "An outstanding accepted finding disappears on restart.",
+        "focused_regression_scenario": "Reopen the durable store and assert the accepted finding survives.",
+    }
+    if case == "unqualified":
+        # No manifest entry can qualify this local ID.
+        gap["requirement_id"] = "REQ-002"
+    elif case == "unknown":
+        gap["requirement_id"] = "#2401/REQ-099"
+    elif case == "incomplete":
+        gap["why_tests_still_pass"] = ""
+    raw["test_oracle_gaps"] = [] if case == "coverage_only" else [gap]
+    flow.model_responses = [json.dumps(raw)]
+    actions = flow.run(public_origin=True)
+    if case == "evidenced":
+        retained = flow.retained()
+        assert retained is not None and retained.status == "NEEDS_TESTS" and retained.next_action == "FOCUSED_TEST_REPAIR"
+        assert retained.handoff == HANDOFF_DISPATCHED and retained.ordinary_correction is not None, (retained.wait_reason, actions)
+        restored = retained.ordinary_correction.restore()
+        assert [(entry.requirement_id, entry.status) for entry in restored.requirement_coverage] == [("#2401/REQ-001", "UNVERIFIED")]
+        assert restored.requirement_observations[0].outcome == "UNINSPECTED"
+        assert gap["focused_regression_scenario"] in flow.handoff_text()
+        flow.run(public_origin=True)
+        assert flow.model_calls == flow.handoffs == 1
+    else:
+        assert flow.handoffs == 0
+    assert flow.merge.call_count == 0 and all(review["event"] != "APPROVE" for review in flow.reviews)
+    assert flow.env.cycle.snapshot(flow.pr).accepted_closure is None

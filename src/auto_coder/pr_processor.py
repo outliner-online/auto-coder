@@ -7006,6 +7006,19 @@ def _dispatch_confirmed_effective_correction(
             store.update(pr_number, blocker_ids=sorted(blocker_ids), handoff=retained.handoff if set(retained.blocker_ids) == set(blocker_ids) else HANDOFF_PENDING)
         except Exception as exc:
             return _correction_dispatch_wait(pr_number, exc)
+    observations = val_result.requirement_observations
+    if application is not None and not application.decision.corrections and application.decision.status == "NEEDS_TESTS" and application.decision.ordinary_gaps:
+        # A controller-generated question about unverified product behavior
+        # is not progress on a separately evidenced regression gap. Keep the
+        # question in the review and exclude it only from this test handoff.
+        unverified = {entry.requirement_id for entry in val_result.requirement_coverage if entry.status == "UNVERIFIED"}
+        focused = {gap.requirement_id for gap in application.decision.ordinary_gaps if gap.requirement_id in unverified}
+        manifest = pr_data.get("requirement_manifest_revision", "")
+        observations = [
+            item
+            for item in observations
+            if not (item.requirement_id in focused and not item.owner_concern_id and item.evidence_source == "ordinary requirement coverage" and item.outcome == "UNINSPECTED" and item.assessment_head_sha == head_sha and (not manifest or item.assessment_requirement_manifest_identity == manifest))
+        ]
     result = _send_adversarial_validation_feedback_to_cloud_task(
         repo_name,
         pr_data,
@@ -7017,7 +7030,7 @@ def _dispatch_confirmed_effective_correction(
         canonical_blocker_ids=blocker_ids,
         repair_only_thread_ids=repair_only_thread_ids,
         resolved_root_authority=resolved_root_authority,
-        requirement_observations=val_result.requirement_observations,
+        requirement_observations=observations,
         accepted_review=accepted_review,
     )
     handoff, wait_reason = _record_handoff_state(repo_name, pr_data, github_client, result)
