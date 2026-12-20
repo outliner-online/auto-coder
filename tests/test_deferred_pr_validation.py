@@ -698,13 +698,23 @@ def test_resume_named_hosted(flow_env, monkeypatch):
     api.run = named_run
     api.actions.list_workflow_runs_for_repo.return_value = {"workflow_runs": [format_run, named_run]}
     strict_check = flow.client.get_check_runs_for_ref_strict.return_value[0]
-    good_log = api.log
+    read_pr = flow.client.get_pull_request_metadata_strict.side_effect
+    merge_sha = "c" * 40
+    flow.client.get_pull_request_metadata_strict.side_effect = lambda *a, **kw: dict(read_pr(*a, **kw), merge_commit_sha=merge_sha)
+    good_log = api.log.replace("[command]/usr/bin/git", r'[command]"C:\Program Files\Git\bin\git.exe"')
+    good_log += "Runner diagnostics\r\n" * ((2_288_958 - len(good_log)) // 20)
+    good_log = good_log.ljust(2_288_958)
+    assert len(good_log.encode()) == 2_288_958
     downloads = {}
-    for case in ("unavailable", "checkout", "attempt", "duplicate", "wrong-check", "success"):
+    for case in ("unavailable", "checkout", "oversized", "attempt", "duplicate", "wrong-check", "success"):
         flow.client.get_check_runs_for_ref_strict.return_value = [dict(strict_check, id=77)] if case == "wrong-check" else [strict_check]
         api.jobs = [native_job]
         api.log_error = case == "unavailable"
-        api.log = good_log.replace(flow.head, "c" * 40) if case == "checkout" else good_log
+        api.log = good_log.replace(flow.head, merge_sha) if case == "checkout" else good_log
+        if case == "oversized":
+            from auto_coder.ci_review_evidence import CIReviewEvidenceLimits
+
+            api.log = good_log.ljust(CIReviewEvidenceLimits().max_log_bytes + 1, "x")
         api.run_override.clear()
         api.on_download = (lambda: api.run_override.update(run_attempt=2)) if case == "attempt" else (lambda: None)
         if case == "duplicate":
@@ -720,9 +730,10 @@ def test_resume_named_hosted(flow_env, monkeypatch):
         if case != "success":
             _assert_no_effects(flow)
             assert DeferredPRValidationStore(REPO).load(flow.pr) == saved
+            assert ("exceeds resource limit" in str(actions)) == (case == "oversized"), actions
             downloads[case] = list(api.downloads)
     assert [r["event"] for r in flow.reviews] == ["APPROVE"], (actions, requests)
-    assert downloads == {"unavailable": [(10, 1)], "checkout": [(10, 1)], "attempt": [(10, 1)], "duplicate": [], "wrong-check": [(10, 1)]}
+    assert downloads == {"unavailable": [(10, 1)], "checkout": [(10, 1)], "oversized": [(10, 1)], "attempt": [(10, 1)], "duplicate": [], "wrong-check": [(10, 1)]}
     assert (api.run_reads, api.downloads) == (2, [(10, 1)])
     run = f"/repos/{REPO}/actions/runs/10"
     assert requests == [run, run + "/attempts/1/jobs", run + "/attempts/1/logs", run]
