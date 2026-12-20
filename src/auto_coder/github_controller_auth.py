@@ -363,7 +363,7 @@ def select_controller_auth(
     config = _load_controller_config(repo_name, config_path, base_home)
     if config is None and require_app:
         raise ControllerAuthError("configuration", "controller_app_missing")
-    transport = instrument_github_client(client or httpx.Client(timeout=30), subsystem="controller-auth", api_origin=api_origin, resolve_boundary_at_send=True)
+    transport = instrument_github_client(client, subsystem="controller-auth", api_origin=api_origin, resolve_boundary_at_send=True)
     if config is not None:
         return GitHubAppControllerAuth(repo_name, config, transport, api_origin, clock)
     token = provided_token or get_github_token()

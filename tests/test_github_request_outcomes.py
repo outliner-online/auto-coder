@@ -353,3 +353,84 @@ def test_startup_drain_after_admission_releases_only_unsent_read():
     assert sent == ["PATCH", "GET"]
     assert [item.context.attempt_id for item in observed] == [item.attempt_id for item in admitted]
     assert [item.delivery for item in observed] == [DeliveryCertainty.DEFINITELY_NOT_SENT, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, DeliveryCertainty.HTTP_RESPONSE_RECEIVED]
+
+
+def test_startup_auth_only_interrupts_owned_direct_reads(monkeypatch):
+    from auto_coder.util.github_request_outcome import cancel_github_reads_when, instrument_github_client
+
+    sent, admitted, observed, later = [], [], [], []
+
+    def sync_send(self, request):
+        sent.append(("sync", request.method))
+        return httpx.Response(200, json={})
+
+    async def async_send(self, request):
+        sent.append(("async", request.method))
+        configure_github_request_boundary(None, later.append)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", sync_send)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", async_send)
+    # A supplied adapter, even an HTTPTransport, may carry its own TLS policy.
+    supplied = httpx.Client(transport=httpx.HTTPTransport())
+    with instrument_github_client(None, subsystem="controller-auth", resolve_boundary_at_send=True) as owned, instrument_github_client(supplied, subsystem="controller-auth", resolve_boundary_at_send=True) as custom:
+        try:
+            configure_github_request_boundary(admitted.append, observed.append)
+            with cancel_github_reads_when(lambda _: False, interrupt_in_flight=True):
+                owned.get("https://api.github.com/app")
+                owned.post("https://api.github.com/app/installations/456/access_tokens")
+                custom.get("https://api.github.com/app")
+            owned.get("https://api.github.com/app")
+        finally:
+            configure_github_request_boundary()
+    assert sent == [("async", "GET"), ("sync", "POST"), ("sync", "GET"), ("sync", "GET")]
+    assert len(admitted) == len(observed) == 1
+    assert admitted[0].attempt_id == observed[0].context.attempt_id
+    assert [event.context.kind for event in later] == ["mutation", "read", "read"]
+
+
+@pytest.mark.parametrize("drain", [False, True])
+def test_startup_system_resolver_preserves_arguments_and_cannot_resume_after_drain(monkeypatch, drain):
+    import asyncio
+    import socket
+    import threading
+
+    from auto_coder.util.github_request_outcome import cancel_github_reads_when
+
+    entered, release = threading.Event(), threading.Event()
+    lookups, workers, continued = [], [], []
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))]
+
+    def lookup(*args):
+        lookups.append(args)
+        workers.append(threading.current_thread())
+        entered.set()
+        assert release.wait(3)
+        return addresses
+
+    async def send(self, request):
+        result = await asyncio.get_running_loop().getaddrinfo(b"fixture.invalid", 443, family=socket.AF_INET, type=socket.SOCK_STREAM, proto=6, flags=socket.AI_ADDRCONFIG)
+        continued.append(result)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    monkeypatch.setattr(asyncio, "new_event_loop", asyncio.SelectorEventLoop)
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    if not drain:
+        release.set()
+    try:
+        with github_http_client(subsystem="controller-strict") as client, cancel_github_reads_when(lambda _: drain and entered.is_set(), interrupt_in_flight=True):
+            if drain:
+                with pytest.raises(GitHubRequestError) as failure:
+                    client.get("https://api.github.com/app")
+                assert failure.value.outcome.delivery is DeliveryCertainty.INDETERMINATE
+                assert workers[0].is_alive()
+            else:
+                assert client.get("https://api.github.com/app").status_code == 200
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+    assert lookups == [(b"fixture.invalid", 443, socket.AF_INET, socket.SOCK_STREAM, 6, socket.AI_ADDRCONFIG)]
+    assert continued == ([] if drain else [addresses])

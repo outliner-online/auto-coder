@@ -7,11 +7,13 @@ import hashlib
 import json
 import math
 import re
+import socket
 import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
@@ -483,12 +485,38 @@ def _access_response_detail(response: httpx.Response, base: GitHubRequestOutcome
         pass
 
 
+async def _read_getaddrinfo(host: bytes | str | None, port: bytes | str | int | None, *, family: int = 0, type: int = 0, proto: int = 0, flags: int = 0) -> list:
+    """Only the system lookup may outlive a cancelled startup exchange."""
+    result: Future[list] = Future()
+
+    def lookup() -> None:
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            result.set_result(socket.getaddrinfo(host, port, family, type, proto, flags))
+        except Exception as exc:
+            result.set_exception(exc)
+
+    # Runner.close and interpreter shutdown both join executor workers.
+    # A late result cannot resume the cancelled HTTP task or open a socket.
+    threading.Thread(target=lookup, name="startup-getaddrinfo", daemon=True).start()
+    return await asyncio.wrap_future(result)
+
+
+def _read_loop() -> asyncio.AbstractEventLoop:
+    loop = asyncio.new_event_loop()
+    # Preserve native asynchronous resolvers on alternative loop policies.
+    if type(loop).getaddrinfo is asyncio.BaseEventLoop.getaddrinfo:
+        loop.getaddrinfo = _read_getaddrinfo  # type: ignore[method-assign]
+    return loop
+
+
 class _ReadSession:
     """One synchronous owner runs all its async wire operations on one loop."""
 
     def __init__(self) -> None:
         self.thread = threading.current_thread()
-        self.runner = asyncio.Runner(loop_factory=asyncio.new_event_loop)
+        self.runner = asyncio.Runner(loop_factory=_read_loop)
         self.transport: httpx.AsyncHTTPTransport | None = None
 
     def close(self) -> None:
@@ -520,8 +548,10 @@ def paginated_github_reads() -> Iterator[None]:
 class DiagnosticTransport(httpx.BaseTransport):
     """Instrument each actual send below hishel's caching controller."""
 
-    def __init__(self, transport: httpx.BaseTransport | None = None, admission_hook: AdmissionHook | None = None, observation_hook: ObservationHook | None = None, subsystem: str = "ghapi", api_origin: str = "https://api.github.com", *, resolve_boundary_at_send: bool = False) -> None:
-        self._default_transport = transport is None
+    def __init__(
+        self, transport: httpx.BaseTransport | None = None, admission_hook: AdmissionHook | None = None, observation_hook: ObservationHook | None = None, subsystem: str = "ghapi", api_origin: str = "https://api.github.com", *, resolve_boundary_at_send: bool = False, owned_default: bool = False
+    ) -> None:
+        self._default_transport = transport is None or owned_default
         self._transport = transport or httpx.HTTPTransport()
         self._admission_hook = admission_hook
         self._observation_hook = observation_hook
@@ -576,7 +606,7 @@ class DiagnosticTransport(httpx.BaseTransport):
             # Authentication clients can predate engine/governor construction.
             # Capture one pair per attempt, including its later body observation.
             admission, observation = boundary_hooks()
-            response = DiagnosticTransport(self._transport, admission, observation, self._subsystem, self._api_origin).handle_request(request)
+            response = DiagnosticTransport(self._transport, admission, observation, self._subsystem, self._api_origin, owned_default=self._default_transport).handle_request(request)
             response.extensions["auto_coder_observation_hook"] = observation
             return response
         origin, endpoint, repository, item = _safe_endpoint(request.url)
@@ -729,18 +759,21 @@ def github_http_client(
 
 
 def instrument_github_client(
-    client: httpx.Client,
+    client: httpx.Client | None,
     *,
     subsystem: str,
     api_origin: str = "https://api.github.com",
     resolve_boundary_at_send: bool = False,
 ) -> httpx.Client:
-    """Instrument an already-created client while retaining its wire adapter."""
+    """Only our own default direct route can switch to cancellable reads."""
+    owned_default = client is None
+    if client is None:
+        client = httpx.Client(timeout=30)
     transport = getattr(client, "_transport", None)
     if transport is None or not hasattr(transport, "handle_request"):
         return client
     admission, observation = boundary_hooks()
-    client._transport = DiagnosticTransport(transport, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send)  # type: ignore[attr-defined]
+    client._transport = DiagnosticTransport(transport, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send, owned_default=owned_default)  # type: ignore[attr-defined]
     # httpx may install environment-proxy transports as URL mounts.  They are
     # equally real wire routes and therefore must not bypass admission.
     for pattern, mounted in list(getattr(client, "_mounts", {}).items()):

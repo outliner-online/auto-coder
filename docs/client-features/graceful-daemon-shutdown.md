@@ -66,3 +66,16 @@ The checkpoints between family observations apply only to the startup sweep.
 Ordinary workers and capacity refill retain their existing dispatch checks and
 deferral reasons. Periodic reconciliation continues to offload routing and
 parent settlement directly with their original arguments.
+
+During startup, direct controller authentication reads on the default client
+also participate in cancellation, including discovery of the specification
+repository's App installation. Each attempt keeps its admitting governor's
+observation hook. Token minting remains a synchronous mutation. Supplied
+clients and proxy mounts retain their configured transports.
+
+On the standard asyncio loop, the startup read runs only the blocking system
+hostname lookup on a daemon thread. It passes the original resolver arguments
+and uses the returned addresses in order. Cancellation closes the HTTP task
+and pool without joining a stalled lookup. A late result cannot resume the
+request. The process tests above hold installation discovery and resolution
+separately and check graceful exit and normal restart.
