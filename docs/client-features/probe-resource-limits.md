@@ -2,8 +2,10 @@
 
 The internal `probe_resource_limits.prepare_limited_probe` boundary extends
 [probe process ownership](probe-process-ownership.md) with a finite operator
-profile. It applies only to this probe launcher. It does not enable review
-dispatch or change repository-native tests and provider supervision.
+profile. [Classified probe admission](adversarial-verification-probes.md)
+compares the requested and effective limits before authorizing a single
+release. Repository-native tests and provider supervision keep their existing
+resource policies.
 
 ## Linux prerequisites
 

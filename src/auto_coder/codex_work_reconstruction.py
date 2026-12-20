@@ -104,12 +104,14 @@ def production_codex_reconstructor(repository: str, issue_number: int) -> CodexW
     """Bind reconstruction to the real durable producer stores for one Issue."""
     from pathlib import Path
 
+    from .cloud_issue_destination import require_cloud_evidence
     from .cloud_manager import CloudManager
     from .cloud_run import CloudRunRepository
     from .codex_cloud_client import PendingCodexFollowUp, _codex_followup_state_path, _load_pending_followups
     from .codex_pr_recovery import CodexPRRecoveryStore, RecoveryOutcome
     from .codex_work_fence import stable_codex_operation_id
     from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotSnapshot
+    from .issue_destination import retained_destination
     from .provider_repair_correlation import default_correlation_db_path
     from .retry_dispatch import RetryDispatchRepository
 
@@ -154,8 +156,10 @@ def production_codex_reconstructor(repository: str, issue_number: int) -> CodexW
 
     def cloud_runs() -> CodexSourceSnapshot:
         selected = [run for run in runs.list_all() if run.issue_number == issue_number and run.provider == "codex-cloud"]
+        destination = retained_destination(repository, issue_number) if selected else None
         operations = []
         for run in selected:
+            require_cloud_evidence(repository, issue_number, destination, run=run)
             request = run.publication_attempt or run.launch_identity or f"{repository}#{issue_number}:attempt:{run.attempt}"
             phase = CodexWorkPhase.ACCEPTED if run.task_id and run.submission_outcome == "accepted" else (CodexWorkPhase.DELIVERY_UNKNOWN if run.submission_outcome == "indeterminate" else CodexWorkPhase.RESERVED)
             recovery_record = recovery.get(repository, run.task_id) if run.task_id else None
@@ -190,6 +194,7 @@ def production_codex_reconstructor(repository: str, issue_number: int) -> CodexW
     def retry_dispatch() -> CodexSourceSnapshot:
         operations = []
         handoffs = retries.list_for_issue(issue_number)
+        destination = retained_destination(repository, issue_number) if handoffs else None
         issue_runs = runs.list_for_issue(issue_number)
         slot_snapshot = ImplementationSlotRepository(repository, 1).snapshot()
         if not isinstance(slot_snapshot, ImplementationSlotSnapshot):
@@ -216,6 +221,7 @@ def production_codex_reconstructor(repository: str, issue_number: int) -> CodexW
             # Retry dispatch acknowledges provider/slot projection, not PR
             # publication. Correlate the accepted creation with its own durable
             # PR-recovery handoff; never borrow an unrelated task's publication.
+            require_cloud_evidence(repository, issue_number, destination, run=matching_runs[0] if len(matching_runs) == 1 else None, handoff=handoff)
             completed_handoff = bool(
                 phase is CodexWorkPhase.ACCEPTED
                 and handoff.repository == repository

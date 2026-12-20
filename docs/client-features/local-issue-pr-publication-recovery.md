@@ -41,6 +41,17 @@ reserved for normal lifecycle recovery.
 Regression coverage for the asynchronous boundary is in
 `tests/test_issue_job_finalizer.py`.
 
+For an explicitly targeted Issue the finalizer verifies the retained
+destination, exact source ref, source commit and publication remote. It
+permits a newer commit on the same destination branch. The work commit
+must have the pinned source as its sole parent. A create-only Git lease
+prevents an unrelated work head appearing after inspection from receiving
+the push. The publisher computes PR history inside the job workspace and
+checks the live target again immediately before sending the create.
+GitHub's independent PR observation must agree with the job's bound base
+and work head. A mismatch leaves the original job pending for reconciliation
+without retargeting the PR or invoking the model again.
+
 The workspace checkpoint also binds the exact implementation-owner incarnation
 and generation, the controller checkout's authoritative publication remote, and
 a complete filesystem identity (content, mode, and symlink state). Finalization

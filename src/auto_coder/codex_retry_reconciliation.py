@@ -4,17 +4,19 @@ This module deliberately has no dispatch or submission dependency.  It repairs
 bookkeeping for a provider responsibility that was accepted before entry.
 """
 
-import json
 import os
 from collections.abc import Callable
 from pathlib import Path
 
 from .automation_config import ExplicitTargetOutcome
+from .cloud_issue_destination import require_cloud_evidence, require_cloud_history
 from .cloud_manager import CloudManager, CloudTaskBinding
 from .cloud_run import CloudRun, CloudRunRepository
 from .codex_cloud_task import canonical_codex_cloud_task_url
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .issue_destination import retained_destination
 from .issue_stage_routing import IssueStageRoutingStore
+from .managed_implementation_handoff import require_cloud_issue_receipt
 from .retry_dispatch import RetryDispatchRepository
 
 
@@ -59,9 +61,12 @@ class CodexRetryReconciler:
                 return ExplicitTargetOutcome.DEFERRED, f"retry request {request_id} has no durable dispatch receipt and matching accepted CloudRun provenance is unavailable or contradictory"
             recovered_run = matching_runs[0]
             try:
-                from .managed_implementation_handoff import require_cloud_issue_receipt
-
-                require_cloud_issue_receipt(recovered_run)
+                target = retained_destination(self.repository, authority.target_number)
+                require_cloud_history(self.repository, authority.target_number, target)
+                require_cloud_evidence(self.repository, authority.target_number, target, run=recovered_run)
+                if target and target.explicit and recovered_run.implementation_attempt != authority.attempt_id:
+                    raise ValueError("CloudRun does not identify the original targeted retry attempt")
+                require_cloud_issue_receipt(recovered_run, self.github)
                 handoff = dispatch.recover_accepted_receipt(
                     authority,
                     numeric_attempt=recovered_run.attempt,
@@ -70,6 +75,7 @@ class CodexRetryReconciler:
                     task_url=canonical_codex_cloud_task_url(recovered_run.task_id) or recovered_run.task_url,
                     environment_id=recovered_run.environment_id,
                     base_branch=recovered_run.base_branch,
+                    explicit_destination=bool(target and target.explicit),
                 )
             except Exception as exc:
                 self._defer(request_id, authority.target_number)
@@ -107,11 +113,16 @@ class CodexRetryReconciler:
 
         run_repository = CloudRunRepository(self.repository)
         try:
+            target = retained_destination(self.repository, handoff.issue_number)
+            # A missing numeric key is not evidence of a missing projection.
+            # The original launch may have contradictory history under another key.
+            require_cloud_history(self.repository, handoff.issue_number, target)
             run = run_repository.get(handoff.issue_number, handoff.numeric_attempt)
+            # An independent accepted or indeterminate projection is evidence,
+            # never disposable input to a repair based on a different route.
+            require_cloud_evidence(self.repository, handoff.issue_number, target, run=run, handoff=handoff)
             if run is None or (run.submission_outcome == "indeterminate" and not run.task_id):
-                retained_config = json.loads(handoff.route_config)
-                if not isinstance(retained_config, dict):
-                    raise ValueError("retained launch provenance is not an object")
+                retained_config = handoff.launch_config
                 base_branch = retained_config.get("base_branch")
                 if not isinstance(base_branch, str) or not base_branch or not handoff.environment_id:
                     raise ValueError("retained environment/base provenance is incomplete")
@@ -124,6 +135,7 @@ class CodexRetryReconciler:
                     backend_name=handoff.backend_name,
                     environment_id=handoff.environment_id,
                     base_branch=base_branch,
+                    explicit_destination=bool(target and target.explicit),
                     submission_outcome="accepted",
                     task_url=canonical_codex_cloud_task_url(handoff.external_id) or handoff.external_url or "",
                     launch_identity=handoff.request_id,
@@ -136,12 +148,9 @@ class CodexRetryReconciler:
                     implementation_attempt=str(retained_config.get("implementation_attempt", "")),
                     implementation_incarnation=str(retained_config.get("implementation_incarnation", "")),
                 )
-                from .managed_implementation_handoff import require_cloud_issue_receipt
-
+                require_cloud_evidence(self.repository, handoff.issue_number, target, run=restored, handoff=handoff)
                 require_cloud_issue_receipt(restored, self.github)
                 run = run_repository.repair_accepted(restored)
-            from .managed_implementation_handoff import require_cloud_issue_receipt
-
             require_cloud_issue_receipt(run, self.github)
             if (run.provider, run.task_id, run.backend_name, run.submission_outcome) != ("codex-cloud", handoff.external_id, handoff.backend_name, "accepted"):
                 raise ValueError("matching accepted CloudRun is contradictory")

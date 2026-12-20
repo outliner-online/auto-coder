@@ -66,12 +66,13 @@ class OrdinaryIssueAdapterComposition:
 
     @staticmethod
     def _targeted_dispatch(request: OrdinaryIssueAdapterInput, destination: IssueDestination) -> IssueDispatchExecution:
-        """Hold explicit targets until a route can carry and verify them end to end."""
+        """Do not pass an Issue target to a route without its own destination guard."""
         reason = f"Deferred issue #{request.identity.issue_number}: implementation route cannot yet verify Target-Branch {destination.branch}"
         return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=reason), [reason])
 
     def dispatch(self, request: OrdinaryIssueAdapterInput) -> IssueDispatchExecution:
         from .cli_helpers import build_backend_manager
+        from .cloud_issue_destination import CloudDestinationConflict, require_cloud_evidence, require_cloud_history
         from .cloud_manager import CloudManager
         from .cloud_run import CloudRunRepository
         from .exceptions import AutoCoderUsageLimitError, CloudSubmissionNotStartedError
@@ -90,6 +91,8 @@ class OrdinaryIssueAdapterComposition:
             baseline = contracts.admitted_baseline(request.repo_name, issue_number)
             if pair != baseline.pair:
                 raise ManagedContractUnavailable("Recorded specification pair does not match the adopted product and specification repositories")
+            previous = self._dispatch_guard.bound_destination(request.identity)
+            require_cloud_history(request.repo_name, issue_number, previous)
             retained = self._dispatch_guard.inspect(request.identity, import_legacy=not request.authorize_new_attempt)
             if retained is not None:
                 contracts.work.pin_implementation_attempt(baseline, request.identity.implementation_attempt_id, retained.claim_incarnation, require_existing=True)
@@ -97,16 +100,24 @@ class OrdinaryIssueAdapterComposition:
             reason = f"Deferred issue #{issue_number}: adopted implementation contract unavailable: {exc}"
             return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=reason), [reason])
         implementation_branch = baseline.pair.implementation.target_branch
+        destination = None
         # Existing effects retain their original owner. A released read deferral
         # can lead to a new effect, so it still needs destination admission.
         if request.candidate_names and (retained is None or retained.read_deferral is not None):
+            from .local_job_handoff import LocalJobStore
+
+            # A missing binding cannot turn an explicitly targeted retry into
+            # a first admission, even after the Issue body has been edited.
+            try:
+                jobs = request.local_job_store or LocalJobStore()
+                jobs.check_issue_destination(request.repo_name, issue_number, previous)
+            except Exception as exc:
+                diagnostic = f"Deferred issue #{issue_number}: cannot verify the retained Issue destination ({exc})"
+                return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic), [diagnostic])
 
             def prior_work() -> bool:
-                from .local_job_handoff import LocalJobStore
-
                 if contracts.work.retained_implementation_work(request.repo_name, issue_number):
                     return True
-                jobs = request.local_job_store or LocalJobStore()
                 return bool(jobs.issue_job_evidence(request.repo_name, issue_number))
 
             destination = self._dispatch_guard.resolve_destination(request.identity, request.issue_data.get("body") or "", implementation_branch, request.github_client, prior_work)
@@ -114,8 +125,7 @@ class OrdinaryIssueAdapterComposition:
                 reason = destination.diagnostic or f"Recorded Issue destination {destination.branch} differs from the admitted implementation branch"
                 diagnostic = f"Deferred issue #{issue_number}: {reason}"
                 return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic), [diagnostic])
-            if destination.explicit:
-                return self._targeted_dispatch(request, destination)
+            implementation_branch = destination.branch
         llm_config = get_llm_config(repo_name=request.repo_name)
         candidates: List[CandidateHandoff] = []
         followup = request.config.cloud_followup
@@ -132,6 +142,12 @@ class OrdinaryIssueAdapterComposition:
         for name in names:
             backend_config = llm_config.get_backend_config(name)
             provider = (backend_config.backend_type if backend_config is not None else None) or name
+            if destination and destination.explicit and provider.lower() not in self._REMOTE_TYPES and (request.local_job_store is None or provider.lower() not in self._LOCAL_TYPES):
+                # Preserve ranking. Neither this route nor unverified fallback
+                # may convert a bound target into default-branch work.
+                if not candidates:
+                    return self._targeted_dispatch(request, destination)
+                break
             candidates.append(CandidateHandoff(name, provider, request.local_job_store is not None and provider.lower() in self._LOCAL_TYPES))
 
         actions: List[str] = []
@@ -178,6 +194,10 @@ class OrdinaryIssueAdapterComposition:
                     ]
                     if matching:
                         run = matching[-1]
+                        try:
+                            require_cloud_evidence(request.repo_name, issue_number, self._dispatch_guard.bound_destination(request.identity), run=run, handoff=retry_handoff)
+                        except Exception as exc:
+                            return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic=f"Cannot confirm the Codex Cloud destination: {exc}", tracking_complete=False)
                         exact_binding = binding is not None and binding.provider == backend_type and binding.backend_name == candidate.backend_name and binding.task_id == run.task_id
                         tracking_complete = exact_binding
                         evidence_diagnostic = "" if exact_binding else "secondary tracking incomplete"
@@ -200,7 +220,7 @@ class OrdinaryIssueAdapterComposition:
                     **(
                         {
                             "implementation_repository": pair.implementation.canonical_name,
-                            "implementation_branch": pair.implementation.target_branch,
+                            "implementation_branch": implementation_branch,
                             "specification_repository": pair.specification.canonical_name,
                             "specification_branch": pair.specification.target_branch,
                         }
@@ -217,6 +237,7 @@ class OrdinaryIssueAdapterComposition:
                         request.issue_data,
                         request.config,
                         request.github_client,
+                        **({"destination": destination} if destination and destination.explicit else {}),
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
                         **({"specification_pair": pair} if pair is not None else {}),
@@ -232,6 +253,7 @@ class OrdinaryIssueAdapterComposition:
                         request.issue_data,
                         request.config,
                         request.github_client,
+                        **({"destination": destination} if destination and destination.explicit else {}),
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
                         acceptance_observer=observed_acceptance.append,
@@ -252,7 +274,7 @@ class OrdinaryIssueAdapterComposition:
                         from .local_job_handoff import LocalJobKind, LocalJobOffer
                         from .specification_repository import specification_pair_identity
 
-                        prompt = implementation_prompt(managed_contract)
+                        prompt = implementation_prompt(managed_contract, destination=destination)
                         if followup:
                             prompt = followup.render(prompt)
                         accepted = request.local_job_store.offer_issue(
@@ -271,6 +293,7 @@ class OrdinaryIssueAdapterComposition:
                                 managed_contract.adoption.adoption_id,
                                 cloud_predecessor=followup.job_id if followup else "",
                                 cloud_hosted_check=followup.hosted_check if followup and followup.hosted_check else "",
+                                explicit_destination=bool(destination and destination.explicit),
                             ),
                             request.identity,
                             self._dispatch_guard,
@@ -305,6 +328,12 @@ class OrdinaryIssueAdapterComposition:
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)
                 else:
                     return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"unsupported backend type: {backend_type}")
+            except CloudDestinationConflict as exc:
+                reason = f"Deferred {backend_type} implementation for issue #{issue_number}: {exc}"
+                actions = [reason]
+                provider_label = "Codex Cloud" if backend_type == "codex-cloud" else "Claude Routine"
+                request.effects.record_dispatch_stage(issue_number, f"issue.dispatch.{backend_type}", f"issue#{issue_number} {provider_label} dispatch", Outcome.DEFERRED, {"backend": backend_type, "reason": str(exc)})
+                return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic=reason)
             except IssueProviderNotStarted as exc:
                 evidence = exc.evidence
                 if (
@@ -316,6 +345,8 @@ class OrdinaryIssueAdapterComposition:
                 actions = [f"Deferred implementation for issue #{issue_number}: {exc}"]
                 return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic=str(exc), read_deferral=evidence)
             except (AutoCoderUsageLimitError, CloudSubmissionNotStartedError, FileNotFoundError, LocalPreparationNotStartedError) as exc:
+                if destination and destination.explicit:
+                    actions = [f"Deferred implementation for issue #{issue_number}: {exc}"]
                 return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=str(exc))
             except Exception as exc:
                 retained = accepted_evidence(str(exc))

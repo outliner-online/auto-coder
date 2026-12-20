@@ -116,6 +116,12 @@ class DeferredPRValidation:
             result = deserialize_ordinary_result(json.dumps(raw))
             if (result.attempt_id, result.attempt_sequence) != (self.attempt_id, self.attempt_sequence):
                 raise ValueError("normalized result names a different producing attempt")
+            episode = result.verification_execution.episode if result.verification_execution else None
+            if episode and episode.episode_id:
+                if (episode.repository, episode.pr_number, episode.head_sha, episode.base_sha, episode.validation_snapshot) != (self.repository, self.pr_number, self.head_sha, self.base_sha, self.validation_snapshot):
+                    raise ValueError("verification episode names a different target")
+                if (episode.attempt_id and episode.attempt_id != self.attempt_id) or (episode.review_id and episode.review_id != self.review_id):
+                    raise ValueError("verification episode names a different review")
             checkpoint = result.reviewer_session_checkpoint
             if checkpoint is not None:
                 if not isinstance(checkpoint, ReviewerSession):

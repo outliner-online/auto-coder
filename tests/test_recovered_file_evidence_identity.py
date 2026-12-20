@@ -26,6 +26,7 @@ from auto_coder.ci_observation import (
 )
 from auto_coder.reviewer_session_registry import RecoveredFileEvidence, ReviewerSession, ReviewerSessionRegistry
 from auto_coder.util.github_action import GitHubActionsStatusResult
+from auto_coder.validation_runners import DynamicCheckExecution
 
 
 def _entry(path: str, identity: str, *, status: str = "RECOVERED") -> RecoveredFileEvidence:
@@ -399,11 +400,17 @@ def test_dynamic_followup_reconfirms_snapshot_before_final_adjudication(mock_pro
             "findings": [],
         }
     )
-    mock_dynamic.return_value.success = True
-    mock_dynamic.return_value.output = "passed"
-    mock_dynamic.return_value.errors = ""
-    mock_dynamic.return_value.verification_error = None
-    mock_dynamic.return_value.target_selection_error = None
+    mock_dynamic.return_value = DynamicCheckExecution(
+        success=True,
+        output="passed",
+        requested_target="tests/test_a.py",
+        executed_sha="head-2",
+        final_sha="head-2",
+        started=True,
+        completed=True,
+        returncode=0,
+        execution_outcome="completed",
+    )
     registry = ReviewerSessionRegistry(tmp_path / "sessions.json")
 
     result = run_adversarial_validation(
@@ -416,6 +423,8 @@ def test_dynamic_followup_reconfirms_snapshot_before_final_adjudication(mock_pro
 
     assert result.diagnostic_category == "validation_snapshot_stale"
     assert result.reviewer_session_checkpoint is None
+    assert result.verification_execution.returncode == 0
+    manager.continue_session.assert_called_once()
 
 
 @patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check")
@@ -446,7 +455,16 @@ def test_zero_selection_correction_cannot_bypass_final_snapshot_confirmation(moc
             "findings": [],
         }
     )
-    mock_dynamic.return_value.target_selection_error = "pytest selected zero tests"
+    mock_dynamic.return_value = DynamicCheckExecution(
+        requested_target="tests/test_a.py::test_missing",
+        target_selection_error="pytest selected zero tests",
+        executed_sha="head-2",
+        final_sha="head-2",
+        started=True,
+        completed=True,
+        returncode=5,
+        execution_outcome="completed",
+    )
     manager = MagicMock()
     manager.get_current_backend_identity.return_value = ("reviewer", "codex", "strong")
     manager._last_session_id = "session"
@@ -485,3 +503,5 @@ def test_zero_selection_correction_cannot_bypass_final_snapshot_confirmation(moc
     assert result.diagnostic_category == "validation_snapshot_stale"
     assert result.reviewer_session_checkpoint is None
     assert mock_dynamic.call_count == 1
+    assert result.verification_execution.returncode == 5
+    manager.continue_session.assert_called_once()

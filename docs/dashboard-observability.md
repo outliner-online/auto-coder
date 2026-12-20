@@ -229,6 +229,27 @@ adjudication status. Unknown observations render as `unknown`; false renders
 as false. A completed process followed by failed adjudication remains a
 nonpassing validation event with completed process facts.
 
+For a classified temporary program the same event adds
+`probe_classification`, `probe_classification_reason`,
+`probe_non_execution_reason`, `probe_preparation_started`,
+`probe_release_attempted`, `probe_limit_denied`, `probe_settled` and
+`probe_usable`. The generic
+detail view displays these facts alongside `verification_started`. Trusted
+preparation can start and still end in a definite generated-code non-start.
+Missing release evidence leaves start unknown. On the
+[delegated Linux profile](client-features/adversarial-verification-probes.md),
+run `INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only -q tests/test_pr_adversarial_validation_evidence.py`
+for the production policy refusal and completed nonzero projections.
+
+The same validation detail records `probe_episode`, `probe_candidates`,
+`probe_first_non_start_reason`, `probe_alternative`, `probe_recovery_consumed`,
+`probe_execution_consumed`, `probe_evidence_accepted` and `probe_disposition`.
+An accepted counterexample can recover evidence while the implementation
+still needs a fix. A recovery turn can be consumed with no process launch.
+Run `bash scripts/test.sh --ci-tests-only -q tests/test_pr_adversarial_validation_evidence.py::test_policy_refusal_is_not_execution_or_a_defect_in_production_views`
+to exercise policy denial, unsuccessful recovery and final adjudication
+through the ordinary handler and mounted detail view.
+
 Opt-in native environment preparation retains nested typed `preparation`
 metadata in that receipt and adds `preparation_*` facts to the same stage
 events. Status, failed stage, profile/configuration/request digests, original and
@@ -828,6 +849,17 @@ lives in `tests/test_unified_ordinary_backend_selector.py`.
 Run `bash scripts/test.sh tests/test_issue_dispatch.py tests/test_cloud_backend.py`
 for this admission contract; the existing dashboard suites remain the
 production-to-view oracle for adapter trace emissions.
+
+For an Issue with an explicit target, `issue.dispatch.selection` shows the
+bound branch in `implementation_branch`. A text-only Claude Routine request
+or a Codex Cloud target that disappears during final admission produces
+`issue.dispatch.claude-routine` or `issue.dispatch.codex-cloud` with
+`DEFERRED` and the refusal reason. The mounted Issue detail shows the
+provider's deferred stage. Neither case emits an accepted task. Accepted
+receipt reconciliation retains the original owner and has no new trace
+schema or provider-send stage.
+Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_destination.py`
+to check both mounted detail views, CLI and HTTP effects, and restart recovery.
 
 Issue #3205 reuses the ordinary synchronous job route for `codex-exec-cloud`.
 The model runs remotely while the controller waits for the CLI, so
@@ -3272,6 +3304,16 @@ See `docs/client-features/local-unresolved-review-correction.md` for retention a
 legacy-record limits.
 
 ## Local Issue publication admission
+
+For per-Issue destinations, `issue.dispatch.selection` reports the selected
+`implementation_branch` for each Issue independently. The existing local
+handoff stage identifies the durable job. Unavailable or contradictory
+publication evidence reaches `issue.local-publication-finalization` as
+`DEFERRED` with a diagnostic. The selection and handoff regression
+`tests/test_local_issue_destination.py::test_daemon_jobs_keep_distinct_sources_and_pr_bases_in_reverse_order`
+checks the emitted branch facts and the mounted detail view for both jobs.
+Run `bash scripts/test.sh tests/test_local_issue_destination.py` for this
+trace and the corresponding real Git and publication evidence.
 
 Local Issue implementation continues to emit `issue.local-commit-push` as
 `COMPLETED`, `SKIPPED`, or `FAILED` from the controller publication result. New-PR

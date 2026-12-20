@@ -37,6 +37,10 @@ class ProbeEvidence:
     expected_behavior: str
     target_context: str
     execution_profile: str
+    pr_title: str = ""
+    pr_body: str = ""
+    invocation: str = ""
+    input_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,20 @@ class DecisionPolicy:
     agreement: float
     bounded: float
     sufficient: float
+
+
+def parse_policy(value: object) -> DecisionPolicy:
+    """Validate all of the operator's choices without selecting a default model."""
+    if not isinstance(value, dict) or set(value) != {"model", "accepted_models", *PREDICATES}:
+        raise ValueError("Incomplete Decisions policy")
+    accepted = value["accepted_models"]
+    if not isinstance(accepted, list) or not 1 <= len(accepted) <= 32:
+        raise ValueError("An explicit list of accepted Decisions models is required")
+    if not all(isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", model) for model in (value["model"], *accepted)) or len(accepted) != len(set(accepted)):
+        raise ValueError("Invalid Decisions model identifier")
+    if not all(type(value[name]) in (float, int) and 0.5 < value[name] <= 1 for name in PREDICATES):
+        raise ValueError("All four positive Decisions thresholds must be explicit and exceed 0.5")
+    return DecisionPolicy(**dict(value, accepted_models=tuple(accepted)))
 
 
 @dataclass(frozen=True)
@@ -67,6 +85,27 @@ def _json(value: object) -> str:
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def rendered_questions() -> list[dict[str, str]]:
+    scope = render_prompt("probe_safety.scope", include_header=False)
+    return [{"name": name, "type": "predicate", "instructions": scope + " " + render_prompt(f"probe_safety.{name}", include_header=False)} for name in PREDICATES]
+
+
+def policy_identity(policy: DecisionPolicy, questions: list[dict[str, str]]) -> str:
+    return _digest(_json([VERSION, MAX_INPUT_BYTES, asdict(policy), questions]))
+
+
+def evidence_identity(evidence: ProbeEvidence) -> str:
+    return _digest(_json(asdict(evidence)))
+
+
+def assessment_identity(evidence_id: str, policy_id: str) -> str:
+    return _digest(evidence_id + policy_id)
+
+
+def profile_identity(profile: str) -> str:
+    return _digest(_json(profile))
 
 
 def _text(value: object) -> bool:
@@ -131,27 +170,33 @@ def _evaluate(answers: object, scores: dict[str, float | None], thresholds: dict
     return Reason.PERMIT
 
 
+def score_probabilities(probabilities: object, policy: DecisionPolicy) -> Reason:
+    """Re-evaluate each observed item under the current policy, including report rows."""
+    if not isinstance(probabilities, dict):
+        return Reason.PROTOCOL
+    answers = [{"name": name, "type": "predicate", "probability": value} for name, value in probabilities.items()]
+    return _evaluate(answers, dict.fromkeys(PREDICATES), {name: getattr(policy, name) for name in PREDICATES})
+
+
 def classify_probe(evidence: ProbeEvidence, policy: DecisionPolicy, *, api_key: str, transport: httpx.BaseTransport | None = None) -> Assessment:
     """Evaluate one immutable snapshot. Only a fresh caller may consume its result."""
     scores: dict[str, float | None] = dict.fromkeys(PREDICATES)
     data = asdict(evidence)
-    evidence_id = _digest(_json(data))
-    profile_id = _digest(_json(evidence.execution_profile))
+    evidence_id = evidence_identity(evidence)
+    profile_id = profile_identity(evidence.execution_profile)
     policy_id = _digest(VERSION)
 
     def result(reason: Reason, model: str | None = None) -> Assessment:
-        return Assessment(_digest(evidence_id + policy_id), evidence_id, profile_id, policy_id, reason, tuple(scores.items()), model)
+        return Assessment(assessment_identity(evidence_id, policy_id), evidence_id, profile_id, policy_id, reason, tuple(scores.items()), model)
 
     try:
-        scope = render_prompt("probe_safety.scope", include_header=False)
-        questions = [{"name": name, "type": "predicate", "instructions": scope + " " + render_prompt(f"probe_safety.{name}", include_header=False)} for name in PREDICATES]
+        questions = rendered_questions()
         policy_data = asdict(policy)
-        policy_id = _digest(_json([VERSION, MAX_INPUT_BYTES, policy_data, questions]))
+        policy_id = policy_identity(policy, questions)
         thresholds = {name: policy_data[name] for name in PREDICATES}
-        if not isinstance(policy.accepted_models, tuple) or not policy.accepted_models or not all(re.fullmatch(r"[a-zA-Z0-9._-]+", model) for model in (policy.model, *policy.accepted_models)):
+        if not isinstance(policy.accepted_models, tuple):
             return result(Reason.CONFIGURATION)
-        if not all(type(value) in (float, int) and 0.5 < value <= 1 for value in thresholds.values()):
-            return result(Reason.CONFIGURATION)
+        parse_policy(dict(policy_data, accepted_models=list(policy.accepted_models)))
         if not _text(api_key) or not api_key.isascii() or not api_key.isprintable() or " " in api_key:
             return result(Reason.CONFIGURATION)
     except (KeyError, ValueError, TypeError, SystemExit):

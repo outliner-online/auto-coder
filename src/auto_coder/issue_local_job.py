@@ -9,13 +9,15 @@ from typing import Any, Callable, Mapping, Optional, Protocol
 
 from .attempt_manager import get_current_attempt
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .issue_destination import implementation_branch
 from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
-from .issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceProducer
+from .issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceError, IssueJobWorkspaceProducer
 from .local_issue_start_notification import LocalIssueStartNotifier
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobContinuation, LocalJobRecord, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
 from .local_llm_observability import bind_local_llm_start_callback, reset_local_llm_start_callback
 from .muse_background_observation import bind_muse_job_observation
+from .prompt_loader import render_prompt
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
@@ -96,7 +98,8 @@ class IssueLocalJobAdapter:
             raise RuntimeError(f"recorded specification repository pair is missing for " f"{job.repository}#{job.target_number}; provider entry is deferred")
         if not job.specification_pair_identity or specification_pair_identity(specification_pair) != job.specification_pair_identity:
             raise RuntimeError("recorded specification repository pair conflicts with the exact pair admitted for the durable job; provider entry is deferred")
-        if specification_pair.implementation.canonical_name.casefold() != job.repository.casefold() or specification_pair.implementation.target_branch != job.implementation_target_branch:
+        destination = implementation_branch(specification_pair.implementation, job.target_number, known_explicit=job.explicit_destination)
+        if specification_pair.implementation.canonical_name.casefold() != job.repository.casefold() or destination != job.implementation_target_branch:
             raise RuntimeError("recorded specification repository pair conflicts with the " "durable implementation target; provider entry is deferred")
         # Ordinary attempts use the numeric attempt projection. Explicit retry
         # attempts use their own opaque durable authority and are fenced by the
@@ -139,9 +142,30 @@ class IssueLocalJobAdapter:
             parent_number = self._ports.parent_number(job.repository, job.target_number, authorized)
             family_set = self._ports.decomposition_set(job.repository, parent_number) if parent_number is not None else None
             current_generation = self._ports.implementation_generation(job.repository, authorized, family_set)
-            return self._slots.implementation_generation(owner) == current_generation
+            if self._slots.implementation_generation(owner) != current_generation:
+                return False
         except Exception:
             return False
+        if job.workspace_path:
+            IssueJobWorkspaceProducer.require_live_target(job)
+        return True
+
+    @staticmethod
+    def _workspace_prompt(job: LocalJobRecord) -> str:
+        """Derive Git context from the job-owned fetch, including on resume."""
+        if not job.explicit_destination:
+            return job.invocation_input
+        if not job.source_ref or not job.source_commit:
+            raise LocalJobProviderEntryRefused("The targeted Issue job has no pinned source")
+        return render_prompt(
+            "issue.local_implementation_workspace",
+            include_header=False,
+            task_prompt=job.invocation_input,
+            source_ref=job.source_ref,
+            source_commit=job.source_commit,
+            target_branch=job.implementation_target_branch,
+            work_branch=job.work_branch,
+        )
 
     def authorize_recovery(self, job: LocalJobRecord) -> bool:
         """Revalidate the same accepted attempt without fresh admission."""
@@ -217,7 +241,6 @@ class IssueLocalJobAdapter:
         """Submit a follow-up in the original Muse root and checkpoint its handoff."""
         from .local_execution_boundary import bind_local_execution_boundary
         from .muse_client import MuseClient
-        from .prompt_loader import render_prompt
         from .worktree_utils import bind_existing_local_workspace, sync_worktree_changes_back
 
         continuation = self._store.get_continuation(job.job_id)
@@ -226,7 +249,7 @@ class IssueLocalJobAdapter:
         client = MuseClient(backend_name=job.backend_name)
         if not self._store.bind_continuation_writer(job.job_id, executor_token, Path(continuation.provider_workspace), continuation.writer_owner, deadline_at=time.time() + client.timeout):
             raise RuntimeError("Explicit continuation budget could not be retained")
-        prompt = render_prompt("issue.local_resume", task_prompt=job.invocation_input)
+        prompt = render_prompt("issue.local_resume", task_prompt=self._workspace_prompt(job))
         with bind_existing_local_workspace(Path(continuation.provider_workspace), Path(job.workspace_path)) as binding:
             with bind_local_execution_boundary(binding, backend_type="muse", editable=True) as boundary:
                 if not self.authorize_recovery(job):
@@ -257,15 +280,26 @@ class IssueLocalJobAdapter:
             f"issue-{job.target_number}-attempt-{job.upstream_attempt}",
         )
         producer = IssueJobWorkspaceProducer(self._store, implementation_slots=self._slots)
+        entered = False
 
         def run(workspace: Path, prompt: str) -> str:
+            nonlocal entered
             from .cli_helpers import build_backend_manager
             from .llm_backend_config import get_llm_config
 
-            if not self.authorize_provider_entry(job):
+            observed_job = self._store.get(job.job_id)
+            if not observed_job or observed_job.execution_incarnation != job.execution_incarnation or observed_job.invocation_input != prompt:
+                raise LocalJobProviderEntryRefused("Job authority changed after workspace preparation")
+            try:
+                authorized = self.authorize_provider_entry(observed_job)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise LocalJobProviderEntryRefused(f"Cannot revalidate the prepared Issue workspace: {exc}") from exc
+            if not authorized:
                 raise LocalJobProviderEntryRefused("authoritative provider-entry permission denied after preparation")
+            prompt = self._workspace_prompt(observed_job)
             if not mark_provider_entered():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
+            entered = True
             config = get_llm_config(repo_name=job.repository)
             model = config.get_model_for_backend(job.backend_name) or ""
             manager = build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model})
@@ -275,7 +309,6 @@ class IssueLocalJobAdapter:
             token = bind_command_execution_cwd(str(workspace))
             notification_token = bind_local_llm_start_callback(lambda start: self._start_notifier.observe_and_publish(job, backend=start.backend, model=start.model))
             try:
-                observed_job = self._store.get(job.job_id) or job
                 if job.cloud_predecessor and manager.get_current_backend_identity()[:2] != (job.backend_name, "codex-exec-cloud"):
                     raise RuntimeError("Refusing a different Cloud follow-up backend")
                 with bind_muse_job_observation(self._store, observed_job, observed_job.runner_owner, authorize_entry=self.authorize_provider_entry):
@@ -293,4 +326,8 @@ class IssueLocalJobAdapter:
                 checkpoint = producer.execute(claim, source, run, checkpoint_result=False)
         except IssueJobCannotFix:
             return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
+        except IssueJobWorkspaceError as exc:
+            if job.explicit_destination and not entered:
+                raise LocalJobProviderEntryRefused(f"Cannot prepare the bound Issue destination: {exc}") from exc
+            raise
         return LocalJobExecutionResult(InvocationOutcome.COMPLETED, checkpoint.result_reference)

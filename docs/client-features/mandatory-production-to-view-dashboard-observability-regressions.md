@@ -44,6 +44,16 @@ trace emission and generic result rendering remain unchanged. The native-runner
 contract and bounded test command are documented in
 `docs/client-features/adversarial-native-test-runners.md`.
 
+Classified temporary programs add candidate facts to the same
+`pr.adversarial-validation` stage. The production-to-detail regression in
+`tests/test_pr_adversarial_validation_evidence.py` observes the policy refusal
+without attributing a defect or execution. The same regression checks
+that a used recovery turn with an unsupported answer displays an unrecovered
+episode and an unused execution budget. Its delegated positive case
+retains the real nonzero exit independently of the semantic outcome.
+See the [probe prerequisites](adversarial-verification-probes.md) and the
+trace field list in `docs/dashboard-observability.md`.
+
 Local CI/conflict repair admission emits `pr.repair-delegation` with
 `effect=local-pr-repair-admission`. A healthy first-use namespace can produce a
 durable job even when ordinary Issue dispatch is cloud-only; the facts retain the
@@ -248,12 +258,17 @@ executor and generic mounted detail projection. It checks a real exited owner,
 exact event facts, and absence of a second recovery on completed replay. Recovery
 is admission evidence and does not imply correction or merge success.
 
-Local Issue workspace preparation fetches the configured remote base branch for
-new attempts and retries. The existing local completion and publication
+Local Issue workspace preparation fetches the Issue's bound remote base branch
+for new attempts and retries. The `issue.dispatch.selection` event includes
+the effective product branch. Concurrent default and maintenance Issues keep
+independent branch facts and local job handoffs in the mounted detail view,
+as exercised by `tests/test_local_issue_destination.py`. The existing local
+completion and publication
 finalization stages retain their origins and outcome schema. The explicit-local
 completion regression now exercises stale shared HEAD, a retry attempt, and
-fetch failure through the production runner and mounted detail: failed fetch
-shows FAILED with no provider entry or publication, while successful publication
+fetch failure through the production runner and mounted detail. A failed fetch
+of the ordinary base shows FAILED. A missing explicit target defers new work.
+Neither path enters a provider or publishes a PR. A successful publication
 is checked against the fetched remote parent commit. See the local Issue entries
 in `docs/dashboard-observability.md`; no renderer change is needed.
 
@@ -426,3 +441,11 @@ An externally merged product PR awaiting retained approval emits one deferred
 the pending reason. Unchanged local checks add no duplicate results.
 `test_external_merge_passive_reads_are_bounded_across_restart` exercises this
 projection and excludes completed delivery and closed-unmerged retirement.
+
+Explicit Issue branch selection uses the existing provider dispatch stages.
+`tests/test_cloud_issue_destination.py` checks the selected branch and the
+mounted deferred provider stage when Claude Routine cannot select a target
+or Codex Cloud loses the target before launch. The same tests count actual
+CLI and HTTP entries, verify ordinary submissions and reopen durable retry
+state. See [dashboard observability](../dashboard-observability.md) for the
+runnable command and production events.

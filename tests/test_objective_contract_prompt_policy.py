@@ -111,6 +111,8 @@ def test_adopted_execution_ignores_old_label_selection_and_issue_body():
     [
         "pr.adversarial_validation_fresh_followup",
         "pr.adversarial_validation_native_recovery",
+        "pr.adversarial_probe_recovery",
+        "pr.adversarial_probe_recovery_adjudication",
         "pr.adversarial_verification_probe_followup",
         "pr.adversarial_validation_target_correction",
         "pr.adversarial_validation_evidence_completion",

@@ -69,6 +69,16 @@ class RetryHandoff:
     def suppresses_creation(self) -> bool:
         return self.outcome in {"claimed", "accepted", "indeterminate", "completed"}
 
+    @property
+    def launch_config(self) -> Mapping[str, str]:
+        """Pre-upgrade receipts may have no JSON. Absence supplies no launch evidence."""
+        if self.route_config.strip() in {"", "null"}:
+            return {}
+        config = json.loads(self.route_config)
+        if not isinstance(config, dict):
+            raise ValueError("Retained retry launch configuration is not an object")
+        return config
+
 
 class RetryDispatchRepository:
     """SQLite journal for one creation effect per owned retry attempt."""
@@ -158,6 +168,14 @@ class RetryDispatchRepository:
             clean[key] = value
         return json.dumps(clean, sort_keys=True, separators=(",", ":"))
 
+    @staticmethod
+    def _check_destination(handoff: RetryHandoff, config: Mapping[str, str]) -> None:
+        """Even a refused creation can reacquire only the original targeted branch."""
+        previous = handoff.launch_config
+        if previous.get("explicit_destination") or config.get("explicit_destination"):
+            if previous.get("base_branch") != config.get("base_branch") or not config.get("explicit_destination"):
+                raise RetryDispatchConflict("Retry destination conflicts with the retained Target-Branch")
+
     def claim(
         self,
         authority: ImplementationRetryRequest,
@@ -191,6 +209,7 @@ class RetryDispatchRepository:
                 if existing.outcome == "definitely-not-started":
                     if not allow_create:
                         raise RetryDispatchCreationBlocked("new retry creation is not authorized")
+                    self._check_destination(existing, route_config)
                     self._connection.execute(
                         "UPDATE retry_handoffs SET route=?,backend_name=?,route_config=?,outcome='claimed',diagnostic=NULL,updated_at=? WHERE request_id=? AND outcome='definitely-not-started'",
                         (route, backend_name, encoded, time.time(), authority.request_id),
@@ -202,7 +221,7 @@ class RetryDispatchRepository:
                     # Replay follows the immutable accepted receipt and its
                     # recorded route, not subsequently changed configuration.
                     return existing, False
-                existing_config = json.loads(existing.route_config)
+                existing_config = existing.launch_config
                 requested_config = json.loads(encoded)
                 config_matches = all(existing_config.get(key) == value for key, value in requested_config.items())
                 if (existing.route, existing.backend_name) != (route, backend_name) or not config_matches:
@@ -251,6 +270,7 @@ class RetryDispatchRepository:
                 if handoff.route_config != encoded:
                     raise RetryDispatchConflict("accepted retry launch configuration is immutable")
                 return handoff
+            self._check_destination(handoff, route_config)
             self._connection.execute("UPDATE retry_handoffs SET route_config=?,updated_at=? WHERE request_id=?", (encoded, time.time(), request_id))
             return self._require_locked(request_id)
 
@@ -297,6 +317,7 @@ class RetryDispatchRepository:
         task_url: str,
         environment_id: str,
         base_branch: str,
+        explicit_destination: bool = False,
     ) -> RetryHandoff:
         """Rebuild a lost receipt from an owned request and its accepted run.
 
@@ -307,7 +328,7 @@ class RetryDispatchRepository:
         self._validate_authority(authority, self.repository, authority.target_number)
         if numeric_attempt < 0 or not backend_name or not task_id:
             raise ValueError("accepted CloudRun identity is incomplete")
-        encoded = self._safe_config({"base_branch": base_branch})
+        encoded = self._safe_config({"base_branch": base_branch, **({"explicit_destination": "true"} if explicit_destination else {})})
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             existing = self._get_locked(authority.request_id)

@@ -71,6 +71,7 @@ def claim(
         specification_branch=specification_branch,
         specification_pair_identity=pair_identity,
         implementation_target_branch=destination,
+        explicit_destination=destination != "main",
         adopted_specification_id=admitted_issue.adoption.adoption_id if admitted_issue else "",
     )
     identity = IssueAttemptIdentity("owner", "repo", target, attempt)

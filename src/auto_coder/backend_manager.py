@@ -548,8 +548,8 @@ class BackendManager(LLMBackendManagerBase):
 
     # ---------- Direct Compatibility Methods ----------
     @log_calls  # type: ignore[misc]
-    def _run_llm_cli(self, prompt: str, is_noedit: Optional[bool] = None, *, prompt_argv_max_bytes: Optional[int] = None) -> str:
-        """Normal execution (circular retry on usage limit with provider rotation)."""
+    def _run_llm_cli(self, prompt: str, is_noedit: Optional[bool] = None, *, prompt_argv_max_bytes: Optional[int] = None, single_delivery: bool = False) -> str:
+        """Run a prompt with normal rotation or a controller's single fresh delivery."""
         from .utils import TemporaryEnvironment
 
         # Ordinary execution is never evidence that the caller requested an
@@ -615,7 +615,9 @@ class BackendManager(LLMBackendManagerBase):
 
             config_backend = getattr(cli, "config_backend", None)
             backend_type = str(getattr(config_backend, "backend_type", "") or backend_name).lower()
-            should_resume = backend_type in CLOUD_BACKEND_TYPES and self._automatic_session_resume and backend_name == self._last_backend and bool(self._last_session_id)
+            # Only explicit continue_session calls can bind a single delivery
+            # to a session. A failed automatic resume could otherwise submit twice.
+            should_resume = not single_delivery and backend_type in CLOUD_BACKEND_TYPES and self._automatic_session_resume and backend_name == self._last_backend and bool(self._last_session_id)
             try:
                 try:
                     with issue_specification_execution_cwd(backend_type, requested_noedit or getattr(cli, "use_noedit_options", False) is True):
@@ -627,6 +629,7 @@ class BackendManager(LLMBackendManagerBase):
                             temp_env_cls=TemporaryEnvironment,
                             session_id=self._last_session_id if should_resume else None,
                             requested_noedit=requested_noedit,
+                            single_delivery=single_delivery,
                         )
                 except (
                     AutoCoderUsageLimitError,
@@ -661,6 +664,8 @@ class BackendManager(LLMBackendManagerBase):
                     self.switch_to_next_backend()
                 return result
             except AutoCoderUsageLimitError as exc:
+                if single_delivery:
+                    raise
                 last_error = exc
                 # Check if we should retry this backend
                 backend_config = get_llm_config().get_backend_config(backend_name)
@@ -679,6 +684,8 @@ class BackendManager(LLMBackendManagerBase):
                 attempts += 1
                 continue
             except AutoCoderTimeoutError as exc:
+                if single_delivery:
+                    raise
                 last_error = exc
                 logger.warning(f"Timeout error on backend '{backend_name}', switching to next backend")
                 self.switch_to_next_backend()
@@ -1776,7 +1783,7 @@ def get_llm_backend_manager(
     )
 
 
-def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None, is_noedit: bool = False, *, prompt_argv_max_bytes: Optional[int] = None) -> str:
+def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None, is_noedit: bool = False, *, prompt_argv_max_bytes: Optional[int] = None, single_delivery: bool = False) -> str:
     """
     Run a prompt using the global LLM backend manager.
 
@@ -1789,6 +1796,8 @@ def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None
         is_noedit: Whether to run in read-only / no-edit mode
         prompt_argv_max_bytes: Optional caller budget; above it every attempted
             client must support payload delivery outside argv.
+        single_delivery: Start fresh and propagate failures without sending
+            the same prompt again to this or another provider.
 
     Returns:
         str: The response from the LLM
@@ -1799,9 +1808,10 @@ def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None
     manager = backend_manager or LLMBackendManager.get_llm_instance()
     if manager is None:
         raise RuntimeError("LLM backend manager not initialized. " "Call get_llm_backend_manager() with initialization parameters first.")
+    delivery = {"single_delivery": True} if single_delivery else {}
     if prompt_argv_max_bytes is not None:
-        return manager._run_llm_cli(prompt, is_noedit=is_noedit, prompt_argv_max_bytes=prompt_argv_max_bytes)  # type: ignore[no-any-return]
-    return manager._run_llm_cli(prompt, is_noedit=is_noedit)  # type: ignore[no-any-return]
+        return manager._run_llm_cli(prompt, is_noedit=is_noedit, prompt_argv_max_bytes=prompt_argv_max_bytes, **delivery)  # type: ignore[no-any-return]
+    return manager._run_llm_cli(prompt, is_noedit=is_noedit, **delivery)  # type: ignore[no-any-return]
 
 
 def get_llm_backend_and_model() -> Tuple[Optional[str], Optional[str]]:

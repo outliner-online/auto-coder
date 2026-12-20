@@ -14,7 +14,7 @@ from auto_coder.verification_probes import VerificationProbeRequest, Verificatio
 KEY = "controller-secret-123"
 POLICY = DecisionPolicy("gpt-6-luna", ("gpt-6-luna",), 0.95, 0.95, 0.95, 0.95)
 EVIDENCE = ProbeEvidence(
-    VerificationProbeRequest("python", "Check the value", ("REQ-001",), "assert value() == 4\n"),
+    VerificationProbeRequest("python", "Check the value", ("REQ-001",), "assert value() == 4\n", "value()", "Compute the result", "Return 4"),
     VerificationProbeSubject("owner/repo", 1, "a" * 40, "b" * 40, "snapshot", ("REQ-001",)),
     (("REQ-001", "Return four"),),
     "Expect four",

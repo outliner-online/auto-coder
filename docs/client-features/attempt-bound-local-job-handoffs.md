@@ -55,3 +55,10 @@ Regression coverage is in `tests/test_local_job_handoff.py`, including real
 Issue-dispatch and PR-repair/allowance producer origins, reopen durability,
 SQLite contention, stale-writer fencing, exact-attempt isolation, missing-result
 evidence, and restart suppression.
+
+The Issue handoff checks the destination in the same transaction as the
+dispatch transfer. The `explicit_destination` flag distinguishes a selected
+branch from ordinary or historical work, including an explicitly selected
+default branch. Existing rows retain their job IDs and default to an
+implicit destination. A later retry cannot recreate a lost explicit binding
+from a changed Issue body.

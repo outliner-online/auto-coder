@@ -1,14 +1,30 @@
 # Codex Cloud initial PR publication contract
 
-Every initial Codex Cloud Issue route uses a provider-specific prompt carrying
-the complete current Issue, canonical Issue URL, attempt, configured backend,
-and actual base branch. The task must implement and validate the Issue, publish
+Every initial managed Codex Cloud Issue route renders the complete adopted
+contract with the product repository, Issue, actual base and unique work
+branch. The task must implement and validate the Issue, publish
 from a unique task branch (never the shared `work` branch), include an explicit
 closing reference, and verify the real GitHub PR. Prepared text or a local
 commit is not publication; inability to publish must be reported with the
 observed blocker, while Auto-Coder continues to treat its independent GitHub
 observation as authoritative. Other providers and existing-PR repair prompts
 retain their separate ownership contracts.
+
+An Issue with `Target-Branch: release/R` keeps the ordinary repository pair.
+Its retained destination supplies the Codex Cloud CLI `--branch release/R`,
+the work branch and PR instructions in the prompt, the launch journal and
+the reserved publication role. The repository-scoped backend supplies the
+CLI `--env`. A configuration change that replaces the journaled environment
+or supplies additional branch or environment selectors stops the CLI call.
+The controller checks the live remote head again under the owner lock before
+submission and refuses to use the destination itself as a work branch.
+
+The same rules apply to explicitly selected, high-score and eligible fallback
+Codex Cloud candidates. A Claude Routine trigger sends only text and cannot
+select a branch. An explicit Issue target therefore defers that route before
+any POST. Issues without the field retain their usual Claude Routine route.
+An independently authorized retry can use a provider with a branch selector.
+No candidate changes the shared default or the Issue's retained destination.
 
 Before task creation, the route durably records a replay-stable, unique expected
 head repository and ref with the accepted launch identity. PR attribution is a

@@ -46,7 +46,7 @@ version, embedded revision, origin, availability, reason).
 * **responses** (`r1`, `r2`, ...): one per semantic response consumed by the
   parser, with `stage` (`initial`, `target_correction`,
   `target_selection_correction`, `dynamic_check_followup`,
-  `verification_probe_followup`, `evidence_completion`), the submitted prompt
+  `verification_probe_recovery`, `verification_probe_followup`, `evidence_completion`), the submitted prompt
   fingerprint recorded *before*
   invocation, `manifest_transmitted` and either `supplied_manifest_id` or
   `continues_manifest_id` (or `continues_unavailable_reason`), the review-scoped
@@ -67,6 +67,17 @@ version, embedded revision, origin, availability, reason).
 * **verification_execution**: the latest controller-observed metadata-only
   test/probe receipt, captured before semantic follow-up and updated with its
   final phase/adjudication status. Completed execution survives reviewer failure.
+  The optional `probe` object carries candidate and policy identities, observed
+  classifier probabilities and decision, non-execution reason, preparation,
+  release, settlement and evidence status. Generated source, captured streams
+  and launch authority remain outside this diagnostic receipt.
+  Optional `episode` records the review attempt, admitted snapshot and behavior
+  digest, up to two candidates with explicit parent identities, alternative,
+  budgets, observed execution and final evidence disposition. A submission
+  can appear before classification completes. `probe_episode_id` preserves
+  the origin of a native alternative if nested evidence is interrupted.
+  Incomplete observations cannot authorize a replay. The selection prompt
+  records a distinct phase and carries no semantic verdict.
 * **ci_review_evidence_history**: up to four controller collection summaries with
   distinct observation, run/job retrieval and budget dispositions. Unknown
   omitted-job counts remain unknown; raw logs are excluded.

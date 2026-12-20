@@ -114,6 +114,12 @@ the run, recovery and owner binding, so later changes invalidate the observation
 This never declares execution settled: current, causally terminal native
 provider evidence and the existing closed-PR predicate remain necessary.
 
+Reconstruction of explicitly targeted Issue work compares the CloudRun and
+retry launch evidence with the retained repository and branch before using
+their publication or tracking facts. A contradictory target prevents a
+complete reconstruction receipt. This is a local journal check, so a
+temporarily unavailable live branch does not erase an accepted task.
+
 ## Before-wire continuation provenance milestone
 
 Issue-owned native Codex follow-ups now freeze `send_provenance` in the existing

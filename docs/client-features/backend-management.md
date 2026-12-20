@@ -43,6 +43,13 @@
           usage_limit_retry_wait_seconds = 30
       configuration_file: "~/.auto-coder/llm_config.toml"
       scope: "Per-backend configuration allows different backends to have different retry policies"
+  single_delivery:
+      description: "A controller can reserve one provider submission for a bounded review turn."
+      behavior:
+        - "run_llm_prompt(..., single_delivery=True) starts a fresh turn even if a cloud session is remembered."
+        - "continue_session(..., single_delivery=True) requires the requested session and the usual live continuation authority."
+        - "Once submitted, either call propagates provider errors and timeouts without resending the prompt, waiting to retry or rotating to a fallback provider or backend."
+        - "The option applies only to this call. Prompt transport limits and invocation admission still apply."
   post_execution_rotation:
       description: "Optional round-robin style rotation after every successful backend call"
       fields:

@@ -31,6 +31,9 @@ completed process failed to execute.
 | Observation | Structured diagnostic meaning | Review authority |
 | --- | --- | --- |
 | Rejected request/target | Request or target-correction refusal; known no-launch facts remain false. | No inferred defect, new test gap or approval. |
+| Temporary program admission refused | A confirmed non-start records the reason and allows one bounded alternative in the episode. | Refusal alone supplies no finding, regression gap or approval. Independent evidence keeps its existing authority. |
+| Alternative adjudicated | The episode links up to two candidates to the same review attempt and records the selected alternative and consumed budgets. | Accepted evidence can establish the behavior or a counterexample. An unsupported PASS becomes INCONCLUSIVE. |
+| Interrupted or ambiguous verification | Unknown start consumes the execution budget. A lost selection consumes the recovery turn. | No retained request can resume automatically. Missing adjudication leaves recovery unknown. |
 | Invalid/unsupported runner, missing prerequisite | Configuration/capability diagnostic; no process is invented. | Correctness remains undecided unless independent accepted evidence decides it. |
 | Native environment preparation/refusal | Separate preparation/readiness observations identify the selected profile, full configuration/request identity, stage and fences; outer process fields still describe the test. | Preparation never supplies a test verdict, defect, gap, disposition, correction or merge authority. |
 | Process startup failure | Startup facts distinguish confirmed no launch from unknown observations. | No test result is invented. |

@@ -27,6 +27,9 @@ from auto_coder.pr_processor import _handle_pr_merge
 from auto_coder.review_audit import ReviewAuditStore, StorageHealth, ValidationEvidenceReadStatus
 from auto_coder.review_capture import validation_evidence
 from auto_coder.review_capture.pr_adversarial_audit import PrAdversarialReviewTarget, record_reused
+from tests.probe_admission_support import answer as probe_answer  # noqa: F401
+from tests.probe_admission_support import assessment, probe_runtime, supported_probe
+from tests.probe_profile import delegation  # noqa: F401
 from tests.test_pr_adversarial_review_audit import (  # noqa: F401  (audit_store is a fixture)
     NON_JSON_PAYLOAD,
     PASS_PAYLOAD,
@@ -838,7 +841,7 @@ def _verification_scenario(tmp_path, monkeypatch, store, *, kind, final=None, fa
     initial = json.loads(_verified_payload(["#99/REQ-001"]))
     source = "from sample import greet\nassert greet() == " + repr("wrong" if exit_code else "hello") + "\nprint('temporary-program-output-marker')\n"
     if kind == "probe":
-        initial["verification_probe"] = {"runtime": "python", "purpose": "Check the admitted greet implementation", "requirement_ids": ["#99/REQ-001"], "source": source}
+        initial["verification_probe"] = {"runtime": "python", "purpose": "Check the admitted greet implementation", "requirement_ids": ["#99/REQ-001"], "source": source, "target_code": "sample.greet", "intended_behavior": "Greet user", "expected_observation": "Returns hello"}
     else:
         initial["dynamic_check_requested"] = target
     reviewer_type = FailingAdjudicator if failure else RecordingReviewer
@@ -885,8 +888,10 @@ def _verification_trace(scenario, fact_key="verification_started"):
 
 @pytest.mark.parametrize("kind", ["test", "probe"])
 @pytest.mark.parametrize("failure", ["transport", "malformed"])
-def test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard(tmp_path, monkeypatch, audit_store, kind, failure):
+def test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard(tmp_path, monkeypatch, audit_store, kind, failure, request):
     scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind=kind, failure=failure == "transport", final="not valid JSON" if failure == "malformed" else None)
+    if kind == "probe":
+        scenario.config.VERIFICATION_PROBE_CONFIGURATION = request.getfixturevalue("supported_probe").settings
     actions, events, rows = _verification_trace(scenario)
     record, payload = scenario.evidence()
     receipt = record.native_report["verification_execution"]
@@ -908,12 +913,19 @@ def test_completed_verification_failed_adjudication_reaches_audit_report_and_das
 
 
 @pytest.mark.parametrize("kind", ["test", "probe"])
-def test_nonzero_verification_keeps_semantic_decision_separate_in_production_views(tmp_path, monkeypatch, audit_store, kind):
+def test_nonzero_verification_keeps_semantic_decision_separate_in_production_views(tmp_path, monkeypatch, audit_store, kind, request):
     scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind=kind, exit_code=1)
+    if kind == "probe":
+        scenario.config.VERIFICATION_PROBE_CONFIGURATION = request.getfixturevalue("supported_probe").settings
     _actions, events, rows = _verification_trace(scenario)
     record, payload = scenario.evidence()
     receipt = record.native_report["verification_execution"]
     assert record.native_verdict == "PASS" and record.native_report["findings"] == []
+    if kind == "probe":
+        assert receipt["probe"]["classification"] == "ALLOW"
+        assert receipt["probe"]["release_attempted"] is True and receipt["probe"]["settled"] is True
+        assert receipt["probe"]["adjudication_status"] == "completed"
+        assert any("probe_settled: true" in row["facts"] and "probe_classification: ALLOW" in row["facts"] and "probe_limit_denied: false" in row["facts"] for row in rows)
     assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 1
     assert receipt["execution_outcome"] == "completed" and receipt["adjudication_status"] == "completed"
     assert "AssertionError" in scenario.reviewer.prompts[1]
@@ -1308,3 +1320,71 @@ def test_context_only_demand_uses_reported_behavior(tmp_path, monkeypatch, audit
     assert gap["observed_case"] == "The recovery screen lacks an export button."
     retained = EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER)
     assert retained is not None and retained.status == "BLOCKED"
+
+
+@pytest.mark.parametrize("singleton", [False, True])
+def test_probe_refresh_rejects_changed_or_unavailable_pr_metadata_and_context(tmp_path, monkeypatch, audit_store, singleton):
+    from auto_coder import adversarial_validator as validator
+
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="probe")
+    context = validator.build_adversarial_validation_context(REPO_NAME, scenario.pr_data, scenario.config, scenario.client)
+    expected = validator.validation_input_identity(context)
+    if singleton:
+        monkeypatch.setattr(validator.GitHubClient, "get_instance", lambda: scenario.client)
+
+    def fresh():
+        return validator.validation_snapshot_is_current(REPO_NAME, scenario.pr_data, scenario.config, None if singleton else scenario.client, context.validation_snapshot, expected_context_identity=expected)
+
+    strict = scenario.client.get_pull_request_metadata_strict
+    assert fresh()
+    strict.assert_called_with(REPO_NAME, PR_NUMBER)
+    current = strict.return_value
+    for changed in (
+        dict(current, title="Changed purpose"),
+        dict(current, body=current["body"] + "\nChanged instructions"),
+        dict(current, head=dict(current["head"], sha="e" * 40)),
+        dict(current, base=dict(current["base"], sha="f" * 40)),
+        {key: value for key, value in current.items() if key != "body"},
+        None,
+    ):
+        strict.return_value = changed
+        assert not fresh()
+    strict.return_value = current
+    for error in ("requirement_manifest_error", "evidence_retrieval_error"):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(context, error, "unavailable")
+            scoped.setattr(validator, "build_adversarial_validation_context", lambda *args, **kwargs: context)
+            assert not fresh()
+    strict.side_effect = RuntimeError("strict metadata unavailable")
+    assert not fresh()
+    scenario.client.get_pull_request_metadata_strict = None
+    assert not fresh()
+
+
+def test_policy_refusal_is_not_execution_or_a_defect_in_production_views(tmp_path, monkeypatch, audit_store, assessment):
+    import httpx
+
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="probe")
+    scenario.config.VERIFICATION_PROBE_CONFIGURATION = assessment.settings
+    assessment.respond = lambda _: httpx.Response(200, json=probe_answer(0))
+    # The second scripted answer is an invalid alternative. A later unsupported
+    # PASS must still leave the original verification request unresolved.
+    scenario.reviewer._responses.append(_verified_payload(["#99/REQ-001"]))
+    _actions, events, rows = _verification_trace(scenario)
+    record, payload = scenario.evidence()
+    assert record.native_verdict == "INCONCLUSIVE" and record.native_report["findings"] == [] and record.native_report["test_oracle_gaps"] == []
+    receipt = record.native_report["verification_execution"]
+    candidate = receipt["probe"]
+    assert receipt["started"] is False and candidate["classification"] == "DENY" and candidate["classification_reason"] == "policy"
+    assert candidate["preparation_started"] is False and candidate["release_attempted"] is False and candidate["settled"] is None
+    assert candidate["review_id"] == record.review_id and candidate["attempt_id"] == record.native_report["attempt_id"]
+    assert payload["verification_execution"]["probe"]["invocation_id"] == candidate["invocation_id"]
+    assert len(assessment.calls) == 1 and scenario.reviewer.calls == ["fresh", "continue", "continue"]
+    episode = receipt["episode"]
+    assert episode["disposition"] == "unrecovered" and episode["first_non_start_reason"] == "policy"
+    assert episode["candidates"][0]["parent_id"] == episode["episode_id"]
+    assert payload["verification_execution"]["episode"]["episode_id"] == episode["episode_id"]
+    assert episode["recovery_consumed"] is True and episode["execution_consumed"] is False
+    assert any("probe_disposition: unrecovered" in row["facts"] and "probe_execution_consumed: false" in row["facts"] for row in rows)
+    assert any("probe_classification: DENY" in row["facts"] and "probe_release_attempted: false" in row["facts"] and "probe_limit_denied: unknown" in row["facts"] for row in rows)
+    assert all("temporary-program-output-marker" not in json.dumps(data) for data in (payload, record.native_report, rows))

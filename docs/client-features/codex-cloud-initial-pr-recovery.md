@@ -11,6 +11,13 @@ The monitor uses its repository-bound controller GitHub App client to verify
 the admitted Issue receipt both when establishing the production fence and
 again under the owner lock before reserving the send.
 
+For an explicitly targeted run, the last pre-reservation check under that
+lock also verifies the original Issue binding, launch coordinates and current
+remote branch. If the branch disappears or cannot be read, recovery waits
+without spending the one allowed reminder. Restoring the same branch permits
+the normal preflight on the existing task. This check applies to new sends.
+Evidence of an already published PR follows the native PR checks below.
+
 Only a verified matching GitHub PR counts as publication.  Open PRs discovered
 by polling are handed to the ordinary durable PR-processing queue without a
 webhook; publication remains monotonic, and accepted/indeterminate reminders

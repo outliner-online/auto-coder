@@ -6,15 +6,21 @@ from unittest.mock import patch
 
 import pytest
 
-from src.auto_coder.backend_manager import BackendManager
+from src.auto_coder.backend_manager import BackendManager, run_llm_prompt
+from src.auto_coder.backend_provider_manager import BackendProviderManager
 from src.auto_coder.exceptions import (
     AutoCoderRetryableBackendError,
     AutoCoderTimeoutError,
     AutoCoderUsageLimitError,
     LocalWriterSettlementError,
 )
+from src.auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
+from src.auto_coder.local_execution_boundary import get_current_local_execution_boundary
 from src.auto_coder.local_session_continuation import LocalContinuationError
 from src.auto_coder.opencode_client import OpenCodeClient
+from src.auto_coder.utils import bind_command_execution_cwd, reset_command_execution_cwd
+from tests.test_codex_exec_cloud_edits import repo  # noqa: F401
+from tests.utils.workspace import write_target_test_script
 
 
 class SessionClient:
@@ -25,12 +31,15 @@ class SessionClient:
         self.session_id: str | None = None
         self.next_fresh_session_id = fresh_session_id
         self.fresh_prompts: list[str] = []
+        self.fresh_error: Exception | None = None
         self.continued: list[tuple[str, str, bool]] = []
         self.continue_error: Exception | None = None
 
     def _run_llm_cli(self, prompt: str, is_noedit: bool = False) -> str:
         self.fresh_prompts.append(prompt)
         self.session_id = self.next_fresh_session_id
+        if self.fresh_error:
+            raise self.fresh_error
         return "fresh response"
 
     def continue_session(self, session_id: str, prompt: str, is_noedit: bool = False) -> str:
@@ -70,6 +79,87 @@ def test_consecutive_local_implementation_prompts_are_fresh(tmp_path):
     assert client.fresh_prompts == ["first", "second"]
     assert client.continued == []
     assert manager._last_session_id == "second-session"
+
+
+@pytest.fixture
+def delivery_manager(tmp_path, monkeypatch):
+    """Use real provider and backend rotation with two controlled clients."""
+    metadata = tmp_path / "providers.toml"
+    metadata.write_text("[review.first]\n[review.second]\n")
+    providers = BackendProviderManager(str(metadata))
+    config = LLMBackendConfiguration(backends={name: BackendConfig(name=name, backend_type="codex-cloud", usage_limit_retry_count=2) for name in ("review", "fallback")})
+    monkeypatch.setattr("src.auto_coder.backend_manager.get_llm_config", lambda: config)
+    primary, fallback = SessionClient("review-session"), SessionClient("fallback-session")
+    primary.config_backend, fallback.config_backend = config.backends["review"], config.backends["fallback"]
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        manager = BackendManager("review", primary, {"review": lambda: primary, "fallback": lambda: fallback}, provider_manager=providers)
+    assert providers.get_provider_count("review") == 2
+    try:
+        yield manager, primary, fallback
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("fault", [AutoCoderUsageLimitError, AutoCoderTimeoutError])
+@pytest.mark.parametrize("route", ["continuation", "fresh", "fresh_with_budget"])
+def test_single_delivery_does_not_repeat_an_uncertain_submission(delivery_manager, fault, route):
+    manager, primary, fallback = delivery_manager
+    assert run_llm_prompt("initial", manager) == "fresh response"
+    failure = fault("delivery uncertain")
+    primary.fresh_error = primary.continue_error = failure
+    with pytest.raises(fault) as raised:
+        if route == "continuation":
+            manager.continue_session("review-session", "recovery", is_noedit=True, single_delivery=True)
+        else:
+            run_llm_prompt("recovery", manager, is_noedit=True, prompt_argv_max_bytes=8 if route == "fresh_with_budget" else None, single_delivery=True)
+    assert raised.value is failure
+    assert primary.fresh_prompts == (["initial"] if route == "continuation" else ["initial", "recovery"])
+    assert primary.continued == ([("review-session", "recovery", True)] if route == "continuation" else [])
+    assert fallback.fresh_prompts == fallback.continued == []
+    assert manager.get_current_backend_identity()[0] == "review"
+    assert manager.provider_manager.get_current_provider_name("review") == "first"
+
+
+def test_single_delivery_keeps_transport_budget_and_does_not_change_ordinary_rotation(delivery_manager):
+    manager, primary, fallback = delivery_manager
+    with pytest.raises(ValueError, match="cannot safely transport"):
+        run_llm_prompt("雪", manager, prompt_argv_max_bytes=2, single_delivery=True)
+    assert primary.fresh_prompts == []
+    assert run_llm_prompt("fresh", manager, single_delivery=True) == "fresh response"
+    primary.continue_error = AutoCoderUsageLimitError("provider limit")
+    assert run_llm_prompt("ordinary", manager) == "fresh response"
+    assert primary.fresh_prompts == ["fresh"]
+    assert primary.continued == [("review-session", "ordinary", False)] * 4
+    assert fallback.fresh_prompts == ["ordinary"]
+
+
+def test_single_delivery_uses_one_authorized_retained_workspace(delivery_manager, repo, _use_real_commands, monkeypatch):  # noqa: F811
+    manager, primary, fallback = delivery_manager
+    primary.config_backend.backend_type = "opencode"
+    write_target_test_script(repo)
+    fresh = primary._run_llm_cli
+
+    def start(prompt, is_noedit=False):
+        boundary = get_current_local_execution_boundary()
+        assert boundary is not None
+        boundary.record_writer_completion(boundary.binding.invocation_id)
+        boundary.record_violation_observation(boundary.binding.invocation_id)
+        return fresh(prompt, is_noedit)
+
+    monkeypatch.setattr(primary, "_run_llm_cli", start)
+    token = bind_command_execution_cwd(str(repo))
+    try:
+        assert run_llm_prompt("initial", manager, is_noedit=True) == "fresh response"
+        assert manager.authorize_retained_local_session_reuse("review-session").allowed
+        primary.continue_error = AutoCoderUsageLimitError("uncertain local reply")
+        with pytest.raises(AutoCoderUsageLimitError, match="uncertain local reply"):
+            manager.continue_session("review-session", "select", is_noedit=True, single_delivery=True)
+        assert primary.continued == [("review-session", "select", True)]
+        assert primary.fresh_prompts == ["initial"]
+        assert fallback.fresh_prompts == fallback.continued == []
+        assert manager.provider_manager.get_current_provider_name("review") == "first"
+    finally:
+        reset_command_execution_cwd(token)
 
 
 @pytest.mark.parametrize("automatic_session_resume", [False, True])
