@@ -89,7 +89,11 @@ def test_nonallow_never_prepares_and_retains_partial_scores(repository, assessme
     result, prompt, reviewer = _review(repository, request=candidate, config=assessment.config)
     assert not result.is_pass and not result.allows_auto_merge and not result.needs_fix and not result.needs_tests
     assert result.findings == [] and result.test_oracle_gaps == []
-    assert reviewer.continue_session.call_count == 0 and len(assessment.calls) == 1
+    state = result.verification_execution.episode
+    assert state.recovery_consumed and state.disposition == "unrecovered" and not state.execution_consumed
+    assert state.first_non_start_reason == reason and len(state.candidates) == 1
+    assert "Choose one alternative" in reviewer.continue_session.call_args_list[0].args[1]
+    assert reviewer.continue_session.call_count == 2 and len(assessment.calls) == 1
     assert "intended_behavior" in prompt and "authorization-denial" in prompt and "exploitation-oriented" in prompt
     request = json.loads(assessment.calls[0].content)
     data = request["input"][0]["content"][0]["data"]
@@ -240,7 +244,7 @@ def test_no_configuration_and_no_controller_key_cannot_enable_programs(repositor
     assert not result.is_pass and not result.needs_fix and not result.needs_tests
     assert result.verification_execution.started is False
     assert result.verification_execution.probe.non_execution_reason == "configuration"
-    assert reviewer.continue_session.call_count == 0
+    assert reviewer.continue_session.call_count == 2
     assert not assessment.calls
 
 
@@ -362,4 +366,4 @@ def test_real_missing_delegation_stops_after_allow(repository, assessment, monke
     assert receipt.probe.classification == "ALLOW" and receipt.probe.preparation_started is True
     assert receipt.probe.non_execution_reason == "ownership_unavailable"
     assert receipt.started is False and receipt.probe.release_attempted is False
-    assert len(assessment.calls) == 1 and reviewer.continue_session.call_count == 0
+    assert len(assessment.calls) == 1 and reviewer.continue_session.call_count == 2

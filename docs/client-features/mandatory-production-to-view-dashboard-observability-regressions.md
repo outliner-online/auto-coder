@@ -47,7 +47,9 @@ contract and bounded test command are documented in
 Classified temporary programs add candidate facts to the same
 `pr.adversarial-validation` stage. The production-to-detail regression in
 `tests/test_pr_adversarial_validation_evidence.py` observes the policy refusal
-without attributing a defect or execution. Its delegated positive case
+without attributing a defect or execution. The same regression checks
+that a used recovery turn with an unsupported answer displays an unrecovered
+episode and an unused execution budget. Its delegated positive case
 retains the real nonzero exit independently of the semantic outcome.
 See the [probe prerequisites](adversarial-verification-probes.md) and the
 trace field list in `docs/dashboard-observability.md`.

@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import subprocess
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +46,7 @@ from .native_test_preparation import NativeTestPreparationSession, NativeTestRea
 from .native_test_recovery import NativeRecoveryRequest
 from .ordinary_correction_references import CANONICAL_CORRECTION_PREFIX, CanonicalCorrectionContext, build_correction_reference_context, validate_correction_reference
 from .pr_review_execution import ReviewExecutionInput, ReviewExecutionResult, build_review_prompt, parse_review_result
+from .probe_recovery import ProbeVerificationEpisode
 from .progress_footer import ProgressStage
 from .prompt_loader import render_prompt
 from .requirement_contract import is_explicit_test_deliverable, unique_requirement_aliases
@@ -3725,12 +3727,13 @@ def _continue_reviewer_session(
     *,
     retained_local: Optional[bool] = None,
     response_check: Optional[Callable[[str], None]] = None,
+    single_delivery: bool = False,
 ) -> str:
     """Authorize retained local workspace reuse before continuing a reviewer session."""
     is_retained_local = retained_local if retained_local is not None else bool(getattr(backend_manager, "has_retained_local_session", lambda _sid: False)(session_id))
     if is_retained_local:
         backend_manager.authorize_retained_local_session_reuse(session_id)
-    response = backend_manager.continue_session(session_id, prompt, is_noedit=not pr_review_designated())
+    response = backend_manager.continue_session(session_id, prompt, is_noedit=not pr_review_designated(), **({"single_delivery": True} if single_delivery else {}))
     if response_check is not None:
         response_check(response)
     else:
@@ -3750,6 +3753,7 @@ def _run_dynamic_reviewer_followup(
     followup_includes_manifest: bool = False,
     response_check: Optional[Callable[[str], None]] = None,
     force_fresh: bool = False,
+    single_delivery: bool = False,
 ) -> str:
     """Choose review transport before entry without weakening explicit resume."""
     identity = backend_manager.get_current_backend_identity()
@@ -3763,6 +3767,7 @@ def _run_dynamic_reviewer_followup(
             prompt,
             retained_local=retained_local,
             response_check=response_check,
+            single_delivery=single_delivery,
         )
 
     # A provider session ID is history, not authority to resurrect a released
@@ -3775,7 +3780,7 @@ def _run_dynamic_reviewer_followup(
     )
     validation_evidence.observe_prompt(phase, fresh_prompt, manifest)
     logger.info("Starting fresh reviewer {} because its local workspace is not retained", phase)
-    response = run_llm_prompt(fresh_prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
+    response = run_llm_prompt(fresh_prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated(), **({"single_delivery": True} if single_delivery else {}))
     if response_check is not None:
         response_check(response)
     else:
@@ -4410,7 +4415,7 @@ def _manifest_input(context: AdversarialValidationContext) -> validation_evidenc
     return validation_evidence.ManifestInput(mode=context.requirement_manifest_mode, entries=[(requirement.requirement_id, requirement.text) for requirement in context.issue_requirements], validation_snapshot=context.validation_snapshot)
 
 
-def _strict_review_object(response: str) -> dict:
+def _strict_review_object(response: str, *, allow_null_probe: bool = False) -> dict:
     """Preserve all structured fields, rejecting ambiguous or lossy comparisons."""
     for extract in (extract_codex_jsonl_message, extract_claude_jsonl_result, extract_muse_jsonl_result):
         detected, message, error = extract(response)
@@ -4428,7 +4433,7 @@ def _strict_review_object(response: str) -> dict:
         return value
 
     value = json.loads(fenced.group(1) if fenced else response, object_pairs_hook=unique)
-    if not isinstance(value, dict) or "verification_probe" in value:
+    if not isinstance(value, dict) or ("verification_probe" in value and not (allow_null_probe and value["verification_probe"] is None)):
         raise ValueError("Expected a retained review object")
     return value
 
@@ -5010,6 +5015,7 @@ def run_adversarial_validation(
     hosted_jobs: list[HostedJob] = []
     ci_review_history: list[CIReviewEvidenceMetadata] = []
 
+    episode: ProbeVerificationEpisode | None = None
     latest_execution: Optional[DynamicCheckExecution] = None
     latest_verification: Optional[VerificationExecutionMetadata] = None
     verification_terminal = False
@@ -5038,6 +5044,8 @@ def run_adversarial_validation(
             # separate preparation identity/failure in the same saved evidence.
             latest_execution = replace(latest_execution, preparation=execution.preparation)
         verification_phase, adjudication_status = phase, status
+        if episode is not None:
+            latest_execution = replace(latest_execution, episode=episode.observation)
         latest_verification = verification_execution_metadata(latest_execution, phase=phase, adjudication_status=status)
         validation_evidence.observe_verification_execution(latest_verification)
 
@@ -5728,6 +5736,9 @@ def run_adversarial_validation(
     # Its process receipt survives every response replacement and local failure.
     probe_terminal = False
     probe_execution: Optional[DynamicCheckExecution] = None
+    recovered_execution: DynamicCheckExecution | None = None
+    pending_resolution: object = None
+    pending_adjudication = False
 
     def probe_failure(category: str, reason: str) -> AdversarialValidationResult:
         if category == "verification_probe_adjudication_failed" and verification_phase == "evidence_verification":
@@ -5795,13 +5806,91 @@ def run_adversarial_validation(
                 verify_execution_target("temporary-program invocation")
                 return run_verification_probe(request, subject, config, probe_cwd, read_context=probe_context, snapshot_current=probe_snapshot_current)
 
+            episode = ProbeVerificationEpisode(subject, probe_request, probe_context(), runner_root)
             verification_state("execution")
-            probe_execution = execute_probe(probe_request)
+            probe_execution = episode.submit(probe_request, execute_probe)
             observe_execution(probe_execution, "execution")
             retain_evidence(result)
-            if probe_execution.target_selection_error:
+
+            def require_episode_snapshot(boundary: str) -> None:
+                verify_execution_target(boundary)
+                if not probe_snapshot_current():
+                    verification_state("evidence_verification", adjudication_status)
+                    raise RuntimeError("The admitted review inputs changed during verification recovery")
+
+            def request_alternative() -> VerificationProbeRequest | str | None:
+                episode.reserve_recovery()
+                verification_state("admission")
+                require_episode_snapshot("alternative verification selection")
+                state = episode.observation
+                recovery_prompt = render_prompt(
+                    "pr.adversarial_probe_recovery",
+                    episode_id=state.episode_id,
+                    alternative_id=state.alternative_id,
+                    requirement_manifest=requirement_manifest,
+                    requirement_ids=json.dumps(state.requirement_ids),
+                    behavior=episode.original.intended_behavior,
+                    original_target=episode.original.target_code,
+                    first_reason=state.first_non_start_reason,
+                    runner_capabilities=runner_capabilities,
+                    probe_capabilities=probe_capabilities,
+                )
+                try:
+                    selection_response = _run_dynamic_reviewer_followup(
+                        backend_manager,
+                        getattr(backend_manager, "_last_session_id", None) or "",
+                        recovery_prompt,
+                        original_prompt=prompt,
+                        prior_response=result.raw_response,
+                        phase="verification_probe_recovery",
+                        single_delivery=True,
+                        manifest=_manifest_input(context),
+                        followup_includes_manifest=True,
+                        response_check=lambda answer: check_reviewer_response(answer, result.test_oracle_gaps),
+                    )
+                except (ReviewChangesProduced, ReviewCheckInterrupted, WorkspaceHandoffError):
+                    raise
+                except Exception:
+                    episode.refuse_alternative("response_lost")
+                    return None
+                require_episode_snapshot("alternative verification admission")
+                try:
+                    if not isinstance(selection_response, str) or len(selection_response.encode()) > 65536:
+                        raise ValueError("invalid_response_size")
+                    return episode.select(_strict_review_object(selection_response))
+                except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+                    episode.refuse_alternative("invalid_response")
+                    return None
+
+            if episode.may_recover:
+                selected = request_alternative()
+                if isinstance(selected, VerificationProbeRequest):
+                    probe_request = selected
+                    probe_execution = episode.submit(selected, execute_probe)
+                    observe_execution(probe_execution, "execution")
+                elif isinstance(selected, str):
+                    if config.VALIDATION_RUNNER_CONFIGURATION_ERROR or validate_dynamic_check_target(selected, runner_root, configured_runners):
+                        episode.refuse_alternative("target_rejected")
+                    else:
+                        probe_execution = episode.run_native(selected, execute_native_check)
+                        observe_execution(probe_execution, "execution")
+                # No target correction, readiness retry, or third proposal can
+                # spend this episode. Available evidence still goes to adjudication.
+                require_episode_snapshot("alternative verification completion")
+                if episode.usable_alternative(probe_execution):
+                    recovered_execution = probe_execution
+                    if probe_execution.execution_kind == "test":
+                        # Verify only the redacted, bounded output presented to the reviewer.
+                        budget = config.MAX_PROMPT_SIZE * 2
+                        output = redact_verification_text(probe_execution.output, budget)[0][:budget]
+                        remaining = max(0, budget - len(output))
+                        errors = redact_verification_text(probe_execution.errors, remaining)[0][:remaining]
+                        recovered_execution = replace(probe_execution, output=output, errors=errors)
+
+            recovering = episode.observation.recovery_consumed is True
+            if not recovering and probe_execution.target_selection_error:
                 result = probe_failure("verification_probe_protocol_error", probe_execution.target_selection_error)
-            elif probe_execution.started is False and probe_execution.probe and probe_execution.probe.release_attempted is False:
+            elif not recovering and probe_execution.started is False and probe_execution.probe and probe_execution.probe.release_attempted is False:
                 result = verification_failure(
                     "verification_probe_admission_refused",
                     probe_execution.probe.non_execution_reason or "unavailable",
@@ -5809,41 +5898,70 @@ def run_adversarial_validation(
                     summary="Temporary verification was not executed. Its requested observation remains unresolved.",
                     phase="admission",
                 )
-            elif probe_execution.capability_error:
+            elif not recovering and probe_execution.capability_error:
                 result = probe_failure("verification_probe_capability_unavailable", probe_execution.capability_error)
-            elif probe_execution.verification_error:
+            elif not recovering and probe_execution.verification_error:
                 result = probe_failure("verification_probe_evidence_rejected", probe_execution.verification_error)
-            elif not probe_execution.probe or probe_execution.probe.usable is not True or probe_execution.completed is not True or probe_execution.execution_outcome != "completed":
+            elif not recovering and (not probe_execution.probe or probe_execution.probe.usable is not True or probe_execution.completed is not True or probe_execution.execution_outcome != "completed"):
                 result = probe_failure("verification_probe_execution_incomplete", f"Observed program outcome: {probe_execution.execution_outcome}")
             else:
                 verify_execution_target("temporary-program follow-up invocation")
                 verification_state("adjudication")
-                followup_prompt = (
-                    render_prompt(
-                        "pr.adversarial_verification_probe_followup",
-                        repo_name=repo_name,
-                        pr_number=pr_number,
-                        head_sha=head_sha,
-                        base_sha=projection_target.base_sha,
-                        validation_snapshot=context.validation_snapshot,
-                        requirement_manifest=requirement_manifest,
-                        probe_purpose=probe_request.purpose,
-                        probe_target=probe_request.target_code,
-                        probe_behavior=probe_request.intended_behavior,
-                        probe_observation=probe_request.expected_observation,
-                        probe_requirement_ids=json.dumps(probe_request.requirement_ids),
-                        probe_source=probe_request.source,
-                        verification_execution=dynamic_check_execution_metadata(probe_execution),
-                        probe_stdout=probe_execution.output,
-                        probe_stderr=probe_execution.errors,
-                        prior_test_oracle_gaps=json.dumps([gap.__dict__ for gap in result.test_oracle_gaps], sort_keys=True),
-                        claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
+                if recovering:
+                    followup_prompt = (
+                        render_prompt(
+                            "pr.adversarial_probe_recovery_adjudication",
+                            repo_name=repo_name,
+                            pr_number=pr_number,
+                            head_sha=head_sha,
+                            base_sha=projection_target.base_sha,
+                            validation_snapshot=context.validation_snapshot,
+                            requirement_manifest=requirement_manifest,
+                            episode_id=episode.observation.episode_id,
+                            alternative_id=episode.observation.alternative_id,
+                            requirement_ids=json.dumps(episode.observation.requirement_ids),
+                            original_behavior=episode.original.intended_behavior,
+                            method=episode.observation.alternative_method or "none",
+                            outcome=episode.observation.alternative_outcome,
+                            static_evidence=json.dumps(episode.static_evidence),
+                            verification_execution=dynamic_check_execution_metadata(probe_execution),
+                            probe_source=probe_request.source if recovered_execution and recovered_execution.execution_kind == "probe" else "",
+                            stdout=recovered_execution.output if recovered_execution else "",
+                            stderr=recovered_execution.errors if recovered_execution else "",
+                            prior_test_oracle_gaps=json.dumps([gap.__dict__ for gap in result.test_oracle_gaps], sort_keys=True),
+                            claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
+                        )
+                        + closure_extension
                     )
-                    + closure_extension
-                )
+                else:
+                    followup_prompt = (
+                        render_prompt(
+                            "pr.adversarial_verification_probe_followup",
+                            repo_name=repo_name,
+                            pr_number=pr_number,
+                            head_sha=head_sha,
+                            base_sha=projection_target.base_sha,
+                            validation_snapshot=context.validation_snapshot,
+                            requirement_manifest=requirement_manifest,
+                            probe_purpose=probe_request.purpose,
+                            probe_target=probe_request.target_code,
+                            probe_behavior=probe_request.intended_behavior,
+                            probe_observation=probe_request.expected_observation,
+                            probe_requirement_ids=json.dumps(probe_request.requirement_ids),
+                            probe_source=probe_request.source,
+                            verification_execution=dynamic_check_execution_metadata(probe_execution),
+                            probe_stdout=probe_execution.output,
+                            probe_stderr=probe_execution.errors,
+                            prior_test_oracle_gaps=json.dumps([gap.__dict__ for gap in result.test_oracle_gaps], sort_keys=True),
+                            claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
+                        )
+                        + closure_extension
+                    )
                 followup_session_id = getattr(backend_manager, "_last_session_id", None)
                 if not isinstance(followup_session_id, str) or not followup_session_id:
-                    raise RuntimeError("Reviewer provider did not expose an explicit session for temporary-program adjudication")
+                    if not recovering:
+                        raise RuntimeError("Reviewer provider did not expose an explicit session for temporary-program adjudication")
+                    followup_session_id = ""
                 try:
                     verification_state("adjudication", "pending")
                     followup_response = _run_dynamic_reviewer_followup(
@@ -5853,14 +5971,18 @@ def run_adversarial_validation(
                         original_prompt=prompt,
                         prior_response=result.raw_response,
                         phase="verification_probe_followup",
+                        single_delivery=recovering,
                         manifest=_manifest_input(context),
                         followup_includes_manifest=True,
                         response_check=lambda answer: check_reviewer_response(answer, result.test_oracle_gaps),
                     )
                     verify_execution_target("temporary-program follow-up completion")
-                    if not probe_snapshot_current() or not probe_evidence_current(probe_execution, probe_request, subject, config, probe_cwd, probe_context()):
-                        probe_execution.probe = replace(probe_execution.probe, usable=False)
-                        verification_state("evidence_verification", "failed")
+                    generated_evidence = not recovering or recovered_execution is not None and recovered_execution.execution_kind == "probe"
+                    if not probe_snapshot_current() or (generated_evidence and not probe_evidence_current(probe_execution, probe_request, subject, config, probe_cwd, probe_context())):
+                        if generated_evidence and probe_execution.probe:
+                            probe_execution.probe = replace(probe_execution.probe, usable=False)
+                            episode.invalidate_generated_evidence()
+                        observe_execution(probe_execution, "evidence_verification", "failed")
                         raise RuntimeError("Temporary verification inputs or effective policy changed during adjudication")
                     used_backend, used_type, used_model = manager_identity()
                     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
@@ -5890,6 +6012,13 @@ def run_adversarial_validation(
                             accepted_gap_ids,
                         )
                         result = _apply_coverage_and_verdict_precedence(result, context)
+                        if recovering and result.result != "ERROR":
+                            try:
+                                pending_resolution = _strict_review_object(followup_response, allow_null_probe=True).get("probe_resolution")
+                            except ValueError:
+                                pending_resolution = None
+                            # Ordinary scoped-observation checks must still admit the evidence.
+                            pending_adjudication = True
                 except ReviewChangesProduced as exc:
                     exc.dynamic_check_execution = probe_execution
                     raise
@@ -5908,6 +6037,15 @@ def run_adversarial_validation(
             retain_exception(exc)
             category = "verification_probe_adjudication_failed" if verification_phase == "adjudication" else "verification_probe_execution_incomplete" if verification_phase == "execution" else "verification_probe_evidence_rejected"
             result = probe_failure(category, str(exc))
+
+        finally:
+            if episode is not None and not pending_adjudication:
+                episode.finish(adjudication_status, result.diagnostic_category or verification_phase)
+                if episode.observation.recovery_consumed and episode.observation.evidence_accepted is not True:
+                    episode.withhold_unresolved(result)
+                if latest_execution is not None:
+                    verification_state(verification_phase, adjudication_status)
+                    retain_evidence(result)
 
     # 6. Dynamic validation on suspicion (if requested)
     try:
@@ -6432,7 +6570,7 @@ def run_adversarial_validation(
         observations_prebound = True
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
         _record_bounded_observation_deferrals(result.requirement_observations, retained_observations, selected_observations)
-        if native_recovery_continuation is not None or bounded_turn:
+        if native_recovery_continuation is not None or bounded_turn or episode is not None:
             # The original focused execution and one final adjudication spend
             # this continuation. Independent observation budgets do not reset.
             selected_observations = []
@@ -6575,6 +6713,8 @@ def run_adversarial_validation(
         else:
             snapshot_current = validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot)
         if not snapshot_current:
+            if episode and pending_adjudication:
+                episode.finish("failed", "validation_snapshot_stale")
             verification_state("evidence_verification", adjudication_status)
             return retain_evidence(
                 AdversarialValidationResult(
@@ -6723,6 +6863,16 @@ def run_adversarial_validation(
         result.result = "INCONCLUSIVE"
         result.diagnostic_category = "reviewer_ci_evidence_pending"
         result.diagnostic_reason = "Retained actual CI assertion failure has no valid independent non-pass assessment"
+    if episode is not None and pending_adjudication:
+        if result.result == "ERROR":
+            episode.finish("failed", result.diagnostic_category or "invalid_observations")
+        else:
+            episode.adjudicate(pending_resolution, result, recovered_execution)
+        if episode.observation.evidence_accepted is not True:
+            episode.withhold_unresolved(result)
+            verification_terminal = True
+        verification_state("adjudication", episode.observation.adjudication_status)
+        retain_evidence(result)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
     # A controller-selected fresh follow-up has its own provider identity.

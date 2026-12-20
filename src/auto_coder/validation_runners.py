@@ -128,6 +128,51 @@ class ProbeCandidateObservation:
     adjudication_status: str = "not_requested"
 
 
+@dataclass(frozen=True)
+class ProbeCandidateRecord:
+    """One submission inside the controller's episode, never a permission to run it."""
+
+    candidate_id: str
+    parent_id: str
+    admission: ProbeCandidateObservation | None = None
+    started: bool | None = None
+    completed: bool | None = None
+    returncode: int | None = None
+
+
+@dataclass(frozen=True)
+class ProbeEpisodeObservation:
+    """Read-only diagnostic state. Absent budgets and interrupted episodes stay unknown."""
+
+    episode_id: str = ""
+    repository: str = ""
+    pr_number: int | None = None
+    attempt_id: str | None = None
+    review_id: str | None = None
+    head_sha: str = ""
+    base_sha: str = ""
+    validation_snapshot: str = ""
+    requirement_ids: tuple[str, ...] = ()
+    behavior_digest: str = ""
+    candidates: tuple[ProbeCandidateRecord, ...] = ()
+    first_non_start_reason: str = ""
+    recovery_consumed: bool | None = None
+    execution_consumed: bool | None = None
+    alternative_id: str = ""
+    alternative_parent: str = ""
+    alternative_method: str = ""
+    native_target_digest: str = ""
+    alternative_outcome: str = ""
+    started: bool | None = None
+    completed: bool | None = None
+    returncode: int | None = None
+    adjudication_status: str = "not_requested"
+    evidence_accepted: bool | None = None
+    evidence_digest: str = ""
+    disposition: str = "unknown"
+    terminal_reason: str = ""
+
+
 @dataclass
 class DynamicCheckExecution:
     """Observed execution facts, separate from a semantic review verdict.
@@ -169,6 +214,7 @@ class DynamicCheckExecution:
     policy_violation: bool | None = False
     preparation: RunnerPreparationMetadata | None = None
     probe: ProbeCandidateObservation | None = None
+    episode: ProbeEpisodeObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -205,6 +251,9 @@ class VerificationExecutionMetadata:
     command_omitted_count: int = 0
     preparation: RunnerPreparationMetadata | None = None
     probe: ProbeCandidateObservation | None = None
+    episode: ProbeEpisodeObservation | None = None
+    # Retain the origin even if a partial write drops the nested evidence.
+    probe_episode_id: str = ""
 
 
 def original_probe_adjudicated(receipt: VerificationExecutionMetadata) -> bool:
@@ -330,6 +379,24 @@ def _safe_verification_metadata(metadata: VerificationExecutionMetadata) -> Veri
     changes: dict[str, Any] = {}
     truncated = metadata.metadata_truncated
     omitted = metadata.command_omitted_count
+
+    def safe_text(raw: str) -> str:
+        nonlocal truncated
+        text, clipped = redact_verification_text(raw)
+        truncated = truncated or clipped
+        return text
+
+    def safe_candidate(candidate: ProbeCandidateObservation) -> ProbeCandidateObservation:
+        safe = asdict(candidate)
+        for key in fields(candidate):
+            raw = getattr(candidate, key.name)
+            if isinstance(raw, str):
+                safe[key.name] = safe_text(raw)
+        # Only the four fixed classifier predicates can be projected.
+        safe["thresholds"] = tuple((name, threshold) for name, threshold in candidate.thresholds[:4] if name in {"ordinary", "agreement", "bounded", "sufficient"} and type(threshold) in (int, float) and 0.5 < threshold <= 1)
+        safe["probabilities"] = tuple((name, score) for name, score in candidate.probabilities[:4] if name in {"ordinary", "agreement", "bounded", "sufficient"} and (score is None or (type(score) in (int, float) and 0 <= score <= 1)))
+        return replace(candidate, **safe)
+
     for item in fields(metadata):
         value = getattr(metadata, item.name)
         if isinstance(value, RunnerPreparationMetadata):
@@ -337,16 +404,17 @@ def _safe_verification_metadata(metadata: VerificationExecutionMetadata) -> Veri
             changes[item.name] = preparation
             truncated = truncated or preparation.metadata_truncated
         elif isinstance(value, ProbeCandidateObservation):
-            candidate = asdict(value)
-            for key in fields(value):
-                raw = getattr(value, key.name)
+            changes[item.name] = safe_candidate(value)
+        elif isinstance(value, ProbeEpisodeObservation):
+            candidates = tuple(replace(record, candidate_id=safe_text(record.candidate_id), parent_id=safe_text(record.parent_id), admission=safe_candidate(record.admission) if record.admission else None) for record in value.candidates[:2])
+            safe_episode = asdict(value)
+            for name, raw in safe_episode.items():
                 if isinstance(raw, str):
-                    candidate[key.name], clipped = redact_verification_text(raw)
-                    truncated = truncated or clipped
-            # Only the four fixed classifier predicates can be projected.
-            candidate["thresholds"] = tuple((name, threshold) for name, threshold in value.thresholds[:4] if name in {"ordinary", "agreement", "bounded", "sufficient"} and type(threshold) in (int, float) and 0.5 < threshold <= 1)
-            candidate["probabilities"] = tuple((name, score) for name, score in value.probabilities[:4] if name in {"ordinary", "agreement", "bounded", "sufficient"} and (score is None or (type(score) in (int, float) and 0 <= score <= 1)))
-            changes[item.name] = ProbeCandidateObservation(**candidate)
+                    safe_episode[name] = safe_text(raw)
+            safe_episode["requirement_ids"] = tuple(safe_text(entry) for entry in value.requirement_ids[:32])
+            safe_episode["candidates"] = candidates
+            changes[item.name] = ProbeEpisodeObservation(**safe_episode)
+            truncated = truncated or len(value.candidates) > 2 or len(value.requirement_ids) > 32
         elif isinstance(value, str):
             changes[item.name], clipped = redact_verification_text(value)
             truncated = truncated or clipped
@@ -374,10 +442,11 @@ def verification_execution_metadata(
     adjudication_status: str = "",
 ) -> VerificationExecutionMetadata:
     """Retain observed process facts and the controller's separate review phase."""
-    controller_fields = {"verification_phase", "adjudication_status", "metadata_truncated", "command_omitted_count"}
+    controller_fields = {"probe_episode_id", "verification_phase", "adjudication_status", "metadata_truncated", "command_omitted_count"}
     metadata = VerificationExecutionMetadata(
         **{item.name: getattr(execution, item.name) for item in fields(VerificationExecutionMetadata) if item.name not in controller_fields},
         verification_phase=phase,
+        probe_episode_id=execution.episode.episode_id if execution.episode else "",
         adjudication_status=adjudication_status,
     )
     if metadata.probe is not None and adjudication_status:

@@ -79,7 +79,14 @@ def test_final_release_rechecks_actual_prepared_inputs_and_settings(repository, 
     assert changed == [True] and output == [b""]
     assert not result.is_pass and receipt.started is False and receipt.probe.preparation_started is True
     assert receipt.probe.classification == "ALLOW" and receipt.probe.release_attempted is False
-    assert len(supported_probe.calls) == 1 and reviewer.continue_session.call_count == 0
+    assert len(supported_probe.calls) == 1 and len(receipt.episode.candidates) == 1
+    assert receipt.episode.execution_consumed is False
+    if fault == "profile":
+        assert receipt.probe.non_execution_reason == "binding_mismatch"
+        assert not receipt.episode.recovery_consumed and reviewer.continue_session.call_count == 0
+    else:
+        assert receipt.probe.non_execution_reason == "inputs_unavailable"
+        assert receipt.episode.recovery_consumed and reviewer.continue_session.call_count == 2
 
 
 def test_concurrent_duplicate_release_uses_one_process_and_one_grant(repository, supported_probe, monkeypatch):
@@ -208,6 +215,8 @@ def test_lost_release_acknowledgement_is_unknown_and_consumes_execution(reposito
     result, _, reviewer = _review(repository, config=supported_probe.config)
     receipt = result.verification_execution
     assert receipt.started is None and receipt.completed is None and receipt.returncode is None
+    assert receipt.episode.disposition == "unknown" and receipt.episode.execution_consumed
+    assert not receipt.episode.recovery_consumed and len(receipt.episode.candidates) == 1
     assert receipt.probe.release_attempted is True and receipt.probe.generated_started is None
     assert receipt.probe.settled is True and receipt.probe.usable is False and receipt.probe.non_execution_reason == "start_unknown"
     assert not result.is_pass and reviewer.continue_session.call_count == 0 and len(supported_probe.calls) == 1
@@ -221,6 +230,7 @@ def test_reject_changed_profile_during_adjudication_but_keep_execution(repositor
     result, _, reviewer = _review(repository, config=supported_probe.config, followup=changed)
     receipt = result.verification_execution
     assert not result.is_pass and result.diagnostic_category == "verification_probe_evidence_rejected"
+    assert receipt.probe.usable is False and receipt.episode.candidates[-1].admission.usable is False
     assert receipt.started and receipt.completed and receipt.returncode == 0 and receipt.probe.settled
     assert receipt.probe.usable is False and receipt.probe.adjudication_status == "failed"
     assert reviewer.continue_session.call_count == len(supported_probe.calls) == 1

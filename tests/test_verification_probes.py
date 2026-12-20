@@ -98,7 +98,7 @@ def _answer(probe: VerificationProbeRequest | None = None, **changes) -> str:
     return json.dumps(answer)
 
 
-def _review(repository, *, request=None, followup=None, snapshot_results=None, config=None, stored_gap=None, requirement_text="Return the committed answer"):
+def _review(repository, *, request=None, followup=None, snapshot_results=None, config=None, stored_gap=None, attempt=None, requirement_text="Return the committed answer"):
     root, subject = repository
     context = AdversarialValidationContext(
         repo_name=subject.repository,
@@ -149,6 +149,7 @@ def _review(repository, *, request=None, followup=None, snapshot_results=None, c
             backend_manager=manager,
             execution_cwd=str(root),
             session_registry=registry,
+            followup=attempt,
         )
     initial_prompt = initial.call_args.args[0] if initial.called else manager.continue_session.call_args_list[0].args[1]
     return result, initial_prompt, manager
@@ -315,6 +316,24 @@ def test_production_review_delivers_real_execution_and_retains_metadata_only(rep
     restored = deserialize_ordinary_result(payload)
     assert restored.verification_execution == receipt
     assert restored.is_pass
+    for fault in ("parent", "missing", "execution_budget", "start", "outer_probe"):
+        raw = json.loads(payload)
+        saved = raw["verification_execution"]
+        episode = saved["episode"]
+        if fault == "missing":
+            episode["candidates"] = []
+        elif fault == "parent":
+            episode["candidates"][0]["parent_id"] = "another"
+        elif fault == "start":
+            episode["started"] = False
+        elif fault == "outer_probe":
+            saved.pop("probe")
+        else:
+            episode["execution_consumed"] = False
+        damaged = deserialize_ordinary_result(json.dumps(raw))
+        assert not damaged.is_pass and damaged.verification_execution.episode.disposition == "unknown"
+    repeated = deserialize_ordinary_result(payload)
+    assert repeated.is_pass and repeated.verification_execution == receipt
 
 
 def test_nonzero_program_is_delivered_for_semantic_adjudication(repository, supported_probe):
@@ -344,7 +363,8 @@ def test_nonzero_program_is_delivered_for_semantic_adjudication(repository, supp
         inconsistent = replace(receipt, probe=replace(candidate, **change))
         restored = deserialize_ordinary_result(serialize_ordinary_result(replace(result, verification_execution=inconsistent)))
         assert not restored.is_pass and not restored.allows_auto_merge
-        assert restored.verification_execution == inconsistent
+        unknown = replace(receipt.episode, disposition="unknown", evidence_accepted=None, terminal_reason="incomplete_observation")
+        assert restored.verification_execution == replace(inconsistent, episode=unknown)
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("controlled reviewer failure"), "not valid JSON"])

@@ -73,6 +73,14 @@ def verification_report_lines(result: AdversarialValidationResult) -> list[str]:
         )
         if receipt.source_digest:
             lines.append(f"- Program source SHA-256: {_markdown(receipt.source_digest)}; request SHA-256: {_markdown(receipt.request_digest)}.")
+        if receipt.episode is not None:
+            episode = receipt.episode
+            lines.append(f"- Verification episode {_markdown(episode.episode_id or 'unknown')} has {len(episode.candidates)} recorded candidates. " f"Recovery turn used={_state(episode.recovery_consumed)}, execution budget consumed={_state(episode.execution_consumed)}.")
+            if episode.recovery_consumed:
+                lines.append(
+                    f"- First non-start reason={_markdown(episode.first_non_start_reason or 'unknown')}, alternative={_markdown(episode.alternative_method or 'none')}, "
+                    f"outcome={_markdown(episode.alternative_outcome or 'unknown')}, disposition={_markdown(episode.disposition)}, evidence accepted={_state(episode.evidence_accepted)}."
+                )
         if receipt.execution_kind == "probe":
             candidate = receipt.probe
             if candidate is not None:
@@ -126,6 +134,20 @@ def verification_trace_facts(result: AdversarialValidationResult) -> dict[str, o
                 "verification_metadata_truncated": receipt.metadata_truncated,
             }
         )
+        episode = receipt.episode
+        if episode is not None:
+            facts.update(
+                {
+                    "probe_episode": _text(episode.episode_id or "unknown"),
+                    "probe_disposition": _text(episode.disposition),
+                    "probe_first_non_start_reason": _text(episode.first_non_start_reason or "none recorded"),
+                    "probe_alternative": _text(episode.alternative_method or "none recorded"),
+                    "probe_candidates": len(episode.candidates),
+                    "probe_recovery_consumed": episode.recovery_consumed if episode.recovery_consumed is not None else "unknown",
+                    "probe_execution_consumed": episode.execution_consumed if episode.execution_consumed is not None else "unknown",
+                    "probe_evidence_accepted": episode.evidence_accepted if episode.evidence_accepted is not None else "unknown",
+                }
+            )
         candidate = receipt.probe
         if candidate is not None:
             facts.update(

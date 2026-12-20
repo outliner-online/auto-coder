@@ -241,6 +241,15 @@ Missing release evidence leaves start unknown. On the
 run `INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only -q tests/test_pr_adversarial_validation_evidence.py`
 for the production policy refusal and completed nonzero projections.
 
+The same validation detail records `probe_episode`, `probe_candidates`,
+`probe_first_non_start_reason`, `probe_alternative`, `probe_recovery_consumed`,
+`probe_execution_consumed`, `probe_evidence_accepted` and `probe_disposition`.
+An accepted counterexample can recover evidence while the implementation
+still needs a fix. A recovery turn can be consumed with no process launch.
+Run `bash scripts/test.sh --ci-tests-only -q tests/test_pr_adversarial_validation_evidence.py::test_policy_refusal_is_not_execution_or_a_defect_in_production_views`
+to exercise policy denial, unsuccessful recovery and final adjudication
+through the ordinary handler and mounted detail view.
+
 Opt-in native environment preparation retains nested typed `preparation`
 metadata in that receipt and adds `preparation_*` facts to the same stage
 events. Status, failed stage, profile/configuration/request digests, original and

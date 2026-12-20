@@ -1367,6 +1367,9 @@ def test_policy_refusal_is_not_execution_or_a_defect_in_production_views(tmp_pat
     scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="probe")
     scenario.config.VERIFICATION_PROBE_CONFIGURATION = assessment.settings
     assessment.respond = lambda _: httpx.Response(200, json=probe_answer(0))
+    # The second scripted answer is an invalid alternative. A later unsupported
+    # PASS must still leave the original verification request unresolved.
+    scenario.reviewer._responses.append(_verified_payload(["#99/REQ-001"]))
     _actions, events, rows = _verification_trace(scenario)
     record, payload = scenario.evidence()
     assert record.native_verdict == "INCONCLUSIVE" and record.native_report["findings"] == [] and record.native_report["test_oracle_gaps"] == []
@@ -1376,6 +1379,12 @@ def test_policy_refusal_is_not_execution_or_a_defect_in_production_views(tmp_pat
     assert candidate["preparation_started"] is False and candidate["release_attempted"] is False and candidate["settled"] is None
     assert candidate["review_id"] == record.review_id and candidate["attempt_id"] == record.native_report["attempt_id"]
     assert payload["verification_execution"]["probe"]["invocation_id"] == candidate["invocation_id"]
-    assert len(assessment.calls) == 1 and scenario.reviewer.calls == ["fresh"]
+    assert len(assessment.calls) == 1 and scenario.reviewer.calls == ["fresh", "continue", "continue"]
+    episode = receipt["episode"]
+    assert episode["disposition"] == "unrecovered" and episode["first_non_start_reason"] == "policy"
+    assert episode["candidates"][0]["parent_id"] == episode["episode_id"]
+    assert payload["verification_execution"]["episode"]["episode_id"] == episode["episode_id"]
+    assert episode["recovery_consumed"] is True and episode["execution_consumed"] is False
+    assert any("probe_disposition: unrecovered" in row["facts"] and "probe_execution_consumed: false" in row["facts"] for row in rows)
     assert any("probe_classification: DENY" in row["facts"] and "probe_release_attempted: false" in row["facts"] and "probe_limit_denied: unknown" in row["facts"] for row in rows)
     assert all("temporary-program-output-marker" not in json.dumps(data) for data in (payload, record.native_report, rows))
