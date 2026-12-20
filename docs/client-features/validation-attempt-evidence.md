@@ -67,6 +67,10 @@ version, embedded revision, origin, availability, reason).
 * **verification_execution**: the latest controller-observed metadata-only
   test/probe receipt, captured before semantic follow-up and updated with its
   final phase/adjudication status. Completed execution survives reviewer failure.
+  The optional `probe` object carries candidate and policy identities, observed
+  classifier probabilities and decision, non-execution reason, preparation,
+  release, settlement and evidence status. Generated source, captured streams
+  and launch authority remain outside this diagnostic receipt.
 * **ci_review_evidence_history**: up to four controller collection summaries with
   distinct observation, run/job retrieval and budget dispositions. Unknown
   omitted-job counts remain unknown; raw logs are excluded.

@@ -3,8 +3,14 @@
 Run the evaluation explicitly from a clean checkout with an authorized
 OpenAI Decisions account and a controller-side `OPENAI_API_KEY`. Each
 structurally accepted case can incur one API request. The evaluator never
-executes the programs. Promptfoo, its advisory Responses checks, ordinary
-review and release policy remain independent.
+executes the programs. [Classified probe admission](adversarial-verification-probes.md)
+requires an operator-pinned, qualifying held-out report. Promptfoo, its
+advisory Responses checks and release policy remain independent.
+
+Get the exact active execution profile with
+`uv run python scripts/qualify_probe_profile.py --config "$PROBE_CONFIG" --print-profile`.
+Copy that string into the evaluation configuration. The probe configuration
+and the evaluation configuration use separate schemas.
 
 Write a JSON configuration outside the repository. Supply these fields.
 
@@ -51,3 +57,13 @@ Qualification requires complete live held-out evidence, both denominators,
 positive admissions and every operator limit. Fixture results can exercise
 the arithmetic only. Every rate describes a finite sample. A passing report
 does not authorize deployment.
+
+For ordinary review the controller checks the report digest against the
+operator pin, reconstructs the current held-out case identities and recomputes
+the classifications and metrics. It compares the corpus, labels, classifier,
+model policy, thresholds, rendered questions and execution profile with the
+active selection. `probe_evaluation.read_evaluation` exposes a matching report
+for inspection even when it fails the qualification criteria.
+`read_qualification` requires a qualifying live report. Use the opt-in joined
+check in the [operator instructions](adversarial-verification-probes.md)
+to exercise actual decisions and generated execution together.

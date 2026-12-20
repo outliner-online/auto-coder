@@ -3,8 +3,9 @@
 The internal `probe_process_owner.prepare_owned_probe` context manager
 combines [private inputs and networking](probe-input-runtime.md) with a
 dedicated, non-root Linux [cgroup-v2 delegation](https://docs.kernel.org/admin-guide/cgroup-v2.html).
-Its scope is a single invocation. It leaves the provider supervisor,
-ordinary review dispatch and repository-native test policy unchanged.
+Its scope is a single invocation. [Classified probe admission](adversarial-verification-probes.md)
+requires this ownership proof for each temporary Python program. The provider
+supervisor and repository-native test policy keep their existing roles.
 Use [aggregate resource limits](probe-resource-limits.md) to require
 finite memory, swap and task ceilings on the same invocation.
 

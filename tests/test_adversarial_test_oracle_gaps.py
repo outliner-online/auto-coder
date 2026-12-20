@@ -1601,7 +1601,7 @@ def test_gap_completion_cannot_close_gap_while_requesting_another_execution(tmp_
         )
     )
     if request_kind == "probe":
-        completion["verification_probe"] = {"runtime": "python", "purpose": "Pending independent experiment", "requirement_ids": ["REQ-001"], "source": "print('pending')"}
+        completion["verification_probe"] = {"runtime": "python", "purpose": "Pending independent experiment", "requirement_ids": ["REQ-001"], "source": "print('pending')", "target_code": "GridMutation", "intended_behavior": "Validate candidate", "expected_observation": "Invalid candidate denied"}
     else:
         completion["dynamic_check_requested"] = "all"
     manager = MagicMock()

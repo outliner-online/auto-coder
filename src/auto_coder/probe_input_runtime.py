@@ -131,24 +131,33 @@ def _observe_network(process: subprocess.Popen[bytes], inputs: InputReceipt, chi
         raise NetworkUnavailable("cannot observe private network") from exc
 
 
+def _input_digest(entries: Iterator[tuple[Path, int, bytes | None]]) -> str:
+    digest = hashlib.sha256()
+    for name, mode, data in entries:
+        digest.update(os.fsencode(name) + b"\0")
+        digest.update(mode.to_bytes(4, "big"))
+        if data is not None:
+            digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
 def tree_digest(root: Path) -> str:
     """Hash a plain input tree without accepting links, devices or sockets."""
     if not root.is_dir() or root.resolve() != root:
         raise InputsUnavailable("invalid or redirected input root")
-    digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
-        mode = path.lstat().st_mode
-        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-            raise InputsUnavailable("unsupported input entry")
-        digest.update(os.fsencode(path.relative_to(root)) + b"\0")
-        digest.update(mode.to_bytes(4, "big"))
-        if stat.S_ISREG(mode):
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.hexdigest()
+
+    def entries() -> Iterator[tuple[Path, int, bytes | None]]:
+        for path in sorted(root.rglob("*")):
+            mode = path.lstat().st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise InputsUnavailable("unsupported input entry")
+            yield path.relative_to(root), mode, path.read_bytes() if stat.S_ISREG(mode) else None
+
+    return _input_digest(entries())
 
 
-def _snapshot(repository: Path, commit: str, target: Path) -> None:
-    """Materialize blobs from commit objects, without checkout filters or working files."""
+def _commit_entries(repository: Path, commit: str) -> Iterator[tuple[Path, int, bytes | None]]:
+    """Read normalized entries from Git objects, without checkout filters or working files."""
     if repository.resolve() != repository or not re.fullmatch("[0-9a-f]{40}", commit):
         raise InputsUnavailable("invalid repository or commit")
 
@@ -166,9 +175,10 @@ def _snapshot(repository: Path, commit: str, target: Path) -> None:
         name = raw.decode("utf-8")
         if kind != b"blob" or mode not in (b"100644", b"100755") or any(part in ("", ".", "..", ".git") for part in name.split("/")):
             raise InputsUnavailable("unsupported snapshot entry")
-        blobs.append((target / name, mode, oid))
+        blobs.append((Path(name), mode, oid))
     content = git("cat-file", "--batch", data=b"".join(oid + b"\n" for _, _, oid in blobs))
     offset = 0
+    entries: dict[Path, tuple[int, bytes | None]] = {}
     for path, mode, oid in blobs:
         end = content.index(b"\n", offset)
         actual, kind, size = content[offset:end].split()
@@ -177,12 +187,30 @@ def _snapshot(repository: Path, commit: str, target: Path) -> None:
         blob = content[start : offset - 1]
         if actual != oid or kind != b"blob" or content[offset - 1 : offset] != b"\n" or hashlib.sha1(b"blob " + size + b"\0" + blob).hexdigest().encode() != oid:
             raise InputsUnavailable("invalid snapshot blob")
-        path.parent.mkdir(exist_ok=True, parents=True)
-        with path.open("xb") as output:
-            output.write(blob)
-        path.chmod(0o755 if mode == b"100755" else 0o644)
+        for parent in path.parents:
+            if parent != Path("."):
+                entries[parent] = stat.S_IFDIR | 0o755, None
+        entries[path] = int(mode, 8), blob
     if offset != len(content):
         raise InputsUnavailable("unexpected snapshot data")
+    for path in sorted(entries):
+        yield path, *entries[path]
+
+
+def snapshot_digest(repository: Path, commit: str) -> str:
+    """Predict the exact checkout digest before admission without creating a worktree."""
+    return _input_digest(_commit_entries(repository, commit))
+
+
+def _snapshot(repository: Path, commit: str, target: Path) -> None:
+    for name, mode, data in _commit_entries(repository, commit):
+        path = target / name
+        if data is None:
+            path.mkdir()
+        else:
+            with path.open("xb") as output:
+                output.write(data)
+        path.chmod(stat.S_IMODE(mode))
 
 
 class PreparedInputs:

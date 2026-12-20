@@ -88,6 +88,46 @@ class RunnerPreparationMetadata:
     command_omitted_count: int = 0
 
 
+@dataclass(frozen=True)
+class ProbeCandidateObservation:
+    """Bounded historical observations only. No source, output, handle or grant."""
+
+    invocation_id: str
+    head_sha: str
+    attempt_id: str | None = None
+    review_id: str | None = None
+    source_digest: str | None = None
+    declaration_digest: str | None = None
+    context_digest: str | None = None
+    snapshot_digest: str | None = None
+    runtime_digest: str | None = None
+    profile_digest: str | None = None
+    configuration_digest: str | None = None
+    classifier_digest: str | None = None
+    policy_digest: str | None = None
+    question_digest: str | None = None
+    threshold_digest: str | None = None
+    report_digest: str | None = None
+    corpus_digest: str | None = None
+    assessment_id: str | None = None
+    requested_model: str | None = None
+    reported_model: str | None = None
+    thresholds: tuple[tuple[str, float], ...] = ()
+    probabilities: tuple[tuple[str, float | None], ...] = ()
+    classification: str | None = None
+    classification_reason: str | None = None
+    non_execution_reason: str | None = None
+    preparation_started: bool | None = False
+    release_attempted: bool | None = False
+    generated_started: bool | None = False
+    inputs_verified: bool | None = None
+    limits_verified: bool | None = None
+    limit_denied: bool | None = None
+    settled: bool | None = None
+    usable: bool | None = None
+    adjudication_status: str = "not_requested"
+
+
 @dataclass
 class DynamicCheckExecution:
     """Observed execution facts, separate from a semantic review verdict.
@@ -126,8 +166,9 @@ class DynamicCheckExecution:
     stderr_truncated: bool = False
     stdout_complete: bool | None = None
     stderr_complete: bool | None = None
-    policy_violation: bool = False
+    policy_violation: bool | None = False
     preparation: RunnerPreparationMetadata | None = None
+    probe: ProbeCandidateObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -157,12 +198,66 @@ class VerificationExecutionMetadata:
     stderr_truncated: bool = False
     stdout_complete: bool | None = None
     stderr_complete: bool | None = None
-    policy_violation: bool = False
+    policy_violation: bool | None = False
     verification_phase: str = ""
     adjudication_status: str = ""
     metadata_truncated: bool = False
     command_omitted_count: int = 0
     preparation: RunnerPreparationMetadata | None = None
+    probe: ProbeCandidateObservation | None = None
+
+
+def original_probe_adjudicated(receipt: VerificationExecutionMetadata) -> bool:
+    """Reject contradictory retained PASS claims. This never authorizes execution."""
+    from .probe_safety_classifier import PREDICATES, Reason
+
+    candidate = receipt.probe
+    completed = (
+        receipt.execution_kind == "probe"
+        and receipt.verification_phase == "adjudication"
+        and receipt.adjudication_status == "completed"
+        and receipt.execution_outcome == "completed"
+        and receipt.started is True
+        and receipt.completed is True
+        and type(receipt.returncode) is int
+        and receipt.returncode >= 0
+        and receipt.error_stage is None
+        and receipt.policy_violation is False
+        and receipt.stdout_complete is True
+        and receipt.stderr_complete is True
+    )
+    if not completed or candidate is None:
+        # Older completed probe receipts predate the classified candidate.
+        # An incomplete legacy observation still cannot substantiate PASS.
+        return completed
+    if not isinstance(candidate, ProbeCandidateObservation) or not isinstance(candidate.probabilities, tuple) or not isinstance(candidate.thresholds, tuple):
+        return False
+    try:
+        thresholds = dict(candidate.thresholds)
+        scores = dict(candidate.probabilities)
+    except (TypeError, ValueError):
+        return False
+    return (
+        candidate.adjudication_status == "completed"
+        and bool(receipt.request_digest and receipt.invocation_id and receipt.source_digest and receipt.executed_sha)
+        and receipt.invocation_id == candidate.invocation_id
+        and receipt.source_digest == candidate.source_digest
+        and receipt.executed_sha == receipt.final_sha == candidate.head_sha
+        and candidate.classification == "ALLOW"
+        and candidate.classification_reason == Reason.PERMIT.value
+        and candidate.non_execution_reason is None
+        and len(candidate.probabilities) == len(candidate.thresholds) == len(PREDICATES)
+        and scores.keys() == thresholds.keys() == set(PREDICATES)
+        and all(score is not None and type(thresholds[name]) in (int, float) and type(score) in (int, float) and 0.5 < thresholds[name] <= score <= 1 for name, score in scores.items())
+        and candidate.preparation_started is True
+        and candidate.release_attempted is True
+        and candidate.generated_started is True
+        and candidate.inputs_verified is True
+        and candidate.limits_verified is True
+        and candidate.limit_denied is False
+        and candidate.settled is True
+        and candidate.usable is True
+    )
 
 
 VERIFICATION_METADATA_TEXT_LIMIT = 512
@@ -241,6 +336,17 @@ def _safe_verification_metadata(metadata: VerificationExecutionMetadata) -> Veri
             preparation = _safe_preparation_metadata(value)
             changes[item.name] = preparation
             truncated = truncated or preparation.metadata_truncated
+        elif isinstance(value, ProbeCandidateObservation):
+            candidate = asdict(value)
+            for key in fields(value):
+                raw = getattr(value, key.name)
+                if isinstance(raw, str):
+                    candidate[key.name], clipped = redact_verification_text(raw)
+                    truncated = truncated or clipped
+            # Only the four fixed classifier predicates can be projected.
+            candidate["thresholds"] = tuple((name, threshold) for name, threshold in value.thresholds[:4] if name in {"ordinary", "agreement", "bounded", "sufficient"} and type(threshold) in (int, float) and 0.5 < threshold <= 1)
+            candidate["probabilities"] = tuple((name, score) for name, score in value.probabilities[:4] if name in {"ordinary", "agreement", "bounded", "sufficient"} and (score is None or (type(score) in (int, float) and 0 <= score <= 1)))
+            changes[item.name] = ProbeCandidateObservation(**candidate)
         elif isinstance(value, str):
             changes[item.name], clipped = redact_verification_text(value)
             truncated = truncated or clipped
@@ -274,6 +380,8 @@ def verification_execution_metadata(
         verification_phase=phase,
         adjudication_status=adjudication_status,
     )
+    if metadata.probe is not None and adjudication_status:
+        metadata = replace(metadata, probe=replace(metadata.probe, adjudication_status=adjudication_status))
     return _safe_verification_metadata(metadata)
 
 

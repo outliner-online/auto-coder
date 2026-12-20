@@ -31,6 +31,7 @@ completed process failed to execute.
 | Observation | Structured diagnostic meaning | Review authority |
 | --- | --- | --- |
 | Rejected request/target | Request or target-correction refusal; known no-launch facts remain false. | No inferred defect, new test gap or approval. |
+| Temporary program admission refused | `verification_probe_admission_refused` records a definite non-start and a categorical reason in `probe`. | The request remains INCONCLUSIVE. Independently established evidence retains its existing authority. |
 | Invalid/unsupported runner, missing prerequisite | Configuration/capability diagnostic; no process is invented. | Correctness remains undecided unless independent accepted evidence decides it. |
 | Native environment preparation/refusal | Separate preparation/readiness observations identify the selected profile, full configuration/request identity, stage and fences; outer process fields still describe the test. | Preparation never supplies a test verdict, defect, gap, disposition, correction or merge authority. |
 | Process startup failure | Startup facts distinguish confirmed no launch from unknown observations. | No test result is invented. |

@@ -229,6 +229,18 @@ adjudication status. Unknown observations render as `unknown`; false renders
 as false. A completed process followed by failed adjudication remains a
 nonpassing validation event with completed process facts.
 
+For a classified temporary program the same event adds
+`probe_classification`, `probe_classification_reason`,
+`probe_non_execution_reason`, `probe_preparation_started`,
+`probe_release_attempted`, `probe_limit_denied`, `probe_settled` and
+`probe_usable`. The generic
+detail view displays these facts alongside `verification_started`. Trusted
+preparation can start and still end in a definite generated-code non-start.
+Missing release evidence leaves start unknown. On the
+[delegated Linux profile](client-features/adversarial-verification-probes.md),
+run `INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only -q tests/test_pr_adversarial_validation_evidence.py`
+for the production policy refusal and completed nonzero projections.
+
 Opt-in native environment preparation retains nested typed `preparation`
 metadata in that receipt and adds `preparation_*` facts to the same stage
 events. Status, failed stage, profile/configuration/request digests, original and
