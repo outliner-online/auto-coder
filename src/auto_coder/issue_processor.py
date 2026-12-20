@@ -35,6 +35,8 @@ from .implementation_ownership import confirm_implementation_ownership
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
 from .issue_context import get_linked_issues_context, validate_issue_references
+from .issue_destination import implementation_branch as bound_implementation_branch
+from .issue_destination import require_pr_destination
 from .issue_dispatch import AdapterOutcome
 from .issue_job_finalizer import PrCreationDefinitelyUnsent, PrCreationEvidence, publication_attempt_marker
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
@@ -1357,7 +1359,7 @@ def _create_pr_for_issue(
         adopted = contract.adoption
         role = (publication_ledger or WorkflowPrBindingRepository(repo_name)).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repo_name).binding
         expected = (base_branch, repo_name, work_branch, (issue_number,), publication_attempt or implementation_attempt, adopted.specification_repository, adopted.pair.specification.target_branch)
-        if adopted.pair.implementation.target_branch != base_branch or role is None or (role.target_branch, role.head_repository, role.head_ref, role.members, role.publication_attempt, role.specification_repository, role.specification_branch) != expected:
+        if bound_implementation_branch(adopted.pair.implementation, int(issue_number)) != base_branch or role is None or (role.target_branch, role.head_repository, role.head_ref, role.members, role.publication_attempt, role.specification_repository, role.specification_branch) != expected:
             raise ValueError("The product PR lacks the exact reserved publication role for this work and branch")
         return contract
 
@@ -1440,6 +1442,7 @@ def _create_pr_for_issue(
                 existing_pr = github_client.find_pr_by_head_branch(repo_name, work_branch)
             if existing_pr:
                 pr_number = existing_pr["number"]
+                require_pr_destination(github_client, repo_name, int(issue_number), pr_number, base_branch, head_ref=work_branch, head_repository=repo_name, observed=existing_pr if isinstance(github_client, GitHubClient) else None)
                 if not return_publication_evidence and implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), int(pr_number)):
                     raise RuntimeError(f"Could not retain ownership for existing PR #{pr_number}")
                 pr_url = existing_pr.get("html_url", f"https://github.com/{repo_name}/pull/{pr_number}")
@@ -1475,6 +1478,7 @@ def _create_pr_for_issue(
 
             # If successful, we get a response dict
             pr_number = pr_response.get("number")
+            require_pr_destination(github_client, repo_name, int(issue_number), pr_number, base_branch, head_ref=work_branch, head_repository=repo_name, observed=pr_response)
             pr_url = pr_response.get("html_url")
             response_author = pr_response.get("user")
             observed_author = None
@@ -1913,6 +1917,10 @@ def _apply_issue_actions_directly(
                         attributable_receipt = publication_evidence.disposition in {"accepted", "reconciled"}
                         confirmed_replay = publication_evidence.disposition == "preexisting" and publication_role.disposition is WorkflowBindingDisposition.CONFIRMED and binding is not None and binding.pr_number == pr_number
                         if binding is not None and isinstance(pr_number, int) and not isinstance(pr_number, bool) and (attributable_receipt or confirmed_replay):
+                            try:
+                                require_pr_destination(github_client, repo_name, int(issue_number), pr_number, pr_base_branch, head_ref=target_branch, head_repository=repo_name)
+                            except ValueError as exc:
+                                return [*actions, f"Cannot associate PR #{pr_number} with issue #{issue_number}: {exc}"]
                             confirmed_role = binding_store.confirm(
                                 binding.binding_id,
                                 pr_number,

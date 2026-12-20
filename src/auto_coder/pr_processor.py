@@ -11761,6 +11761,11 @@ def _close_linked_issues(
         linked_issues = extract_linked_issues_from_pr_body(pr_body)
         binding_result = WorkflowPrBindingRepository(repo_name).get_by_pr(pr_number)
         if binding_result.disposition is WorkflowBindingDisposition.CONFIRMED and binding_result.binding is not None:
+            from .issue_destination import require_pr_destination
+
+            role = binding_result.binding
+            for issue in role.closing_members:
+                require_pr_destination(client, repo_name, issue, pr_number, role.target_branch, head_ref=role.head_ref, head_repository=role.head_repository, observed=pr_info, role=role)
             linked_issues = [issue for issue in linked_issues if issue in set(binding_result.binding.closing_members)]
         elif binding_result.disposition is not WorkflowBindingDisposition.NOT_FOUND:
             logger.warning(f"Managed binding for PR #{pr_number} is not authoritatively readable; skipping Issue closure")
@@ -15438,13 +15443,19 @@ def _merge_pr(
                     correlation["require_approval_complete"] = require_approval_complete
                     correlation["attempt_scope"] = attempt_scope
                     correlation["attempt_authorizer"] = lambda operation_id, generation, attempt_id: policy.authorize(operation_id, generation, attempt_id, expected_operation.expected_head_sha)
+
+            def authorize_before_send() -> None:
+                _authorize_new_merge_effect()
+                if effect_name is EffectName.APPROVAL:
+                    policy.authorize_approval(repo_name, pr_number, attempt_scope, head_sha)
+
             return attempt_fn(
                 store,
                 mutation_token,
                 identity,
                 sender_binding=sender_binding,
                 **({"observation_api": api} if effect_name is EffectName.APPROVAL else {}),
-                new_effect_authorizer=_authorize_new_merge_effect,
+                new_effect_authorizer=authorize_before_send,
                 **correlation,
             )
 

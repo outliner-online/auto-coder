@@ -13,6 +13,7 @@ from typing import Literal
 from .automation_config import AutomationConfig
 from .development_pr_admission import development_merge_observation
 from .issue_context import merge_closing_issue_references
+from .issue_destination import implementation_branch, require_pr_destination
 from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
 from .security_utils import redact_string
 from .specification_finalization import ProductFinalizationService
@@ -118,6 +119,15 @@ class ProductMergePolicy:
     @staticmethod
     def _request(identity: MergeOperationIdentity, generation: int, attempt_id: str) -> str:
         return "product-merge:" + json.dumps([identity.api_origin, identity.repository, identity.pr_number, generation, attempt_id], separators=(",", ":"))
+
+    def authorize_approval(self, repository: str, number: int, scope: str, head: str) -> None:
+        """Recheck after native review discovery, immediately before a new approval."""
+        if not scope:
+            return
+        binding = self.contracts.product_role(repository, number, require_managed=True)
+        if not binding or scope != f"implementation:{binding.binding_id}":
+            raise WorkConflict("Product ownership changed before approval")
+        require_pr_destination(self.github, repository, binding.members[0], number, binding.target_branch, head_ref=binding.head_ref, head_repository=binding.head_repository, open_head=head, guard=self.contracts.dispatch_guard, role=binding)
 
     def authorize(self, identity: MergeOperationIdentity, generation: int, attempt_id: str, expected_head: str) -> None:
         """Last pre-wire authorization, shared by original, fallback and resumed sends."""
@@ -243,7 +253,7 @@ class ProductMergePolicy:
             if not work.adopted or work.hold or work.reservation or work.terminal or self.work.merge_approval(repository, number) is not None:
                 return None
             product = work.adopted.pair.implementation
-            if (product.canonical_name, product.target_branch) != (repository, binding.target_branch):
+            if (product.canonical_name, implementation_branch(product, issue, role=binding)) != (repository, binding.target_branch):
                 return None
             if native is not None:
                 base, head = native["base"], native["head"]
@@ -309,6 +319,7 @@ class ProductMergePolicy:
         pr = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
         if pr.get("number") != binding.pr_number or pr.get("base", {}).get("repo", {}).get("full_name") != binding.repository:
             raise WorkConflict("Native product PR identity differs from the registered work")
+        require_pr_destination(self.github, binding.repository, binding.members[0], binding.pr_number, binding.target_branch, head_ref=binding.head_ref, head_repository=binding.head_repository, observed=pr, guard=self.contracts.dispatch_guard, role=binding)
         if pr.get("state") == "open" and pr.get("merged") is False:
             if native_state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}:
                 return ProductMergeOutcome("pending", "The previous native attempt has no definitive non-delivery evidence")

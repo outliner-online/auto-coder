@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .issue_destination import implementation_branch
 from .managed_issue_projection import DesiredIssueProjection, IssueProjectionResult, ManagedIssueProjector
 from .planning_pr_observer import PlanningPrObservation
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
@@ -110,9 +111,11 @@ class ManagedWorkSettlementService:
                 if not pair or pair.implementation.canonical_name.casefold() != identity or any(r.pair != pair or r.issue_number != issue for r in adopted):
                     raise WorkConflict("The terminal work has no consistent recorded repository pair")
                 roles = self.ledger_for(pair.implementation.canonical_name).implementation_history(issue)
+                branch = implementation_branch(pair.implementation, issue)
+                if terminal.target and terminal.target.branch != branch:
+                    raise WorkConflict("The terminal work differs from its bound Issue destination")
                 if any(
-                    (role.implementation_repository, role.repository, role.target_branch, role.specification_repository, role.specification_branch)
-                    != (pair.implementation.canonical_name, pair.implementation.canonical_name, pair.implementation.target_branch, pair.specification.canonical_name, pair.specification.target_branch)
+                    (role.implementation_repository, role.repository, role.target_branch, role.specification_repository, role.specification_branch) != (pair.implementation.canonical_name, pair.implementation.canonical_name, branch, pair.specification.canonical_name, pair.specification.target_branch)
                     for role in roles
                 ):
                     raise WorkConflict("The historical implementation PRs differ from the recorded repository pair")

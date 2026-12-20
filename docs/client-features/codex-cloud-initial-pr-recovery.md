@@ -101,3 +101,9 @@ queue once; closed/merged publication completes without queueing. Repeated polls
 and restart cannot mint another send or repeat a completed handoff. Offline
 transport-to-observer-to-monitor regressions for both incident shapes and these
 boundaries are in `tests/test_codex_initial_publication_reconciliation.py`.
+
+For [explicit Issue destinations](workflow-pr-role-bindings.md#explicit-issue-destinations),
+the monitor refreshes the candidate from GitHub before recording the handoff.
+It checks the reported open or closed state as well as both repositories and
+branch names. A missing or redirected base keeps recovery pending and does
+not authorize another publication request.

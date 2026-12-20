@@ -88,6 +88,7 @@ def _completed_job(
     change: bool = True,
     specification_pair: bool = True,
     backend_name: str = "codex",
+    destination: str = "main",
 ):
     source, head = repository(tmp_path)
     if tracked_ignored:
@@ -105,6 +106,8 @@ def _completed_job(
     git(tmp_path, "init", "--bare", str(remote))
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
+    if destination != "main":
+        git(source, "push", "origin", f"main:refs/heads/{destination}")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
     from tests.issue_execution_support import adopt_issue
 
@@ -118,6 +121,7 @@ def _completed_job(
         specification_branch="planning" if specification_pair else "",
         admitted_issue=admitted,
         backend_name=backend_name,
+        destination=destination,
     )
     if specification_pair:
         SpecificationPairStore().bind(
@@ -143,7 +147,7 @@ def _completed_job(
         return "ACTION_SUMMARY: implemented exact result"
 
     assert store.mark_provider_entered(acquired)
-    checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, "main", f"issue-{number}"), edit)
+    checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, destination, f"issue-{number}"), edit)
     return source, remote, store, slots, checkpoint
 
 

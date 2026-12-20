@@ -13,6 +13,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -239,16 +240,31 @@ class IssueDispatchGuard:
         )
 
     @staticmethod
-    def _destination_row(connection: sqlite3.Connection, identity: IssueAttemptIdentity) -> IssueDestination | None:
-        row = connection.execute("SELECT branch, explicit FROM issue_destinations WHERE repository_owner=? AND repository_name=? AND issue_number=?", IssueDispatchGuard._key(identity)[:3]).fetchone()
+    def _destination_row(connection: sqlite3.Connection, repository: str, issue: int) -> IssueDestination | None:
+        row = connection.execute("SELECT branch, explicit FROM issue_destinations WHERE repository_owner=? AND repository_name=? AND issue_number=?", (*repository.split("/", 1), issue)).fetchone()
         if row is None:
             return None
+        if type(row["explicit"]) is not int or row["explicit"] not in (0, 1) or not isinstance(row["branch"], str) or not row["branch"].strip():
+            raise ValueError("Malformed Issue destination binding")
         return IssueDestination(Selection.SELECTED, row["branch"], bool(row["explicit"]))
 
     def bound_destination(self, identity: IssueAttemptIdentity) -> IssueDestination | None:
         """Read the durable Issue target without interpreting a later body edit."""
-        with self._connect() as connection:
-            return self._destination_row(connection, identity)
+        return self.issue_destination(identity.full_repository_name, identity.issue_number)
+
+    def issue_destination(self, repository: str, issue: int) -> IssueDestination | None:
+        """PR consumers use the confirmed Issue owner, independent of the provider attempt."""
+        # Readers (including a reviewer in a different process) must never
+        # recreate a lost database or silently repair missing state.
+        try:
+            self._db_path.stat()
+        except FileNotFoundError:
+            return None
+        with closing(sqlite3.connect(self._db_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=30)) as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='issue_destinations'").fetchone():
+                return None  # pre-upgrade database
+            connection.row_factory = sqlite3.Row
+            return self._destination_row(connection, repository, issue)
 
     @staticmethod
     def _has_prior_dispatch(connection: sqlite3.Connection, key: tuple[object, ...]) -> bool:
@@ -287,13 +303,13 @@ class IssueDispatchGuard:
                         return choice
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                winner = self._destination_row(connection, identity)
+                winner = self._destination_row(connection, repo, identity.issue_number)
                 if winner is None:
                     if choice.explicit:
                         if legacy or self._has_prior_dispatch(connection, key):
                             return IssueDestination(Selection.UNAVAILABLE, diagnostic="Reconcile pre-upgrade implementation ownership before applying Target-Branch")
                     connection.execute("INSERT INTO issue_destinations VALUES(?,?,?,?,?)", (*key, choice.branch, choice.explicit))
-                    winner = self._destination_row(connection, identity)
+                    winner = self._destination_row(connection, repo, identity.issue_number)
                 if winner is None:
                     raise ValueError("Missing destination readback")
             if winner.explicit and winner != choice:

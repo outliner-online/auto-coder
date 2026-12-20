@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Protocol
 
+from .issue_destination import implementation_branch
 from .merge_operation_state import ConfirmationSource, EffectName, EffectReceipt, EffectState, MergeOperationIdentity, MergeOperationStore, get_merge_operation_store
 from .specification_artifact import SpecificationArtifactReference
 from .specification_work_state import AdoptedRevision, FinalReservation, FinalTarget, TerminalDecision, WorkConflict, WorkStateStore
@@ -78,7 +79,8 @@ class ProductFinalizationService:
             and proof.adoption_id == adopted.adoption_id
             and proof.specification == SpecificationArtifactReference(pair.implementation.canonical_name, pair.specification.canonical_name, proof.issue_number, adopted.commit, adopted.path)
             and target.repository == pair.implementation.canonical_name
-            and target.branch == pair.implementation.target_branch
+            and proof.issue_number == adopted.issue_number
+            and target.branch == implementation_branch(pair.implementation, adopted.issue_number)
             and _full_commit(target.sha)
         )
 
@@ -104,7 +106,7 @@ class ProductFinalizationService:
             raise WorkConflict("No matching confirmed product PR role and repository pair")
         return binding
 
-    def _product_pr(self, binding: WorkflowPrBinding, target: FinalTarget, adopted: AdoptedRevision) -> Mapping:
+    def _product_pr(self, binding: WorkflowPrBinding, target: FinalTarget, adopted: AdoptedRevision, *, receipt_only: bool = False) -> Mapping:
         assert target.pr_number is not None
         pr = self.github.get_pull_request_metadata_strict(target.repository, target.pr_number)
         base, head = pr.get("base") or {}, pr.get("head") or {}
@@ -112,7 +114,7 @@ class ProductFinalizationService:
             pr.get("number") != target.pr_number
             or (base.get("repo") or {}).get("full_name") != target.repository
             or (adopted.pair.implementation.repository_id is not None and (base.get("repo") or {}).get("id") != adopted.pair.implementation.repository_id)
-            or base.get("ref") != target.branch
+            or (not receipt_only and (base.get("ref") != target.branch or target.branch != implementation_branch(adopted.pair.implementation, adopted.issue_number, role=binding)))
             or not adopted.pair.implementation.matches_pr_head(binding.head_repository, head.get("repo") or {})
             or head.get("ref") != binding.head_ref
             or head.get("sha") != target.sha
@@ -234,7 +236,9 @@ class ProductFinalizationService:
 
         try:
             binding = self._product_binding(reservation.issue_number, target, work.adopted)
-            pr = self._product_pr(binding, target, work.adopted)
+            # A changed base cannot erase an observed merge of this PR and
+            # head. Record native truth independently of Issue delivery.
+            pr = self._product_pr(binding, target, work.adopted, receipt_only=binding.explicit_destination)
         except Exception:
             # The possible native effect still owns this Issue across outages and
             # conflicting remote observations; only correlated evidence can settle it.
@@ -248,4 +252,6 @@ class ProductFinalizationService:
             record = self.operations.get_attempt(attempt.operation, EffectName.MERGE, attempt.generation, attempt.attempt_id)
         if not record or record.outcome.removeprefix("stale_") != "confirmed_complete" or not record.receipt or record.receipt.target_head_sha != target.sha or record.receipt.merge_commit_sha != result_sha:
             return reservation
+        if pr["base"].get("ref") != target.branch or target.branch != implementation_branch(work.adopted.pair.implementation, reservation.issue_number, role=binding):
+            raise WorkConflict(f"Native merge observed outside the verified Issue destination {target.repository}:{target.branch}")
         return self.work.complete_final(request_id, token, result_sha)

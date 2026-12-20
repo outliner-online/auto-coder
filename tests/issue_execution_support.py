@@ -213,7 +213,7 @@ def admitted_cloud_publication(monkeypatch, github, data, run, *, attempt=None, 
     return run
 
 
-def admitted_cloud_run(run, *, pair=None, attempt=None, monkeypatch=None, native_id=None):
+def admitted_cloud_run(run, *, pair=None, attempt=None, monkeypatch=None, native_id=None, destination=None):
     from dataclasses import replace
 
     repo = run.repo_name
@@ -229,7 +229,7 @@ def admitted_cloud_run(run, *, pair=None, attempt=None, monkeypatch=None, native
     ticket = admitted.provider(attempt or str(run.attempt), run.backend_name, "codex-cloud")
     launch = run.launch_identity or f"attempt-{run.attempt}"
     head = run.publication_head_ref or f"issue-{run.issue_number}-attempt-{run.attempt}-codex-cloud"
-    branch = admitted.pair.implementation.target_branch
+    branch = destination or admitted.pair.implementation.target_branch
     spec = admitted.pair.specification
     reserved = WorkflowPrBindingRepository(repo).reserve(
         target_branch=branch,

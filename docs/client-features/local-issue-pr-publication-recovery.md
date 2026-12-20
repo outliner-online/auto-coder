@@ -61,3 +61,9 @@ competing daemon finalizer from making the waiting command report pending after
 publication has completed. Missing or contradictory receipts do not authorize
 success. Real-Git replay and terminal-failure coverage is in
 `tests/test_issue_job_finalizer.py`.
+
+For an [explicit Issue destination](workflow-pr-role-bindings.md#explicit-issue-destinations),
+the finalizer confirms the live PR coordinates before attaching the PR to the
+job or its implementation slot. A mismatch leaves the existing publication
+attempt pending. Recovery can resume when the original destination and
+ownership are again verifiable, without another create request.

@@ -86,14 +86,15 @@ class ProductController:
             ctx = GitHubRequestContext("merge", "attempt", "controller", self.identity.api_origin, "PUT", "mutation", "/pulls/{number}/merge", PRODUCT)
             raise GitHubRequestError(GitHubRequestOutcome(ctx, 405, GitHubApiOutcome.REMOTE_ERROR, RequestProvenance.NETWORK, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, GitHubResponseMetadata(), 1, "Squash merge is disabled"))
         self.inside_send()
-        git(self.env.p, "switch", "-q", "main")
+        destination = self.client.pr["base"]["ref"]
+        git(self.env.p, "switch", "-q", destination)
         if merge_method == "squash":
             git(self.env.p, "merge", "--squash", sha)
             git(self.env.p, "commit", "-qm", "Integrate reviewed product change")
         else:
             assert merge_method == "merge"
             git(self.env.p, "merge", "--no-ff", "-qm", "Merge reviewed product change", sha)
-        result = git(self.env.p, "rev-parse", "main")
+        result = git(self.env.p, "rev-parse", destination)
         self.client.pr.update(state="closed", merged=True, merge_commit_sha=result)
         return {"merged": True} if self.hide_receipt else {"merged": True, "sha": result}
 

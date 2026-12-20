@@ -48,6 +48,7 @@ def claim(
     specification_branch: str = "",
     admitted_issue=None,
     backend_name: str = "codex",
+    destination: str = "main",
 ):
     attempt = attempt or f"attempt-{target}"
     pair_identity = ""
@@ -69,6 +70,7 @@ def claim(
         specification_repository=specification_repository,
         specification_branch=specification_branch,
         specification_pair_identity=pair_identity,
+        implementation_target_branch=destination,
         adopted_specification_id=admitted_issue.adoption.adoption_id if admitted_issue else "",
     )
     identity = IssueAttemptIdentity("owner", "repo", target, attempt)

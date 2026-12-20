@@ -62,6 +62,7 @@ class WorkflowPrBinding:
     specification_branch: str = ""
     family_issue: Optional[int] = None
     member_family_issues: tuple[tuple[int, int], ...] = ()
+    explicit_destination: bool = False
 
     @property
     def closing_members(self) -> tuple[int, ...]:
@@ -269,7 +270,15 @@ class WorkflowPrBindingRepository:
             raise ValueError("specification repository pair is required")
         if specification_repository == implementation_repository:
             raise ValueError("specification repository must be distinct")
+        explicit_destination = False
         if purpose is WorkflowPrPurpose.IMPLEMENTATION:
+            from .issue_destination import retained_destination
+
+            destination = retained_destination(self.repository, normalized[0])
+            if destination and destination.explicit:
+                if destination.branch != target_branch:
+                    raise ValueError("The product role contradicts the bound Issue destination")
+                explicit_destination = True
             if self.repository != implementation_repository:
                 raise ValueError("implementation PR must target the implementation repository")
         else:
@@ -306,6 +315,8 @@ class WorkflowPrBindingRepository:
                         current.member_family_issues,
                     )
                     current_identity = (current.repository, current.target_branch, current.head_repository, current.head_ref, current.purpose, current.members, current_pair)
+                    if current.explicit_destination and not explicit_destination:
+                        return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, current, "Missing bound Issue destination"), False
                     if current_identity == identity and current.state in {"reserved", "confirmed"} and binding_id in (None, current.binding_id):
                         return WorkflowBindingResult(WorkflowBindingDisposition(current.state), current), False
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "publication attempt already identifies a different workflow PR"), False
@@ -375,6 +386,7 @@ class WorkflowPrBindingRepository:
                     specification_branch or "",
                     family_issue,
                     normalized_family_evidence,
+                    explicit_destination,
                 )
                 if preview:
                     return WorkflowBindingResult(WorkflowBindingDisposition.RESERVED, binding), False
@@ -417,6 +429,10 @@ class WorkflowPrBindingRepository:
             if raw is None:
                 return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND, diagnostic="binding reservation does not exist"), False
             current = self._binding(raw)
+            if current.explicit_destination:
+                from .issue_destination import retained_destination
+
+                retained_destination(repository, current.members[0], role=current)
             evidence = (repository, target_branch, head_repository, head_ref)
             expected = (current.repository, current.target_branch, current.head_repository, current.head_ref)
             if evidence != expected:
