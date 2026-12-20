@@ -30,6 +30,7 @@ from loguru import logger
 
 from ..build_provenance import ControllerArtifactObservation, observe_controller_artifact
 from ..review_audit import (
+    MAX_VALIDATION_EVIDENCE_BYTES,
     VALIDATION_EVIDENCE_SCHEMA_VERSION,
     ValidationEvidenceRow,
     redact_sensitive_data,
@@ -43,7 +44,7 @@ if TYPE_CHECKING:
 DIGEST_ENCODING = "sha256-of-exact-utf8-bytes"
 MANIFEST_IDENTITY_VERSION = "requirement-manifest-v1"
 
-MAX_RECORD_BYTES = 256 * 1024
+MAX_RECORD_BYTES = MAX_VALIDATION_EVIDENCE_BYTES
 MAX_ENTRIES = 500
 MAX_TEXT_CHARS = 2000
 
@@ -243,6 +244,7 @@ class _Limits:
         self.credentials = list(credentials)
         self.omissions: List[Dict[str, Any]] = []
         self.clipped_fields: List[str] = []
+        self.omitted_probe_identities = 0
 
     def cap(self, section: str, items: Sequence[Any]) -> List[Any]:
         total = len(items)
@@ -309,6 +311,7 @@ class AttemptEvidenceRecorder:
         self._checks: List[CoverageCheckObservation] = []
         self._final: Optional[FinalObservation] = None
         self._verification_execution: Optional[VerificationExecutionMetadata] = None
+        self._probe_observed = False
         self._ci_review_evidence: List[CIReviewEvidenceMetadata] = []
         self._ci_review_evidence_count = 0
         self._interaction_baselines: Dict[str, Optional[set[str]]] = {}
@@ -462,6 +465,7 @@ class AttemptEvidenceRecorder:
         """Keep observed process facts even when a later reviewer turn fails."""
         with self._lock:
             self._verification_execution = receipt
+            self._probe_observed |= receipt.episode is not None or receipt.probe is not None or receipt.execution_kind == "probe"
         self.flush()
 
     def observe_ci_review_evidence(self, summary: CIReviewEvidenceMetadata) -> None:
@@ -524,6 +528,10 @@ class AttemptEvidenceRecorder:
                 "unavailable": unavailable,
             },
             "build": self._render_build(limits),
+            # A marker distinguishes an instrumented attempt with no probe
+            # observation from a pre-feature row or a dropped receipt. Keep
+            # the episode itself only once, under verification_execution.
+            "probe_capture": {"version": 1, "observed": self._probe_observed, "prior_write_failures": self._flush_failures},
         }
         if self._input is not None:
             observed = self._input
@@ -561,6 +569,11 @@ class AttemptEvidenceRecorder:
         payload["coverage_checks"] = [self._render_check(c, limits) for c in limits.cap("coverage_checks", self._checks)]
         if self._verification_execution is not None:
             payload["verification_execution"] = self._render_metadata(asdict(self._verification_execution), limits, "verification_execution")
+            episode = self._verification_execution.episode
+            if episode is not None:
+                payload["probe_capture"]["submissions"] = len(episode.candidates)
+                payload["probe_capture"]["metadata_truncated"] = self._verification_execution.metadata_truncated
+                payload["probe_capture"]["omitted"] = limits.omitted_probe_identities + sum(item["omitted"] for item in limits.omissions if item["section"].startswith("verification_execution.episode"))
         if self._ci_review_evidence:
             payload["ci_review_evidence_history"] = self._render_metadata([asdict(summary) for summary in self._ci_review_evidence], limits, "ci_review_evidence_history")
             if self._ci_review_evidence_count > len(self._ci_review_evidence):
@@ -582,6 +595,13 @@ class AttemptEvidenceRecorder:
     def _render_metadata(self, value: object, limits: _Limits, section: str) -> object:
         """Apply the existing record budgets to the metadata-only dataclasses."""
         if isinstance(value, str):
+            if section.startswith("verification_execution.episode."):
+                # A clipped identity could join unrelated candidates or
+                # cohorts. Retain an explicit omission instead.
+                identity = limits.identity(value)
+                if isinstance(identity, dict):
+                    limits.omitted_probe_identities += 1
+                return identity
             return limits.text(section, value)
         if isinstance(value, dict):
             return {str(key): self._render_metadata(item, limits, f"{section}.{key}") for key, item in value.items()}

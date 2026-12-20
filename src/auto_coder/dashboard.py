@@ -29,12 +29,14 @@ from .dashboard_detail import (
     resolve_selected_execution,
     unscoped_events_for_item,
 )
+from .dashboard_probe_admission import mount_probe_summary, render_probe_review
 from .dashboard_repo_jobs import RepoJobPageState, facts_rows, observation_time, pending_observations, select_execution, selected_observations, status_text
 from .dashboard_reviews import list_row, record_signature, selection_error
 from .execution_trace import get_trace_collector
 from .implementation_slots import ImplementationSlotSnapshot, ImplementationSlotSnapshotUnavailable
 from .logger_config import get_logger
 from .open_target_observations import open_targets_notice
+from .probe_admission_metrics import ProbeReview, selected_probe_review
 from .repo_job_trace import (
     RepoJobKind,
     RepoJobSnapshot,
@@ -78,7 +80,7 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
     review_store = ReviewAuditStore()
     register_adjudication_page(repo_name)
 
-    def render_review(record: ReviewAuditRecord, container: Any) -> None:
+    def render_review(record: ReviewAuditRecord, container: Any, probe: ProbeReview | None) -> None:
         """Render retained values as inert text; only recorded IDs are linked."""
         container.clear()
         with container:
@@ -92,6 +94,8 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
                 ui.link(f"Reused from {record.source_review_id}", f"/detail/{record.target_type}/{record.target_number}?review_id={record.source_review_id}")
             elif record.execution_mode.value == "REUSED":
                 ui.label("Reuse source provenance unavailable (legacy record).").classes("text-amber-600")
+            if probe is not None:
+                render_probe_review(probe)
             ui.label("Normalized report").classes("font-bold mt-2")
             ui.code(json.dumps(record.native_report, indent=2, sort_keys=True, default=str) if record.native_report is not None else "Report unavailable")
             ui.label("Backend interactions").classes("font-bold mt-2")
@@ -453,6 +457,7 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
         ui.label("LLM Reviews").classes("text-2xl font-bold mb-2")
         ui.label("Durable local history; latest means latest recorded, not currently authoritative.").classes("text-sm text-gray-500")
         ui.link("Back to Dashboard", "/").classes("text-blue-500")
+        mount_probe_summary(review_store, repo_name)
         with ui.row().classes("items-end gap-2"):
             target_type = ui.select(["", "issue", "pr"], value="", label="Exact target type")
             target_number = ui.input(label="Exact target number")
@@ -464,9 +469,13 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
         state: Dict[str, Any] = {"high_water": None, "before": None, "pinned_snapshot": False, "last_ok": None, "signature": None, "selected": None, "refreshing": False}
 
         def select(record: ReviewAuditRecord) -> None:
+            probe = selected_probe_review(review_store, repo_name, record)
+            signature = (record_signature(record), probe)
+            if state["signature"] == signature:
+                return
             state["selected"] = record.review_id
-            state["signature"] = record_signature(record)
-            render_review(record, report_container)
+            state["signature"] = signature
+            render_review(record, report_container, probe)
 
         def refresh(reset: bool = False) -> None:
             if state["refreshing"]:
@@ -516,7 +525,7 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
                     state["rows_signature"] = signature
                 if state["selected"]:
                     selected = review_store.get_evaluation(repo_name, state["selected"])
-                    if selected.record is not None and record_signature(selected.record) != state["signature"]:
+                    if selected.record is not None:
                         select(selected.record)
             finally:
                 state["refreshing"] = False
@@ -726,10 +735,12 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
                         review_status_banner.classes(replace="text-sm text-red-600 font-bold")
                         return
                     error = selection_error(selected_read.record, item_type, item_number)
+                    probe = None
                     if error:
                         selected_signature: Any = ("error", error)
                     elif selected_read.record is not None:
-                        selected_signature = record_signature(selected_read.record)
+                        probe = selected_probe_review(review_store, repo_name, selected_read.record)
+                        selected_signature = (record_signature(selected_read.record), probe)
                     else:  # selection_error already covers this; keep narrowing explicit.
                         selected_signature = ("error", "unavailable")
                     if selected_signature != review_state["report_signature"]:
@@ -738,7 +749,7 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
                             with review_report_container:
                                 ui.label(error).classes("text-red-600 font-bold")
                         elif selected_read.record is not None:
-                            render_review(selected_read.record, review_report_container)
+                            render_review(selected_read.record, review_report_container, probe)
                         review_state["report_signature"] = selected_signature
 
                 review_state["last_ok"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

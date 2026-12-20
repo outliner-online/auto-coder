@@ -54,6 +54,14 @@ retains the real nonzero exit independently of the semantic outcome.
 See the [probe prerequisites](adversarial-verification-probes.md) and the
 trace field list in `docs/dashboard-observability.md`.
 
+The [probe admission panel](probe-admission-metrics.md) reads the latest
+retained ordinary reviews for the selected repository. Its refresh has no
+processing side effects. `tests/test_dashboard_probe_admission.py` covers
+in-flight and interrupted observations, recovered evidence, missing scores
+and mismatched evaluation provenance through the mounted history and detail
+views. `tests/test_probe_admission_metrics.py` checks that read or capture
+failure cannot change ordinary review effects.
+
 Local CI/conflict repair admission emits `pr.repair-delegation` with
 `effect=local-pr-repair-admission`. A healthy first-use namespace can produce a
 durable job even when ordinary Issue dispatch is cloud-only; the facts retain the

@@ -1,14 +1,18 @@
 """Ordinary recovery with a real controller, delegated launcher and adjudication."""
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
+import httpx
 import pytest
 
 from auto_coder import probe_input_runtime
 from auto_coder.ordinary_closure_evidence import deserialize_ordinary_result, serialize_ordinary_result
+from auto_coder.probe_admission_metrics import probe_summary
+from auto_coder.review_audit import ReviewAuditStore
 from tests.probe_admission_support import probe_runtime, supported_probe  # noqa: F401
 from tests.probe_profile import delegation  # noqa: F401
+from tests.test_probe_admission_metrics import REPO, configure, retained_review, store  # noqa: F401
 from tests.test_probe_recovery import SOURCE, Reviewer, counterexample, decision, review
 from tests.test_verification_probes import _answer, _request, repository  # noqa: F401
 
@@ -69,3 +73,59 @@ def test_replacement_requires_fresh_admission_and_exactly_one_real_launch(reposi
     restored = deserialize_ordinary_result(encoded)
     assert restored.verification_execution.episode == episode and restored.is_pass == result.is_pass
     assert len(launches) == 1 and len(supported_probe.calls) == 2
+
+
+class OriginalReviewer:
+    def __init__(self):
+        self.turns = []
+
+    def __call__(self, session, prompt, **kwargs):
+        self.turns.append("adjudication")
+        return _answer()
+
+
+def test_six_actual_submissions_separate_verification_loss_and_launch_failure(tmp_path, store, repository, supported_probe):
+    """Exercise the AS-001 denominators including a nonzero replacement."""
+    configure(tmp_path, supported_probe.settings)
+    replies = iter((decision(1), decision(0.01), decision(1), decision(0.61), httpx.Response(503), decision(1)))
+    supported_probe.respond = lambda request: next(replies)
+    root, subject = repository
+
+    def target(index):
+        # Keep the failed implementation's correction obligations local
+        # to its PR while exercising the repository-wide observation window.
+        return root, replace(subject, pr_number=subject.pr_number + index)
+
+    _, original = retained_review(target(0), supported_probe, OriginalReviewer(), request=_request("from sample_target import VALUE\nassert VALUE == 42\n"))
+    assert original.disposition == "original" and original.started and original.completed and original.returncode == 0
+    assert original.candidates[0].admission.usable is True
+
+    alternative = _request("from sample_target import VALUE\nprint('Counterexample', VALUE, flush=True)\nassert VALUE == 43\n")
+    reviewer = Reviewer("probe", asdict(alternative), quote="Counterexample 42", final=counterexample)
+    result, recovered = retained_review(target(1), supported_probe, reviewer, requirement_text="Return the committed answer 43.")
+    assert result.needs_fix and not result.allows_auto_merge
+    first, replacement = recovered.candidates
+    assert first.admission.classification == "DENY" and first.admission.generated_started is False
+    assert replacement.admission.classification == "ALLOW" and replacement.admission.generated_started is True
+    assert replacement.returncode == 1 and replacement.admission.usable
+    assert recovered.disposition == "recovered" and recovered.evidence_accepted
+    assert recovered.alternative_parent == first.candidate_id and recovered.alternative_id == replacement.candidate_id
+
+    _, unresolved = retained_review(target(2), supported_probe, Reviewer(quote="Unobserved alternative"))
+    assert unresolved.disposition == "unrecovered" and unresolved.candidates[0].admission.classification == "UNCERTAIN"
+    _, interrupted = retained_review(target(3), supported_probe, Reviewer(final=RuntimeError("adjudication interrupted")))
+    assert interrupted.disposition == "unknown" and interrupted.candidates[0].admission.classification == "ERROR"
+
+    supported_probe.config.VERIFICATION_PROBE_CONFIGURATION = replace(supported_probe.settings, delegation=str(tmp_path / "undelegated"))
+    _, unavailable = retained_review(target(4), supported_probe, Reviewer())
+    assert unavailable.candidates[0].admission.classification == "ALLOW"
+    assert unavailable.candidates[0].started is False
+    metrics = probe_summary(store, REPO)
+    assert metrics.reviews == 5 and metrics.dispositions["unknown"] == 1 and metrics.partial == 0
+    assert metrics.observed.gates == {"ALLOW": 3, "DENY": 1, "UNCERTAIN": 1, "ERROR": 1}
+    assert metrics.observed.reasons == {"policy": 1, "uncertain": 1, "transport": 1}
+    assert metrics.observed.execution_unavailable == 1
+    assert (metrics.observed.recovered, metrics.observed.unrecovered) == (1, 1)
+    assert metrics.observed.scores["ordinary"][-1] == 1
+    assert metrics == probe_summary(ReviewAuditStore(), REPO)
+    assert len(supported_probe.calls) == 6

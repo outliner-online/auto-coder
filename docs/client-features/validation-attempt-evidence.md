@@ -130,6 +130,22 @@ written onto a business object is the diagnostic `source_response_id` on
 
 ## Observability
 
+The optional `probe_capture` version 1 marker distinguishes a review with
+no observed request from missing instrumentation. It records observed
+submission counts, omissions, truncation and prior failed writes when
+available. The controller's latest `verification_execution.episode` contains
+the root and alternative links, exact Requirement IDs, target identity,
+candidate and configuration digests, model and policy identities, observed
+predicate scores and evidence resolution. Its strings use the existing exact
+identity omission policy. This metadata adds no source, full prompts,
+credentials or program output. A later failed write may leave a partial or
+open earlier observation.
+
+`ReviewAuditStore.get_probe_reviews` joins these records by repository, PR
+and review ID. The [private dashboard](probe-admission-metrics.md) checks
+the native attempt and target before attributing any outcomes. Neither
+the marker nor the episode extends the public projection.
+
 Verification facts also reach existing `pr.adversarial-validation` events and
 dashboard detail evidence rows through the production processor. This does not
 add a processing origin, event kind, retry or merge gate, nor expand the public
