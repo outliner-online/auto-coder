@@ -297,3 +297,59 @@ def test_late_bound_auth_transport_keeps_each_attempt_observation_pair(failure):
     finally:
         client.close()
         configure_github_request_boundary()
+
+
+def test_interrupted_startup_body_preserves_governor_evidence(monkeypatch):
+    import asyncio
+
+    from auto_coder.util.github_request_outcome import cancel_github_reads_when
+
+    events = []
+    observations = []
+
+    class HeldBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            events.append("body")
+            yield b"{"
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=2)
+
+        async def aclose(self):
+            events.append("closed")
+
+    class Peer(httpx.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            events.append("send")
+            return httpx.Response(429, headers={"Retry-After": "90"}, stream=HeldBody())
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", Peer)
+    with github_http_client(subsystem="controller-strict", observation_hook=observations.append) as client:
+        with cancel_github_reads_when(lambda _: "body" in events, interrupt_in_flight=True):
+            with pytest.raises(GitHubRequestError) as caught:
+                client.get("https://api.github.com/repos/acme/widgets")
+    assert events == ["send", "body", "closed"]
+    assert observations == [caught.value.outcome]
+    assert observations[0].status == 429
+    assert observations[0].delivery is DeliveryCertainty.HTTP_RESPONSE_RECEIVED
+    assert observations[0].metadata.retry_after_seconds == 90
+
+
+def test_startup_drain_after_admission_releases_only_unsent_read():
+    from auto_coder.util.github_request_outcome import GitHubReadCancelled, cancel_github_reads_when
+
+    admitted = []
+    observed = []
+    sent = []
+
+    def send(request):
+        sent.append(request.method)
+        return httpx.Response(200, json={})
+
+    with github_http_client(subsystem="controller-strict", transport=httpx.MockTransport(send), admission_hook=admitted.append, observation_hook=observed.append) as client:
+        with cancel_github_reads_when(lambda _: bool(admitted), interrupt_in_flight=True):
+            with pytest.raises(GitHubReadCancelled):
+                client.get("https://api.github.com/repos/acme/widgets")
+            client.patch("https://api.github.com/repos/acme/widgets/issues/1", json={"state": "closed"})
+        client.get("https://api.github.com/repos/acme/widgets")
+    assert sent == ["PATCH", "GET"]
+    assert [item.context.attempt_id for item in observed] == [item.attempt_id for item in admitted]
+    assert [item.delivery for item in observed] == [DeliveryCertainty.DEFINITELY_NOT_SENT, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, DeliveryCertainty.HTTP_RESPONSE_RECEIVED]

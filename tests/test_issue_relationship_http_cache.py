@@ -282,3 +282,91 @@ def test_cancelled_webhook_observation_read_does_not_create_http_authority(tmp_p
     finally:
         configure_github_request_boundary()
         governor.close()
+
+
+@pytest.mark.parametrize("mode", ["serial", "overlap", "drain", "between-pages"])
+def test_startup_pagination_owns_one_transport_per_resource(tmp_path, monkeypatch, mode):
+    import asyncio
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubReadCancelled, GitHubRequestError, cancel_github_reads_when
+
+    monkeypatch.chdir(tmp_path)
+    admissions = []
+    observations = []
+    transports = {}
+    events = {10: [], 20: []}
+    draining = threading.Event()
+    first_pages = threading.Barrier(2, timeout=5)
+
+    def observe(outcome):
+        observations.append(outcome)
+        if mode == "between-pages":
+            draining.set()
+
+    configure_github_request_boundary(admissions.append, observe)
+
+    class Peer(httpx.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            root = int(request.url.path.split("/")[-2])
+            page = int(request.url.params["page"])
+            if page == 1:
+                transports[root] = self
+                self.root = root
+                self.loop = asyncio.get_running_loop()
+                if mode == "overlap":
+                    first_pages.wait()
+            assert transports[root] is self
+            assert asyncio.get_running_loop() is self.loop
+            events[root].append(page)
+            if mode == "drain" and page == 2:
+                draining.set()
+                try:
+                    await asyncio.wait_for(asyncio.Event().wait(), timeout=2)
+                except asyncio.CancelledError:
+                    events[root].append("cancelled")
+                    raise
+            rows = [{"number": 1000 + n} for n in range(100)] if page == 1 else [{"number": 1100}]
+            return httpx.Response(200, stream=httpx.ByteStream(json.dumps(rows).encode()))
+
+        async def aclose(self):
+            assert asyncio.get_running_loop() is self.loop
+            events[self.root].append("closed")
+            await super().aclose()
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", Peer)
+    github = GitHubClient("fixture")
+
+    def read(root):
+        rows = github.get_direct_sub_issues_strict("o/r", root, fresh=True)
+        assert [r["number"] for r in rows] == list(range(1000, 1101))
+
+    with cancel_github_reads_when(lambda _: draining.is_set(), interrupt_in_flight=True):
+        if mode == "between-pages":
+            with pytest.raises(GitHubReadCancelled):
+                read(10)
+            assert events == {10: [1, "closed"], 20: []}
+            assert [o.delivery for o in observations] == [DeliveryCertainty.HTTP_RESPONSE_RECEIVED, DeliveryCertainty.DEFINITELY_NOT_SENT]
+        elif mode == "drain":
+            with pytest.raises(GitHubRequestError):
+                read(10)
+            assert events == {10: [1, 2, "cancelled", "closed"], 20: []}
+            assert observations[-1].delivery is DeliveryCertainty.INDETERMINATE
+        else:
+            if mode == "overlap":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(copy_context().run, read, root) for root in events]
+                    for future in futures:
+                        future.result(timeout=10)
+            else:
+                for root in events:
+                    read(root)
+            assert events == {10: [1, 2, "closed"], 20: [1, 2, "closed"]}
+            assert transports[10] is not transports[20]
+            assert transports[10].loop is not transports[20].loop
+    assert all(peer.loop.is_closed() for peer in transports.values())
+    assert len(admissions) == (2 if mode in {"drain", "between-pages"} else 4)
+    assert Counter(o.context.attempt_id for o in observations) == Counter(a.attempt_id for a in admissions)

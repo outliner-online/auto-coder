@@ -799,3 +799,20 @@ def test_reconciliation_rechecks_member_revisions_before_positive_publication(tm
     assert retained.claim(product) is None
     assert retained.issue_change_revision(identity) == 2
     assert s.sends == []
+
+
+@pytest.mark.asyncio
+async def test_startup_drain_between_native_observations(family, monkeypatch):
+    engine, native, plan = family
+    children = native.get_direct_sub_issues_strict
+
+    def drain_after_membership(*args, **kwargs):
+        result = children(*args, **kwargs)
+        engine.request_graceful_shutdown("SIGTERM")
+        return result
+
+    monkeypatch.setattr(native, "get_direct_sub_issues_strict", drain_after_membership)
+    assert await engine._reconcile_managed_families(PRODUCT, startup=True) == set()
+    assert native.calls == Counter(children=1)
+    assert not engine._critical_operations
+    assert ManagedFamilyStore().active(PRODUCT) == (plan,)

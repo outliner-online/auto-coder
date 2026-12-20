@@ -48,6 +48,7 @@ from .github_request_outcome import (
     guard_github_mutations,
     instrument_github_client,
     log_outcome,
+    paginated_github_reads,
     response_metadata,
     take_wire_outcomes,
 )
@@ -2231,6 +2232,8 @@ class GitHubClient:
             client = get_caching_client(subsystem="controller-issue-read")
             if any(hook is not None for hook in boundary_hooks()):
                 resources.callback(client.close)
+            if paginated:
+                resources.enter_context(paginated_github_reads())
             items: list[object] = []
             page = 1
             while True:

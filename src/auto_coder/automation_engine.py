@@ -445,6 +445,8 @@ class _StartupReconciliationHandler:
             # unrelated defects and operational errors keep their own paths.
             logger.error("Startup GitHub enumeration for {} returned invalid or incomplete observations; retaining an evaluation-failed operational block", self._repo_name)
             return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error="Startup GitHub enumeration returned invalid or incomplete observations; inspect the response, correct the cause, then use pending-work retry for this obligation.")
+        if engine.is_draining:
+            return StageOutcome()
         assert engine._startup_reconciliation_event is not None
         loop.call_soon_threadsafe(engine._startup_reconciliation_event.set)
         return StageOutcome(completed_effects=(STARTUP_RECONCILIATION_EFFECT,))
@@ -2701,6 +2703,7 @@ class AutomationEngine:
             name="claude-followup-quota-recovery",
         )
 
+        recovery_tasks = [pending_work_task, merge_operation_task, claude_followup_recovery_task]
         if not self.is_draining:
             # Webhooks are not a durable event log. Recover work missed while
             # this process was offline (including open PR ownership, which
@@ -2712,9 +2715,14 @@ class AutomationEngine:
             # pending-work scheduler, independent of the ordinary worker
             # pool started below, which must not begin before recovery
             # succeeds.
-            if not await self._reconcile_startup_or_retain_failure(repo_name, [pending_work_task, merge_operation_task, claude_followup_recovery_task]):
+            if not await self._reconcile_startup_or_retain_failure(repo_name, recovery_tasks):
                 local_job_runner.close(wait=False)
                 return
+
+        if self.is_draining:
+            await self._complete_graceful_drain(recovery_tasks)
+            local_job_runner.close(wait=False)
+            return
 
         local_job_task = asyncio.create_task(poll_local_jobs(), name="durable-local-job-runner")
 
@@ -3034,7 +3042,8 @@ class AutomationEngine:
                 # was in flight. Its success event forbids a duplicate inline
                 # scan; otherwise absence permits the first fresh attempt.
                 await self._attempt_startup_reconciliation(repo_name)
-                await asyncio.to_thread(get_pending_work_store(repo_name).supersede, identity)
+                if not self.is_draining:
+                    await asyncio.to_thread(get_pending_work_store(repo_name).supersede, identity)
                 return
         except GitHubRequestError as exc:
             obligation = await asyncio.to_thread(get_pending_work_store(repo_name).defer, identity, exc, (STARTUP_RECONCILIATION_EFFECT,))
@@ -3119,7 +3128,11 @@ class AutomationEngine:
         await self._reconcile_open_github_entities(repo_name)
         # Specification review and drafting resume in their own supervised
         # loop. Slow model work must not hold the implementation startup barrier.
-        await self._reconcile_managed_families(repo_name)
+        with cancel_github_reads_when(lambda _: self.is_draining, interrupt_in_flight=True):
+            await self._reconcile_managed_families(repo_name, startup=True)
+        with self._lifecycle_lock:
+            if self._lifecycle is EngineLifecycle.RUNNING and self.startup_failure is None:
+                self.startup_reconciled = True
 
     def _resume_local_issue_publications(self, repo_name: str, slots: ImplementationSlotRepository, *, job_id: Optional[str] = None, origin: str = "startup-recovery") -> tuple[IssuePublicationResult, ...]:
         """Resume exact job-owned publication effects without model re-entry."""
@@ -3506,9 +3519,6 @@ class AutomationEngine:
             [OpenTarget("issue", issue.number, created_at=issue.created_at or "") for issue in entities.issues] + [OpenTarget("pr", number) for number in entities.pull_requests],
             observation_revision,
         )
-        with self._lifecycle_lock:
-            if self.startup_failure is None:
-                self.startup_reconciled = True
         logger.info(f"Startup GitHub reconciliation completed for {repo_name}: " f"{len(entities.issues)} Issues and {len(entities.pull_requests)} PRs invalidated")
 
     def _registered_planning_bindings(self, repo_name: str):
@@ -3612,13 +3622,20 @@ class AutomationEngine:
             except Exception as exc:
                 logger.warning("Managed specification {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
 
-    async def _reconcile_managed_families(self, repo_name: str) -> set[int]:
+    async def _reconcile_managed_families(self, repo_name: str, *, startup: bool = False) -> set[int]:
         """Reevaluate product lanes from durable family/adoption evidence without drafting."""
         from .managed_family import ManagedFamilyStore
         from .managed_family_admission import complete_managed_family
         from .managed_specification_workflow import route_managed_family
 
+        async def run(operation: Callable[[], Any]) -> Any:
+            if startup:
+                return await self._run_local_critical("startup managed family reconciliation", operation, skip_unentered_on_drain=True)
+            return await asyncio.to_thread(operation)
+
         routed_members: set[int] = set()
+        if self.is_draining:
+            return routed_members
         try:
             plans = await asyncio.to_thread(lambda: ManagedFamilyStore().active(repo_name))
         except Exception as exc:
@@ -3626,11 +3643,15 @@ class AutomationEngine:
             return routed_members
         routing_pass = self._family_routing_pass()
         for plan in plans:
+            if self.is_draining:
+                break
             try:
-                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name, routing_pass=routing_pass)
+                terminal_family = await run(partial(route_managed_family, self, plan, repo_name, routing_pass=routing_pass))
+                if self.is_draining:
+                    break
                 routed_members.update(plan.member_numbers)
                 if terminal_family:
-                    await asyncio.to_thread(complete_managed_family, self.github, repo_name, plan.root.issue)
+                    await run(partial(complete_managed_family, self.github, repo_name, plan.root.issue))
             except Exception as exc:
                 logger.warning("Managed family {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
         return routed_members
