@@ -69,6 +69,9 @@ from .bounded_repair_bundle import (
 from .branch_manager import BranchManager
 from .canonical_pr_blocker_ledger import BlockerDisposition, BlockerLedgerSnapshot, CanonicalPRBlockerLedger
 from .checkout_lock import checkout_lock, serialize_checkout, worktree_registry_lock
+from .ci_ready import ci_ready_enabled
+from .ci_ready_evaluation import observe_readiness
+from .ci_ready_store import CIReadyStore
 from .ci_repair_authority import current_ci_failure_authority
 from .ci_repair_feedback import build_ci_repair_feedback
 from .ci_repair_verification import FocusedVerification, dedupe_targets, follow_up_budget_exhausted, verify_targets
@@ -10346,6 +10349,8 @@ def _handle_pr_merge(
         if watched_head:
             try:
                 ci_watch_store = DurableInvalidationQueue(Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser())
+                if ci_ready_enabled() and ci_watch_store.readiness is not None:
+                    ci_watch_store.readiness.observe(repo_name, pr_number, pr_data)
                 ci_watch_store.retire_ci_watches(repo_name, pr_number, watched_head)
                 if not ci_watch_store.ensure_ci_watch(repo_name, pr_number, watched_head):
                     raise RuntimeError("invalid CI watch identity")
@@ -10539,6 +10544,14 @@ def _handle_pr_merge(
                 ci_pending=github_checks.in_progress,
             )
         )
+
+        readiness = observe_readiness(github_client, repo_name, pr_data, progress, github_checks.observation)
+        if readiness is not None:
+            outcome = Outcome.COMPLETED if readiness.event else Outcome.UNKNOWN if readiness.status == "unavailable" else Outcome.SKIPPED
+            facts = {"examined_head": watched_head, "status": readiness.status}
+            if readiness.event:
+                facts["event_id"] = readiness.event.event_id
+            _record_pr_stage(pr_number, "pr.ci-readiness", f"pr#{pr_number} required CI readiness", outcome, facts)
 
         if config.review_after_ci_recovery and progress.route is not ProgressRoute.ENTER_REVIEW:
             _record_review_wait(repo_name, pr_number, watched_head, actions, processing_status, "CI recovery is review only; current ordinary CI gate is not passing")
@@ -15169,6 +15182,7 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     """
     from .specification_product_merge import product_merge_policy
 
+    CIReadyStore.confirmed_merge(repo_name, pr_number)
     with development_merge_observation(repo_name, pr_number):
         if admitted_pr_read(repo_name, pr_number):
             require_admitted_pr_read(repo_name, pr_number, github_client.get_pull_request_metadata_strict(repo_name, pr_number))

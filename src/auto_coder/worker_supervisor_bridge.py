@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from loguru import logger
 
+from .ci_ready_protocol import READY_BIND, READY_PATH, ReadyQuery, decode_reply
 from .worker_network_protocol import (
     MAX_CLOCK_SKEW,
     MAX_NONCES,
@@ -31,6 +32,7 @@ from .worker_network_protocol import (
     load_machine_secret,
     request_mac,
     response_mac,
+    unique_object,
     valid_token,
 )
 
@@ -90,11 +92,12 @@ class _ReplayGuard:
         self._seen: dict[str, float] = {}
         self._lock = threading.Lock()
 
-    def accept(self, nonce: str) -> bool:
+    def accept(self, nonce: str, *, ready: bool = False) -> bool:
         with self._lock:
             now = time.monotonic()
             self._seen = {key: expiry for key, expiry in self._seen.items() if expiry > now}
-            if nonce in self._seen or len(self._seen) >= MAX_NONCES:
+            # Subscription reads cannot exhaust admission for other routes.
+            if nonce in self._seen or len(self._seen) >= (MAX_NONCES * 3 // 4 if ready else MAX_NONCES):
                 return False
             self._seen[nonce] = now + 2 * MAX_CLOCK_SKEW
             return True
@@ -111,6 +114,7 @@ class _BoundedServer(ThreadingHTTPServer):
         self.bridge_config = config
         self.supervisor = supervisor
         self.replay = _ReplayGuard()
+        self.ready_slot = threading.Lock()
         self._slots = threading.BoundedSemaphore(4)
         super().__init__((config.address, config.port), _BridgeHandler)
 
@@ -194,6 +198,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             if request_id is None:
                 return
             self._request_id = request_id
+            self._authenticated_generation = generation
             status, code, data = self._dispatch(method, body)
             self._send(status, code, data, request_id=request_id, generation=generation)
         except (OSError, ValueError, TypeError) as error:
@@ -234,16 +239,20 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not timestamp.isascii() or not timestamp.isdecimal() or len(timestamp) != 10 or abs(time.time() - int(timestamp)) > MAX_CLOCK_SKEW:
             self._send(401, "UNAUTHORIZED")
             return None, ""
-        if generation != self.server.supervisor.incarnation:
-            if not (method == "GET" and self.path == "/v1/supervisor" and generation == "-"):
+        incarnation = self.server.supervisor.incarnation
+        if generation != incarnation:
+            if not (method == "GET" and self.path in {"/v1/supervisor", READY_BIND} and generation == "-"):
                 self._send(409, "CONFLICT")
                 return None, ""
-        if not self.server.replay.accept(nonce):
+        path = urlsplit(self.path).path
+        ready_request = path == READY_PATH
+        if not self.server.replay.accept(nonce, ready=ready_request or self.path == READY_BIND):
             self._send(401, "UNAUTHORIZED")
             return None, ""
-        path = urlsplit(self.path).path
-        worker_request = path == "/v1/worker-observation" or path.startswith("/v1/diagnostics/") or path == "/v1/reevaluations" or path.startswith("/v1/reevaluations/")
-        if worker_request and (not worker_run or not worker_generation or len(worker_run) > 128 or len(worker_generation) > 128 or not self._current_worker_matches(worker_run, worker_generation)):
+        worker_request = ready_request or path == "/v1/worker-observation" or path.startswith("/v1/diagnostics/") or path == "/v1/reevaluations" or path.startswith("/v1/reevaluations/")
+        # The CI relay verifies the signed child fence on both sides of a
+        # read-only snapshot. The usual inspect() would write lifecycle state.
+        if worker_request and (not worker_run or not worker_generation or len(worker_run) > 128 or len(worker_generation) > 128 or (not ready_request and not self._current_worker_matches(worker_run, worker_generation))):
             self._send(409, "CONFLICT", request_id=request_id, generation=self.server.supervisor.incarnation)
             return None, ""
         if not worker_request and (worker_run or worker_generation):
@@ -251,7 +260,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return None, ""
         self._expected_worker_run = worker_run
         self._expected_worker_generation = worker_generation
-        return request_id, self.server.supervisor.incarnation
+        return request_id, incarnation
 
     def _send(self, status: int, code: str, data: object = None, *, request_id: str | None = None, generation: str = "") -> None:
         config = self.server.bridge_config
@@ -309,6 +318,22 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
         if method == "GET" and path == "/v1/supervisor" and not pairs:
             return 200, "OK", supervisor.project_result(supervisor.inspect())
+
+        if method == "GET" and (self.path == READY_BIND or path == READY_PATH):
+            try:
+                query = ReadyQuery("bind") if self.path == READY_BIND else ReadyQuery.parse(parsed.query, self.server.bridge_config.repository)
+            except ValueError:
+                return 422, "UNSUPPORTED", None
+            if (query.operation == "bind") != (self.path == READY_BIND):
+                return 422, "UNSUPPORTED", None
+            if not self.server.ready_slot.acquire(blocking=False):
+                return 503, "UNAVAILABLE", None
+            try:
+                return self._ready_read(query)
+            except (OSError, ValueError, TypeError, KeyError):
+                return 503, "UNAVAILABLE", None
+            finally:
+                self.server.ready_slot.release()
 
         if method == "GET" and path == "/v1/worker-observation" and len(pairs) == 1 and pairs[0][0] == "nonce" and _NONCE.fullmatch(pairs[0][1]):
             status, result = supervisor.observe_worker(
@@ -400,22 +425,44 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return self._typed_result(supervisor.read_operation(operation_id))
         return 404, "NOT_FOUND", None
 
+    def _ready_read(self, query: ReadyQuery) -> tuple[int, str, object]:
+        supervisor = self.server.supervisor
+        config = self.server.bridge_config
+        if (config.instance_id, config.repository, config.channel) != (supervisor.config.instance_id, supervisor.config.repository, supervisor.config.channel):
+            return 409, "CONFLICT", None
+        worker = supervisor.ready_worker()
+        if worker is None or supervisor.incarnation != self._authenticated_generation:
+            return 503, "UNAVAILABLE", None
+        generation = worker["deployment_generation"]
+        run = worker.get("process_run_id")
+        if query.operation != "bind":
+            if generation != self._expected_worker_generation or run not in (None, self._expected_worker_run):
+                return 409, "CONFLICT", None
+            run = self._expected_worker_run
+        # A newly started worker may not have been inspected yet. Its PID and
+        # Linux start token are durable. Confirm its run directly over that UDS.
+        headers = {
+            "Auto-Coder-Ready-Request-Id": self._request_id,
+            "Auto-Coder-Ready-Process-Run-Id": run or "-",
+            "Auto-Coder-Ready-Deployment-Generation": generation,
+        }
+        upstream = supervisor.worker_http(worker, "GET", query.path(config.repository), headers=headers)
+        if upstream is None or upstream[0] != 200:
+            return 503, "UNAVAILABLE", None
+        reply = decode_reply(upstream[1], query, request_id=self._request_id, repository=config.repository, channel=config.channel, process_run_id=run, deployment_generation=generation)
+        after = supervisor.ready_worker()
+        if after is None or supervisor.incarnation != self._authenticated_generation or any(worker[key] != after[key] for key in ("pid", "start_token", "deployment_generation", "runtime_id")) or after.get("process_run_id") not in (worker.get("process_run_id"), reply.process_run_id):
+            return 409, "CONFLICT", None
+        return 200, "OK", upstream[1]
+
     @staticmethod
     def _parse_json(body: bytes, required: set[str], optional: set[str] | None = None) -> dict[str, Any] | None:
         try:
 
-            def closed_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-                value: dict[str, object] = {}
-                for key, item in pairs:
-                    if key in value:
-                        raise ValueError("duplicate JSON key")
-                    value[key] = item
-                return value
-
             def invalid_constant(_value: str) -> object:
                 raise ValueError("non-finite JSON number")
 
-            value = json.loads(body, object_pairs_hook=closed_object, parse_constant=invalid_constant)
+            value = json.loads(body, object_pairs_hook=unique_object, parse_constant=invalid_constant)
             if not isinstance(value, dict) or not required <= value.keys() or not value.keys() <= required | (optional or set()):
                 return None
             return value

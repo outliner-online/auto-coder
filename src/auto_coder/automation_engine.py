@@ -29,6 +29,8 @@ from .adversarial_validation_scheduler import AdversarialValidationScheduler
 from .automation_config import AutomationConfig, Candidate, CandidateProcessingResult, ExplicitTargetOutcome, ProcessResult, PRProcessingOutcome
 from .backend_manager import LLMBackendManager, get_llm_backend_manager, run_llm_prompt
 from .candidate_queue import CandidateQueue
+from .ci_ready import ReadyTarget, ci_ready_enabled
+from .ci_ready_evaluation import worker_readiness
 from .claude_followup_waits import get_claude_followup_wait_store
 from .codex_retry_reconciliation import CodexRetryReconciler
 from .decomposition_analyzer import DecompositionIssue
@@ -448,6 +450,19 @@ class _StartupReconciliationHandler:
         return StageOutcome(completed_effects=(STARTUP_RECONCILIATION_EFFECT,))
 
 
+def _strict_pr_observation(engine: "AutomationEngine", repository: str, number: int) -> tuple[Any, ReadyTarget | None]:
+    """Share revocation on existing strict reads, including early resumption exits."""
+    readiness = engine.invalidations.readiness if ci_ready_enabled() else None
+    try:
+        raw = engine.github.get_pull_request_metadata_strict(repository, number)
+    except (httpx.HTTPStatusError, GitHubRequestError) as exc:
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else exc.status_code
+        if status == 404 and readiness is not None:
+            readiness.observe(repository, number, None)
+        raise
+    return raw, readiness.observe(repository, number, raw) if readiness is not None else None
+
+
 class _PrProcessingStageHandler:
     """Resumes a PR evaluation deferred by a GitHub operational failure.
 
@@ -521,7 +536,7 @@ class _PrProcessingStageHandler:
     def _run_impl(self, obligation: PendingObligation, pr_number: int) -> tuple[StageOutcome, Optional["CandidateProcessingResult"]]:
         engine = self._engine
         try:
-            raw_pr = engine.github.get_pull_request_metadata_strict(self._repo_name, pr_number)
+            raw_pr, _ = _strict_pr_observation(engine, self._repo_name, pr_number)
         except GitHubRequestError as exc:
             _record_pr_stage_result(pr_number, "pr.strict-refresh", f"pr#{pr_number} strict refresh", Outcome.DEFERRED, {"reason": str(exc), "phase": "pending-work-resumption"})
             return StageOutcome(error=exc), None
@@ -608,7 +623,7 @@ class _MergeOperationResumeHandler:
     def _run_impl(self, operation: MergeOperation, pr_number: int) -> Outcome:
         engine = self._engine
         try:
-            raw_pr = engine.github.get_pull_request_metadata_strict(operation.identity.repository, pr_number)
+            raw_pr, _ = _strict_pr_observation(engine, operation.identity.repository, pr_number)
         except GitHubRequestError as exc:
             logger.info("Could not refresh PR #{} for merge-operation resumption: {}", pr_number, exc)
             _record_pr_stage_result(pr_number, "pr.strict-refresh", f"pr#{pr_number} strict refresh", Outcome.DEFERRED, {"reason": str(exc), "phase": "merge-operation-resumption"})
@@ -8226,13 +8241,15 @@ class AutomationEngine:
 
             jules_mode = is_cloud_mode_enabled(repo_name=repo_name) or is_jules_mode_enabled(repo_name=repo_name)
 
-        return self._process_single_candidate_unified(
-            repo_name,
-            candidate,
-            self.config,
-            jules_mode=jules_mode,
-            origin=origin,
-        )
+        readiness = worker_readiness(self.invalidations.readiness, candidate.ready_target, candidate.invalidation_generation) if ci_ready_enabled() and candidate.type == "pr" and candidate.ready_target is not None and candidate.invalidation_generation is not None else nullcontext()
+        with readiness:
+            return self._process_single_candidate_unified(
+                repo_name,
+                candidate,
+                self.config,
+                jules_mode=jules_mode,
+                origin=origin,
+            )
 
     def _future_issue_admission_deferral(self, repo_name: str, issue_number: int) -> PendingObligation | None:
         """Return the target's retained admission deadline while it is closed."""
@@ -9374,6 +9391,7 @@ class AutomationEngine:
 
             if target_type == "pr":
                 # Get PR data
+                ready_target = None
                 # repo = self.github.get_repository(repo_name)
                 # pr = repo.get_pull(number)
                 if propagate_errors:
@@ -9382,7 +9400,7 @@ class AutomationEngine:
                         # result that distinguishes authoritative 404 from a
                         # transport failure. get_pull_request() intentionally
                         # flattens both to None for legacy polling callers.
-                        pr = self.github.get_pull_request_metadata_strict(repo_name, number)
+                        pr, ready_target = _strict_pr_observation(self, repo_name, number)
                     except httpx.HTTPStatusError as error:
                         if error.response.status_code == 404:
                             if self.config.development_pr_admission is not None:
@@ -9452,6 +9470,7 @@ class AutomationEngine:
                     branch_name=branch_name,
                     related_issues=related_issues,
                     approval_wait_key=approval_wait_key,
+                    ready_target=ready_target,
                 )
             elif target_type == "issue":
                 if propagate_errors:

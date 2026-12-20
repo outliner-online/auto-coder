@@ -10,12 +10,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from loguru import logger
 
 import auto_coder.worker_management_bridge as bridge_module
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine, EngineLifecycle
 from auto_coder.build_provenance import ArtifactField, ControllerArtifactObservation
+from auto_coder.ci_ready import CIReadyReader
+from auto_coder.ci_ready_protocol import READY_PATH, ReadyQuery
 from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity, InvalidationDisposition
 from auto_coder.execution_trace import EventKind, TraceCollector, get_trace_collector
 from auto_coder.health_monitor import HealthMonitor, get_health_monitor
@@ -147,6 +150,118 @@ def test_private_recent_tail_drops_only_the_oldest_uneven_event(monkeypatch: pyt
 def test_unset_management_socket_preserves_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AUTO_CODER_MANAGEMENT_SOCKET", raising=False)
     assert configured_identity("owner/repo") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_use_real_sleep")
+async def test_ready_private_socket_is_closed_bounded_and_independent_of_observations(monkeypatch, tmp_path):
+    endpoint = configure(monkeypatch, tmp_path)
+    identity = configured_identity("owner/repo")
+    assert identity
+    path = tmp_path / "invalidations.sqlite3"
+    monkeypatch.setenv("AUTO_CODER_CI_READY_ENABLED", "1")
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(path))
+    engine = AutomationEngine(MagicMock(), AutomationConfig())
+    engine.github.reset_mock()
+    engine.accept_private_reevaluation = AsyncMock()
+    provider = MagicMock()
+    monkeypatch.setattr("auto_coder.automation_engine.run_llm_prompt", provider)
+    public = FastAPI()
+    bridge_module.init_public_api(public, engine, identity.repository)
+    assert not any("ci-ready" in route.path for route in public.routes)
+    bridge = WorkerManagementBridge(identity, engine)
+    run = bridge.artifact.process_run_id
+    assert run
+    headers = {
+        "Auto-Coder-Ready-Process-Run-Id": run,
+        "Auto-Coder-Ready-Deployment-Generation": identity.deployment_generation,
+        "Auto-Coder-Ready-Request-Id": "e" * 32,
+    }
+    source = engine.invalidations.readiness.reader(identity.repository).watermark().source_id
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "foreign.sqlite3"))
+    read = ReadyQuery("read", source).path(identity.repository)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    original = CIReadyReader.read
+
+    def held(reader, source_id, after, limit):
+        assert reader.path == path
+        answer = original(reader, source_id, after, limit)
+        calls.append((reader.repository, source_id, after, limit))
+        entered.set()
+        assert release.wait(5)
+        return answer
+
+    monkeypatch.setattr(CIReadyReader, "read", held)
+    monkeypatch.delenv("AUTO_CODER_CI_READY_ENABLED", raising=False)
+    await bridge.start()
+    try:
+        async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(endpoint)), base_url="http://worker", headers=headers) as client:
+            for bad in (
+                read + "&repository=other/repo",
+                read + "&url=https://other.invalid",
+                read + "&limit=50",
+                read.replace("after=0", "after=-1"),
+                read.replace("limit=50", "limit=51"),
+                read.replace("wait_ms=0", "wait_ms=1001"),
+                READY_PATH + "?operation=current",
+            ):
+                assert (await client.get(bad)).status_code == 422
+            assert (await client.post(read)).status_code == 405
+            assert (await client.get(read, headers={"Auto-Coder-Ready-Process-Run-Id": "previous"})).status_code == 409
+            assert (await client.get(read)).status_code == 503
+            monkeypatch.setenv("AUTO_CODER_CI_READY_ENABLED", "1")
+            assert (await client.get(read)).status_code == 503  # startup incomplete
+            engine.startup_reconciled = engine.daemon_serving = True
+            with monkeypatch.context() as missing:
+                missing.setattr(engine.invalidations, "readiness", None)
+                assert (await client.get(read)).status_code == 503
+            assert not calls
+
+            pending = asyncio.create_task(client.get(read))
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert (await client.get(read)).status_code == 503
+            status = await client.get("/v1/observation?nonce=independent")
+            assert status.status_code == 200 and status.json()["nonce"] == "independent"
+            assert (await asyncio.wait_for(pending, 3)).status_code == 503
+            # The timed-out read still owns its slot until the real thread finishes.
+            assert (await client.get(read)).status_code == 503
+            assert calls == [("owner/repo", source, 0, 50)]
+            release.set()
+            for _ in range(100):
+                if not bridge._ready_slot.locked():
+                    break
+                await asyncio.sleep(0.01)
+            answer = await client.get(read)
+            assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store"
+            assert answer.json() == {
+                "schema_version": 1,
+                "operation": "read",
+                "request_id": "e" * 32,
+                "repository": "owner/repo",
+                "channel": "release",
+                "process_run_id": run,
+                "deployment_generation": identity.deployment_generation,
+                "source_id": source,
+                "watermark": 0,
+                "events": [],
+            }
+            release.clear()
+            entered.clear()
+            pending = asyncio.create_task(client.get(read))
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert engine.request_graceful_shutdown("readiness drain")
+            release.set()
+            assert (await pending).status_code == 503
+            assert len(calls) == 3
+            assert not (tmp_path / "foreign.sqlite3").exists()
+            assert not engine.github.mock_calls and not provider.mock_calls
+            assert engine.invalidations.pending_count(identity.repository) == 0
+            engine.accept_private_reevaluation.assert_not_called()
+    finally:
+        release.set()
+        await bridge.close()
+        engine.invalidations._connection.close()
 
 
 def test_real_unix_socket_observes_same_engine_and_read_does_not_heartbeat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

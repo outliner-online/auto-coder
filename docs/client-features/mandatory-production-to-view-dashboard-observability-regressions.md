@@ -21,6 +21,14 @@ deferral reaches the mounted PR detail, while a corroborated settled recovery
 permits ordinary evaluation without inventing a provider or review-completion
 event. Historical retired-Jules ownership remains a negative fence.
 
+The opt-in worker decision for required CI adds `pr.ci-readiness` to the
+existing PR detail view. `tests/test_ci_ready_worker.py` follows a signed
+delivery into the real handler and mounted projection and checks suppressed
+and unavailable outcomes. The stage reports only local retention. Callback
+acknowledgement and client confirmation remain separate. See
+[`worker-ci-readiness.md`](worker-ci-readiness.md) for activation and
+`docs/dashboard-observability.md` for the trace contract and bounded command.
+
 Recovered-origin topology reuse is internal to one proof and leaves those trace
 origins and outcomes unchanged. `tests/test_recovered_pr_family_validation.py`
 adds native request accounting at the public PR processor: a six-node family,

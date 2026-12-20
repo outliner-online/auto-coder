@@ -16,6 +16,16 @@ class CandidateFeedback:
     comments: tuple[str, ...]
 
 
+@dataclass
+class RequiredCheckEvidence:
+    """Optional current-decision output, separate from specification digests."""
+
+    requirements: frozenset[tuple[str, int | None]] = frozenset()
+    successful_statuses: tuple[tuple[str, int], ...] = ()
+    combined_passing: bool = False
+    final_pr: Mapping | None = None
+
+
 def _array(value: object, label: str) -> Sequence:
     # GhApi represents JSON arrays as fastcore L, including nested arrays.
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
@@ -35,7 +45,7 @@ def _required(checks: object, publisher_field: str) -> set[tuple[str, int | None
     return required
 
 
-def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: str, runs_at_head: Sequence[Mapping], pr_number: int | None = None, *, evidence: list[object] | None = None) -> tuple[str, ...]:
+def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: str, runs_at_head: Sequence[Mapping], pr_number: int | None = None, *, evidence: list[object] | None = None, decision: RequiredCheckEvidence | None = None) -> tuple[str, ...]:
     """Evaluate the effective target-branch checks against this commit and publisher identity."""
     owner, name = repo.split("/")
     api = github.api_for(repo, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
@@ -85,23 +95,35 @@ def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: s
             break
         page += 1
     pending: set[str] = set()
-    if additional_rules:
+
+    def applied_rules() -> None:
         # GitHub evaluates organization workflow, scanning and deployment rules.
         # A positive native merge state can prove those rules settled without
         # guessing workflow identity from a job display name. Scope the read
         # to the candidate before considering the result.
         if pr_number is None:
-            return tuple(sorted(f"Unverified target branch rule: {kind}" for kind in additional_rules))
+            pending.update(f"Unverified target branch rule: {kind}" for kind in additional_rules)
+            return
         pr = github.get_pull_request_metadata_strict(repo, pr_number)
+        if decision is not None:
+            decision.final_pr = pr
         head, base = pr.get("head", {}), pr.get("base", {})
         if head.get("sha") != sha or base.get("ref") != branch or base.get("repo", {}).get("full_name") != repo:
             raise ValueError("Specification PR changed while checking applied rules")
         if pr.get("mergeable") is not True or pr.get("mergeable_state") != "clean":
             pending.update(f"Unverified specification branch rule: {kind}" for kind in additional_rules)
+
+    # Keep specification reads in their original order. A readiness caller
+    # needs an identified context and can share the final strict identity read.
+    if additional_rules and decision is None:
+        applied_rules()
+        if pr_number is None:
+            return tuple(sorted(pending))
     if not required:
         return tuple(sorted(pending))
 
     statuses: dict[str, Mapping] = {}
+    combined_passing = True
     status_api = github.api_for(repo, required_permissions={"statuses": "read"}, extra_headers={"Cache-Control": "no-cache"})
     page = 1
     total = None
@@ -111,6 +133,8 @@ def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: s
         if combined.get("sha") != sha or type(count) is not int or count < 0 or (total is not None and count != total):
             raise ValueError("Commit status evidence changed or is incomplete for the specification candidate")
         total = count
+        if decision is not None:
+            combined_passing &= combined.get("state") == "success" or (count == 0 and combined.get("state") == "pending")
         entries = _array(combined.get("statuses"), "combined commit statuses")
         for item in entries:
             if not isinstance(item, Mapping) or not isinstance(item.get("context"), str) or not isinstance(item.get("state"), str):
@@ -136,6 +160,12 @@ def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: s
             pending.add(context)
         if any(run.get("head_sha") != sha or run.get("status") != "completed" or run.get("conclusion") not in {"success", "neutral", "skipped"} for run in runs):
             pending.add(context)
+    if decision is not None:
+        decision.requirements = frozenset(required)
+        decision.successful_statuses = tuple((key, status["id"]) for key, status in statuses.items() if status["state"] == "success" and type(status.get("id")) is int and status["id"] > 0)
+        decision.combined_passing = combined_passing and all(status["state"] == "success" for status in statuses.values())
+        if additional_rules and not pending and decision.combined_passing:
+            applied_rules()
     return tuple(sorted(pending))
 
 

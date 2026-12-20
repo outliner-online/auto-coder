@@ -7,22 +7,32 @@ import http.client
 import json
 import os
 import socket
+import sqlite3
 import sys
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+import auto_coder.worker_supervisor_bridge as signed_bridge
+from auto_coder.ci_ready import ReadyPage, ReadyUnavailable
+from auto_coder.ci_ready_protocol import READY_BIND, READY_PATH, ReadyQuery
+from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
+from auto_coder.management.ci_ready_relay import CIReadyRelay
 from auto_coder.management.worker_network_client import WorkerEndpointConfig, WorkerNetworkClient, configured_worker_bridge_environment, configured_worker_registry
 from auto_coder.worker_network_protocol import MAX_RESPONSE_BYTES, load_machine_secret, request_mac
 from auto_coder.worker_supervisor import SupervisorConfig, WorkerSupervisor
 from auto_coder.worker_supervisor_bridge import SupervisorBridgeConfig, SupervisorBridgeServer, _BridgeHandler
 from auto_coder.worker_versions import InstalledProvenance, PreparedEnvironment, ReadyReceipt
+from tests.ci_ready_support import publish_ready
 
 
 def _supervisor(tmp_path: Path, channel: str = "beta") -> WorkerSupervisor:
@@ -470,6 +480,276 @@ def test_observation_keeps_signed_worker_generation_across_authentication_dispat
             supervisor.child.terminate()
             supervisor.child.wait(timeout=5)
         listener.close()
+
+
+def _wait_for_ready_socket(supervisor):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        worker = supervisor.ready_worker()
+        if worker and supervisor._observation(worker):
+            return
+        time.sleep(0.04)
+    pytest.fail("worker socket not available")
+
+
+@contextmanager
+def _live_ready(tmp_path, monkeypatch, name, registry, *, target_id=None, repository=None):
+    """Keep the actual PID-owned UDS and signed HTTP inside a loopback fixture."""
+    root = tmp_path / name
+    supervisor = _supervisor(root)
+    repository = repository or "fixture/" + name
+    supervisor.config = replace(supervisor.config, instance_id="beta-" + name, repository=repository)
+    listener, client = _bridge(supervisor, os.urandom(48))
+    db = root / "invalidations.sqlite3"
+    target = target_id or "target-" + uuid.uuid4().hex
+    client.config = replace(client.config, target_id=target)
+    registry[target] = client.config
+    monkeypatch.setattr("auto_coder.management.worker_network_client.configured_worker_registry", lambda: registry)
+    monkeypatch.setenv("AUTO_CODER_CI_READY_ENABLED", "1")
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(db))
+    try:
+        first = publish_ready(db, repository, 1, "1" * 40)
+        assert supervisor.apply({"operation_id": "ready-start", "operation": "START"})["status"] == "RUNNING"
+        _wait_for_ready_socket(supervisor)
+        yield supervisor, client, CIReadyRelay(target), db, first
+    finally:
+        (root / "fixture-release").write_text("release")
+        if supervisor.child is not None and supervisor.child.poll() is None:
+            supervisor.child.terminate()
+            supervisor.child.wait(timeout=10)
+        listener.close()
+
+
+@pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep")
+def test_readiness_retains_exact_page_after_response_loss_and_fences_only_invalidated_pr(tmp_path, monkeypatch):
+    with _live_ready(tmp_path, monkeypatch, "a", {}) as (supervisor, client, relay, db, first):
+        state = supervisor.store.path.read_bytes()
+        # No scheduler, operation or inspection can install a run identity for these reads.
+        assert supervisor.store.read()["worker"]["process_run_id"] is None
+        observed = []
+        original = supervisor.worker_http
+
+        def record(worker, method, target, body=b"", headers=None):
+            observed.append((method, target.split("?")[0], set(headers or {}), body))
+            return original(worker, method, target, body, headers)
+
+        monkeypatch.setattr(supervisor, "worker_http", record)
+        for target in ("https://other.invalid", "fixture/a", "unknown"):
+            with pytest.raises(ReadyUnavailable):
+                CIReadyRelay(target).watermark()
+        assert not observed
+        start = relay.watermark()
+        assert start == ReadyPage(start.source_id, 1, ())
+        assert len(observed) == 3
+        for invalid in (dict(after=False), dict(after=-1), dict(after=0, limit=51), dict(after=0, wait_ms=1001)):
+            with pytest.raises(ReadyUnavailable):
+                relay.read(start.source_id, **invalid)
+        with pytest.raises(ReadyUnavailable):
+            relay.current(start.source_id, replace(first, repository="other/repo"))
+        assert len(observed) == 3
+        events = tuple(publish_ready(db, first.repository, n, f"{n:040x}") for n in (2, 3, 4))
+
+        def database():
+            return [path.read_bytes() for path in (db, db.with_name(db.name + "-wal")) if path.exists()]
+
+        retained = database()
+        page = relay.read(start.source_id, start.watermark, limit=2)
+        assert page == ReadyPage(start.source_id, 4, events[:2])
+        cursor = tmp_path / "committed"
+        cursor.write_text(str(page.events[-1].sequence))
+
+        original_send = _BridgeHandler._send
+        lost = []
+
+        def lose_answer(handler, status, code, data=None, **kwargs):
+            if handler.path.startswith(READY_PATH + "?operation=read") and status == 200:
+                lost.append(data["events"][0]["event_id"])
+                return
+            return original_send(handler, status, code, data, **kwargs)
+
+        with patch.object(_BridgeHandler, "_send", lose_answer), pytest.raises(ReadyUnavailable):
+            relay.read(start.source_id, int(cursor.read_text()), limit=2)
+        assert lost == [events[-1].event_id]
+        restarted = CIReadyRelay(relay.target_id)
+        assert restarted.read(start.source_id, int(cursor.read_text()), limit=2) == ReadyPage(start.source_id, 4, events[-1:])
+        assert restarted.read(start.source_id, 4, wait_ms=10) == ReadyPage(start.source_id, 4, ())
+        assert restarted.current(start.source_id, events[0]) is True
+        with pytest.raises(ReadyUnavailable):
+            restarted.current(start.source_id, replace(events[0], event_id=events[-1].event_id))
+        with pytest.raises(ReadyUnavailable):
+            restarted.read(start.source_id, 5)
+        assert database() == retained
+        queue = DurableInvalidationQueue(db)
+        try:
+            seen = []
+
+            def fence_on_return(handler, status, code, data=None, **kwargs):
+                if handler.path.startswith(READY_PATH + "?operation=current") and status == 200:
+                    seen.append(data["current"])
+                    if len(seen) == 1:
+                        assert queue.invalidate(EntityIdentity(first.repository, "pr", events[0].pr_number))
+                return original_send(handler, status, code, data, **kwargs)
+
+            with patch.object(_BridgeHandler, "_send", fence_on_return):
+                assert restarted.current(start.source_id, events[0]) is False
+            assert seen == [True, False]
+            assert restarted.current(start.source_id, events[1]) is True
+            assert restarted.read(start.source_id, 1).events == events
+        finally:
+            queue._connection.close()
+        assert supervisor.store.path.read_bytes() == state
+        assert all(row == ("GET", READY_PATH, {"Auto-Coder-Ready-Request-Id", "Auto-Coder-Ready-Process-Run-Id", "Auto-Coder-Ready-Deployment-Generation"}, b"") for row in observed)
+        assert _raw(client, READY_BIND, headers={"X-AC-Signature": "0" * 64})[0] == 401
+        assert _raw(client, READY_PATH + "?operation=watermark")[0] == 409
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute("DELETE FROM ci_ready_events WHERE sequence=?", (2,))
+        # Even a reader asking for an intact tail cannot skip a retention gap.
+        with pytest.raises(ReadyUnavailable):
+            restarted.read(start.source_id, 3)
+        with pytest.raises(ReadyUnavailable):
+            restarted.current(start.source_id, events[-1])
+
+
+@pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep")
+def test_readiness_signed_frames_refuse_replay_forgery_truncation_and_unknown_versions(tmp_path, monkeypatch):
+    registry = {}
+    with _live_ready(tmp_path, monkeypatch, "a", registry) as (supervisor, client, relay, db, first):
+        source = relay.watermark().source_id
+        frames = []
+        sign = signed_bridge.response_mac
+
+        def capture(key, **fields):
+            signature = sign(key, **fields)
+            payload = json.loads(fields["body"])
+            if payload["data"]["operation"] == "read":
+                frames.append((fields["body"], signature))
+            return signature
+
+        with patch.object(signed_bridge, "response_mac", capture):
+            assert relay.read(source, 0).events == (first,)
+        (saved,) = frames
+        original = _BridgeHandler._send
+        fault = ""
+
+        def corrupt(handler, status, code, data=None, **kwargs):
+            if handler.path.startswith(READY_PATH + "?operation=read"):
+                if fault == "gap":
+                    return original(handler, status, code, dict(data, events=[]), **kwargs)
+                if fault == "foreign":
+                    return original(handler, status, code, dict(data, channel="release"), **kwargs)
+                if fault == "old_supervisor":
+                    return original(handler, 404, "NOT_FOUND", None, **kwargs)
+                if fault == "new_incarnation":
+                    supervisor.incarnation = uuid.uuid4().hex
+                    return original(handler, status, code, data, **kwargs)
+                if fault == "rebound":
+                    registry[relay.target_id] = replace(client.config, secret_file=tmp_path / "replacement")
+                    return original(handler, status, code, data, **kwargs)
+                raw, signature = saved
+                if fault == "tampered":
+                    raw = raw.replace(first.head_sha.encode(), b"c" * 40)
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(raw)))
+                handler.send_header("X-AC-Response-Signature", signature)
+                handler.end_headers()
+                handler.wfile.write(raw[:-1] if fault == "truncated" else raw)
+                return
+            return original(handler, status, code, data, **kwargs)
+
+        with patch.object(_BridgeHandler, "_send", corrupt):
+            for fault in ("replay", "tampered", "truncated", "foreign", "gap", "old_supervisor", "new_incarnation", "rebound"):
+                with pytest.raises(ReadyUnavailable):
+                    relay.read(source, 0)
+        with pytest.raises(ReadyUnavailable):
+            relay.read(source, 0)
+        registry[relay.target_id] = client.config
+        with patch.object(supervisor, "worker_http", return_value=(404, {"detail": "Not Found"})), pytest.raises(ReadyUnavailable):
+            relay.read(source, 0)
+        with patch.object(signed_bridge, "response_mac", return_value="0" * 64), pytest.raises(ReadyUnavailable):
+            relay.read(source, 0)
+        old_clock = SimpleNamespace(now=lambda _: datetime.fromtimestamp(time.time() - 120, timezone.utc))
+        with patch.object(signed_bridge, "datetime", old_clock), pytest.raises(ReadyUnavailable):
+            relay.read(source, 0)
+        with ThreadPoolExecutor(max_workers=4) as callers:
+            pages = list(callers.map(lambda _: CIReadyRelay(relay.target_id).read(source, 0), range(4)))
+        assert [page.events for page in pages] == [(first,)] * 4
+
+        # Idle socket timeouts alone could hold this signed read indefinitely.
+        sent = threading.Event()
+
+        def trickle(handler, status, code, data=None, **kwargs):
+            handler.send_response(200)
+            handler.send_header("Content-Length", "100")
+            handler.end_headers()
+            try:
+                for _ in range(100):
+                    handler.wfile.write(b"x")
+                    sent.set()
+                    time.sleep(0.04)
+            except OSError:
+                pass
+
+        with patch.object(_BridgeHandler, "_send", trickle):
+            began = time.monotonic()
+            with pytest.raises(ReadyUnavailable):
+                client.ready_operation(ReadyQuery("bind"), deadline=began + 0.5)
+            assert sent.is_set() and time.monotonic() - began < 2
+
+
+@pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep")
+def test_readiness_rechecks_empty_read_across_replacement_and_isolates_same_channel(tmp_path, monkeypatch):
+    registry = {}
+    with _live_ready(tmp_path, monkeypatch, "a", registry) as (supervisor, client, relay, db, first), _live_ready(tmp_path, monkeypatch, "b", registry) as (_, peer, other, _, second):
+        source = relay.watermark().source_id
+        other_source = other.watermark().source_id
+        assert source != other_source
+        for target, cursor in ((relay, other_source), (other, source)):
+            with pytest.raises(ReadyUnavailable):
+                target.read(cursor, 0)
+        entered, release = threading.Event(), threading.Event()
+        original = supervisor.worker_http
+
+        def held(worker, method, target, body=b"", headers=None):
+            result = original(worker, method, target, body, headers)
+            if target.startswith(READY_PATH + "?operation=read"):
+                assert result is not None and result[0] == 200 and result[1]["events"] == []
+                entered.set()
+                assert release.wait(6)
+            return result
+
+        monkeypatch.setattr(supervisor, "worker_http", held)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(relay.read, source, 1)
+            try:
+                assert entered.wait(timeout=5)
+                # The blocked slot belongs to readiness alone. Neither this
+                # worker's status/stop nor the other beta worker depends on it.
+                with pytest.raises(ReadyUnavailable):
+                    client.ready_operation(ReadyQuery("bind"), deadline=time.monotonic() + 2)
+                assert other.read(other_source, 0).events == (second,)
+                assert other.current(other_source, second)
+                inspection = client.inspect_supervisor()
+                assert inspection.result_code == "OK"
+                child = inspection.data["worker"]
+                stop = supervisor.apply({"operation_id": "ready-stop", "operation": "REQUEST_GRACEFUL_STOP", "expected_process_run_id": child["process_run_id"], "expected_generation": child["deployment_generation"]})
+                assert stop["status"] in {"DRAINING", "STOPPED"}
+                (tmp_path / "a" / "fixture-release").write_text("release")
+                supervisor.child.wait(timeout=3)
+                assert supervisor.inspect()["status"] == "STOPPED"
+                assert supervisor.read_operation("ready-stop")["status"] == "STOPPED"
+                monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(db))
+                restart = supervisor.apply({"operation_id": "ready-restart", "operation": "START"})
+                assert restart["status"] == "RUNNING"
+                assert restart["worker"]["deployment_generation"] != child["deployment_generation"]
+            finally:
+                release.set()
+            with pytest.raises(ReadyUnavailable):
+                pending.result(timeout=5)
+        monkeypatch.setattr(supervisor, "worker_http", original)
+        _wait_for_ready_socket(supervisor)
+        assert CIReadyRelay(relay.target_id).read(source, 0).events == (first,)
+        assert peer.inspect_supervisor().data["status"] == "RUNNING"
 
 
 def test_async_stage_operation_has_one_intent_and_only_producer_ready_evidence(tmp_path: Path, _use_real_commands: None, _use_real_sleep: None) -> None:

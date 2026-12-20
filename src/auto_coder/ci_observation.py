@@ -136,6 +136,19 @@ CIObservationFact: TypeAlias = WorkflowObservation | CheckObservation
 
 
 @dataclass(frozen=True)
+class NativeCheckRun:
+    """Uncoerced operation identity for the optional branch-policy decision."""
+
+    check_id: int
+    app_id: int
+    name: str
+    status: str
+    conclusion: str
+    details_url: str | None = None
+    app_slug: str | None = None
+
+
+@dataclass(frozen=True)
 class CIObservationSnapshot:
     """Immutable output of exactly one provider read cycle."""
 
@@ -149,6 +162,9 @@ class CIObservationSnapshot:
     diagnostic_facts: tuple[CIObservationFact, ...] = field(default_factory=tuple)
     # Keep retrieval hints outside facts serialized by CI watches and product gates.
     retrieval_executions: tuple[tuple[CheckExecutionIdentity, WorkflowExecutionIdentity], ...] = field(default=(), compare=False, repr=False)
+    # Do not turn normalized conclusions or job retrieval hints into native CI
+    # authority. None means the source did not retain this additional evidence.
+    native_checks: tuple[NativeCheckRun, ...] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.cycle_id:

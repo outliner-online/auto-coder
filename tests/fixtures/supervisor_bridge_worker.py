@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 
 from auto_coder.automation_engine import EngineLifecycle
+from auto_coder.ci_ready import ci_ready_enabled
+from auto_coder.entity_invalidation import DurableInvalidationQueue
 from auto_coder.execution_trace import EventKind, get_trace_collector
 from auto_coder.invocation_admission import InvocationAdmissionGate
 from auto_coder.worker_management_bridge import BridgeIdentity, WorkerManagementBridge
@@ -25,6 +27,7 @@ class _Engine:
         self.startup_reconciliation_error = None
         self.daemon_serving = True
         self.gate = InvocationAdmissionGate("supervisor-fixture")
+        self.invalidations = DurableInvalidationQueue(Path(os.environ["AUTO_CODER_INVALIDATION_DB"])) if ci_ready_enabled() and os.environ.get("AUTO_CODER_INVALIDATION_DB") else None
 
     def invocation_admission_snapshot(self):
         return self.gate.snapshot()
@@ -108,6 +111,8 @@ async def run() -> None:
                 await asyncio.sleep(0.02)
     finally:
         await bridge.close()
+        if engine.invalidations is not None:
+            engine.invalidations._connection.close()
 
 
 if __name__ == "__main__":

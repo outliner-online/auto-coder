@@ -83,8 +83,9 @@ timestamp offsets over 60 seconds, reused nonce within the current lifetime,
 invalid signatures, duplicate authentication headers, oversized bodies and
 protocol mismatch *before dispatch*. A bounded 2,048-entry replay cache rejects
 overflow rather than discarding live entries. Only the signed initial
-`GET /v1/supervisor` may use generation `-` to discover the Supervisor's
-current lifetime. All other calls require its exact discovered incarnation.
+`GET /v1/supervisor`, including its fixed `?projection=ci-ready` identity
+projection, may use generation `-` to discover the Supervisor's current
+lifetime. All other calls require its exact discovered incarnation.
 
 Authenticated response documents include schema version, request ID, exact
 instance/channel/repository, Supervisor generation, observation time, result
@@ -99,6 +100,8 @@ accepted operation. Responses are `Cache-Control: no-store`.
 | Method and path | Authoritative source / meaning |
 | --- | --- |
 | `GET /v1/supervisor` | Live Supervisor incarnation and carefully projected worker state, independent of worker readiness |
+| `GET /v1/supervisor?projection=ci-ready` | Read-only binding of a serving worker and retained CI event source for authorized subscription work |
+| `GET /v1/ci-ready` | [Private readiness relay](ci-ready-private-relay.md) for one watermark, contiguous page or exact event confirmation |
 | `GET /v1/worker-observation?nonce=...` | Actual PID-verified worker UDS observation with the **same** nonce; staged runtime READY/content/lock binding is verified from that exact response, or unavailable/conflict |
 | `GET /v1/diagnostics/{status,logs,validation-attempts}` | Existing bounded, redacted `/api/*` worker UDS projections with closed query fields, original status/error semantics |
 | `POST /v1/reevaluations` and `GET /v1/reevaluations/{operation_id}` | Exact single-target, generation-fenced worker UDS invalidation producer and original durable acceptance receipt |

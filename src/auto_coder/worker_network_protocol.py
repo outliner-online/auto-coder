@@ -22,6 +22,16 @@ def valid_token(value: object) -> bool:
     return isinstance(value, str) and _TOKEN.fullmatch(value) is not None
 
 
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject ambiguous JSON fields before interpreting a private document."""
+    value: dict[str, object] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON key")
+        value[key] = item
+    return value
+
+
 def load_machine_secret(path: Path) -> bytes:
     """Read a dedicated operator-mounted base64 key, not an OAuth credential."""
     if not path.is_absolute() or not path.is_file():
