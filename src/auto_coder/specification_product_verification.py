@@ -154,7 +154,9 @@ class ProductVerificationService:
             if not status.success or snapshot is None:
                 raise ValueError(f"Hosted verification pending for {selector}")
             jobs: list[HostedJob] = []
-            collect_ci_review_evidence(self.github, snapshot, target.repository, target.pr_number, target.sha, hosted_jobs=jobs, hosted_selector=selector, hosted_only=True, merge_sha=pr.get("merge_commit_sha"))
+            evidence = collect_ci_review_evidence(self.github, snapshot, target.repository, target.pr_number, target.sha, hosted_jobs=jobs, hosted_selector=selector, hosted_only=True, merge_sha=pr.get("merge_commit_sha"))
+            if not jobs and any(item.log_source == "over_budget" for run in evidence.runs for item in run.jobs if f"{run.workflow_path}::{item.name}" == selector):
+                raise ValueError(f"Hosted verification pending for {selector}: archive or complete job log exceeds resource limit")
             job = select_job(tuple(jobs), target, selector)
             require_current(job, list(snapshot.facts), self.github.get_check_runs_for_ref_strict(target.repository, target.sha))
             if not is_current_ci_observation(snapshot):

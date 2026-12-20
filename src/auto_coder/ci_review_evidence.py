@@ -476,7 +476,7 @@ def collect_ci_review_evidence(
     native_jobs: dict[tuple[int, int], dict[str, object]] = {}
     staged: dict[tuple[int, int], str] = {}
     eligible: set[int] = set()
-    hosted_logs: dict[tuple[int, int], tuple[int, str]] = {}
+    hosted_logs: dict[tuple[int, int], str] = {}
     admitted_facts: dict[int, WorkflowObservation] = {}
     for fact in facts:
         run_id, attempt = fact.execution.run_id, fact.execution.attempt
@@ -553,15 +553,20 @@ def collect_ci_review_evidence(
             jobs = [replace(job, disposition="ambiguous", log_source="ambiguous", diagnostic="Incomplete native catalog exceeds job limit") if job.disposition == "omitted" else job for job in run.jobs]
             runs[ri] = replace(run, jobs=tuple(jobs), diagnostic="Native job catalog exceeds job limit")
     positions = [(ri, ji) for ri, run in enumerate(runs) for ji, job in enumerate(run.jobs) if job.disposition == "omitted"]
+    named_positions = [(ri, ji) for ri, ji in positions if f"{runs[ri].workflow_path}::{runs[ri].jobs[ji].name}" == hosted_selector]
+    named_position = named_positions[0] if len(named_positions) == 1 else None
     if hosted_only:
-        positions = [(ri, ji) for ri, ji in positions if f"{runs[ri].workflow_path}::{runs[ri].jobs[ji].name}" == hosted_selector]
+        positions = named_positions
         if len(positions) != 1:
             return unavailable("Expected one named native job")
     positions.sort(key=lambda position: (-_retrieval_priority(runs[position[0]].jobs[position[1]].name, hints), -_retrieval_priority(runs[position[0]].jobs[position[1]].name + " " + runs[position[0]].workflow_path, hints), *position))
-    # Hosted verification has its own smaller budget, independent of searchable files.
+    # The sole named proof consumes the already bounded complete root in memory.
+    # Preserve the original ranking and byte cap for all general hosted slices.
     slice_bytes = 256 * 1024
-    hosted_positions = set(positions[: limits.max_hosted_slices])
-    previews = set(positions[: limits.max_preview_logs])
+    hosted_positions = positions[: limits.max_hosted_slices]
+    if named_position is not None and named_position not in hosted_positions:
+        hosted_positions.append(named_position)
+    previews = set(positions[: limits.max_preview_logs]) if not hosted_only else set()
     archive_order: dict[int, list[int]] = {}
     for ri, ji in positions:
         archive_order.setdefault(ri, []).append(ji)
@@ -621,9 +626,8 @@ def collect_ci_review_evidence(
                     log = _decode_log(data, limits)
                     kind, sha = ordinary_checkout(native if native.get("_checkout_eligible") else {}, log, repository, head_sha, merge_sha, pr_number) if not over_budget else ("unknown", "")
                     if (run_index, job_index) in hosted_positions and run_index in eligible and kind == "standalone_head" and item.conclusion == "success" and name == item.name:
-                        named = hosted_selector == f"{run.workflow_path}::{item.name}"
-                        if member.file_size <= slice_bytes * (2 if named else 1):
-                            hosted_logs[run_index, job_index] = (member.file_size, log)
+                        if (run_index, job_index) == named_position or member.file_size <= slice_bytes:
+                            hosted_logs[run_index, job_index] = log
                     excerpt = ""
                     if (run_index, job_index) in previews and preview_count < limits.max_preview_logs and remaining_characters > 0:
                         size = min(limits.max_log_characters, remaining_characters)
@@ -716,26 +720,20 @@ def collect_ci_review_evidence(
             return superseded("CI observation invalidated during log handoff")
     # Archives are grouped by attempt. Spend hosted slices in global rank order
     # only after the final native checks, without reading reviewer-writable files.
-    remaining = limits.max_hosted_slices * slice_bytes
     pending_jobs: list[HostedJob] = []
-    for index, pos in positions[: limits.max_hosted_slices]:
-        if remaining < slice_bytes:
-            break
-        remaining -= slice_bytes
-        candidate = hosted_logs.get((index, pos))
-        if candidate is None or index not in eligible:
+    for index, pos in hosted_positions:
+        proof_log = hosted_logs.get((index, pos))
+        if proof_log is None or index not in eligible:
             continue
-        length, log = candidate
         run = runs[index]
         fact = admitted_facts[index]
         job = run.jobs[pos]
         if job.log_source != "complete" or run.omitted_job_count or not run.run_attempt or run.workflow_path != fact.workflow_path or sum(f.workflow_path == run.workflow_path for f in facts) != 1:
             continue
         native = native_jobs[index, pos]
-        if length > remaining + slice_bytes or job.checkout_sha != head_sha or not standalone_checkout(native, log, repository, head_sha):
+        if job.checkout_sha != head_sha or not standalone_checkout(native, proof_log, repository, head_sha):
             continue
-        remaining -= max(0, length - slice_bytes)
-        scenarios = hosted_scenarios(repository, run.workflow_path, job.name, native, log, head_sha)
+        scenarios = hosted_scenarios(repository, run.workflow_path, job.name, native, proof_log, head_sha)
         if scenarios is not None:
             jobs = list(run.jobs)
             jobs[pos] = replace(job, scenario_results=scenarios)

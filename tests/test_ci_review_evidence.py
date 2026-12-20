@@ -832,7 +832,7 @@ def test_hint_context_preserves_late_spec_and_adjacent_summary_before_cleanup(tm
 
 
 @pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("case", ["positive", "linux-size", "too-large", "wrong-selector", "unknown-source", "stale-context", "precheckout", "fork", "missing", "duplicate", "skipped", "drift", "wrong-step", "failed", "wrong-attempt", "replay", "omitted-test"])
+@pytest.mark.parametrize("case", ["positive", "linux-size", "large-named", "wrong-selector", "unknown-source", "stale-context", "precheckout", "fork", "missing", "duplicate", "skipped", "drift", "wrong-step", "failed", "wrong-attempt", "replay", "omitted-test"])
 def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
     monkeypatch.setattr(sys.modules[__name__], "REPOSITORY", "outliner-online/outliner")
     api = NativeCI()
@@ -885,12 +885,12 @@ def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
     if case == "wrong-step":
         job["steps"][-1]["name"] = "Cleanup"
     context = _context()
-    if case in {"linux-size", "too-large", "wrong-selector", "unknown-source", "stale-context"}:
+    if case in {"linux-size", "large-named", "wrong-selector", "unknown-source", "stale-context"}:
         selector = api.run["path"] + "::" + job["name"]
         context = replace(context, adopted_specification_id="adopted", product_head_sha="b" * 40 if case == "stale-context" else HEAD, hosted_selector=selector + "x" if case == "wrong-selector" else selector)
         if case == "unknown-source":
             api.run.pop("head_repository")
-        size = 524289 if case == "too-large" else 449567
+        size = 2_288_958 if case == "large-named" else 449567
         offset = api.log.rindex("\n", 0, api.log.index("AC_TEST_START")) + 1
         output = "2026-12-11T02:33:13Z Installing runner dependencies\n"
         count, remainder = divmod(size - len(api.log), len(output))
@@ -903,8 +903,8 @@ def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
             with ci_read_phase("named-budget"):
                 status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), bounded)
                 jobs = []
-                evidence = collect_ci_review_evidence(bounded, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_hosted_slices=1), hosted_selector=selector, hosted_jobs=jobs)
-            assert not jobs and evidence.runs[0].jobs[0].checkout_sha == HEAD and evidence.runs[0].jobs[0].scenario_results is None
+                evidence = collect_ci_review_evidence(bounded, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_hosted_slices=0), hosted_selector=selector, hosted_jobs=jobs)
+            assert len(jobs) == 1 and evidence.runs[0].jobs[0].checkout_sha == HEAD and evidence.runs[0].jobs[0].scenario_results
             assert bounded.downloads == [(10, 1)]
     seen = []
 
@@ -918,12 +918,12 @@ def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
         assert item["search"]["sha256"] == hashlib.sha256(api.log).hexdigest()
         assert item["preview_truncated"] and item["checkout"] == "standalone_head"
 
-    inspect = inspect_archive if case in {"linux-size", "too-large", "wrong-selector", "stale-context"} else None
+    inspect = inspect_archive if case in {"linux-size", "large-named", "wrong-selector", "stale-context"} else None
     result, prompt, _ = _review(api, tmp_path, context=context, inspect=inspect, backend="muse" if inspect else "codex")
     if inspect:
         assert len(seen) == 1 and not seen[0].exists()
-    assert len(result.hosted_jobs) == int(case in ("positive", "linux-size"))
-    if case in ("positive", "linux-size"):
+    assert len(result.hosted_jobs) == int(case in ("positive", "linux-size", "large-named"))
+    if case in ("positive", "linux-size", "large-named"):
         assert api.downloads == [(10, 1)] and api.run_reads == 2
         run = _payload(prompt)["job_execution_evidence"]["runs"][0]
         facts = run["jobs"][0]["scenario_results"]

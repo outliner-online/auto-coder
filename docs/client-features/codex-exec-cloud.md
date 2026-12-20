@@ -461,11 +461,11 @@ Keep normal synthetic/default checkouts and run regular checks on forks
 and other events. On same-repository PRs compare git rev-parse HEAD with
 github.event.pull_request.head.sha immediately before and after testing.
 Hosted verification uses the same complete, uniquely attributed job root
-from the exact attempt archive as ordinary review. The ordinary 4 MiB
-searchable file limit is independent of the hosted budget. Hosted checks
-use eight 256 KiB slices in global retrieval order. Only the unique named
-successful job for the adopted PR head may consume up to two slices
-(512 KiB) without another request. A complete searchable file alone cannot
+from the exact attempt archive as ordinary review. The unique named job for the adopted PR head can use
+the complete in-memory root up to the existing 4 MiB job limit, including
+during retained review refresh. Archive and expansion limits still apply.
+Other hosted checks remain limited to 256 KiB each in the first eight ranked
+positions. Inline previews and searchable file budgets stay unchanged. A complete searchable file alone cannot
 satisfy the hosted gate. Unavailable, ambiguous, oversized or stale evidence
 keeps verification pending. The controller checks the native execution again
 before using the redacted in-memory log, never the writable Muse copy.
