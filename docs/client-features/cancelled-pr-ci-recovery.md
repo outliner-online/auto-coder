@@ -22,16 +22,13 @@ multi_root_verified = false
 ```
 
 The canonical source workflow,
-`.github/workflows/test-source-for-runtime.yml`, has no supported selective
-recovery configuration. Its shard count is dynamic, its immutable plan and all
-receipts must belong to the same attempt, and its aggregate independently
-verifies source evidence and combines coverage. A selective rerun that retains
-successful shards from an earlier attempt cannot satisfy that contract. Keep
-selective recovery disabled for this workflow; retry it by rerunning the whole
-workflow. The former `pr-tests.yml` configuration must not be copied to the
-unified workflow by changing only the path or job names. This documentation does
-not modify runtime configuration or add a whole-workflow fallback to the
-recovery controller.
+`.github/workflows/test-source-for-runtime.yml`, has no supported automatic
+selective recovery configuration. Its shard count is dynamic and its aggregate
+independently verifies source evidence and combines coverage. Keep this controller
+disabled for that workflow. An operator can [recover failed source jobs in the
+original run](tested-source-references.md#recover-a-failed-required-source-check)
+under the sealed plan, or rerun all jobs for a fresh generation. Publishing new
+tested-source evidence still requires one successful main-push attempt.
 
 A root entry declares a normal test or quality job eligible for selective
 recovery. Aggregate entries declare pure required-status reducers of those roots;
@@ -82,6 +79,30 @@ association, the latest effective normal workflow run and its exact current
 terminal attempt. It reads every job page and repeats current-identity validation
 at the effect boundary. Obsolete heads, superseded attempts, active execution,
 missing identity and ambiguous selectivity defer recovery.
+
+The controller examines all current-head attempts in each configured workflow.
+After job pagination and write credential selection it also reads the workflow's
+PR runs on the source branch, including prior revisions. A lower-numbered run
+can have a newly queued or active attempt in the same PR concurrency group.
+Such a run defers that workflow even if the highest run number is terminal.
+The branch filter narrows the read. Native PR associations establish identity,
+so a different PR using the same branch name or commit remains independent.
+Unknown associations, unknown execution states and incomplete history cannot
+authorize a send. A configured workflow with a competing attempt leaves other
+workflows eligible for their own checks. Push and manual dispatch history remain
+independent.
+
+The final branch catalog uses 100-run pages, a consistent native count and
+unique run IDs within GitHub's 1,000-result search limit. The selected run
+detail must still agree. A fresh open-PR read checks the repository, head,
+source branch and pause label as the last remote operation. The transport
+checks for intervening CI invalidation after nonblocking write admission.
+These checks apply to App and personal credentials and to
+[reviewer-requested repetitions](reviewer-requested-ci-repetitions.md).
+GitHub's single-job rerun endpoint cannot condition a POST on an expected PR
+head or on the absence of competing attempts. A remote change after the last
+applicable read can still race the POST. The ordinary CI watch and native
+readback remain responsible for reconciling results.
 
 Native job inventories use 10 records per page because full job records include
 steps and larger pages can exceed the server's response deadline. Every page is still required: the total must stay consistent,

@@ -18,16 +18,15 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .ci_rerun_authority import RerunRefused, RerunTarget, _mapping, _pages, _positive, _validate_pr, _validate_run, effective_pr_run, post_current_job_rerun
 from .github_ci_observer import ci_effect_authority, end_ci_read_phase
 from .github_controller_auth import ControllerAuthError
 from .github_request_governor import GitHubRequestGovernor
 from .logger_config import get_logger
-from .pr_automation_guard import has_pending_pr_label
 from .util.gh_cache import get_ghapi_client
 from .util.github_request_outcome import DeliveryCertainty, GitHubRequestError, boundary_hooks
 
 logger = get_logger(__name__)
-_PAGE_SIZE = 100
 # Full job records include steps; maximum-sized pages can exceed GitHub's deadline.
 _JOB_PAGE_SIZE = 10
 
@@ -91,6 +90,7 @@ class CancellationEvidence:
     available: bool
     reason: str
     runs: tuple[CancellationRun, ...] = ()
+    deferred_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -109,80 +109,6 @@ class RecoveryClaim:
     acquired: bool
     reason: str
     claim_id: str = ""
-
-
-def _positive(value: object) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValueError("missing_native_identity")
-    return value
-
-
-def _mapping(value: object) -> dict:
-    if not isinstance(value, dict):
-        raise ValueError("ambiguous_native_identity")
-    return value
-
-
-def _pages(api: Any, path: str, key: str, *, page_size: int = _PAGE_SIZE, **query: object) -> list[dict]:
-    items: list[dict] = []
-    seen: set[int] = set()
-    expected_total: int | None = None
-    for page in range(1, 1001):
-        payload = _mapping(api(path, verb="GET", query={**query, "per_page": page_size, "page": page}))
-        entries = payload.get(key)
-        total = payload.get("total_count")
-        if not isinstance(entries, list) or (total is not None and (type(total) is not int or total < 0)):
-            raise ValueError("incomplete_native_inventory")
-        if page == 1:
-            expected_total = total
-        elif total != expected_total:
-            raise ValueError("changing_native_inventory")
-        for entry in entries:
-            item = _mapping(entry)
-            identity = _positive(item.get("id"))
-            if identity in seen:
-                raise ValueError("ambiguous_native_inventory")
-            seen.add(identity)
-            items.append(item)
-        if type(total) is int:
-            if len(items) > total:
-                raise ValueError("changing_native_inventory")
-            if len(items) == total:
-                return items
-            if not entries:
-                raise ValueError("incomplete_native_inventory")
-        elif len(entries) < page_size:
-            return items
-    raise ValueError("native_inventory_limit")
-
-
-def _validate_pr(api: Any, repository: str, pr_number: int, expected_head: str) -> dict:
-    metadata = _mapping(api(f"/repos/{repository}/pulls/{pr_number}", verb="GET"))
-    if metadata.get("number") != pr_number or metadata.get("state") != "open" or metadata.get("merged_at") is not None:
-        raise ValueError("pr_not_open")
-    head = _mapping(metadata.get("head"))
-    base = _mapping(metadata.get("base"))
-    if head.get("sha") != expected_head:
-        raise ValueError("stale_head")
-    if _mapping(base.get("repo")).get("full_name", "").lower() != repository.lower() or not _mapping(head.get("repo")).get("full_name"):
-        raise ValueError("ambiguous_pr_repository")
-    return metadata
-
-
-def _validate_run(item: dict, metadata: dict, repository: str, pr_number: int, expected_head: str) -> None:
-    associations = item.get("pull_requests")
-    if item.get("event") != "pull_request" or item.get("head_sha") != expected_head:
-        raise ValueError("not_current_normal_pr_workflow")
-    if not isinstance(associations, list) or len(associations) != 1:
-        raise ValueError("ambiguous_pr_association")
-    association = _mapping(associations[0])
-    if association.get("number") != pr_number or _mapping(association.get("head")).get("sha") != expected_head:
-        raise ValueError("ambiguous_pr_association")
-    if _mapping(item.get("repository")).get("full_name", "").lower() != repository.lower():
-        raise ValueError("ambiguous_run_repository")
-    expected_repository = _mapping(_mapping(metadata.get("head")).get("repo")).get("full_name")
-    if _mapping(item.get("head_repository")).get("full_name") != expected_repository:
-        raise ValueError("ambiguous_head_repository")
 
 
 def _native_jobs(api: Any, repository: str, run_id: int, attempt: int, expected_head: str) -> tuple[NativeCIJob, ...]:
@@ -204,7 +130,7 @@ def _native_jobs(api: Any, repository: str, run_id: int, attempt: int, expected_
     return tuple(jobs)
 
 
-def inspect_cancellation_evidence(api: Any, repository: str, pr_number: int, expected_head: str, policies: tuple[RecoveryPolicy, ...]) -> CancellationEvidence:
+def inspect_cancellation_evidence(api: Any, repository: str, pr_number: int, expected_head: str, policies: tuple[RecoveryPolicy, ...], *, for_rerun: bool = False) -> CancellationEvidence:
     """Read complete exact-attempt evidence without performing any mutation."""
     if not policies:
         return CancellationEvidence(True, "disabled")
@@ -216,25 +142,20 @@ def inspect_cancellation_evidence(api: Any, repository: str, pr_number: int, exp
             raise ValueError("ambiguous_workflow_policy")
         metadata = _validate_pr(api, repository, pr_number, expected_head)
         items = _pages(api, f"/repos/{repository}/actions/runs", "workflow_runs", head_sha=expected_head)
-        selected: dict[str, dict] = {}
-        for item in items:
-            path = str(item.get("path") or "").split("@", 1)[0]
-            if path not in by_path:
-                continue
-            # Another event or ambiguous association in an enabled workflow is
-            # not evidence that an older PR run remains the effective one.
-            _validate_run(item, metadata, repository, pr_number, expected_head)
-            number = _positive(item.get("run_number"))
-            _positive(item.get("run_attempt"))
-            _positive(item.get("workflow_id"))
-            previous = selected.get(path)
-            if previous is not None and previous.get("run_number") == number:
-                raise ValueError("ambiguous_effective_run")
-            if previous is None or number > previous["run_number"]:
-                selected[path] = item
         runs: list[CancellationRun] = []
-        for path in sorted(selected):
-            item = selected[path]
+        deferred = ""
+        for path in sorted(by_path):
+            try:
+                item = effective_pr_run(items, metadata, repository, pr_number, expected_head, path, require_idle=for_rerun)
+            except ValueError as exc:
+                if not for_rerun:
+                    raise
+                # A competing or unresolved workflow cannot suppress an
+                # unrelated configured workflow in the same PR evaluation.
+                deferred = str(exc)
+                continue
+            if item is None:
+                continue
             run_id, attempt = _positive(item.get("id")), _positive(item.get("run_attempt"))
             # A collection and detail must agree before any attempt inventory
             # is interpreted as current; a rerun racing the read is deferred.
@@ -244,7 +165,7 @@ def inspect_cancellation_evidence(api: Any, repository: str, pr_number: int, exp
                 raise ValueError("superseded_attempt")
             jobs = _native_jobs(api, repository, run_id, attempt, expected_head)
             runs.append(CancellationRun(_positive(item.get("workflow_id")), run_id, attempt, path, str(detail.get("status") or ""), str(detail.get("conclusion") or ""), jobs, by_path[path]))
-        return CancellationEvidence(True, "native_evidence", tuple(runs))
+        return CancellationEvidence(True, "native_evidence", tuple(runs), deferred)
     except GitHubRequestError as exc:
         return CancellationEvidence(False, f"github_{exc.outcome.classification.value}")
     except Exception as exc:
@@ -340,36 +261,6 @@ def _result(status: str, reason: str, run: CancellationRun | None = None, job: N
     return result
 
 
-def _final_rerun_refusal(api: Any, repository: str, pr_number: int, expected_head: str, run: CancellationRun) -> str:
-    """Fence changes that arrive during the final paginated job inventory."""
-    try:
-        metadata = _validate_pr(api, repository, pr_number, expected_head)
-        if has_pending_pr_label(metadata.get("labels")):
-            return "pending_label"
-        items = _pages(api, f"/repos/{repository}/actions/runs", "workflow_runs", head_sha=expected_head)
-        applicable = []
-        for item in items:
-            if str(item.get("path") or "").split("@", 1)[0] != run.workflow_path:
-                continue
-            _validate_run(item, metadata, repository, pr_number, expected_head)
-            _positive(item.get("run_number"))
-            applicable.append(item)
-        if not applicable:
-            return "identity_changed_before_send"
-        latest = max(applicable, key=lambda item: item["run_number"])
-        if sum(item["run_number"] == latest["run_number"] for item in applicable) != 1:
-            return "identity_changed_before_send"
-        if latest.get("id") != run.run_id or latest.get("run_attempt") != run.attempt or latest.get("status") != "completed":
-            return "identity_changed_before_send"
-        current = _mapping(api(f"/repos/{repository}/actions/runs/{run.run_id}", verb="GET"))
-        _validate_run(current, metadata, repository, pr_number, expected_head)
-        if (current.get("id"), current.get("workflow_id"), current.get("run_attempt"), current.get("status")) != (run.run_id, run.workflow_id, run.attempt, "completed"):
-            return "identity_changed_before_send"
-        return ""
-    except Exception:
-        return "identity_changed_before_send"
-
-
 def _selective_write_client(github_client: Any, repository: str, read_api: Any) -> Any:
     """Keep renewable repository auth and nonblocking final-write admission."""
     admission, observation = boundary_hooks()
@@ -400,10 +291,10 @@ def recover_cancelled_jobs(github_client: Any, repository: str, pr_number: int, 
     except Exception:
         return _result("deferred", "repository_client_unavailable")
     claims = store or CancellationRecoveryStore()
-    evidence = inspect_cancellation_evidence(api, repository, pr_number, expected_head, policies)
+    evidence = inspect_cancellation_evidence(api, repository, pr_number, expected_head, policies, for_rerun=True)
     if not evidence.available:
         return _result("deferred", evidence.reason)
-    last = RecoveryResult("no_candidate", "no_native_cancelled_root")
+    last = _result("deferred", evidence.deferred_reason) if evidence.deferred_reason else RecoveryResult("no_candidate", "no_native_cancelled_root")
     for run in evidence.runs:
         roots = run.cancelled_roots
         if not roots:
@@ -419,23 +310,29 @@ def recover_cancelled_jobs(github_client: Any, repository: str, pr_number: int, 
             if not claim.acquired:
                 last = _result("deferred", claim.reason, run, job)
                 continue
-            with ci_effect_authority():
-                fresh = inspect_cancellation_evidence(api, repository, pr_number, expected_head, policies)
-                current_run = next((entry for entry in fresh.runs if entry.run_id == run.run_id and entry.attempt == run.attempt), None)
+            end_ci_read_phase("cancelled-ci-selective-rerun")
+            with ci_effect_authority() as still_current:
+                fresh = inspect_cancellation_evidence(api, repository, pr_number, expected_head, (run.policy,), for_rerun=True)
+                if fresh.deferred_reason:
+                    claims.finish(claim.claim_id, "not_sent")
+                    last = _result("deferred", fresh.deferred_reason, run, job, claim.claim_id)
+                    break
+                current_run = next((entry for entry in fresh.runs if entry.workflow_id == run.workflow_id and entry.run_id == run.run_id and entry.attempt == run.attempt), None)
                 current_job = next((entry for entry in current_run.cancelled_roots if entry == job), None) if current_run is not None else None
                 if not fresh.available or current_run is None or current_run.status != "completed" or any(entry.status != "completed" for entry in current_run.jobs) or current_job is None:
                     claims.finish(claim.claim_id, "not_sent")
                     return _result("deferred", fresh.reason if not fresh.available else "identity_changed_before_send", run, job, claim.claim_id)
-                refusal = _final_rerun_refusal(api, repository, pr_number, expected_head, current_run)
-                if refusal:
-                    claims.finish(claim.claim_id, "not_sent")
-                    return _result("paused" if refusal == "pending_label" else "deferred", refusal, run, job, claim.claim_id)
-                end_ci_read_phase("cancelled-ci-selective-rerun")
                 try:
-                    # GhApi's cached client routes this POST through the same
-                    # repository credential and shared request governor.
                     write_api = _selective_write_client(github_client, repository, api)
-                    write_api(f"/repos/{repository}/actions/jobs/{job.job_id}/rerun", verb="POST", data={"enable_debug_logging": False})
+                    target = RerunTarget(repository, pr_number, expected_head, run.workflow_id, run.workflow_path, run.run_id, run.attempt, job.job_id)
+                    post_current_job_rerun(github_client, api, write_api, target, still_current, data={"enable_debug_logging": False})
+                except RerunRefused as exc:
+                    claims.finish(claim.claim_id, "not_sent")
+                    reason = "identity_changed_before_send" if str(exc) == "stale_head" else str(exc)
+                    last = _result("paused" if reason == "pending_label" else "deferred", reason, run, job, claim.claim_id)
+                    if reason == "competing_execution":
+                        break  # Other configured workflows remain independent.
+                    return last
                 except ControllerAuthError:
                     # Credential selection precedes the selective request; no
                     # rerun effect can exist when that selection fails.

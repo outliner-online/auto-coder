@@ -1,5 +1,12 @@
 # Mandatory production-to-view dashboard observability regressions
 
+The PR rerun guard retains the existing `pr.ci-cancellation-recovery` and
+reviewer evidence stages. Competing attempts and stale final reads defer
+delivery. `tests/test_ci_cancellation_integration.py` joins these native
+refusals to the mounted detail, checking zero POSTs and no CI success claim.
+The [verification inventory](../dashboard-observability.md#selective-cancelled-ci-recovery-issue-2888)
+includes the bounded command and reviewer controls.
+
 Exact manual Issue publication recovery and automatic remote-head deferral retain
 `issue.local-publication-finalization`. The generic detail view projects actual
 completed/deferred outcomes; association never implies review, CI or merge

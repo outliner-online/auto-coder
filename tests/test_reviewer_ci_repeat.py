@@ -26,11 +26,17 @@ class NativeRepeat:
     receipt_override: dict = field(default_factory=dict)
     job_override: dict = field(default_factory=dict)
     run_override: dict = field(default_factory=dict)
+    peers: list[dict] = field(default_factory=list)
     before_post: object = None
     pending_attempts: tuple[int, ...] = ()
 
     def get_pull_request_head_sha_strict(self, *_args):
         return self.head
+
+    def get_pull_request_metadata_strict(self, *_args):
+        self.reads.append(f"/repos/{self.rule.repository}/pulls/{self.rule.pr_number}")
+        repo = {"full_name": self.rule.repository}
+        return {"number": self.rule.pr_number, "state": "open", "labels": [], "head": {"ref": "feature/ci", "sha": self.head, "repo": repo}, "base": {"repo": repo}}
 
     def authority_key_for(self, *_args, **_kwargs):
         if not self.permission:
@@ -56,10 +62,15 @@ class NativeRepeat:
             return None
         assert verb == "GET"
         self.reads.append(path)
+        if path.endswith(f"/workflows/{rule.workflow_id}/runs"):
+            assert _kwargs["query"] == {"branch": "feature/ci", "event": "pull_request", "page": 1, "per_page": 100}
+            current = self(f"/runs/{rule.run_id}", verb="GET")
+            return {"total_count": len(self.peers) + 1, "workflow_runs": [current, *self.peers]}
         if path.endswith(f"/runs/{rule.run_id}"):
             return {
                 "id": rule.run_id,
                 "workflow_id": rule.workflow_id,
+                "run_number": 4,
                 "path": rule.workflow_path,
                 "head_sha": rule.head_sha,
                 "run_attempt": self.attempt,
@@ -132,6 +143,98 @@ def test_authorized_repeat_and_original_credit(tmp_path):
     assert [(item["job_id"], item["attempt"], item["status"]) for item in packet["attempts"]] == [(501, 1, "success"), (502, 2, "success")]
     assert "log_sha256" in packet["attempts"][1]
     assert len(native.posts) == 1
+
+
+@pytest.mark.parametrize("race", ["prior_active", "newer_terminal", "last_read", "active_selected", "other_pr"])
+def test_final_reviewer_send_revalidates_bound_run_without_discovering_a_replacement(tmp_path, monkeypatch, race):
+    native = NativeRepeat()
+    owner = service(tmp_path, native)
+    detail = native(f"/runs/{RULE.run_id}", verb="GET")
+    if race in {"prior_active", "other_pr"}:
+        native.peers.append(dict(detail, id=99, run_number=3, run_attempt=2, status="in_progress", pull_requests=[{"number": 8 if race == "other_pr" else 7, "head": {"sha": HEAD}}]))
+    elif race == "newer_terminal":
+        native.peers.append(dict(detail, id=101, run_number=5))
+    else:
+        original = native.api_for
+
+        def read(path, *, verb, **kwargs):
+            result = native(path, verb=verb, **kwargs)
+            if path.endswith("/runs/100") and any(call.endswith("/workflows/20/runs") for call in native.reads):
+                if race == "last_read":
+                    native.head = "d" * 40
+                else:
+                    result["status"] = "in_progress"
+            return result
+
+        monkeypatch.setattr(native, "api_for", lambda *args, **kwargs: (original(*args, **kwargs), read)[1])
+    packet = owner.request(request())
+    if race == "other_pr":
+        assert packet["status"] == "accepted_pending"
+        assert native.reads[-1] == "/repos/owner/repo/pulls/7"
+        assert native.posts == ["/repos/owner/repo/actions/jobs/501/rerun"]
+        return
+    assert packet["status"] == ("stale" if race == "last_read" else "pending")
+    assert not native.posts
+    if race == "prior_active":
+        native.peers.clear()
+        assert owner.resume()[0]["status"] == "accepted_pending"
+        assert native.posts == ["/repos/owner/repo/actions/jobs/501/rerun"]
+    if race == "last_read":
+        native.head = HEAD
+        assert owner.resume()[0]["abandoned"] is True
+        assert not native.posts
+
+
+@pytest.mark.parametrize("race", [True, False])
+def test_repeat_catalog_502_fallback_uses_the_same_final_fence(tmp_path, monkeypatch, race):
+    import httpx
+
+    native = NativeRepeat()
+    original = native.api_for
+    pages = []
+
+    def read(path, *, verb, **kwargs):
+        if path.endswith("/attempts/1/jobs"):
+            query = kwargs["query"]
+            pages.append((query["per_page"], query["page"]))
+            if query["per_page"] == 100:
+                httpx.Response(502, request=httpx.Request("GET", "https://api.github.com" + path)).raise_for_status()
+            if query["page"] == 1:
+                return {"total_count": 21, "jobs": [{"id": 1000 + i, "name": f"Other {i}"} for i in range(20)]}
+            if race:
+                prior = native("/runs/100", verb="GET")
+                native.peers.append(dict(prior, id=98, run_number=2, run_attempt=3, status="queued"))
+            return {**native(path, verb=verb, **kwargs), "total_count": 21}
+        return native(path, verb=verb, **kwargs)
+
+    monkeypatch.setattr(native, "api_for", lambda *args, **kwargs: (original(*args, **kwargs), read)[1])
+    packet = service(tmp_path, native).request(request())
+    assert pages == [(100, 1), (20, 1), (20, 2)]
+    assert packet["status"] == ("pending" if race else "accepted_pending")
+    assert native.posts == ([] if race else ["/repos/owner/repo/actions/jobs/501/rerun"])
+
+
+@pytest.mark.parametrize("status", [403, 502])
+def test_final_repeat_inventory_failure_releases_only_the_unsent_intent(tmp_path, monkeypatch, status):
+    import httpx
+
+    native = NativeRepeat()
+    owner = service(tmp_path, native)
+    original = native.api_for
+
+    def read(path, *, verb, **kwargs):
+        if path.endswith("/workflows/20/runs"):
+            httpx.Response(status, request=httpx.Request("GET", "https://api.github.com" + path)).raise_for_status()
+        return native(path, verb=verb, **kwargs)
+
+    monkeypatch.setattr(native, "api_for", lambda *args, **kwargs: (original(*args, **kwargs), read)[1])
+    packet = owner.request(request())
+    assert packet["status"] == ("pending" if status == 502 else "environment_block")
+    assert packet.get("permission_refused", False) is (status == 403)
+    assert not native.posts
+    monkeypatch.setattr(native, "api_for", original)
+    assert owner.resume()[0]["status"] == "accepted_pending"
+    assert native.posts == ["/repos/owner/repo/actions/jobs/501/rerun"]
 
 
 @pytest.mark.parametrize("updates", [{"total": 4}, {"total": True}, {"total": None}, {"total": 1}, {"head_sha": "b" * 40}, {"context_identity": "old"}, {"scenario": "other"}, {"job": "other"}, {"requirement_id": "REQ-999"}, {"command": "irrelevant"}])

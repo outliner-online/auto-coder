@@ -7,8 +7,9 @@ from dataclasses import replace
 from typing import Any
 
 from .ci_advisory_workflows import associated_actions_run_id
-from .ci_cancellation_recovery import _native_jobs, _pages, _validate_pr, _validate_run
+from .ci_cancellation_recovery import _native_jobs
 from .ci_observation import CheckObservation, CIConclusion, CIObservationSnapshot, ObservationAvailability, WorkflowObservation
+from .ci_rerun_authority import _pages, _validate_pr, _validate_run
 from .logger_config import get_logger
 
 logger = get_logger(__name__)

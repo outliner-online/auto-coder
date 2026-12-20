@@ -165,6 +165,15 @@ an accepted attempt runs) preserve the accepted/unknown send state and partial
 packets, not a false terminal or permission failure. Actual 401/403 responses
 remain explicit permission refusals. Verified terminal evidence is preserved.
 
+Every proposed send, including one after small-page catalog fallback, uses the
+[shared PR rerun checks](cancelled-pr-ci-recovery.md#claims-and-current-identity).
+The controller checks the bound workflow's competing PR attempts after preparing
+the write credential and rereads the open PR head last. A competing attempt
+defers acquisition with `pending`. A changed head abandons it with `stale`.
+Only a proven pre-send refusal can release the exact unsent reservation. No
+alternative job, workflow or run is selected. Native rerun requests have no
+atomic head condition, so changes after the last remote read remain possible.
+
 After results are available, the logical reviewer continuation receives a bounded evidence packet
 with run/job/attempt, head, actual checkout, scenario, status/reason, artifact and
 log references, hashes and verified elapsed/exit/control facts. Raw logs never

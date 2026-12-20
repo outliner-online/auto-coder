@@ -100,7 +100,10 @@ def managed_recovery(tmp_path, monkeypatch):
     def wire(_transport, request):
         authorization = request.headers.get("Authorization", "")
         fixture.sent.append((request.method, request.url.path, authorization))
-        if authorization != f"Bearer controller-installation-{len(provider.selections)}":
+        # A prepared write keeps its own credential across the last read-only
+        # identity proof. Never substitute the credential of that later GET.
+        index = int(authorization.removeprefix("Bearer controller-installation-"))
+        if not 1 <= index <= len(provider.selections) or (request.method == "POST") != (provider.selections[index - 1][1].get("actions") == "write"):
             return httpx.Response(401, json={"message": "Wrong controller credential"}, request=request)
         query = {key: int(value) if key in {"page", "per_page"} else value for key, value in request.url.params.items()}
         data = json.loads(request.read()) if request.method == "POST" else None
@@ -133,11 +136,20 @@ def test_recovery_renews_controller_credentials_for_reads_and_selective_post(man
         assert fixture.client.token == ""
         assert len(fixture.provider.selections) == len(fixture.sent)
         assert len(fixture.sent) > 4
-        for index, ((method, _, authorization), (repository, permissions)) in enumerate(zip(fixture.sent, fixture.provider.selections), 1):
+        assert {authorization for _, _, authorization in fixture.sent} == {f"Bearer controller-installation-{i + 1}" for i in range(len(fixture.sent))}
+        for method, path, authorization in fixture.sent:
+            index = int(authorization.removeprefix("Bearer controller-installation-"))
+            repository, permissions = fixture.provider.selections[index - 1]
             assert repository == REPOSITORY
-            assert authorization == f"Bearer controller-installation-{index}"
-            assert permissions == ({"actions": "write"} if method == "POST" else {"actions": "read", "pull_requests": "read"})
+            if method == "POST":
+                assert permissions == {"actions": "write"}
+            elif path.endswith("/pulls/7"):
+                assert permissions in ({"pull_requests": "read"}, {"actions": "read", "pull_requests": "read"})
+            else:
+                assert permissions == {"actions": "read", "pull_requests": "read"}
         assert [method for method, _, _ in fixture.sent].count("POST") == 1
+        assert fixture.sent[-2][:2] == ("GET", f"/repos/{REPOSITORY}/pulls/7")
+        assert int(fixture.sent[-2][2].split("-")[-1]) > int(fixture.sent[-1][2].split("-")[-1])
         if governor is not None:
             assert governor.blocking_mutations == 0
             assert governor.mutation_admissions == 1
@@ -184,6 +196,56 @@ def test_nonblocking_admission_refusal_releases_claim_for_fresh_managed_retry(ma
         assert governor.mutation_admissions == 2
         assert len(fixture.native.posts) == 1
         posts = [authorization for method, _, authorization in fixture.sent if method == "POST"]
-        assert posts == [f"Bearer controller-installation-{len(fixture.provider.selections)}"]
+        last_write = max(index for index, (_, permissions) in enumerate(fixture.provider.selections, 1) if permissions == {"actions": "write"})
+        assert posts == [f"Bearer controller-installation-{last_write}"]
     finally:
         governor.close()
+
+
+@pytest.mark.parametrize("change", ["advance_head", "earlier_attempt", "pause"])
+def test_change_while_minting_installation_write_credential_refuses_unsent_rerun(managed_recovery, monkeypatch, change):
+    fixture = managed_recovery
+    original = fixture.provider.credential_for
+
+    def select(repository, permissions):
+        credential = original(repository, permissions)
+        if permissions == {"actions": "write"}:
+            if change == "earlier_attempt":
+                fixture.native.extra_runs.append(dict(fixture.native.run, id=99, run_number=3, run_attempt=2, status="in_progress", conclusion=None))
+            elif change == "pause":
+                fixture.native.metadata["labels"] = [{"name": "pending"}]
+            else:
+                fixture.native.metadata["head"]["sha"] = "next-head"
+        return credential
+
+    monkeypatch.setattr(fixture.provider, "credential_for", select)
+    first = fixture.run()
+    assert first.status == ("paused" if change == "pause" else "deferred")
+    assert first.claim_id and not fixture.native.posts
+    assert all(method == "GET" for method, _, _ in fixture.sent)
+    monkeypatch.setattr(fixture.provider, "credential_for", original)
+    fixture.native.metadata["head"]["sha"] = HEAD
+    fixture.native.metadata["labels"] = []
+    fixture.native.extra_runs.clear()
+    second = fixture.run()
+    assert second.status == "accepted" and second.claim_id != first.claim_id
+    assert len(fixture.native.posts) == 1
+
+
+def test_accepted_invalidation_during_governor_admission_prevents_wire_send(managed_recovery):
+    from auto_coder.github_ci_observer import accept_and_fence_ci_delivery
+
+    fixture = managed_recovery
+
+    def admit(context):
+        if context.kind == "mutation":
+            assert accept_and_fence_ci_delivery(lambda: True, "intervening CI delivery")
+        return True
+
+    configure_github_request_boundary(admit)
+    first = fixture.run()
+    assert (first.status, first.reason) == ("deferred", "ci_observation_invalidated")
+    assert first.claim_id and not fixture.native.posts
+    configure_github_request_boundary()
+    assert fixture.run().status == "accepted"
+    assert len(fixture.native.posts) == 1

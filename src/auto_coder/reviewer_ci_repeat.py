@@ -20,12 +20,15 @@ from urllib.parse import quote
 
 from httpx import HTTPStatusError, RequestError
 
+from .ci_rerun_authority import RerunRefused, RerunTarget, post_current_job_rerun
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
+from .github_ci_observer import ci_effect_authority, end_ci_read_phase
+from .github_request_governor import GitHubRequestGovernor
 from .logger_config import get_logger
 from .pr_review_execution import _reject_duplicate_object
 from .prompt_loader import render_prompt
 from .reviewer_ci_profiles import DIRECT_RUNNER_OS, JOB_NAME, SCENARIO, actual_checkout, direct_runner_os_evidence, official_job_log
-from .util.github_request_outcome import GitHubRequestError
+from .util.github_request_outcome import GitHubRequestError, boundary_hooks
 
 logger = get_logger(__name__)
 
@@ -349,9 +352,14 @@ class ReviewerCIRepeat:
     def _api(self, permission: str) -> Callable:
         # gh_cache supplies the existing normal controller authentication and
         # request transport. This never mints or widens an installation grant.
+        hooks = {}
         if permission == "write":
             self.client.authority_key_for(self.repository, required_permissions={"actions": "write"})  # type: ignore[attr-defined]
-        return cast(Callable, self.client.api_for(self.repository, required_permissions={"actions": permission}, extra_headers={"Cache-Control": "no-cache"}, subsystem="reviewer-ci-repeat"))  # type: ignore[attr-defined]
+            admission, observation = boundary_hooks()
+            governor = getattr(admission, "__self__", None)
+            if isinstance(governor, GitHubRequestGovernor):
+                hooks = {"admission_hook": governor.admit, "observation_hook": observation}
+        return cast(Callable, self.client.api_for(self.repository, required_permissions={"actions": permission}, extra_headers={"Cache-Control": "no-cache"}, subsystem="reviewer-ci-repeat", **hooks))  # type: ignore[attr-defined]
 
     def _live(self) -> bool:
         return self.client.get_pull_request_head_sha_strict(self.repository, self.pr_number) == self.head_sha  # type: ignore[attr-defined]
@@ -619,7 +627,7 @@ class ReviewerCIRepeat:
                                 packet.update(status="stale", abandoned=True, reason="Head changed before send")
                             else:
                                 db.execute("INSERT INTO sends VALUES (?, ?, ?, ?)", (key, latest, attempts[-1]["job_id"], "send_unknown"))
-                                send = (write_api, attempts[-1]["job_id"], latest)
+                                send = (api, write_api, attempts[-1]["job_id"], latest)
                                 packet.update(status="send_unknown", reason="Durable intent committed before single-job POST")
             except Exception as exc:
                 status = exc.outcome.status if isinstance(exc, GitHubRequestError) else exc.response.status_code if isinstance(exc, HTTPStatusError) else None
@@ -645,24 +653,34 @@ class ReviewerCIRepeat:
             db.commit()
         if send is not None:
             assert isinstance(job, RepeatJob)
-            api, job_id, attempt = send
+            api, write_api, job_id, attempt = send
             state = "accepted_pending"
+            refusal = ""
             try:
                 # No POST retry: a lost response remains an unresolved intent.
-                if not self._live():
-                    state = "stale"
+                target = RerunTarget(self.repository, self.pr_number, self.head_sha, job.workflow_id, job.workflow_path, job.run_id, attempt, job_id)
+                end_ci_read_phase("reviewer-ci-repeat")
+                with ci_effect_authority() as still_current:
+                    post_current_job_rerun(self.client, api, write_api, target, still_current)
+            except RerunRefused as exc:
+                refusal = str(exc)
+                state = "stale" if refusal == "stale_head" else "pending"
+                if state == "stale":
                     packet["abandoned"] = True
-                elif self._run(self._api("read"), job)["run_attempt"] != attempt:
-                    state = "send_unknown"
-                else:
-                    api(f"/repos/{self.repository}/actions/jobs/{job_id}/rerun", verb="POST")
+                elif refusal == "permission_refused":
+                    state = "environment_block"
+                    packet["permission_refused"] = True
             except GitHubRequestError as exc:
                 state = "environment_block" if exc.outcome.status in {401, 403} else "send_unknown"
             except Exception:
                 state = "send_unknown"
-            packet.update(status=state, reason="Single-job rerun awaiting official exact-attempt evidence; no automatic resend")
+            packet.update(status=state, reason=f"Single-job rerun withheld before send ({refusal})" if refusal else "Single-job rerun awaiting official exact-attempt evidence; no automatic resend")
             with self._db() as db:
-                db.execute("UPDATE sends SET state=? WHERE key=? AND attempt=?", (state, key, attempt))
+                if refusal:
+                    # Only this provably unsent reservation can be released.
+                    db.execute("DELETE FROM sends WHERE key=? AND attempt=? AND job=? AND state='send_unknown'", (key, attempt, job_id))
+                else:
+                    db.execute("UPDATE sends SET state=? WHERE key=? AND attempt=?", (state, key, attempt))
                 db.execute("UPDATE requests SET packet=? WHERE key=? AND packet=?", (json.dumps(packet), key, queued_packet))
             logger.info("Reviewer CI evidence acquisition repo={} pr={} head={} job={} state={}", self.repository, self.pr_number, self.head_sha, job.key, state)
         return packet
