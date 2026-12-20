@@ -349,17 +349,39 @@ def test_recovered_family_deadline(publication_ingress, six_node_family, monkeyp
     assert family_phase._phase.get() is None
 
 
-@pytest.mark.parametrize("change", ["deadline", "generation", "delivery"])
+@pytest.mark.parametrize("change", ["deadline", "generation", "delivery", "adoption", "job", "owner", "fence_timeout"])
 def test_recovered_family_fence_covers_last_pr_read(publication_ingress, six_node_family, monkeypatch, change):
+    # Mutate durable state on the last of three independent ingress proofs.
+    final_read = 219 if change in {"adoption", "job", "owner"} else 73
     native = publication_ingress.native
     original = native.get_issue_publication_pr_strict
     changed = []
 
     def read(*args, **kwargs):
         result = original(*args, **kwargs)
-        if six_node_family.wire.total() == 73 and not changed:
+        if six_node_family.wire.total() == final_read and not changed:
             changed.append(change)
-            if change == "generation":
+            if change == "adoption":
+                from auto_coder.specification_work_state import WorkStateStore
+
+                with WorkStateStore()._transaction(write=True) as db:
+                    db.execute("UPDATE work SET adoption=NULL WHERE repo='owner/repo' AND issue=41")
+            elif change == "job":
+                with publication_ingress.store._connect() as db:
+                    db.execute("UPDATE local_jobs SET adopted_specification_id='changed' WHERE job_id=?", (publication_ingress.case.record.job_id,))
+            elif change == "owner":
+                publication_ingress.slots.release(ImplementationOwner("issue", 41))
+            elif change == "fence_timeout":
+                phase = family_phase._phase.get()
+                fence = phase._fence
+
+                def slow_fence(plan):
+                    revision = fence(plan)
+                    phase._expires = phase._clock() - 1
+                    return revision
+
+                monkeypatch.setattr(phase, "_fence", slow_fence)
+            elif change == "generation":
                 native.admitted._issue_read_generation["owner/repo"] = 1
             elif change == "delivery":
                 family_phase._phase.get().journal.invalidate(EntityIdentity("owner/repo", "issue", 42), "late-family", "issues", "edited")
@@ -374,6 +396,11 @@ def test_recovered_family_fence_covers_last_pr_read(publication_ingress, six_nod
     result, admissions = run_processing(publication_ingress, six_node_family, monkeypatch, budget=300, prepare=prepare)
     assert changed == [change]
     assert admissions == []
-    assert ("deadline expired" if change == "deadline" else "validation invalidated") in str(result.actions_taken)
-    assert six_node_family.wire.total() == 73
+    if change in {"deadline", "fence_timeout"}:
+        assert "deadline expired" in str(result.actions_taken)
+    elif change in {"adoption", "job", "owner"}:
+        assert "changed during" in str(result.actions_taken)
+    else:
+        assert "validation invalidated" in str(result.actions_taken)
+    assert six_node_family.wire.total() == final_read
     assert family_phase._phase.get() is None
