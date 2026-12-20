@@ -15,7 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
-from .ci_ready import Completion
+from .ci_ready import Completion, ci_ready_enabled
 from .ci_ready_store import CIReadyStore
 from .issue_provider_deferral import IssueProviderReadDeferral
 from .logger_config import get_logger
@@ -190,6 +190,11 @@ class DurableInvalidationQueue:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(path, check_same_thread=False)
+        try:
+            native = path.stat() if ci_ready_enabled() and str(path) != ":memory:" else None
+        except OSError:
+            native = None
+            logger.warning("CI readiness file identity unavailable")
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._lock = threading.Lock()
         self._connection.executescript("""
@@ -401,8 +406,23 @@ class DurableInvalidationQueue:
             pass  # Optional negative-reuse indexing cannot gate queue initialization.
         self._reconcile_ci_correlations()
         self._queue_path = path.absolute()
-        self.readiness = CIReadyStore.open(self._queue_path)
+        self.readiness: CIReadyStore | None = None
+        self._readiness_thread: threading.Thread | None = None
+        if native is not None:
+            try:
+                identity = native.st_dev, native.st_ino
+                # Scheduling hint only. Recheck all objects under the writer lock.
+                if not self._connection.execute("SELECT 1 FROM sqlite_master WHERE lower(name) GLOB 'ci_ready_*' LIMIT 1").fetchone() and self._connection.execute("SELECT 1 FROM ci_webhook_deliveries LIMIT 1").fetchone():
+                    self._readiness_thread = threading.Thread(target=self._open_readiness, args=(identity,), daemon=True)
+                    self._readiness_thread.start()
+                else:
+                    self._open_readiness(identity)
+            except (OSError, RuntimeError, sqlite3.Error):
+                logger.warning("CI readiness initialization unavailable")
         self._ci_waits_available = str(path) != ":memory:" and bool(self._with_ci_waits(lambda _: True, initialize=True))
+
+    def _open_readiness(self, identity: tuple[int, int]) -> None:
+        self.readiness = CIReadyStore.open(self._queue_path, identity=identity)
 
     def _with_ci_waits(self, operation: Callable[[sqlite3.Connection], _WaitResult], *, initialize: bool = False) -> Optional[_WaitResult]:
         """Never attach comparison storage to the queue or wait for its locks."""
@@ -703,7 +723,7 @@ class DurableInvalidationQueue:
                     evict_github_entity_cache(delivery.repository, "pr", number)
             except Exception as exc:
                 logger.debug(f"Failed to evict locally routed CI PR cache: {exc}")
-        if self.readiness is not None and delivery.completion is not None:
+        if self.readiness is not None and delivery.completion is not None and delivery.completion.delivery_id == delivery.delivery_id:
             self.readiness.retain(delivery.repository, delivery.pull_request_numbers, delivery.completion)
         return True
 

@@ -73,6 +73,41 @@ confirmation. Keep the entire SQLite database and journal together during
 recovery. Recreating a lost database starts a new source and invalidates old
 cursors. There is no subscriber replay of a lost history.
 
+### First installation on an existing queue
+
+When enabled, a worker opening a populated native delivery journal with
+no readiness objects starts one background installation attempt. Ordinary
+queue construction does not wait for that attempt. Empty journals and
+existing readiness schemas still open inline. The private bridge uses only
+the store published by that queue after commit. During installation or
+after failure, subscriptions cannot obtain a watermark from that worker.
+Native intake continues. Missed operations are never backfilled.
+
+The installation connection requires WAL and waits up to 100 ms for
+`BEGIN IMMEDIATE`. It checks the native columns and readiness objects again
+under the writer lock. Only first creation gets a 1.5 second SQLite progress
+budget, checked every 5,000 VM instructions and again before commit.
+The index, five tables and source seed commit together. WAL readers can
+continue, but other writers can wait for this entire transaction. SQLite
+cannot preempt a stalled filesystem operation, commit or checkpoint with
+a progress callback. Allow space for the index, sort and WAL. Live reads
+and writes keep their 250 ms progress budget and unchanged lock waits.
+
+Contention, interruption or an overrun leaves retention unavailable on
+that queue instance. There is no polling retry. Reopening the queue retries
+an absent schema or validates the committed one without changing its seed.
+An incomplete schema, unexpected stored readiness DDL or invalid source
+fails closed without repair. Even a hand-built equivalent schema with
+different SQL text can be rejected. The active store and its readers pin
+the file identity and seed. Preserve the native database and WAL together.
+
+For an isolated regression run, use
+`bash scripts/test.sh --ci-tests-only tests/test_ci_ready_store.py tests/test_worker_management_bridge.py::test_bridge_requires_the_committed_queue_store`.
+The synthetic 288,423-row case injects elapsed time into SQLite progress
+checks. The verified subscription test in
+`tests/test_management_event_delivery.py::test_authenticated_reload_worker_to_verified_webhook`
+also builds that history and requires local TLS and Unix sockets.
+
 ## Local delivery view
 
 The private worker reader exposes a repository-bound source and high-water
