@@ -126,7 +126,10 @@ def test_live_step_preserves_exact_selection_and_native_failure(tmp_path, bounde
     source += (
         '@pytest.mark.opencode_live\n@pytest.mark.parametrize("profile", ["a", "b", "c"])\n'
         'def test_parameterized_profile(profile):\n    assert profile in {"a", "b", "c"}\n\n'
-        "@pytest.mark.opencode_live\ndef test_new_live_case():\n"
+        "@pytest.mark.opencode_live\ndef test_new_live_case(request):\n"
+        "    names = [item.name for item in request.session.items]\n"
+        "    assert names[0] == 'test_ac002_effective_home_and_runtime_authentication'\n"
+        "    assert names[2] == 'test_ac001_container_executes_opencode_task_against_controlled_provider'\n"
         f"    assert {not native_failure!r}, 'native-live-failure-oracle'\n\n"
         "def test_ordinary_case_must_be_excluded():\n    assert False\n"
     )
