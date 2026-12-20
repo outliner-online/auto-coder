@@ -126,8 +126,8 @@ def test_malformed_recovery_configuration_fails_before_any_effect(tmp_path, conf
         get_ci_cancellation_recovery_from_config(str(path), REPOSITORY)
 
 
-@pytest.mark.parametrize("lost_response", [False, True])
-def test_real_pr_entry_selectively_recovers_and_shows_handoff_without_merge(tmp_path, monkeypatch, lost_response):
+@pytest.mark.parametrize("outcome", ["accepted", "indeterminate", "competing_execution", "identity_changed_before_send"])
+def test_real_pr_entry_selectively_recovers_and_shows_handoff_without_merge(tmp_path, monkeypatch, outcome):
     database = tmp_path / "queue.sqlite3"
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(database))
     monkeypatch.setenv("AUTO_CODER_CI_RECOVERY_DB", str(tmp_path / "claims.sqlite3"))
@@ -136,8 +136,22 @@ def test_real_pr_entry_selectively_recovers_and_shows_handoff_without_merge(tmp_
         assert _job_event(client).status_code == 200
         assert _run_event(client).status_code == 200
     api = NativeAPI()
-    if lost_response:
+    withheld = outcome in {"competing_execution", "identity_changed_before_send"}
+    if outcome == "indeterminate":
         api.post_exception = TimeoutError("response unavailable")
+    if withheld:
+        # A refusal leaves later independent review/repair gates intact. Stop
+        # at the next existing gate and observe the actual recovery trace.
+        monkeypatch.setattr(pr_processor, "_is_pr_review_thread_gate_enabled", lambda *_args: True)
+        monkeypatch.setattr(pr_processor, "retry_pending_stale_review_thread_rollbacks", lambda *_args: ["existing-review-gate"])
+
+        def interleave(path):
+            if "/attempts/" in path and sum("/attempts/" in entry[0] for entry in api.calls) == 2 and outcome == "competing_execution":
+                api.extra_runs.append(dict(api.run, id=99, run_number=3, run_attempt=2, status="queued", conclusion=None))
+            if path.endswith("/workflows/20/runs") and outcome == "identity_changed_before_send":
+                api.metadata["head"]["sha"] = "new-head"
+
+        api.after_read = interleave
     monkeypatch.setattr("auto_coder.ci_cancellation_recovery.get_ghapi_client", lambda *_args, **_kwargs: api)
     config = AutomationConfig()
     config.CI_CANCELLATION_RECOVERY = (POLICY,)
@@ -151,14 +165,18 @@ def test_real_pr_entry_selectively_recovers_and_shows_handoff_without_merge(tmp_
     result = ProcessedPRResult(api.metadata)
     with collector.start_execution(REPOSITORY, "pr", 7, origin="durable-invalidation-worker"):
         actions = pr_processor._handle_pr_merge(SimpleNamespace(token="credential"), REPOSITORY, api.metadata, config, {}, result)
-    expected = "indeterminate" if lost_response else "accepted"
-    assert result.outcome is PRProcessingOutcome.DEFERRED
-    assert any(expected in action for action in actions)
-    assert api.posts == [(f"/repos/{REPOSITORY}/actions/jobs/1/rerun", {"enable_debug_logging": False})]
+    expected = "deferred" if withheld else outcome
+    if not withheld:
+        assert result.outcome is PRProcessingOutcome.DEFERRED
+    assert any(outcome in action for action in actions)
+    assert api.posts == ([] if withheld else [(f"/repos/{REPOSITORY}/actions/jobs/1/rerun", {"enable_debug_logging": False})])
     review.assert_not_called()
     repair.assert_not_called()
     event = next(event for event in collector.get_snapshot(repository=REPOSITORY, item_type="pr", item_number=7).events if event.stage_id == "pr.ci-cancellation-recovery")
-    assert event.outcome == (Outcome.DEFERRED.value if lost_response else Outcome.ACCEPTED_HANDOFF.value)
+    assert event.outcome == (Outcome.ACCEPTED_HANDOFF.value if expected == "accepted" else Outcome.DEFERRED.value)
+    assert event.facts["status"] == expected
+    if withheld:
+        assert event.facts["reason"] == outcome
     assert event.facts["ci_success"] is False
     assert event.facts["claim_id"]
     assert event.facts["job_id"] == 1

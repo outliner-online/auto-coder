@@ -129,10 +129,11 @@ def accept_and_fence_ci_delivery(accept: Callable[[], bool], reason: str) -> boo
 
 
 @contextmanager
-def ci_effect_authority() -> Iterator[None]:
-    """Serialize a final CI effect validation with accepted webhook knowledge."""
-    with _ci_authority_barrier:
-        yield
+def ci_effect_authority() -> Iterator[Callable[[], bool]]:
+    """Fence final CI effects, including invalidations during in-process reads."""
+    with _ci_authority_barrier, ci_read_phase("ci-effect-authority"):
+        phase = _local.phase
+        yield lambda: phase.epoch == 0
 
 
 @contextmanager

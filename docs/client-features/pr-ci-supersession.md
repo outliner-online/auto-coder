@@ -20,10 +20,13 @@ runs.
 
 Cancellation does not qualify source tests. The `Complete source tests with
 Chromium` aggregate requires source identity and quality, successful immutable
-planning, every planned shard, and the current attempt's native receipts and
-coverage. A retry of a failed or cancelled source invocation must rerun the whole
-workflow so the plan and every shard belong to the same new attempt. Selectively
-rerunning one shard cannot qualify retained evidence from an earlier attempt.
+planning, every planned shard, and verified native receipts and coverage.
+[Operator recovery](tested-source-references.md#recover-a-failed-required-source-check)
+can reuse proven shard executions from the original run under its sealed plan.
+New tested-source publication requires a single successful main-push attempt.
+The [automatic job rerun checks](cancelled-pr-ci-recovery.md#claims-and-current-identity)
+do not enable automatic recovery for this workflow or change release,
+deployment or manual dispatch policy.
 
 `Supervisor Integration Tests` retains the `Worker processes and bridge` job
 and its required aggregate. The worker job runs the maintained worker-process

@@ -44,7 +44,14 @@ class ProfileCI(NativeRepeat):
         self.ref_reads = {}
 
     def get_pull_request_metadata_strict(self, *_args):
-        return {"number": self.rule.pr_number, "state": "open", "merge_commit_sha": self.checkout, "head": {"sha": self.head, "repo": {"full_name": self.rule.repository}}, "base": {"ref": "main", "sha": self.cached_base or self.base, "repo": {"full_name": self.rule.repository}}}
+        return {
+            "number": self.rule.pr_number,
+            "state": "open",
+            "labels": [],
+            "merge_commit_sha": self.checkout,
+            "head": {"sha": self.head, "ref": "feature/ci", "repo": {"full_name": self.rule.repository}},
+            "base": {"ref": "main", "sha": self.cached_base or self.base, "repo": {"full_name": self.rule.repository}},
+        }
 
     def native_job(self, attempt):
         result = super().__call__(f"/attempts/{attempt}/jobs", verb="GET")["jobs"][0]
@@ -85,7 +92,7 @@ class ProfileCI(NativeRepeat):
             return {"ref": f"refs/{ref}", "object": {"type": "commit", "sha": sha}}
         if "/git/commits/" in path:
             return {"sha": path.split("/")[-1], "parents": [{"sha": self.base}, {"sha": self.head}], **self.commit_override}
-        if "/workflows/" in path and path.endswith("/runs"):
+        if "/workflows/" in path and path.endswith("/runs") and "head_sha" in kwargs["query"]:
             self.discovery_calls += 1
             assert kwargs["query"]["head_sha"] == self.rule.head_sha
             assert kwargs["query"]["event"] == "pull_request"

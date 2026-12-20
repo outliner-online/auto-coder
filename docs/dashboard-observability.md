@@ -69,6 +69,9 @@ review/result identity, and no session-continuation claim for local Codex.
 Pending receipts emit `effect=reviewer-ci-evidence-pending` without a model turn.
 The 502/401/403 controls in `tests/test_reviewer_ci_repeat.py` distinguish
 retryable accepted-send readback from real permission refusal without another POST.
+The same file checks the final PR and workflow admission after a 502 catalog
+fallback. Competing attempts and a changed head retain the existing evidence
+wait and stale acquisition states. No new reviewer outcome or view is needed.
 
 Ordinary Codex review repair's current fence-construction refusal releases only
 its authenticated invocation's fresh reservation. The existing
@@ -5282,6 +5285,14 @@ detail projection, and unavailable evidence remains deferred. Run the explicit c
 [the feature fragment](client-features/cancelled-pr-ci-recovery.md). The
 [non-production GitHub fixture](ci-cancellation-fixture-evidence.md) is separate
 external selectivity evidence and is not represented as infrastructure diagnosis.
+
+The same public-entry regression also exercises `competing_execution` and
+`identity_changed_before_send` during the final native reads. Both produce
+`deferred` with the original claim, `ci_success=false` and zero POSTs. The
+mounted detail retains the recovery stage. Run `bash scripts/test.sh --ci-tests-only
+tests/test_ci_cancellation_integration.py tests/test_ci_cancellation_credentials.py
+tests/test_ci_cancellation_recovery.py tests/test_reviewer_ci_repeat.py` for
+the production-to-view, credential, invalidation and competing-run checks.
 
 ### Completed discussion review binding recovery
 

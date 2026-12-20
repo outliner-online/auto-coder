@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -22,7 +23,7 @@ class NativeAPI:
     """Simulate only native responses; run the real production policy/store."""
 
     def __init__(self, *, roots=("cancelled", "cancelled"), cause="unknown"):
-        self.metadata = {"number": 7, "labels": [], "state": "open", "merged_at": None, "head": {"sha": HEAD, "repo": {"full_name": REPOSITORY}}, "base": {"repo": {"full_name": REPOSITORY}}}
+        self.metadata = {"number": 7, "labels": [], "state": "open", "merged_at": None, "head": {"sha": HEAD, "ref": "feature/ci", "repo": {"full_name": REPOSITORY}}, "base": {"repo": {"full_name": REPOSITORY}}}
         self.run = {
             "id": 100,
             "workflow_id": 20,
@@ -30,6 +31,7 @@ class NativeAPI:
             "run_attempt": 1,
             "path": WORKFLOW_PATH,
             "head_sha": HEAD,
+            "head_branch": "feature/ci",
             "event": "pull_request",
             "repository": {"full_name": REPOSITORY},
             "head_repository": {"full_name": REPOSITORY},
@@ -92,8 +94,15 @@ class NativeAPI:
                 return {"message": "accepted"}
             if path.endswith("/pulls/7"):
                 payload = self.metadata
-            elif path.endswith("/actions/runs"):
-                payload = {"total_count": 1 + len(self.extra_runs), "workflow_runs": self.extra_runs + [self.run]}
+            elif path.endswith(("/actions/runs", "/actions/workflows/20/runs")):
+                runs = [self.run] + self.extra_runs
+                for param, key in (("head_sha", "head_sha"), ("event", "event"), ("branch", "head_branch")):
+                    if param in query:
+                        runs = [run for run in runs if run[key] == query[param]]
+                if path.endswith("/workflows/20/runs"):
+                    runs = [run for run in runs if run["workflow_id"] == 20]
+                start = (query["page"] - 1) * query["per_page"]
+                payload = {"total_count": len(runs), "workflow_runs": runs[start : start + query["per_page"]]}
             elif path.endswith("/actions/runs/100"):
                 payload = self.run
             elif "/attempts/" in path and path.endswith("/jobs"):
@@ -314,6 +323,104 @@ def test_attempt_changing_during_read_defers(recovery):
     api.after_read = change_after_runs
     assert run().reason == "superseded_attempt"
     assert api.posts == []
+
+
+@pytest.mark.parametrize("state", ["queued", "waiting", "in_progress", "requested", "pending", None])
+@pytest.mark.parametrize("head", [HEAD, "earlier-head"])
+def test_lower_numbered_competing_pr_attempt_blocks_only_while_active(recovery, state, head):
+    api, run, _, _ = recovery
+    api.jobs[1]["conclusion"] = "success"
+    earlier = dict(api.run, id=99, run_number=3, run_attempt=2, status=state, conclusion=None, head_sha=head, pull_requests=[{"number": 7, "head": {"sha": head}}])
+    api.extra_runs.append(earlier)
+    refused = run()
+    assert (refused.status, refused.reason) == ("deferred", "competing_execution")
+    assert api.posts == []
+    earlier.update(status="completed", conclusion="success")
+    assert run().status == "accepted"
+    assert api.posts == [(f"/repos/{REPOSITORY}/actions/jobs/1/rerun", {"enable_debug_logging": False})]
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        {"workflow_id": 21, "path": ".github/workflows/other.yml"},
+        {"pull_requests": [{"number": 8, "head": {"sha": HEAD}}]},
+        {"event": "workflow_dispatch", "pull_requests": []},
+        {"event": "push", "pull_requests": []},
+    ],
+)
+def test_unrelated_active_runs_do_not_suppress_current_recovery(recovery, unrelated):
+    api, run, _, _ = recovery
+    api.extra_runs.append(dict(api.run, id=201, run_number=5, run_attempt=2, status="in_progress", conclusion=None, **unrelated))
+    assert run().status == "accepted"
+    assert len(api.posts) == 1
+    assert api.calls[-2][:2] == (f"/repos/{REPOSITORY}/pulls/7", "GET")
+
+
+@pytest.mark.parametrize("point", ["after_pr", "after_run_detail", "active_during_pagination"])
+def test_late_change_after_final_job_page_cannot_displace_current_verification(recovery, point):
+    api, run, _, _ = recovery
+    api.jobs.extend(api.job(i, f"Shard {i}", "success") for i in range(10, 20))
+    calls = Counter()
+
+    def change(path):
+        calls[path] += 1
+        if point == "after_pr" and path.endswith("/pulls/7") and calls[path] == 3:
+            api.metadata["head"]["sha"] = "new-head"
+        if point == "after_run_detail" and path.endswith("/actions/runs/100") and calls[path] == 3:
+            api.metadata["head"]["sha"] = "new-head"
+        if point == "active_during_pagination" and "/attempts/" in path and calls[path] == 4:
+            api.extra_runs.append(dict(api.run, id=99, run_number=3, run_attempt=2, status="in_progress", conclusion=None))
+
+    api.after_read = change
+    result = run()
+    assert result.status == "deferred" and result.claim_id
+    assert calls[f"/repos/{REPOSITORY}/actions/runs/100/attempts/1/jobs"] == 4
+    assert not api.posts
+    api.metadata["head"]["sha"] = HEAD
+    api.extra_runs.clear()
+    api.after_read = None
+    accepted = run()
+    assert accepted.status == "accepted" and accepted.claim_id != result.claim_id
+    assert len(api.posts) == 1
+
+
+@pytest.mark.parametrize("association", [[], [{"number": 7, "head": {"sha": HEAD}}]])
+def test_blocked_enabled_workflow_cannot_suppress_independent_workflow(recovery, association):
+    api, run, _, _ = recovery
+    other = RecoveryPolicy(".github/workflows/another.yml", ("Other job",))
+    api.extra_runs.append(dict(api.run, id=90, workflow_id=10, path=other.workflow_path, pull_requests=association, status="in_progress", conclusion=None))
+    assert run((other, POLICY)).status == "accepted"
+    assert api.posts == [(f"/repos/{REPOSITORY}/actions/jobs/1/rerun", {"enable_debug_logging": False})]
+    assert not any("/actions/runs/90" in path for path, _, _ in api.calls)
+
+
+@pytest.mark.parametrize("failure", ["active", "unassociated", "incomplete", "unknown_total", "over_limit"])
+def test_final_branch_inventory_must_exclude_competition_on_every_page(recovery, monkeypatch, failure):
+    api, run, _, _ = recovery
+    api.extra_runs.extend(dict(api.run, id=200 + index, head_sha="prior") for index in range(100))
+    prior = api.extra_runs[-1]
+    if failure in {"active", "unassociated"}:
+        prior.update(run_attempt=2, status="in_progress", conclusion=None, pull_requests=[] if failure == "unassociated" else [{"number": 7, "head": {"sha": "prior"}}])
+    pages = []
+
+    def read(path, *, verb="GET", query=None, data=None):
+        response = api(path, verb=verb, query=query, data=data)
+        if path.endswith("/workflows/20/runs"):
+            pages.append(query)
+            if failure == "incomplete" and query["page"] == 2:
+                response["workflow_runs"] = []
+            elif failure == "unknown_total":
+                del response["total_count"]
+            elif failure == "over_limit":
+                response["total_count"] = 1001
+        return response
+
+    monkeypatch.setattr("auto_coder.ci_cancellation_recovery.get_ghapi_client", lambda *_args, **_kwargs: read)
+    refused = run()
+    assert refused.status == "deferred" and refused.claim_id
+    assert not api.posts
+    assert pages == [{"event": "pull_request", "branch": "feature/ci", "page": n, "per_page": 100} for n in ([1] if failure in {"unknown_total", "over_limit"} else [1, 2])]
 
 
 @pytest.mark.parametrize("include_total_count", [True, False])
