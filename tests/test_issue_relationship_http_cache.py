@@ -357,6 +357,10 @@ def test_startup_pagination_owns_one_transport_per_resource(tmp_path, monkeypatc
             assert observations[-1].delivery is DeliveryCertainty.INDETERMINATE
         else:
             if mode == "overlap":
+                # Initialize the shared SQLite cache before concurrent first use.
+                # Racing journal_mode=WAL can strand one reader at the barrier.
+                with get_caching_client() as cache:
+                    assert cache.storage.get_entries("startup-pagination") == []
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     futures = [pool.submit(copy_context().run, read, root) for root in events]
                     for future in futures:

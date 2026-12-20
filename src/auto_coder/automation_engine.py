@@ -3128,8 +3128,7 @@ class AutomationEngine:
         await self._reconcile_open_github_entities(repo_name)
         # Specification review and drafting resume in their own supervised
         # loop. Slow model work must not hold the implementation startup barrier.
-        with cancel_github_reads_when(lambda _: self.is_draining, interrupt_in_flight=True):
-            await self._reconcile_managed_families(repo_name, startup=True)
+        await self._reconcile_managed_families(repo_name, startup=True)
         with self._lifecycle_lock:
             if self._lifecycle is EngineLifecycle.RUNNING and self.startup_failure is None:
                 self.startup_reconciled = True
@@ -3624,14 +3623,15 @@ class AutomationEngine:
 
     async def _reconcile_managed_families(self, repo_name: str, *, startup: bool = False) -> set[int]:
         """Reevaluate product lanes from durable family/adoption evidence without drafting."""
-        from .managed_family import ManagedFamilyStore
+        from .managed_family import ManagedFamilyStore, startup_family_inspection
         from .managed_family_admission import complete_managed_family
         from .managed_specification_workflow import route_managed_family
 
-        async def run(operation: Callable[[], Any]) -> Any:
-            if startup:
-                return await self._run_local_critical("startup managed family reconciliation", operation, skip_unentered_on_drain=True)
-            return await asyncio.to_thread(operation)
+        async def run(operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            if not startup:
+                return await asyncio.to_thread(operation, *args, **kwargs)
+            with startup_family_inspection(), cancel_github_reads_when(lambda _: self.is_draining, interrupt_in_flight=True):
+                return await self._run_local_critical("startup managed family reconciliation", partial(operation, *args, **kwargs), skip_unentered_on_drain=True)
 
         routed_members: set[int] = set()
         if self.is_draining:
@@ -3646,12 +3646,12 @@ class AutomationEngine:
             if self.is_draining:
                 break
             try:
-                terminal_family = await run(partial(route_managed_family, self, plan, repo_name, routing_pass=routing_pass))
+                terminal_family = await run(route_managed_family, self, plan, repo_name, routing_pass=routing_pass)
                 if self.is_draining:
                     break
                 routed_members.update(plan.member_numbers)
                 if terminal_family:
-                    await run(partial(complete_managed_family, self.github, repo_name, plan.root.issue))
+                    await run(complete_managed_family, self.github, repo_name, plan.root.issue)
             except Exception as exc:
                 logger.warning("Managed family {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
         return routed_members

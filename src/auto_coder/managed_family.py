@@ -6,7 +6,9 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -33,9 +35,27 @@ class FamilyDeferred(WorkConflict):
     """Current, complete and attributable family evidence is unavailable."""
 
 
+_startup_inspection = ContextVar("startup_family_inspection", default=False)
+
+
+@contextmanager
+def startup_family_inspection() -> Iterator[None]:
+    """Only startup may interrupt an ordinary family authority check mid-read."""
+    token = _startup_inspection.set(True)
+    try:
+        yield
+    finally:
+        _startup_inspection.reset(token)
+
+
+def family_inspection_allowed() -> bool:
+    # Other callers own their dispatch deferral and checkpoint semantics.
+    return not _startup_inspection.get() or new_work_allowed()
+
+
 def require_family_inspection() -> None:
     """Stop between observations even when a cache hit needs no wire admission."""
-    if not new_work_allowed():
+    if not family_inspection_allowed():
         raise FamilyDeferred("Managed family inspection interrupted by shutdown")
 
 

@@ -61,3 +61,8 @@ resource reads own separate pools. Each page still passes through cache,
 governor admission and response accounting independently. The offline
 pagination cases in `tests/test_issue_relationship_http_cache.py` exercise
 reuse, overlapping readers and shutdown between pages or during a response.
+
+The checkpoints between family observations apply only to the startup sweep.
+Ordinary workers and capacity refill retain their existing dispatch checks and
+deferral reasons. Periodic reconciliation continues to offload routing and
+parent settlement directly with their original arguments.
