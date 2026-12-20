@@ -215,7 +215,7 @@ from .review_thread_validation import (
     substantive_discussion_digest,
 )
 from .reviewer_followup import ReviewerFollowup
-from .reviewer_session_registry import ReviewerSessionRegistry
+from .reviewer_session_registry import ReviewerSessionRegistry, TestOracleGap
 from .runtime_locks import LockAcquisitionTimeout, ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
 from .shutdown_context import new_work_allowed
@@ -6938,6 +6938,7 @@ def _dispatch_confirmed_effective_correction(
     feedback: Sequence[str] = default_feedback
     resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None
     resolved_roots: Tuple[int, ...] = ()
+    confirmed_gaps: tuple[TestOracleGap, ...] = ()
     if application is not None:
         from .pr_finding_reconciliation import UnrecordedOrdinaryObservationError, ordinary_observation_owners
 
@@ -6952,6 +6953,12 @@ def _dispatch_confirmed_effective_correction(
                 if repair_only_thread_ids is not None:
                     raise
                 ordinary_ids = _legacy_ordinary_observation_owners(github_client, repo_name, pr_number, snapshot, val_result, records)
+            else:
+                # Only the producing attempt's causal ownership can authorize an
+                # independent test correction alongside incomplete observations.
+                if not application.decision.corrections and application.decision.next_action == EffectiveNextAction.FOCUSED_TEST_REPAIR:
+                    unverified = {entry.requirement_id for entry in val_result.requirement_coverage if entry.status == "UNVERIFIED"}
+                    confirmed_gaps = tuple(gap for gap in application.decision.ordinary_gaps if gap.requirement_id in unverified)
             if repair_only_thread_ids is not None:
                 selected_ids = tuple(dict.fromkeys([record.canonical_blocker_id for record in records] + list(ordinary_ids)))
                 if not selected_ids or any(not identity for identity in selected_ids):
@@ -7013,19 +7020,6 @@ def _dispatch_confirmed_effective_correction(
             store.update(pr_number, blocker_ids=sorted(blocker_ids), handoff=retained.handoff if set(retained.blocker_ids) == set(blocker_ids) else HANDOFF_PENDING)
         except Exception as exc:
             return _correction_dispatch_wait(pr_number, exc)
-    observations = val_result.requirement_observations
-    if application is not None and not application.decision.corrections and application.decision.status == "NEEDS_TESTS" and application.decision.ordinary_gaps:
-        # A controller-generated question about unverified product behavior
-        # is not progress on a separately evidenced regression gap. Keep the
-        # question in the review and exclude it only from this test handoff.
-        unverified = {entry.requirement_id for entry in val_result.requirement_coverage if entry.status == "UNVERIFIED"}
-        focused = {gap.requirement_id for gap in application.decision.ordinary_gaps if gap.requirement_id in unverified}
-        manifest = pr_data.get("requirement_manifest_revision", "")
-        observations = [
-            item
-            for item in observations
-            if not (item.requirement_id in focused and not item.owner_concern_id and item.evidence_source == "ordinary requirement coverage" and item.outcome == "UNINSPECTED" and item.assessment_head_sha == head_sha and (not manifest or item.assessment_requirement_manifest_identity == manifest))
-        ]
     result = _send_adversarial_validation_feedback_to_cloud_task(
         repo_name,
         pr_data,
@@ -7037,7 +7031,8 @@ def _dispatch_confirmed_effective_correction(
         canonical_blocker_ids=blocker_ids,
         repair_only_thread_ids=repair_only_thread_ids,
         resolved_root_authority=resolved_root_authority,
-        requirement_observations=observations,
+        requirement_observations=val_result.requirement_observations,
+        confirmed_gaps=confirmed_gaps,
         accepted_review=accepted_review,
     )
     handoff, wait_reason = _record_handoff_state(repo_name, pr_data, github_client, result)
@@ -14399,6 +14394,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     repair_only_thread_ids: Optional[Tuple[str, ...]] = None,
     resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None,
     requirement_observations: Sequence[Any] = (),
+    confirmed_gaps: Sequence[TestOracleGap] = (),
     accepted_review: Optional[AdversarialValidationResult] = None,
 ) -> List[str]:
     """Route validated findings to explicit-local repair or the owning task.
@@ -14484,6 +14480,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
                     requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
                     target_blocker_ids=canonical_blocker_ids,
                     requirement_observations=requirement_observations,
+                    confirmed_gaps=confirmed_gaps,
                 )
             except BundleDataAbsentError as exc:
                 return CloudReviewRepairResult(
@@ -14544,6 +14541,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
                 resolved_repair_roots=resolved_roots,
                 resolved_root_authority=resolved_root_authority,
                 requirement_observations=requirement_observations,
+                confirmed_gaps=confirmed_gaps,
                 accepted_review=accepted_review,
             )
     except ControllerIdentityHistoryError as exc:
@@ -14679,6 +14677,7 @@ def _deliver_adversarial_cloud_feedback(
     resolved_repair_roots: Sequence[int] = (),
     resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None,
     requirement_observations: Sequence[Any] = (),
+    confirmed_gaps: Sequence[TestOracleGap] = (),
     accepted_review: Optional[AdversarialValidationResult] = None,
 ) -> List[str]:
     """Observe, dispatch and settle one adversarial feedback authority snapshot."""
@@ -14970,6 +14969,7 @@ def _deliver_adversarial_cloud_feedback(
                     target_blocker_ids=sorted(matched_bids),
                     failed_corrections=failed_corrections if failed_corrections else None,
                     requirement_observations=requirement_observations,
+                    confirmed_gaps=confirmed_gaps,
                 )
             except BundleDataAbsentError as exc:
                 return CloudReviewRepairResult(
