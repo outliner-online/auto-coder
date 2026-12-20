@@ -12,7 +12,12 @@ its minimal and standard library packages, dpkg, libc-bin, Git and non-setuid
 [bubblewrap](https://github.com/containers/bubblewrap/blob/main/bwrap.xml).
 Run as an ordinary user with kernel and container permission for unprivileged
 user, mount, PID, IPC, UTS and network namespaces and private procfs mounts.
-The required source shards provision bubblewrap if missing. The real tests
+Only source shards assigned launch tests provision bubblewrap. They reload
+the distro's bubblewrap AppArmor profile where installed. On a restricted
+ephemeral runner lacking that profile, the CI step grants user namespace
+creation to the packaged /usr/bin/bwrap executable only. It preflights
+namespace creation without changing the host-wide kernel setting. This
+runner setup is never applied by the launcher or to a deployed worker. The real tests
 build a fresh runtime from distro Python files and their shared libraries.
 For a separate development fixture, choose a new directory outside the checkout.
 

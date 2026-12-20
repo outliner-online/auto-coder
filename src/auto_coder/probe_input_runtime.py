@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterator
 
+from .security_utils import redact_string
 from .verification_probes import MAX_PROBE_SOURCE_BYTES
 
 _BWRAP = Path("/usr/bin/bwrap")
@@ -152,7 +153,12 @@ def _ready(process: subprocess.Popen[bytes], receipt: InputReceipt) -> None:
         raise InputsUnavailable("input readiness timed out")
     line = os.read(process.stdout.fileno(), 4096)
     if not line.endswith(b"\n"):
-        raise InputsUnavailable("missing input readiness")
+        # No release has been sent. Only the trusted bootstrap can have
+        # produced stderr. Keep a bounded, redacted setup diagnostic.
+        detail = ""
+        if process.stderr is not None and select.select([process.stderr], [], [], 0)[0]:
+            detail = redact_string(os.read(process.stderr.fileno(), 1024).decode(errors="replace")).strip()
+        raise InputsUnavailable(f"missing input readiness: {detail}")
     report = json.loads(line)
     if not isinstance(report, dict) or line != json.dumps(report).encode() + b"\n":
         raise InputsUnavailable("malformed readiness")
