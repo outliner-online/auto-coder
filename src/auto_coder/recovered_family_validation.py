@@ -74,6 +74,10 @@ class _RecoveredFamilyPhase(FamilyRoutingPass):
             raise FamilyDeferred("Recovered publication family validation deadline expired")
         if self.observation is None or self.failed or self.plan != plan or self.work_path != store.work.path or self._identity(plan) != (self.authorities, self.read_generation) or self._fence(plan) != self.observation.fence:
             raise FamilyDeferred("Recovered publication family validation invalidated")
+        # Authority resolution and journal reads can themselves consume the
+        # remaining window, including on the last check before admission.
+        if not self.current:
+            raise FamilyDeferred("Recovered publication family validation deadline expired")
 
     def verify(self, github, store: ManagedFamilyStore, plan: FamilyPlan):
         if self.failed or github is not self.github:

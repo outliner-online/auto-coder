@@ -288,6 +288,10 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
             raise ValueError("Manual publication managed assignment changed during validation")
         if phase is not None:
             phase.confirm()
+        # The final native read may block. Validate local ownership, adoption
+        # and receipts after it so changes during that wait cannot authorize CI.
+        if native_head() != observed:
+            raise ValueError("Manual publication identity changed during provenance validation")
         if slots.owner_incarnation(owner) != record.owner_incarnation or slots.implementation_generation(owner) != record.owner_generation:
             raise ValueError("Manual publication owner changed during validation")
         snapshot = slots.snapshot()
@@ -308,6 +312,6 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
         if CodexPrAttributionRepository(repository).get(number).disposition is not AttributionDisposition.UNRESOLVED:
             raise ValueError("Manual publication provider provenance changed during validation")
         validate_publication_receipts(store, record, number)
-        if native_head() != observed or ledger.get_by_pr(number).binding != role or store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") != receipt or store.get_execution_result_artifact(record.job_id, record.execution_incarnation) != artifact:
+        if ledger.get_by_pr(number).binding != role or store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") != receipt or store.get_execution_result_artifact(record.job_id, record.execution_incarnation) != artifact:
             raise ValueError("Manual publication identity changed during provenance validation")
     return f"{origin}:{record.job_id}"
