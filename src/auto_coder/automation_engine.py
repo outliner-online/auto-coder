@@ -1313,9 +1313,17 @@ class AutomationEngine:
         def dispatch(_retry: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
             from . import issue_processor
             from .cli_helpers import create_high_score_backend_manager
+            from .issue_destination import synchronous_target_refusal
             from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
             result = CandidateProcessingResult(type="issue", number=issue_number, success=True)
+            refusal = synchronous_target_refusal(repo_name, issue_number, current_snapshot.get("body") or "", self.config.MAIN_BRANCH, jobs=self.local_job_store)
+            if refusal:
+                result.success = False
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.cloud_submission_not_started = True
+                result.actions = [f"Deferred Jules replacement: {refusal}"]
+                return result
             execution_id = slots.current_execution_id(owner) or ""
             try:
                 managed = ManagedImplementationContracts(self.github).resolve_attempt(repo_name, issue_number, execution_id, incarnation=execution_id, slots=slots)
@@ -2941,6 +2949,7 @@ class AutomationEngine:
                 return_publication_evidence=True,
                 publication_attempt=record.job_id,
                 publication_ledger=IssueJobFinalizer.publication_ledger(repo_name, store),
+                publication_job=record,
                 managed_contract=contract,
                 implementation_attempt=record.upstream_attempt,
                 implementation_incarnation=record.upstream_incarnation,

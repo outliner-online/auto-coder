@@ -77,6 +77,7 @@ class CloudRun:
     implementation_attempt: str = ""
     implementation_incarnation: str = ""
     publication_attempt: str = ""
+    explicit_destination: bool = False
 
     @property
     def product_publication_attempt(self) -> str:
@@ -110,10 +111,14 @@ class CloudRun:
             "implementation_attempt": self.implementation_attempt,
             "implementation_incarnation": self.implementation_incarnation,
             "publication_attempt": self.publication_attempt,
+            "explicit_destination": self.explicit_destination,
         }
 
     @staticmethod
     def from_dict(data: Dict[str, object]) -> "CloudRun":
+        explicit = data.get("explicit_destination", False)
+        if not isinstance(explicit, bool):
+            raise ValueError("Invalid cloud destination marker")
         return CloudRun(
             repo_name=str(data["repo_name"]),
             issue_number=_parse_stored_int(data["issue_number"], "issue_number"),
@@ -135,6 +140,7 @@ class CloudRun:
             implementation_attempt=str(data.get("implementation_attempt", "")),
             implementation_incarnation=str(data.get("implementation_incarnation", "")),
             publication_attempt=str(data.get("publication_attempt", "")),
+            explicit_destination=explicit,
         )
 
 
@@ -233,6 +239,15 @@ class CloudRunRepository:
             finally:
                 lock_file.close()
 
+    def _check_destination(self, current: CloudRun, replacement: CloudRun) -> None:
+        """Check again under the writer lock before repairing an existing cloud launch."""
+        if not (current.explicit_destination or replacement.explicit_destination):
+            return
+        if current.explicit_destination and not replacement.explicit_destination:
+            raise ValueError("A cloud launch cannot discard its explicit destination")
+        if current.repo_name != self.repo_name or (current.repo_name, current.issue_number, current.attempt, current.base_branch, current.launch_identity) != (replacement.repo_name, replacement.issue_number, replacement.attempt, replacement.base_branch, replacement.launch_identity):
+            raise ValueError("CloudRun destination differs from the original targeted launch")
+
     def update_claim(self, run: CloudRun) -> None:
         """Update a claim without permitting its provider task identity to change."""
         with self._lock:
@@ -244,6 +259,7 @@ class CloudRunRepository:
                 if current_raw is None:
                     raise ValueError("Submission claim disappeared")
                 current = CloudRun.from_dict(current_raw)
+                self._check_destination(current, run)
                 if (current.adoption_id, current.implementation_attempt, current.implementation_incarnation, current.publication_attempt) != (run.adoption_id, run.implementation_attempt, run.implementation_incarnation, run.publication_attempt):
                     raise ValueError("A cloud task cannot acquire or change its original specification receipt")
                 if current.provider != run.provider or (current.task_id and current.task_id != run.task_id):
@@ -314,6 +330,7 @@ class CloudRunRepository:
                 old_raw = data.get(key)
                 if old_raw is not None:
                     old = CloudRun.from_dict(old_raw)
+                    self._check_destination(old, run)
                     if (old.adoption_id, old.implementation_attempt, old.implementation_incarnation, old.publication_attempt) != (run.adoption_id, run.implementation_attempt, run.implementation_incarnation, run.publication_attempt):
                         raise ValueError("The retained cloud run has a different specification or execution")
                     if not old.task_id and old.submission_outcome == "indeterminate":

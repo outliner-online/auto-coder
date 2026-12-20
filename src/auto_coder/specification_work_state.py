@@ -428,9 +428,15 @@ class WorkStateStore:
             return tuple(row["pr"] for row in db.execute("SELECT pr FROM implementation_contract_prs WHERE repo=? AND issue=? ORDER BY pr", _key(repository, issue_number)))
 
     def retained_implementation_work(self, repository: str, issue_number: int) -> bool:
+        """Only an implementation attempt or publication can predate branch selection.
+
+        The engine pins the adoption for its slot *before* provider selection,
+        including on an invalid field or a transient read failure. A slot alone
+        has never entered a provider. Each real handoff pins a separate attempt.
+        """
         key = _key(repository, issue_number)
         with self._transaction() as db:
-            return db.execute("SELECT 1 FROM implementation_contract_attempts WHERE repo=? AND issue=? UNION ALL SELECT 1 FROM implementation_contract_prs WHERE repo=? AND issue=? LIMIT 1", (*key, *key)).fetchone() is not None
+            return db.execute("SELECT 1 FROM implementation_contract_attempts WHERE repo=? AND issue=? AND attempt<>'slot-execution' UNION ALL SELECT 1 FROM implementation_contract_prs WHERE repo=? AND issue=? LIMIT 1", (*key, *key)).fetchone() is not None
 
     def retain_implementation_binding(self, binding: WorkflowPrBinding) -> None:
         """Remember a verified P role, even if its mutable role ledger becomes incomplete."""

@@ -123,7 +123,25 @@ own identity. Pre-upgrade work without a binding requires reconciliation
 before applying an explicit declaration.
 
 The controller exposes the stored choice through
-`IssueDispatchGuard.bound_destination`. An explicit binding currently
-defers at the route boundary until local and cloud execution support
-destination verification. No fallback provider receives the work and the
-shared repository configuration remains unchanged.
+`IssueDispatchGuard.bound_destination`. A controller slot pins its adoption
+before candidate selection. Only subsequent implementation attempts and
+publication receipts count as pre-existing implementation work at this
+boundary. A missing binding for a previously targeted local job stops
+readmission even when the original field has since been removed.
+
+Local daemon and explicit `process-issues --only` execution use the durable
+[Issue workspace](asynchronous-issue-job-workspaces.md) and its selected
+source. The synchronous fallback without a job store cannot preserve a
+targeted workspace and defers the Issue. The shared worker configuration
+stays unchanged.
+
+For [cloud implementation](codex-cloud-initial-pr-publication-contract.md),
+the Codex Cloud route supplies the repository environment and the selected
+branch to the CLI. Claude Routine cannot select a branch in its text-only
+HTTP request, so explicit targets defer before any POST. A retained launch
+or retry record that contradicts the binding also defers before dispatch.
+When the high-score cloud selector is empty, the controller checks both
+local and cloud history before returning a prior receipt or starting a
+synchronous implementation. A matching receipt keeps its original provider
+claim even if the branch is temporarily unreadable. A missing or conflicting
+binding blocks fallback even after the Issue author removes the field.

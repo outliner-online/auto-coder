@@ -21,6 +21,7 @@ from .attempt_manager import get_current_attempt, increment_attempt
 from .automation_config import AutomationConfig, CandidateProcessingResult, ProcessedIssueResult, ProcessResult, StaleJulesIssueResult
 from .backend_manager import BackendManager, get_llm_backend_manager, parse_llm_output_as_json, run_llm_noedit_prompt
 from .branch_manager import BranchManager
+from .cloud_issue_destination import CloudDestinationConflict, provider_destination, require_cloud_evidence, require_live_destination
 from .cloud_manager import CloudManager, CloudTaskBinding
 from .codex_cloud_task import canonical_codex_cloud_task_url
 from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
@@ -35,8 +36,9 @@ from .implementation_ownership import confirm_implementation_ownership
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
 from .issue_context import get_linked_issues_context, validate_issue_references
+from .issue_destination import IssueDestination
 from .issue_destination import implementation_branch as bound_implementation_branch
-from .issue_destination import require_pr_destination
+from .issue_destination import require_pr_destination, synchronous_target_refusal
 from .issue_dispatch import AdapterOutcome
 from .issue_job_finalizer import PrCreationDefinitelyUnsent, PrCreationEvidence, publication_attempt_marker
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
@@ -56,7 +58,7 @@ from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResu
 from .worktree_utils import LocalPreparationNotStartedError
 
 if TYPE_CHECKING:
-    from .local_job_handoff import LocalJobStore
+    from .local_job_handoff import LocalJobRecord, LocalJobStore
     from .managed_implementation_contract import ManagedImplementationContract
     from .specification_repository import ResolvedSpecificationPair
 
@@ -365,6 +367,7 @@ def _process_issue_claude_routine_mode(
     managed_contract: Optional["ManagedImplementationContract"] = None,
     implementation_attempt: Optional[str] = None,
     implementation_incarnation: str = "",
+    destination: Optional[IssueDestination] = None,
 ) -> List[str]:
     """Process an issue using Claude Routine for cloud-based AI routine execution.
 
@@ -392,14 +395,19 @@ def _process_issue_claude_routine_mode(
     except Exception as exc:
         return [f"Deferred implementation for issue #{issue_number}: {exc}"]
     specification_pair = managed_contract.adoption.pair
-    implementation_branch = specification_pair.implementation.target_branch
+    destination = provider_destination(repo_name, issue_number, specification_pair.implementation.target_branch, issue_data.get("body") or "", destination)
+    if destination.explicit:
+        # fire_routine accepts a base argument but its HTTP body carries
+        # only text. It cannot establish an explicit repository and ref.
+        raise CloudDestinationConflict(f"Claude Routine cannot select {repo_name} Target-Branch {destination.branch} with its text-only request. Choose a branch-aware implementation provider.")
+    implementation_branch = destination.branch
     try:
         from .claude_routine_client import ClaudeRoutineClient
 
         routine_client = ClaudeRoutineClient(backend_name=backend_name, repo_name=repo_name)
 
         publication_head = f"claude/issue-{issue_number}-{implementation_incarnation}"
-        action_prompt = implementation_prompt(managed_contract, publication_head=publication_head, remote=True)
+        action_prompt = implementation_prompt(managed_contract, publication_head=publication_head, remote=True, destination=destination)
         if not new_work_allowed():
             _record_dispatch_stage(issue_number, "issue.dispatch.claude-routine", f"issue#{issue_number} Claude Routine dispatch", Outcome.DEFERRED, {"backend": "claude-routine", "reason": "graceful shutdown is draining"})
             return [f"Deferred Claude Routine session for issue #{issue_number}: graceful shutdown is draining"]
@@ -445,7 +453,7 @@ def _process_issue_claude_routine_mode(
                 return [f"Deferred Claude Routine session for issue #{issue_number}: retry creation is {handoff.outcome}; no replacement work was started"]
 
         publication = WorkflowPrBindingRepository(repo_name).reserve(
-            target_branch=specification_pair.implementation.target_branch,
+            target_branch=implementation_branch,
             head_repository=repo_name,
             head_ref=publication_head,
             purpose=WorkflowPrPurpose.IMPLEMENTATION,
@@ -461,12 +469,10 @@ def _process_issue_claude_routine_mode(
             return [f"Deferred Claude Routine session for issue #{issue_number}: product publication is {publication.disposition.value}. {publication.diagnostic}"]
         logger.info(f"Starting Claude Routine session for issue #{issue_number}")
 
-        base_branch = specification_pair.implementation.target_branch
-
         session_title = f"{issue_title} (#{issue_number})"
         try:
             revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation)
-            session_id, session_url = routine_client.fire_routine(action_prompt, repo_name=repo_name, base_branch=base_branch, title=session_title)
+            session_id, session_url = routine_client.fire_routine(action_prompt, repo_name=repo_name, base_branch=implementation_branch, title=session_title)
         except AutoCoderUsageLimitError:
             _release_unsubmitted_publication(repo_name, publication)
             if retry_dispatch is not None and retry_authority is not None:
@@ -596,6 +602,7 @@ def _process_issue_codex_cloud_mode(
     managed_contract: Optional["ManagedImplementationContract"] = None,
     implementation_attempt: Optional[str] = None,
     implementation_incarnation: str = "",
+    destination: Optional[IssueDestination] = None,
 ) -> List[str]:
     """Submit an issue to Codex Cloud and persist its task identifier.
 
@@ -628,7 +635,8 @@ def _process_issue_codex_cloud_mode(
         return [f"Deferred implementation for issue #{issue_number}: {exc}"]
     specification_pair = managed_contract.adoption.pair
     issue_title = issue_data.get("title", "Unknown")
-    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
+    destination = provider_destination(repo_name, issue_number, specification_pair.implementation.target_branch, issue_data.get("body") or "", destination)
+    implementation_branch = destination.branch
     specification_repository = specification_pair.specification.canonical_name if specification_pair is not None else str(issue_data.get("specification_repository", ""))
     specification_branch = specification_pair.specification.target_branch if specification_pair is not None else str(issue_data.get("specification_branch", ""))
     pair_error = ""
@@ -650,11 +658,14 @@ def _process_issue_codex_cloud_mode(
             retry_authority = _durable_retry_authority(repo_name, issue_number, retry_authority)
             attributed_predecessor = _retry_predecessor(retry_authority)
             predecessor = (attributed_predecessor.provider, attributed_predecessor.task_id, attributed_predecessor.backend_name) if attributed_predecessor is not None else None
+            route = {"base_branch": implementation_branch}
+            if destination.explicit:
+                route["explicit_destination"] = "true"
             retry_handoff, may_create = retry_dispatch.claim(
                 retry_authority,
                 "codex-cloud",
                 backend_name,
-                {"base_branch": implementation_branch},
+                route,
                 predecessor=predecessor,
                 allow_create=not pair_error,
             )
@@ -669,7 +680,7 @@ def _process_issue_codex_cloud_mode(
                 retry_handoff = retry_dispatch.bind_route_config(
                     retry_authority.request_id,
                     {
-                        "base_branch": implementation_branch,
+                        **route,
                         "adoption_id": managed_contract.adoption.adoption_id,
                         "implementation_attempt": implementation_attempt or "",
                         "implementation_incarnation": implementation_incarnation,
@@ -686,17 +697,19 @@ def _process_issue_codex_cloud_mode(
             return [f"Deferred Codex Cloud task for issue #{issue_number}: retry dispatch authority is unavailable: {exc}"]
 
         if not may_create:
+            retained_run = cloud_run_repo.get(issue_number, attempt)
+            require_cloud_evidence(repo_name, issue_number, destination, run=retained_run, handoff=retry_handoff)
             if retry_handoff.outcome == "claimed":
-                retained_run = cloud_run_repo.get(issue_number, attempt)
                 if retained_run is not None and retained_run.provider == "codex-cloud" and retained_run.backend_name == retry_handoff.backend_name and retained_run.task_id and retained_run.submission_outcome == "accepted":
                     retry_handoff = retry_dispatch.record_outcome(
                         retry_authority.request_id,
                         "accepted",
                         external_id=retained_run.task_id,
                         external_url=canonical_codex_cloud_task_url(retained_run.task_id),
+                        environment_id=retained_run.environment_id,
                     )
             if retry_handoff.outcome in {"accepted", "completed"} and retry_handoff.external_id:
-                retained_config = json.loads(retry_handoff.route_config)
+                retained_config = retry_handoff.launch_config
                 if (retained_config.get("adoption_id"), retained_config.get("implementation_attempt"), retained_config.get("implementation_incarnation")) != (managed_contract.adoption.adoption_id, implementation_attempt, implementation_incarnation):
                     return [f"Deferred Codex Cloud task for issue #{issue_number}: retry receipt lacks this execution's adopted specification"]
                 recovered = CloudRun(
@@ -708,6 +721,7 @@ def _process_issue_codex_cloud_mode(
                     backend_name=retry_handoff.backend_name,
                     environment_id=retry_handoff.environment_id or "",
                     base_branch=str(retained_config.get("base_branch", "")),
+                    explicit_destination=destination.explicit,
                     submission_outcome="accepted",
                     task_url=canonical_codex_cloud_task_url(retry_handoff.external_id) or retry_handoff.external_url or "",
                     adoption_id=managed_contract.adoption.adoption_id,
@@ -720,6 +734,7 @@ def _process_issue_codex_cloud_mode(
                     specification_repository=str(retained_config.get("specification_repository", "")),
                     specification_branch=str(retained_config.get("specification_branch", "")),
                 )
+                require_cloud_evidence(repo_name, issue_number, destination, run=recovered, handoff=retry_handoff)
                 try:
                     cloud_run_repo.repair_accepted(recovered)
                     binding = CloudTaskBinding("codex-cloud", retry_handoff.external_id, retry_handoff.backend_name)
@@ -776,6 +791,7 @@ def _process_issue_codex_cloud_mode(
         return [f"Deferred Codex Cloud task for issue #{issue_number}: required ownership state is unreadable: {exc}"]
 
     if existing_run is not None:
+        require_cloud_evidence(repo_name, issue_number, destination, run=existing_run, handoff=retry_handoff)
         if (existing_run.adoption_id, existing_run.implementation_attempt, existing_run.implementation_incarnation) != (managed_contract.adoption.adoption_id, implementation_attempt, implementation_incarnation):
             return [f"Deferred Codex Cloud task for issue #{issue_number}: historical run lacks this execution's adopted specification"]
         if existing_run.provider != "codex-cloud":
@@ -804,7 +820,11 @@ def _process_issue_codex_cloud_mode(
 
     launch_identity = retry_authority.request_id if retry_authority is not None else f"{repo_name}#{issue_number}:attempt:{attempt}"
     publication_head_ref = f"issue-{issue_number}-attempt-{attempt}-codex-cloud"
-    prompt = implementation_prompt(managed_contract, publication_head=publication_head_ref, remote=True)
+    if destination.explicit and publication_head_ref == implementation_branch:
+        if retry_dispatch is not None and retry_authority is not None:
+            retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic="Target-Branch collides with the work branch")
+        raise CloudDestinationConflict(f"Target-Branch {implementation_branch} must differ from the Codex Cloud work branch")
+    prompt = implementation_prompt(managed_contract, publication_head=publication_head_ref, remote=True, destination=destination)
 
     if not new_work_allowed():
         return [f"Deferred Codex Cloud task for issue #{issue_number}: graceful shutdown is draining"]
@@ -818,6 +838,7 @@ def _process_issue_codex_cloud_mode(
         backend_name=backend_name,
         environment_id=client.environment_id if isinstance(client.environment_id, str) else "",
         base_branch=implementation_branch,
+        explicit_destination=destination.explicit,
         submission_outcome="indeterminate",
         adoption_id=managed_contract.adoption.adoption_id,
         implementation_attempt=implementation_attempt or "",
@@ -869,6 +890,17 @@ def _process_issue_codex_cloud_mode(
             if result.disposition is not WorkflowBindingDisposition.CONFIRMED:
                 raise RuntimeError(f"Could not settle exact unpublished role: {result.diagnostic}") from exc
             raise IssueProviderNotStarted(evidence) from exc
+        try:
+            require_live_destination(github_client, repo_name, issue_number, destination)
+            if destination.explicit and retry_dispatch is not None and retry_authority is not None:
+                if retry_dispatch.get(retry_authority.request_id) != retry_handoff:
+                    raise CloudDestinationConflict("The original Codex Cloud retry route changed before submission")
+        except CloudDestinationConflict as exc:
+            fence.record_delivery(work_identity, accepted=False, indeterminate=False, evidence_id=f"destination-refused:{implementation_incarnation}")
+            _release_unsubmitted_publication(repo_name, publication_role)
+            if retry_dispatch is not None and retry_authority is not None and retry_dispatch.get(retry_authority.request_id) == retry_handoff:
+                retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic=str(exc))
+            raise
         retained, acquired = cloud_run_repo.acquire_submission_claim(claim)
         if not acquired:
             raise RuntimeError("a suppressing submission claim already exists")
@@ -877,7 +909,7 @@ def _process_issue_codex_cloud_mode(
 
     try:
         claim, submission = fence.execute(work_identity, claim_and_submit)
-    except IssueProviderNotStarted:
+    except (CloudDestinationConflict, IssueProviderNotStarted):
         raise
     except AutoCoderUsageLimitError:
         if retry_dispatch is not None and retry_authority is not None:
@@ -1090,15 +1122,24 @@ def _process_issue_high_score_cloud(
     implementation_incarnation = ""
     diagnostic = ""
     if admission.pair is not None:
-        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+        reason = synchronous_target_refusal(repo_name, issue_number, issue_data.get("body") or "", admission.pair.implementation.target_branch, replay=retained is not None)
+        if reason:
+            diagnostic = f"Deferred issue #{issue_number}: {reason}"
+    if admission.pair is not None and not diagnostic:
+        from .managed_implementation_contract import ManagedImplementationContracts
 
-        execution_id = retry_authority.ownership_reference if retry_authority else ""
-        if not execution_id and implementation_slots is not None:
-            execution_id = implementation_slots.current_execution_id(ImplementationOwner("issue", issue_number)) or ""
-        implementation_incarnation = execution_id or (retained.claim_incarnation if retained else "")
         try:
+            if retry_authority is not None:
+                retry_authority = _durable_retry_authority(repo_name, issue_number, retry_authority)
+            # Replaying an existing handoff requires its original provider claim.
+            if retained is not None:
+                implementation_incarnation = retained.claim_incarnation
+            elif retry_authority is not None:
+                implementation_incarnation = retry_authority.ownership_reference or ""
+            elif implementation_slots is not None:
+                implementation_incarnation = implementation_slots.current_execution_id(ImplementationOwner("issue", issue_number)) or ""
             managed_contract = ManagedImplementationContracts(github_client).resolve_attempt(repo_name, issue_number, attempt_id, incarnation=implementation_incarnation, expected_pair=admission.pair, slots=implementation_slots)
-        except ManagedContractUnavailable as exc:
+        except ValueError as exc:
             diagnostic = f"Deferred issue #{issue_number}: {exc}"
     if admission.pair is None or diagnostic:
         diagnostic = diagnostic or f"Deferred issue #{issue_number}: {admission.diagnostic}"
@@ -1334,6 +1375,7 @@ def _create_pr_for_issue(
     implementation_attempt: Optional[str] = None,
     implementation_incarnation: str = "",
     publication_ledger: Optional[WorkflowPrBindingRepository] = None,
+    publication_job: Optional["LocalJobRecord"] = None,
 ) -> Union[str, PrCreationEvidence]:
     """
     Create a pull request for the issue.
@@ -1374,7 +1416,7 @@ def _create_pr_for_issue(
         pr_body: Optional[str] = None
 
         try:
-            commit_log = get_commit_log(base_branch=base_branch)
+            commit_log = get_commit_log(cwd=publication_job.workspace_path, base_branch=base_branch) if publication_job else get_commit_log(base_branch=base_branch)
             pr_message_prompt = render_prompt(
                 "pr.pr_message",
                 issue_number=issue_number,
@@ -1473,6 +1515,12 @@ def _create_pr_for_issue(
             # definitely-unsent preparation failure and an ambiguous provider
             # result. Nothing before the following call can have created a PR.
             publication_authority()
+            if publication_job is not None:
+                from .issue_job_workspace import IssueJobWorkspaceProducer
+
+                if (publication_job.repository, publication_job.target_number, publication_job.job_id, publication_job.work_branch, publication_job.implementation_target_branch) != (repo_name, issue_number, publication_attempt, work_branch, base_branch):
+                    raise ValueError("Issue publication parameters contradict the retained job")
+                IssueJobWorkspaceProducer.require_live_target(publication_job)
             create_request_entered = True
             pr_response = api.pulls.create(owner, repo, title=pr_title, body=pr_body, head=work_branch, base=base_branch)
 

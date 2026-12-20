@@ -316,7 +316,7 @@ class IssueJobFinalizer:
                 diagnostic="recorded specification repository pair conflicts with the exact pair admitted for the durable job; publication is deferred",
             )
         try:
-            expected_branch = implementation_branch(specification_pair.implementation, record.target_number)
+            expected_branch = implementation_branch(specification_pair.implementation, record.target_number, known_explicit=record.explicit_destination)
         except ValueError as exc:
             return IssuePublicationResult(job_id, "pending", diagnostic=str(exc))
         if specification_pair.implementation.canonical_name.casefold() != record.repository.casefold() or expected_branch != record.implementation_target_branch:
@@ -342,6 +342,8 @@ class IssueJobFinalizer:
         except (TypeError, json.JSONDecodeError):
             return IssuePublicationResult(job_id, "pending", diagnostic="result manifest is unreadable")
         workspace = Path(record.workspace_path)
+        if record.explicit_destination and manifest.get("source_ref") != record.source_ref:
+            return IssuePublicationResult(job_id, "pending", diagnostic="Result source provenance contradicts the retained workspace ref")
         if (
             not workspace.is_absolute()
             or str(manifest.get("workspace", "")) != str(workspace)
@@ -376,6 +378,7 @@ class IssueJobFinalizer:
         ancestry = self._git(workspace, "merge-base", "--is-ancestor", record.source_commit, "HEAD")
         if branch.returncode or branch.stdout.strip() != record.work_branch or head.returncode or ancestry.returncode or remote.returncode or remote.stdout.strip() != record.publication_remote:
             return IssuePublicationResult(job_id, "pending", diagnostic="retained workspace no longer has the authorized branch history")
+        IssueJobWorkspaceProducer.require_live_target(record)
 
         if record.state is LocalJobState.RESULT_RECORDED:
             if not self._store.mark_downstream_pending(claim, executor_token=record.runner_owner):
@@ -483,6 +486,10 @@ class IssueJobFinalizer:
     def _publish_branch(self, claim: LocalJobClaim, workspace: Path, commit_sha: str, manifest: Mapping[str, object], managed_contract: Optional[ManagedImplementationContract], owner: ImplementationOwner) -> IssuePublicationResult:
         record = claim.record
         job_id = record.job_id
+        if record.explicit_destination:
+            parents = self._git(workspace, "show", "-s", "--format=%P", commit_sha)
+            if parents.returncode or parents.stdout.strip() != record.source_commit:
+                return self._pending(claim, "publication_head", "Work head is not the direct child of the retained Issue source", "indeterminate")
         remote = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
         remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.strip() else ""
         if remote.returncode != 0:
@@ -490,10 +497,24 @@ class IssueJobFinalizer:
         if remote_sha and remote_sha != commit_sha:
             return self._head_conflict(claim)
         if remote_sha != commit_sha:
+            if record.explicit_destination:
+                # A PR can outlive its deleted work ref. Recreating it would
+                # attach this job's changes to an unverified publication.
+                try:
+                    existing = self._lookup_pr(record.repository, record.work_branch)
+                except Exception as exc:
+                    return self._pending(claim, "publication_head", f"PR lookup unavailable before push: {exc}", "indeterminate")
+                if existing is not None:
+                    reason = self._base_diagnostic(existing, record) or "Existing PR owns the missing work branch"
+                    return self._pending(claim, "publication_head", reason, "indeterminate")
             if self._followup_source_changed(record):
                 return IssuePublicationResult(job_id, "pending", diagnostic="Cloud follow-up source changed or unavailable")
-            self._store.record_effect(claim, "push", "pending", commit_sha)
-            pushed = git_push(cwd=str(workspace), remote="origin", branch=record.work_branch, commit_message=f"Auto-Coder: Address issue #{record.target_number}", recover_on_failure=False)
+            IssueJobWorkspaceProducer.require_live_target(record)
+            if not self._store.record_effect(claim, "push", "pending", commit_sha):
+                return IssuePublicationResult(job_id, "pending", diagnostic="Cannot checkpoint a new push for the missing work branch")
+            # An all-zero lease requires the work ref to remain absent. Even an
+            # ancestor appearing after ls-remote cannot be extended by this job.
+            pushed = git_push(cwd=str(workspace), remote="origin", branch=record.work_branch, commit_message=f"Auto-Coder: Address issue #{record.target_number}", expected_remote_sha="0" * len(commit_sha) if record.explicit_destination else None, recover_on_failure=False)
             if not pushed.success:
                 observed = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
                 if observed.returncode == 0 and observed.stdout.strip() and observed.stdout.split()[0] != commit_sha:
@@ -595,6 +616,7 @@ class IssueJobFinalizer:
         if pr_number is None:
             if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
+            IssueJobWorkspaceProducer.require_live_target(record)
             if self._followup_source_changed(record):
                 return IssuePublicationResult(job_id, "pending", diagnostic="Cloud follow-up source changed or unavailable")
             if not self._store.record_effect(claim, "pr", "pending", "create requested"):

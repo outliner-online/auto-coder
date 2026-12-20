@@ -2107,6 +2107,12 @@ issue:
 
     $navigation
 
+  local_implementation_workspace: |-
+    $task_prompt
+
+    The controller fetched $source_ref at commit $source_commit into this private workspace.
+    The work branch $work_branch starts at that commit. Compare edits against this pinned source for the $target_branch destination.
+
   local_implementation: &issue_intake |-
     Issue intake for $repo_name#$issue_number — $issue_title
     State: $issue_state. Submitted by: $issue_author. Labels: $issue_labels.

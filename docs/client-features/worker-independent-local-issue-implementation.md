@@ -64,7 +64,7 @@ is in `tests/test_explicit_local_issue_completion.py` and
 `tests/test_issue_job_workspace.py`. Repeated explicit commands observe settled
 results or resume missing publication effects without invoking the model again.
 
-Every new job workspace, including a retry, fetches the configured base branch
+Every new job workspace, including a retry, fetches the Issue's bound base branch
 from `origin` directly into its own repository. The adapter does not select the
 controller's current HEAD, even when it remains on an unrelated branch or is
 detached. The fetched commit and remote-tracking ref become the durable source
@@ -76,13 +76,14 @@ cover stale local refs, remote advancement, retry attempts, dirty shared files,
 and nested BackendManager workspaces in `tests/test_issue_job_workspace.py` and
 `tests/test_explicit_local_issue_completion.py`.
 
-Durable local dispatch renders `issue.local_implementation`, retaining the full
-current Issue body and parent scope context. This editing-only template requires
-one verified `ACTION_SUMMARY:` line or `CANNOT_FIX` and delegates commit, push,
-PR creation and CI follow-up to Auto-Coder. Cloud lifecycle templates and
-label-selected cloud action templates cannot replace this local execution
-contract; labels remain supplied as context. The production dispatch regression
-in `tests/test_cloud_backend.py` verifies the actual stored invocation input,
-including mapped labels and Requirements beyond the former body truncation.
+Durable local dispatch renders `issue.adopted_implementation` with the
+verified contract and the effective product branch. Explicitly targeted
+jobs add `issue.local_implementation_workspace` with the pinned remote ref,
+starting commit and work branch after the fetch. Resumed sessions use the
+same Git context. A successful provider returns one `ACTION_SUMMARY:` line.
+The controller owns commit, push, PR creation and CI follow-up.
+The production regressions in `tests/test_cloud_backend.py` and
+`tests/test_local_issue_destination.py` verify the stored invocation and
+the actual provider input at the local execution boundary.
 Unconfirmed final prose remains a failure, with a bounded redacted response
 retained in the failure diagnostic for investigation.

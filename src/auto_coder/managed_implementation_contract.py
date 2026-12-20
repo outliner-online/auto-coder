@@ -218,6 +218,10 @@ class ManagedImplementationContracts:
             raise ManagedContractUnavailable("The finished retry execution has no confirmed provider receipt")
         if receipt.outcome in {DispatchOutcome.LOCAL_ACCEPTED, DispatchOutcome.REMOTE_ACCEPTED} and not receipt.provider_reference:
             raise ManagedContractUnavailable("The accepted retry receipt has no provider reference")
+        if receipt.provider == "codex-cloud":
+            from .cloud_issue_destination import require_cloud_history
+
+            require_cloud_history(repo, issue, self.dispatch_guard.bound_destination(identity))
         self.resolve_attempt(repo, issue, authority.attempt_id, incarnation=receipt.claim_incarnation, expected_adoption_id=adoption)
         return receipt
 
