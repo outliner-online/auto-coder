@@ -153,26 +153,32 @@ def test_only_the_stopped_invocation_is_settled_while_peer_waits(delegation, adm
             assert population(peer._group.path) == "0"
 
 
-@pytest.mark.parametrize("fault", ["identity", "group", "member", "input"])
+@pytest.mark.parametrize("fault", ["identity", "group", "member", "late_member", "input"])
 def test_failed_preparation_cannot_release_source(delegation, admitted, runtime, fault):
     repo, inputs = admitted
     with prepare_owned_probe(inputs, repository=repo, runtime=runtime[0], delegation=delegation) as probe:
         receipt, ownership = probe.receipt, probe.ownership
         group = probe._group
         guest = None
+
+        def add_member():
+            nonlocal guest
+            guest = subprocess.Popen([sys.executable, "-ISB", "-c", "import sys,time; open(sys.argv[1],'w').write('0'); print('joined',flush=True); time.sleep(20)", str(group.path / "cgroup.procs")], stdout=subprocess.PIPE)
+            assert guest.stdout.readline() == b"joined\n"
+            assert str(guest.pid) in (group.path / "cgroup.procs").read_text().split()
+
         if fault == "identity":
             receipt = replace(receipt, commit="0" * 40)
         elif fault == "group":
             ownership = replace(ownership, group_id=(0, 1))
         elif fault == "member":
-            guest = subprocess.Popen([sys.executable, "-ISB", "-c", "import sys,time; open(sys.argv[1],'w').write('0'); print('joined',flush=True); time.sleep(20)", str(group.path / "cgroup.procs")], stdout=subprocess.PIPE)
-            assert guest.stdout.readline() == b"joined\n"
-            assert str(guest.pid) in (group.path / "cgroup.procs").read_text().split()
-        else:
+            add_member()
+        elif fault == "input":
             (group.directory / "inputs/probe.py").write_bytes(b"print('substitution')")
         try:
             with pytest.raises(probe_input_runtime.InputsUnavailable):
-                probe.execute(receipt, probe.network, ownership)
+                probe.execute(receipt, probe.network, ownership, before_release=add_member if fault == "late_member" else None)
+            assert (guest is not None) == (fault in {"member", "late_member"})
             assert group.settled and population(group.path) == "0"
             assert group.process.stdout.read() == b""
             with pytest.raises(OwnershipUnavailable, match="consumed"):

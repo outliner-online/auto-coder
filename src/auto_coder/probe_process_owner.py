@@ -349,6 +349,10 @@ class _Observation:
         )
 
 
+def _valid_budget(timeout_seconds: float, max_output_bytes: int) -> bool:
+    return type(max_output_bytes) is int and 0 < max_output_bytes <= MAX_PROBE_OUTPUT_BYTES and type(timeout_seconds) in (float, int) and 0 < timeout_seconds <= MAX_PROBE_TIMEOUT_SECONDS
+
+
 class PreparedOwnedProbe:
     """An already-running fixed launcher waiting at a single release barrier."""
 
@@ -390,20 +394,29 @@ class PreparedOwnedProbe:
             if self._consumed or self._group.settled is not None:
                 raise OwnershipUnavailable("owned probe release already consumed")
             self._consumed = True
-        if type(max_output_bytes) is not int or not 0 < max_output_bytes <= MAX_PROBE_OUTPUT_BYTES or type(timeout_seconds) not in (float, int) or not 0 < timeout_seconds <= MAX_PROBE_TIMEOUT_SECONDS:
+        if not _valid_budget(timeout_seconds, max_output_bytes):
             raise OwnershipUnavailable("invalid elapsed or output bound")
         observation = _Observation(self._group, max_output_bytes)
         deadline = 0.0
 
-        def authorize() -> None:
-            nonlocal deadline
-            if ownership != self._ownership or not _verify_materialized(self._group.directory, expected) or self._group.observe(self._prepared, self._interpreter) != ownership:
-                raise OwnershipUnavailable("owned probe membership or input identity changed")
+        def check() -> None:
+            if not _verify_materialized(self._group.directory, expected):
+                raise InputsUnavailable("materialized probe inputs changed")
+            if ownership != self._ownership or self._group.observe(self._prepared, self._interpreter) != ownership:
+                raise OwnershipUnavailable("owned probe membership changed")
+            self._prepared.verify_ready(expected, network)
             if cancel is not None and cancel.is_set():
                 observation.cancelled = True
                 raise OwnershipUnavailable("cancelled before release")
+
+        def authorize() -> None:
+            nonlocal deadline
+            check()
             if before_release is not None:
                 before_release()
+                # Admission callbacks may perform external reads. Recheck
+                # this exact interpreter after they return, before any write.
+                check()
             deadline = time.monotonic() + timeout_seconds
             # A write or its acknowledgement may be lost. Never reuse a grant.
             observation.start = "unknown"
