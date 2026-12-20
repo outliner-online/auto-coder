@@ -151,10 +151,13 @@ def test_conflicting_builtin_type_cannot_redirect_dispatch(name, declared):
 
 def test_worker_resolves_repository_only_cloud_alias(tmp_path, monkeypatch, _use_real_commands):
     """The runner's own thread must select the admitted repository's configuration."""
+    from auto_coder.codex_exec_cloud_push import CloudDelivery
     from auto_coder.invocation_admission import InvocationAdmissionGate
     from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authorization_ports
     from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobStore
     from auto_coder.local_job_runner import LocalJobRunner
+    from auto_coder.muse_background_observation import current_muse_job_observation
+    from auto_coder.worktree_utils import get_current_local_workspace
     from tests.test_issue_job_workspace import repository
     from tests.test_local_issue_start_notification import RecordingGitHub, _offer
 
@@ -172,9 +175,19 @@ def test_worker_resolves_repository_only_cloud_alias(tmp_path, monkeypatch, _use
     ports = issue_job_authorization_ports(MagicMock(github=RecordingGitHub()))
     adapter = IssueLocalJobAdapter(ports, job.repository, store, None, source)
     runner = LocalJobRunner(store, InvocationAdmissionGate(), repository=job.repository, capacity=1, adapters={LocalJobKind.ISSUE_IMPLEMENTATION: adapter})
+
+    def check_delivery(*args, **kwargs):
+        managed = current_muse_job_observation()
+        assert managed.job == store.get(job.job_id)
+        assert managed.job.provider_entered and managed.executor_token == managed.job.runner_owner
+        delivery = CloudDelivery.prepare(managed, get_current_local_workspace(), "issue-entry")
+        assert delivery.source == "refs/heads/main"
+        return "ACTION_SUMMARY: complete"
+
     with (
+        patch("auto_coder.codex_exec_cloud_push._origin", return_value=str(tmp_path / "origin.git")),
         patch.object(adapter, "authorize_provider_entry", return_value=True),
-        patch("auto_coder.codex_exec_cloud_client.CodexExecCloudClient._run_llm_cli", autospec=True, return_value="ACTION_SUMMARY: complete") as run,
+        patch("auto_coder.codex_exec_cloud_client.CodexExecCloudClient._run_llm_cli", autospec=True, side_effect=check_delivery) as run,
     ):
         try:
             assert runner.poll() == 1
