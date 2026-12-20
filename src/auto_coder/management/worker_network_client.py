@@ -13,19 +13,27 @@ import ipaddress
 import json
 import os
 import re
+import socket
+import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+from auto_coder.ci_ready import ReadyUnavailable
+from auto_coder.ci_ready_protocol import READY_BIND, ReadyQuery, ReadyReply, decode_reply
 from auto_coder.worker_network_protocol import (
+    MAX_CLOCK_SKEW,
     MAX_RESPONSE_BYTES,
     PROTOCOL_VERSION,
     load_machine_secret,
     request_mac,
     response_mac,
+    unique_object,
+    valid_token,
 )
 
 _BRIDGE_IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
@@ -67,15 +75,6 @@ class WorkerEndpointConfig:
         return configured_worker_registry()[target_id]
 
 
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate worker registry field")
-        result[key] = value
-    return result
-
-
 def configured_worker_registry() -> dict[str, WorkerEndpointConfig]:
     """Validate the entire trusted target registry before enabling any bridge."""
     raw = os.environ.get(_REGISTRY_ENV)
@@ -84,10 +83,10 @@ def configured_worker_registry() -> dict[str, WorkerEndpointConfig]:
     if not raw or len(raw.encode("utf-8")) > 65536:
         raise ValueError("worker registry is empty or too large")
     try:
-        document = json.loads(raw, object_pairs_hook=_unique_json_object)
+        document = json.loads(raw, object_pairs_hook=unique_object)
     except ValueError as exc:
-        if str(exc) == "duplicate worker registry field":
-            raise
+        if str(exc) == "duplicate JSON key":
+            raise ValueError("duplicate worker registry field") from exc
         raise ValueError("invalid worker registry JSON") from exc
     except TypeError as exc:
         raise ValueError("invalid worker registry JSON") from exc
@@ -184,6 +183,30 @@ class WorkerNetworkClient:
             else:
                 self.worker_process_run_id = self.worker_deployment_generation = None
         return result
+
+    def ready_operation(self, query: ReadyQuery, *, deadline: float) -> ReadyReply:
+        """A caller uses a fresh private client for one bind/read/rebind sequence."""
+        if query.operation == "bind":
+            result = self._call("GET", READY_BIND, bootstrap=self.supervisor_generation is None, deadline=deadline)
+        else:
+            if not self.supervisor_generation or not self.worker_process_run_id or not self.worker_deployment_generation:
+                raise ReadyUnavailable()
+            result = self._call("GET", query.path(self.config.repository), worker_run=self.worker_process_run_id, worker_generation=self.worker_deployment_generation, deadline=deadline)
+        if result.http_status != 200 or result.result_code != "OK" or not valid_token(result.supervisor_generation):
+            raise ReadyUnavailable()
+        reply = decode_reply(
+            result.data,
+            query,
+            request_id=result.request_id,
+            repository=self.config.repository,
+            channel=self.config.channel,
+            process_run_id=self.worker_process_run_id,
+            deployment_generation=self.worker_deployment_generation,
+        )
+        self.supervisor_generation = result.supervisor_generation
+        self.worker_process_run_id = reply.process_run_id
+        self.worker_deployment_generation = reply.deployment_generation
+        return reply
 
     def observe_worker(self, nonce: str | None = None) -> WorkerNetworkResult:
         if not self._has_worker_identity():
@@ -301,7 +324,7 @@ class WorkerNetworkClient:
     def _unknown(result: WorkerNetworkResult) -> WorkerNetworkResult:
         return WorkerNetworkResult(result.http_status, "UNKNOWN", None, result.supervisor_generation, result.request_id)
 
-    def _call(self, method: str, target: str, document: dict[str, object] | None = None, *, bootstrap: bool = False, worker_run: str = "", worker_generation: str = "") -> WorkerNetworkResult:
+    def _call(self, method: str, target: str, document: dict[str, object] | None = None, *, bootstrap: bool = False, worker_run: str = "", worker_generation: str = "", deadline: float | None = None) -> WorkerNetworkResult:
         generation = "-" if bootstrap else self.supervisor_generation
         if generation is None:
             raise ValueError("read the signed Supervisor identity before making worker requests")
@@ -343,18 +366,29 @@ class WorkerNetworkClient:
         if worker_run or worker_generation:
             headers["X-AC-Worker-Process-Run-Id"] = worker_run
             headers["X-AC-Worker-Deployment-Generation"] = worker_generation
-        connection = http.client.HTTPConnection(self.config.address, self.config.port, timeout=5)
+        remaining = 5.0 if deadline is None else min(5.0, deadline - time.monotonic())
+        if remaining <= 0:
+            return WorkerNetworkResult(0, "UNKNOWN", None, generation, request_id)
+        connection = http.client.HTTPConnection(self.config.address, self.config.port, timeout=remaining)
+        timer = None
         try:
             connection.request(method, target, body=body if document is not None else None, headers=headers)
+            if deadline is not None and connection.sock is not None:
+                # An idle timeout alone does not bound a trickling response.
+                timer = threading.Timer(max(0, deadline - time.monotonic()), self._interrupt, args=(connection.sock,))
+                timer.daemon = True
+                timer.start()
             response = connection.getresponse()
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES or response.status not in {200, 202, 400, 401, 404, 409, 413, 422, 503}:
+                return WorkerNetworkResult(0, "UNKNOWN", None, generation, request_id)
+            if deadline is not None and (time.monotonic() > deadline or response.getheader("Content-Length") != str(len(raw)) or response.getheader("Transfer-Encoding") is not None):
                 return WorkerNetworkResult(0, "UNKNOWN", None, generation, request_id)
             signature_response = response.getheader("X-AC-Response-Signature", "")
             expected = response_mac(self.config.secret, request_id=request_id, generation=generation if generation != "-" else self._parse_generation(raw), body=raw)
             if not hmac.compare_digest(signature_response, expected):
                 return WorkerNetworkResult(response.status, "UNKNOWN", None, generation, request_id)
-            data = json.loads(raw)
+            data = json.loads(raw, object_pairs_hook=unique_object)
             if (
                 not isinstance(data, dict)
                 or data.get("schema_version") != 1
@@ -367,6 +401,13 @@ class WorkerNetworkClient:
                 or not isinstance(data.get("result_code"), str)
             ):
                 return WorkerNetworkResult(response.status, "UNKNOWN", None, generation, request_id)
+            if deadline is not None:
+                observed = data.get("observed_at")
+                if set(data) != {"schema_version", "request_id", "instance_id", "channel", "repository", "supervisor_generation", "result_code", "observed_at", "data"} or type(data["schema_version"]) is not int or not isinstance(observed, str):
+                    return WorkerNetworkResult(response.status, "UNKNOWN", None, generation, request_id)
+                instant = datetime.fromisoformat(observed)
+                if instant.utcoffset() != timedelta(0) or abs(instant.timestamp() - time.time()) > MAX_CLOCK_SKEW:
+                    return WorkerNetworkResult(response.status, "UNKNOWN", None, generation, request_id)
             payload = data.get("data")
             if payload is not None and not isinstance(payload, dict):
                 return WorkerNetworkResult(response.status, "UNKNOWN", None, generation, request_id)
@@ -376,7 +417,16 @@ class WorkerNetworkClient:
             # The caller must read back this SAME operation ID before retrying.
             return WorkerNetworkResult(0, "UNKNOWN", None, generation, request_id)
         finally:
+            if timer is not None:
+                timer.cancel()
             connection.close()
+
+    @staticmethod
+    def _interrupt(peer: socket.socket) -> None:
+        try:
+            peer.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     @staticmethod
     def _parse_generation(raw: bytes) -> str:

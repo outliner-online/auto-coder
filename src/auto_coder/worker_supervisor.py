@@ -24,7 +24,8 @@ from urllib.parse import urlencode
 
 from loguru import logger
 
-from .worker_network_protocol import valid_token
+from .ci_ready_protocol import READY_PATH
+from .worker_network_protocol import unique_object, valid_token
 from .worker_startup_failure import StartupLaunchBinding, observed_startup_failure, startup_failure_fact
 from .worker_supervisor_store import SupervisorStore, exclusive_runtime_owner
 from .worker_versions import PrepareIntent, WorkerVersionConfig, WorkerVersionError, WorkerVersionPreparer
@@ -163,6 +164,26 @@ class WorkerSupervisor:
         expected = {"schema_version": 1, "repository": self.config.repository, "channel": self.config.channel, "deployment_generation": worker.get("deployment_generation"), "process_run_id": worker.get("process_run_id"), "lifecycle_state": "stopped", "is_graceful_ready": True, "unsettled_count": 0}
         return all(value.get(key) == expected_value for key, expected_value in expected.items())
 
+    def ready_worker(self) -> dict[str, Any] | None:
+        """Read the atomically published child without reconciling or taking the lifecycle lock."""
+        state = self.store.read()
+        worker = state.get("worker")
+        if (
+            self._shutdown_requested
+            or state.get("stopped")
+            or state.get("launch_intent") is not None
+            or state.get("legacy_maintenance") is not None
+            or not isinstance(worker, dict)
+            or worker.get("stop_requested")
+            or worker.get("mode") == "release_maintenance"
+            or worker.get("binding_status") == "CONFLICT"
+            or "process_run_id" not in worker
+            or not valid_token(worker.get("deployment_generation"))
+            or not self._is_alive(worker)
+        ):
+            return None
+        return worker
+
     def worker_http(self, worker: dict[str, Any], method: str, target: str, body: bytes = b"", headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]] | None:
         """Read one bounded response from the actual, PID-verified worker socket."""
         connection = _UnixHTTPConnection(self.worker_socket)
@@ -183,7 +204,10 @@ class WorkerSupervisor:
             raw = response.read(256 * 1024 + 1)
             if len(raw) > 256 * 1024:
                 return None
-            value = json.loads(raw)
+            ready_request = target.startswith(READY_PATH + "?")
+            if ready_request and (response.getheader("Content-Length") != str(len(raw)) or response.getheader("Transfer-Encoding") is not None):
+                return None
+            value = json.loads(raw, object_pairs_hook=unique_object)
             producer_run = response.getheader("Auto-Coder-Process-Run-Id")
             producer_generation = response.getheader("Auto-Coder-Deployment-Generation")
             after = self._start_token(int(worker["pid"]))
@@ -199,7 +223,7 @@ class WorkerSupervisor:
             or not 1 <= len(producer_run) <= 128
             or producer_run == "unavailable"
             or worker.get("process_run_id") not in (None, producer_run)
-            or (target.startswith("/v1/observation?") and value.get("process_run_id") != producer_run)
+            or ((ready_request or target.startswith("/v1/observation?")) and value.get("process_run_id") != producer_run)
         ):
             return None
         return response.status, value

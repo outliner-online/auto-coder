@@ -9,6 +9,9 @@ import re
 import socket
 import stat
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +21,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from .build_provenance import observe_controller_artifact
+from .ci_ready import ReadyUnavailable, ci_ready_enabled
+from .ci_ready_protocol import READY_PATH, ReadyQuery, decode_reply
 from .consumer_identity import ConsumerIdentity
 from .deployment_channel import validate_repository_ownership
 from .entity_invalidation import ReevaluationOperationConflict, ReevaluationReceipt
@@ -25,6 +30,7 @@ from .health_monitor import get_health_monitor
 from .logger_config import get_logger
 from .pr_diagnostics import project_pr_diagnostics
 from .public_api import init_public_api, sanitize_text
+from .worker_network_protocol import valid_token
 
 logger = get_logger(__name__)
 
@@ -102,6 +108,10 @@ class WorkerManagementBridge:
         self.task: Optional[asyncio.Task[Any]] = None
         self._listener: Optional[socket.socket] = None
         self._owned_endpoint: Optional[tuple[int, int]] = None
+        self._ready_slot = threading.Lock()
+        # No thread is started until a read is admitted. Local waits never
+        # consume the default executor used by observation and lifecycle work.
+        self._ready_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ci-ready")
         self._register_routes()
 
     @property
@@ -143,8 +153,94 @@ class WorkerManagementBridge:
                 return self._error("invalid_request", "Request is invalid.", 422)
             return JSONResponse(await asyncio.to_thread(self.consumer_identity.observe))
 
+    def _ready_response(self, query: ReadyQuery, request_id: str) -> bytes:
+        """One bounded local read. No evaluation, invocation or operation queue."""
+        identity = self.identity
+        run = self.artifact.process_run_id
+        store = getattr(getattr(self.engine, "invalidations", None), "readiness", None)
+        if store is None:
+            raise ReadyUnavailable()
+
+        def check_worker() -> None:
+            if not ci_ready_enabled() or self.engine.invalidations.readiness is not store or not run or self.artifact.process_run_id != run or self.identity != identity or self.engine.lifecycle.value != "running" or not self.engine.startup_reconciled or not self.engine.daemon_serving:
+                raise ReadyUnavailable()
+
+        check_worker()
+        # The writer may have failed to initialize. Never fall back to a
+        # separately opened archive or a re-read of the environment.
+        reader = store.reader(identity.repository)
+        data: dict[str, object] = {
+            "schema_version": 1,
+            "operation": query.operation,
+            "request_id": request_id,
+            "repository": identity.repository,
+            "channel": identity.channel,
+            "process_run_id": run,
+            "deployment_generation": identity.deployment_generation,
+            "source_id": query.source_id,
+        }
+        if query.operation == "current":
+            assert query.event is not None
+            data.update(event=asdict(query.event), current=reader.current(query.source_id, query.event))
+        elif query.operation == "bind":
+            data["source_id"] = reader.watermark().source_id
+        else:
+            deadline = time.monotonic() + query.wait_ms / 1000
+            retries = (query.wait_ms + 99) // 100
+            for remaining_reads in range(retries, -1, -1):
+                page = reader.watermark() if query.operation == "watermark" else reader.read(query.source_id, query.after, query.limit)
+                data.update(source_id=page.source_id, watermark=page.watermark, events=[asdict(event) for event in page.events])
+                remaining = deadline - time.monotonic()
+                if page.events or remaining <= 0 or remaining_reads == 0:
+                    break
+                # Reject a gap immediately, including while waiting at an empty tail.
+                decode_reply(data, query, request_id=request_id, repository=identity.repository, channel=identity.channel)
+                time.sleep(min(remaining, 0.1))
+                check_worker()
+        check_worker()
+        decode_reply(data, query, request_id=request_id, repository=identity.repository, channel=identity.channel)
+        encoded = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+        if len(encoded) > MAX_DOCUMENT_BYTES:
+            raise ReadyUnavailable()
+        return encoded
+
+    def _register_ready_route(self) -> None:
+        @self.app.get(READY_PATH, include_in_schema=False)
+        async def ci_ready(request: Request) -> Response:
+            try:
+                query = ReadyQuery.parse(request.scope["query_string"].decode("ascii"), self.identity.repository)
+                (request_id,) = request.headers.getlist("Auto-Coder-Ready-Request-Id")
+                (run,) = request.headers.getlist("Auto-Coder-Ready-Process-Run-Id")
+                (generation,) = request.headers.getlist("Auto-Coder-Ready-Deployment-Generation")
+                if not valid_token(request_id) or generation != self.identity.deployment_generation or (run != self.artifact.process_run_id and not (query.operation == "bind" and run == "-")):
+                    return self._error("wrong_incarnation", "Worker identity does not match.", 409)
+            except (ValueError, TypeError):
+                return self._error("invalid_request", "Request is invalid.", 422)
+            if not self._ready_slot.acquire(blocking=False):
+                return self._error("ready_unavailable", "Readiness is unavailable.", 503)
+
+            def finished(result: asyncio.Future[bytes]) -> None:
+                self._ready_slot.release()
+                if not result.cancelled():
+                    result.exception()
+
+            try:
+                # A timed-out SQLite operation retains its single slot until it
+                # actually stops. It cannot fill the executor with waiting work.
+                try:
+                    pending = asyncio.get_running_loop().run_in_executor(self._ready_executor, self._ready_response, query, request_id)
+                except Exception:
+                    self._ready_slot.release()
+                    raise
+                pending.add_done_callback(finished)
+                encoded = await asyncio.wait_for(asyncio.shield(pending), timeout=1.5)
+                return Response(encoded, media_type="application/json")
+            except Exception:
+                return self._error("ready_unavailable", "Readiness is unavailable.", 503)
+
     def _register_routes(self) -> None:
         self._register_observation_routes()
+        self._register_ready_route()
 
         @self.app.get("/v1/pr-diagnostics", include_in_schema=False)
         async def pr_diagnostics(request: Request) -> Response:
@@ -382,6 +478,7 @@ class WorkerManagementBridge:
     async def close(self) -> None:
         if self.server is not None:
             self.server.should_exit = True
+        self._ready_executor.shutdown(wait=False, cancel_futures=True)
         if self.task is not None:
             result = await asyncio.gather(self.task, return_exceptions=True)
             if result and isinstance(result[0], BaseException):
