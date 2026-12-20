@@ -148,6 +148,14 @@ jobs:
         with:
           name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/source-plan
+      - name: Provision rootless probe input tests
+        run: |
+          if ! test -x /usr/bin/bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          test ! -u /usr/bin/bwrap
+          /usr/bin/bwrap --version
       - name: Prepare Python-only management test fixture
         run: uv run python scripts/prepare_management_test_image.py
       - name: Install Chromium

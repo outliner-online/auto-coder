@@ -1,0 +1,44 @@
+# Preparing private Python inputs for verification probes
+
+The internal `probe_input_runtime.prepare_inputs` context manager implements
+the `rootless-python-inputs-v1` preparation profile. This opt-in boundary
+remains separate from ordinary review. It accepts an admitted local Git
+repository, a full commit ID, exact UTF-8 Python bytes, a synthetic byte
+fixture and a controller-approved runtime digest. Keep paths, repository
+identity, invocation identity and runtime selection under controller control.
+
+Use a clean Debian 13 or Ubuntu 24.04 x86-64 runner with the system Python 3,
+its minimal and standard library packages, dpkg, libc-bin, Git and non-setuid
+[bubblewrap](https://github.com/containers/bubblewrap/blob/main/bwrap.xml).
+Run as an ordinary user with kernel and container permission for unprivileged
+user, mount, PID, IPC, UTS and network namespaces and private procfs mounts.
+The required source shards provision bubblewrap if missing. The real tests
+build a fresh runtime from distro Python files and their shared libraries.
+For a separate development fixture, choose a new directory outside the checkout.
+
+```sh
+uv run python scripts/prepare_probe_runtime.py "$HOME/probe-stdlib"
+uv run pytest -q tests/test_probe_input_runtime.py
+```
+
+Pin the printed tree digest from a trusted build. Keep that credential-free
+root immutable and private to the controller. The launcher copies and checks
+it before a read-only mount. The supported profile excludes third-party
+packages and host configuration. The controller reads committed Git blobs
+without checkout filters. Symlinks and submodules are unsupported. The
+snapshot at `/repo`, program and synthetic file under `/input` are read-only.
+Temporary files, home and cache use a private tmpfs. Bubblewrap supplies
+minimal devices and private procfs. No ambient environment or extra
+descriptors are passed through.
+
+The trusted isolated interpreter reports the invocation, repository, commit,
+profile and source, snapshot, runtime and synthetic digests before importing
+target code. Compare this receipt to the admitted work before one-shot
+release. A mismatched receipt consumes the release opportunity. The
+bootstrap closes the release pipe and executes the bytes it hashed.
+Exit the context to abort or clean up. Missing capabilities and invalid
+input preparation raise `InputsUnavailable` without a fallback.
+
+This receipt establishes input isolation only. Network attestation, resource
+limits, descendant settlement and admission policy need separate evidence.
+No worker, provider, native runner or host configuration changes are required.
