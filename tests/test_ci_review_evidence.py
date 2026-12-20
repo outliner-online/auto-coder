@@ -1209,6 +1209,44 @@ def test_container_checkout_6172(case):
     assert ordinary_checkout(job, log, repo, head, None, 6172) == (("synthetic_merge", merge) if case == "native" else ("unknown", ""))
 
 
+def test_ordinary_review_indexes_all_available_jobs_in_one_attempt(tmp_path):
+    """Replay the 58 complete and three skipped jobs of Outliner #6172."""
+    api = NativeCI()
+    api.jobs = [dict(api.jobs[0], id=100 + i, name=f"Matrix / {i}", conclusion="success" if i < 58 else "skipped") for i in range(61)]
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for i in reversed(range(58)):
+            bundle.writestr(f"{57 - i}_Matrix _ {i}.txt", f"start {i}\n" + "routine output\n" * 400 + f"unique execution {i}\n" + "done\n" * 1000)
+            bundle.writestr(f"Matrix _ {i}/1_step.txt", "duplicated step output")
+    api.archive = archive.getvalue()
+    paths = set()
+
+    def inspect(prompt, correction):
+        packet = _payload(prompt)["job_execution_evidence"]
+        assert packet["disposition"] == "complete" and len(packet["runs"]) == 1
+        run = packet["runs"][0]
+        assert (run["run_id"], run["run_attempt"], len(run["jobs"])) == ("10", 1, 61)
+        assert sum(len(job["log"]) for job in run["jobs"]) <= 4000
+        assert "unique execution" not in prompt and "duplicated step output" not in prompt
+        for i, job in enumerate(run["jobs"]):
+            assert (job["job_id"], job["name"]) == (100 + i, f"Matrix / {i}")
+            if i >= 58:
+                assert job["log_source"] == "skipped" and not job.get("search")
+                continue
+            assert job["log_source"] == "complete"
+            path = Path(job["search"]["path"])
+            paths.add(path)
+            assert path.stat().st_mode & 0o222 == 0
+            text = path.read_text()
+            assert f"unique execution {i}\n" in text and "duplicated step output" not in text
+        assert len(paths) == 58
+        assert not run["jobs"][57]["log"]
+
+    _review(api, tmp_path, inspect=inspect)
+    assert api.downloads == [(10, 1)] and api.run_reads == 2
+    assert paths and all(not path.exists() for path in paths)
+
+
 class ExactHeadReplayCI(NativeCI):
     """Five-run shape from #6172; only the primary run ID is historical.
 
