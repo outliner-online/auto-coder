@@ -96,3 +96,34 @@ trace scenarios are unchanged.
 The read-deferral correction adds a deferred `issue.dispatch.codex-cloud` result
 with `phase`, `reason` and `retry_at` facts. See the runnable production trace
 contract in [dashboard observability](../dashboard-observability.md).
+
+## Issue destination admission
+
+An implementation Issue may select an existing branch in its own work
+repository. Put one case-sensitive field at the beginning of a line.
+
+```text
+Target-Branch: release/R
+```
+
+Use a short Git branch name. Indented lines, quoted examples, fenced code,
+HTML comments and parent descriptions cannot select a destination. An empty
+or duplicate field, invalid name, missing branch or unverifiable GitHub
+response defers new work. Correct the field or restore access before the
+first binding. A tag, local checkout or revision expression alone cannot
+supply the required remote head.
+
+The ordinary adapter checks the adopted pair and uses the Issue dispatch
+database to bind the branch name once per repository and Issue. Without a
+field it retains the adopted implementation branch. Competing admissions
+read back the winning binding. Retries and subsequent body edits cannot
+retarget the Issue. The explicit head may advance. New targeted work waits
+while it is missing or unreadable. Previously issued effects retain their
+own identity. Pre-upgrade work without a binding requires reconciliation
+before applying an explicit declaration.
+
+The controller exposes the stored choice through
+`IssueDispatchGuard.bound_destination`. An explicit binding currently
+defers at the route boundary until local and cloud execution support
+destination verification. No fallback provider receives the work and the
+shared repository configuration remains unchanged.

@@ -20,8 +20,10 @@ from typing import Callable, Iterable, Optional
 
 from .cloud_manager import CloudManager, CloudTaskBinding
 from .cloud_run import CloudRun, CloudRunRepository
+from .issue_destination import IssueDestination, Selection, select_destination, verify_destination
 from .issue_provider_deferral import IssueProviderReadDeferral
 from .logger_config import get_logger
+from .util.gh_cache import GitHubClient
 
 logger = get_logger(__name__)
 
@@ -174,6 +176,16 @@ class IssueDispatchGuard:
     @staticmethod
     def _ensure_schema(connection: sqlite3.Connection) -> None:
         connection.execute("""
+            CREATE TABLE IF NOT EXISTS issue_destinations (
+                repository_owner TEXT NOT NULL COLLATE NOCASE,
+                repository_name TEXT NOT NULL COLLATE NOCASE,
+                issue_number INTEGER NOT NULL,
+                branch TEXT NOT NULL CHECK(length(branch)>0),
+                explicit INTEGER NOT NULL CHECK(explicit IN (0,1)),
+                PRIMARY KEY(repository_owner, repository_name, issue_number)
+            )
+            """)
+        connection.execute("""
             CREATE TABLE IF NOT EXISTS issue_dispatch_handoffs (
                 repository_owner TEXT NOT NULL,
                 repository_name TEXT NOT NULL,
@@ -225,6 +237,70 @@ class IssueDispatchGuard:
             identity.issue_number,
             identity.implementation_attempt_id,
         )
+
+    @staticmethod
+    def _destination_row(connection: sqlite3.Connection, identity: IssueAttemptIdentity) -> IssueDestination | None:
+        row = connection.execute("SELECT branch, explicit FROM issue_destinations WHERE repository_owner=? AND repository_name=? AND issue_number=?", IssueDispatchGuard._key(identity)[:3]).fetchone()
+        if row is None:
+            return None
+        return IssueDestination(Selection.SELECTED, row["branch"], bool(row["explicit"]))
+
+    def bound_destination(self, identity: IssueAttemptIdentity) -> IssueDestination | None:
+        """Read the durable Issue target without interpreting a later body edit."""
+        with self._connect() as connection:
+            return self._destination_row(connection, identity)
+
+    @staticmethod
+    def _has_prior_dispatch(connection: sqlite3.Connection, key: tuple[object, ...]) -> bool:
+        return (
+            connection.execute(
+                """
+            SELECT 1 FROM issue_dispatch_handoffs
+            WHERE repository_owner=? COLLATE NOCASE AND repository_name=? COLLATE NOCASE AND issue_number=?
+            UNION ALL SELECT 1 FROM legacy_issue_dispatch_ownership
+            WHERE repository_owner=? COLLATE NOCASE AND repository_name=? COLLATE NOCASE AND issue_number=? LIMIT 1
+        """,
+                (*key, *key),
+            ).fetchone()
+            is not None
+        )
+
+    def resolve_destination(self, identity: IssueAttemptIdentity, body: str, default: str, client: GitHubClient, retained_work: Callable[[], bool]) -> IssueDestination:
+        """Validate outside the write lock. A racing writer's selection always wins."""
+        try:
+            stored = self.bound_destination(identity)
+            repo = identity.full_repository_name
+            if stored is not None:
+                return verify_destination(client, repo, stored) if stored.explicit else stored
+            choice = select_destination(body, default)
+            if choice.state != Selection.SELECTED:
+                return choice
+            key = self._key(identity)[:3]
+            legacy = False
+            if choice.explicit:
+                with self._connect() as connection:
+                    legacy = self._has_prior_dispatch(connection, key)
+                legacy = legacy or bool(retained_work() or self._cloud_run_repository_factory(repo).list_for_issue(identity.issue_number) or self._cloud_manager_factory(repo).read_bindings_strict().get(str(identity.issue_number)))
+                if not legacy:
+                    choice = verify_destination(client, repo, choice)
+                    if choice.state != Selection.SELECTED:
+                        return choice
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                winner = self._destination_row(connection, identity)
+                if winner is None:
+                    if choice.explicit:
+                        if legacy or self._has_prior_dispatch(connection, key):
+                            return IssueDestination(Selection.UNAVAILABLE, diagnostic="Reconcile pre-upgrade implementation ownership before applying Target-Branch")
+                    connection.execute("INSERT INTO issue_destinations VALUES(?,?,?,?,?)", (*key, choice.branch, choice.explicit))
+                    winner = self._destination_row(connection, identity)
+                if winner is None:
+                    raise ValueError("Missing destination readback")
+            if winner.explicit and winner != choice:
+                return verify_destination(client, repo, winner)
+            return winner
+        except Exception as exc:
+            return IssueDestination(Selection.UNAVAILABLE, diagnostic=f"Issue destination could not be established ({type(exc).__name__})")
 
     def _result_from_row(self, connection: sqlite3.Connection, identity: IssueAttemptIdentity, row: sqlite3.Row, diagnostic: str = "") -> DispatchResult:
         stored_state = str(row["state"])
