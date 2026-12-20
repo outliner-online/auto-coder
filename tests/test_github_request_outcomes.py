@@ -355,7 +355,8 @@ def test_startup_drain_after_admission_releases_only_unsent_read():
     assert [item.delivery for item in observed] == [DeliveryCertainty.DEFINITELY_NOT_SENT, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, DeliveryCertainty.HTTP_RESPONSE_RECEIVED]
 
 
-def test_startup_auth_only_interrupts_owned_direct_reads(monkeypatch):
+@pytest.mark.parametrize("use_mount", [False, True])
+def test_startup_auth_only_interrupts_owned_direct_reads(monkeypatch, use_mount):
     from auto_coder.util.github_request_outcome import cancel_github_reads_when, instrument_github_client
 
     sent, admitted, observed, later = [], [], [], []
@@ -371,8 +372,13 @@ def test_startup_auth_only_interrupts_owned_direct_reads(monkeypatch):
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", sync_send)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", async_send)
+
     # A supplied adapter, even an HTTPTransport, may carry its own TLS policy.
-    supplied = httpx.Client(transport=httpx.HTTPTransport())
+    def mounted(request):
+        sent.append(("mounted", request.method))
+        return httpx.Response(200, json={})
+
+    supplied = httpx.Client(transport=httpx.HTTPTransport(), mounts={"https://api.github.com": httpx.MockTransport(mounted)} if use_mount else None)
     with instrument_github_client(None, subsystem="controller-auth", resolve_boundary_at_send=True) as owned, instrument_github_client(supplied, subsystem="controller-auth", resolve_boundary_at_send=True) as custom:
         try:
             configure_github_request_boundary(admitted.append, observed.append)
@@ -383,7 +389,7 @@ def test_startup_auth_only_interrupts_owned_direct_reads(monkeypatch):
             owned.get("https://api.github.com/app")
         finally:
             configure_github_request_boundary()
-    assert sent == [("async", "GET"), ("sync", "POST"), ("sync", "GET"), ("sync", "GET")]
+    assert sent == [("async", "GET"), ("sync", "POST"), ("mounted" if use_mount else "sync", "GET"), ("sync", "GET")]
     assert len(admitted) == len(observed) == 1
     assert admitted[0].attempt_id == observed[0].context.attempt_id
     assert [event.context.kind for event in later] == ["mutation", "read", "read"]
@@ -434,3 +440,84 @@ def test_startup_system_resolver_preserves_arguments_and_cannot_resume_after_dra
             assert not worker.is_alive()
     assert lookups == [(b"fixture.invalid", 443, socket.AF_INET, socket.SOCK_STREAM, 6, socket.AI_ADDRCONFIG)]
     assert continued == ([] if drain else [addresses])
+
+
+@pytest.mark.parametrize("route", ["held", "proxy", "excluded", "forward"])
+def test_startup_environment_proxy_route(monkeypatch, route):
+    import asyncio
+    import ssl
+
+    import httpcore
+
+    from auto_coder.util.github_request_outcome import cancel_github_reads_when, instrument_github_client
+
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    variable = "HTTP_PROXY" if route == "forward" else "HTTPS_PROXY"
+    monkeypatch.setenv(variable, "http://127.0.0.1:8123")
+    if route == "excluded":
+        monkeypatch.setenv("NO_PROXY", "127.0.0.2")
+    connections, writes, tls, observed, admitted = [], [], [], [], []
+    origin = "http://127.0.0.2" if route == "forward" else "https://127.0.0.2"
+    draining = False
+    cancelled = False
+
+    class Stream(httpcore.AsyncMockStream):
+        async def write(self, buffer, timeout=None):
+            if buffer:
+                writes.append(buffer.splitlines()[0])
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            tls.append((server_hostname, ssl_context.verify_mode, ssl_context.check_hostname))
+            return self
+
+        async def read(self, max_bytes, timeout=None):
+            nonlocal draining, cancelled
+            if route == "held":
+                draining = True
+                try:
+                    await asyncio.wait_for(asyncio.Event().wait(), 2)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+            return await super().read(max_bytes, timeout)
+
+    async def connect(self, host, port, **kwargs):
+        connections.append(("async", host, port))
+        replies = [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"]
+        if port == 8123 and route != "forward":
+            replies.insert(0, b"HTTP/1.1 200 Connection established\r\n\r\n")
+        return Stream(replies)
+
+    def sync_connect(self, host, port, **kwargs):
+        connections.append(("sync", host, port))
+        raise httpcore.ConnectError("synchronous route")
+
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", sync_connect)
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    with instrument_github_client(None, subsystem="controller-auth", api_origin=origin, resolve_boundary_at_send=True) as client:
+        monkeypatch.setenv(variable, "http://127.0.0.1:8124")
+        configure_github_request_boundary(admitted.append, observed.append)
+        try:
+            with cancel_github_reads_when(lambda _: draining, interrupt_in_flight=True):
+                url = origin + "/repos/org/changes/installation"
+                if route == "held":
+                    with pytest.raises(GitHubRequestError):
+                        client.get(url)
+                else:
+                    assert client.get(url).json() == {}
+        finally:
+            configure_github_request_boundary()
+    assert connections == ([("async", "127.0.0.2", 443)] if route == "excluded" else [("async", "127.0.0.1", 8123)])
+    assert len(admitted) == len(observed) == 1
+    assert admitted[0].attempt_id == observed[0].context.attempt_id
+    expected = [] if route == "excluded" else [b"CONNECT 127.0.0.2:443 HTTP/1.1"]
+    if route == "held":
+        assert cancelled and observed[0].delivery is DeliveryCertainty.INDETERMINATE
+    elif route == "forward":
+        expected = [b"GET http://127.0.0.2/repos/org/changes/installation HTTP/1.1"]
+    else:
+        assert tls == [("127.0.0.2", ssl.CERT_REQUIRED, True)]
+        expected.append(b"GET /repos/org/changes/installation HTTP/1.1")
+    assert writes == expected

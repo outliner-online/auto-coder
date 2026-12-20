@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
+from functools import partial
 from types import FrameType
 from typing import Iterator, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -160,9 +161,14 @@ def cancel_github_reads_when(predicate: Callable[[GitHubRequestContext], bool], 
         _interrupt_in_flight.reset(interrupt)
 
 
+def _startup_mint(context: GitHubRequestContext) -> bool:
+    # Credential checkout for startup inspection may stop only before send.
+    return _interrupt_in_flight.get() and context.subsystem == "controller-auth" and context.method == "POST" and context.endpoint_template == "/app/installations/{id}/access_tokens"
+
+
 def github_read_cancellation_requested(context: GitHubRequestContext) -> bool:
     predicate = _read_cancellation.get()
-    if context.kind != "read" or predicate is None:
+    if predicate is None or (context.kind != "read" and not _startup_mint(context)):
         return False
     try:
         return predicate(context)
@@ -549,9 +555,17 @@ class DiagnosticTransport(httpx.BaseTransport):
     """Instrument each actual send below hishel's caching controller."""
 
     def __init__(
-        self, transport: httpx.BaseTransport | None = None, admission_hook: AdmissionHook | None = None, observation_hook: ObservationHook | None = None, subsystem: str = "ghapi", api_origin: str = "https://api.github.com", *, resolve_boundary_at_send: bool = False, owned_default: bool = False
+        self,
+        transport: httpx.BaseTransport | None = None,
+        admission_hook: AdmissionHook | None = None,
+        observation_hook: ObservationHook | None = None,
+        subsystem: str = "ghapi",
+        api_origin: str = "https://api.github.com",
+        *,
+        resolve_boundary_at_send: bool = False,
+        read_factory: Callable[[], httpx.AsyncHTTPTransport] | None = None,
     ) -> None:
-        self._default_transport = transport is None or owned_default
+        self._read_factory = httpx.AsyncHTTPTransport if transport is None else read_factory
         self._transport = transport or httpx.HTTPTransport()
         self._admission_hook = admission_hook
         self._observation_hook = observation_hook
@@ -571,7 +585,8 @@ class DiagnosticTransport(httpx.BaseTransport):
         async def exchange() -> httpx.Response:
             nonlocal response
             if session.transport is None:
-                session.transport = httpx.AsyncHTTPTransport()
+                assert self._read_factory is not None
+                session.transport = self._read_factory()
             if github_read_cancellation_requested(context):
                 raise GitHubReadCancelled("Startup read interrupted before dispatch")
             wire = httpx.Request(request.method, request.url, headers=request.headers, stream=httpx.ByteStream(request.read()), extensions=request.extensions)
@@ -606,7 +621,7 @@ class DiagnosticTransport(httpx.BaseTransport):
             # Authentication clients can predate engine/governor construction.
             # Capture one pair per attempt, including its later body observation.
             admission, observation = boundary_hooks()
-            response = DiagnosticTransport(self._transport, admission, observation, self._subsystem, self._api_origin, owned_default=self._default_transport).handle_request(request)
+            response = DiagnosticTransport(self._transport, admission, observation, self._subsystem, self._api_origin, read_factory=self._read_factory).handle_request(request)
             response.extensions["auto_coder_observation_hook"] = observation
             return response
         origin, endpoint, repository, item = _safe_endpoint(request.url)
@@ -644,6 +659,8 @@ class DiagnosticTransport(httpx.BaseTransport):
 
         for preparation in range(3):
             context = GitHubRequestContext(operation_id, str(uuid.uuid4()), self._subsystem, origin, method, kind, endpoint, repository, item, "bypass" if strict_read else "normal", strict_read)
+            if _startup_mint(context) and github_read_cancellation_requested(context):
+                raise GitHubReadCancelled("Startup credential checkout interrupted before admission")
             try:
                 for guard in guards:
                     guard.prepare(request, context)
@@ -682,7 +699,7 @@ class DiagnosticTransport(httpx.BaseTransport):
         _access_event(context, "wire_start")
         logger.bind(github_request=asdict(context)).debug("github_request_diagnostic wire_attempt")
         try:
-            if self._default_transport and _interrupt_in_flight.get() and context.kind == "read":
+            if self._read_factory is not None and _interrupt_in_flight.get() and context.kind == "read":
                 # Only the synchronous pagination owner may reuse its loop.
                 # A copied context in another worker gets a one-shot session.
                 pages = _page_session.get()
@@ -758,6 +775,20 @@ def github_http_client(
     )
 
 
+class _OwnedClient(httpx.Client):
+    """Pair each HTTPX-selected environment route with the same async options."""
+
+    def __init__(self) -> None:
+        self.proxy_reads: dict[httpx.BaseTransport, Callable[[], httpx.AsyncHTTPTransport]] = {}
+        super().__init__(timeout=30)
+
+    def _init_proxy_transport(self, proxy: httpx.Proxy, *args, **options) -> httpx.BaseTransport:
+        transport = super()._init_proxy_transport(proxy, *args, **options)
+        options["proxy"] = proxy
+        self.proxy_reads[transport] = partial(httpx.AsyncHTTPTransport, *args, **options)
+        return transport
+
+
 def instrument_github_client(
     client: httpx.Client | None,
     *,
@@ -765,20 +796,21 @@ def instrument_github_client(
     api_origin: str = "https://api.github.com",
     resolve_boundary_at_send: bool = False,
 ) -> httpx.Client:
-    """Only our own default direct route can switch to cancellable reads."""
-    owned_default = client is None
+    """Leave injected transports intact, including caller-supplied mounts."""
+    proxy_reads = None
     if client is None:
-        client = httpx.Client(timeout=30)
+        client = _OwnedClient()
+        proxy_reads = client.proxy_reads
     transport = getattr(client, "_transport", None)
     if transport is None or not hasattr(transport, "handle_request"):
         return client
     admission, observation = boundary_hooks()
-    client._transport = DiagnosticTransport(transport, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send, owned_default=owned_default)  # type: ignore[attr-defined]
+    client._transport = DiagnosticTransport(transport, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send, read_factory=httpx.AsyncHTTPTransport if proxy_reads is not None else None)  # type: ignore[attr-defined]
     # httpx may install environment-proxy transports as URL mounts.  They are
     # equally real wire routes and therefore must not bypass admission.
     for pattern, mounted in list(getattr(client, "_mounts", {}).items()):
         if mounted is not None and hasattr(mounted, "handle_request"):
-            client._mounts[pattern] = DiagnosticTransport(mounted, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send)  # type: ignore[attr-defined]
+            client._mounts[pattern] = DiagnosticTransport(mounted, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send, read_factory=proxy_reads[mounted] if proxy_reads is not None else None)  # type: ignore[attr-defined]
 
     def observe(response: httpx.Response) -> None:
         outcomes = _wire_outcomes()

@@ -67,11 +67,19 @@ Ordinary workers and capacity refill retain their existing dispatch checks and
 deferral reasons. Periodic reconciliation continues to offload routing and
 parent settlement directly with their original arguments.
 
-During startup, direct controller authentication reads on the default client
+During startup, controller authentication reads on the default client
 also participate in cancellation, including discovery of the specification
 repository's App installation. Each attempt keeps its admitting governor's
-observation hook. Token minting remains a synchronous mutation. Supplied
-clients and proxy mounts retain their configured transports.
+observation hook. HTTPX selects the route, including environment proxies and
+NO_PROXY exclusions. Owned proxy reads use the same proxy and TLS options
+as the synchronous route. Supplied clients retain their configured transports
+and mounts.
+
+Drain stops a new startup credential mint before admission or releases its
+unsent reservation if admission has just finished. Once dispatched, the mint
+remains synchronous and its result is processed normally. The offline tests in
+`tests/test_github_request_outcomes.py` and `tests/test_github_controller_auth.py`
+cover proxy routing, discovery acceptance, admission and an in-flight mint.
 
 On the standard asyncio loop, the startup read runs only the blocking system
 hostname lookup on a daemon thread. It passes the original resolver arguments
