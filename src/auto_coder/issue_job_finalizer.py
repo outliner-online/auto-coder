@@ -16,6 +16,7 @@ from .checkout_lock import checkout_lock
 from .git_branch import git_commit_with_retry
 from .git_commit import git_push
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .issue_destination import implementation_branch, require_pr_destination
 from .issue_job_workspace import IssueJobWorkspaceProducer
 from .issue_publication_recovery import IssuePublicationRecovery, recovery_evidence, retained_recovery, validate_publication_receipts, validate_recovery, validate_request
 from .local_job_handoff import (
@@ -314,7 +315,11 @@ class IssueJobFinalizer:
                 "pending",
                 diagnostic="recorded specification repository pair conflicts with the exact pair admitted for the durable job; publication is deferred",
             )
-        if specification_pair.implementation.canonical_name.casefold() != record.repository.casefold() or specification_pair.implementation.target_branch != record.implementation_target_branch:
+        try:
+            expected_branch = implementation_branch(specification_pair.implementation, record.target_number)
+        except ValueError as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=str(exc))
+        if specification_pair.implementation.canonical_name.casefold() != record.repository.casefold() or expected_branch != record.implementation_target_branch:
             return IssuePublicationResult(
                 job_id,
                 "pending",
@@ -676,6 +681,10 @@ class IssueJobFinalizer:
                 validate_publication_receipts(self._store, record, recovery.pr_number)
             except Exception as exc:
                 return IssuePublicationResult(job_id, "pending", diagnostic=f"Recovery changed before association: {exc}", pending_reason=PublicationPendingReason.RECOVERY_UNAVAILABLE)
+        try:
+            require_pr_destination(self._github, record.repository, record.target_number, pr_number, record.implementation_target_branch, head_ref=record.work_branch, head_repository=record.repository, role=reservation.binding)
+        except ValueError as exc:
+            return self._pending(claim, "pr_binding", str(exc), "indeterminate")
         confirmed_binding = binding_store.confirm(
             reservation.binding.binding_id,
             pr_number,

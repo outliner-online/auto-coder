@@ -60,3 +60,18 @@ obsolete resumption rather than claiming a new merge. Run
 `bash scripts/test.sh tests/test_terminal_pr_resumption.py` for same/changed-head,
 closed/merged, pending/merge resumption, retained live execution, durable removal
 from due work, and mounted detail projection regressions.
+
+## Destination checks on a fresh send
+
+For an [implementation role with an explicit Issue destination](workflow-pr-role-bindings.md#explicit-issue-destinations),
+the controller checks the live PR base and work head at the final authorization
+of a new approval or merge. This applies after review discovery, on fallback
+attempts and after scheduler restart. A same-head change to a different branch,
+missing identity or unavailable evidence leaves the operation unresolved.
+A later attempt must pass the normal ownership, review and CI gates again.
+
+GitHub can change the base after authorization. When a response is lost, the
+controller can retain the native merge receipt for the exact PR and head
+without sending another merge. A different base prevents successful Issue
+delivery. A squash result may have a different commit ID, and subsequent
+commits on the same named branch do not invalidate delivery.

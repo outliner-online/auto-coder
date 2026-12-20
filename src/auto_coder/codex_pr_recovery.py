@@ -254,6 +254,23 @@ class CodexPRRecoveryMonitor:
             finally:
                 self._next_due[run.task_id] = self.now() + self.poll_interval
 
+    def _verify_candidate(self, run: CloudRun, number: int, *, closed: bool) -> None:
+        from .issue_destination import require_pr_destination
+        from .workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+
+        role = WorkflowPrBindingRepository(run.repo_name).get_active(run.issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=run.repo_name).binding
+        require_pr_destination(
+            getattr(self.observations, "github", None),
+            run.repo_name,
+            run.issue_number,
+            number,
+            run.base_branch,
+            head_ref=run.publication_head_ref,
+            head_repository=run.publication_head_repository,
+            role=role,
+            expected_state="closed" if closed else "open",
+        )
+
     async def _poll(self, run: CloudRun, shutdown: asyncio.Event) -> None:
         record = self.store.get(run.repo_name, run.task_id)
         # Initial publication recovery ends once the durable queue owns the PR,
@@ -266,6 +283,13 @@ class CodexPRRecoveryMonitor:
             return
         pr = observation.pull_request
         if pr.presence in {PullRequestPresence.PR_PRESENT, PullRequestPresence.PREVIOUSLY_PUBLISHED} and pr.number:
+            try:
+                await asyncio.to_thread(self._verify_candidate, run, pr.number, closed=pr.presence is PullRequestPresence.PREVIOUSLY_PUBLISHED)
+            except ValueError as exc:
+                logger.warning("Deferring Codex PR handoff for {}#{}: {}", run.repo_name, run.issue_number, exc)
+                return
+            if not self._current_run(run):
+                return
             if record is None or record.state is not RecoveryOutcome.PR_OBSERVED:
                 if not self.store.save_observation(run, RecoveryOutcome.PR_OBSERVED, pr_number=pr.number):
                     self.store.transition(run, RecoveryOutcome.PR_OBSERVED, pr_number=pr.number)

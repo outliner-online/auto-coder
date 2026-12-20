@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol
 
+from .issue_destination import implementation_branch
 from .specification_artifact import canonical_specification_path
 from .specification_candidate_publication import _checkout_objects, _git
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore
@@ -167,7 +168,16 @@ class CleanupStore:
             raise CleanupConflict("The recorded last adoption does not identify this terminal work and canonical path")
         if decision.kind == "delivered":
             target = decision.target
-            if not adopted or not target or target.kind not in {"pr", "no_change"} or not _commit(decision.result_sha) or not target.verification_id or target.repository != pair.implementation.canonical_name or target.branch != pair.implementation.target_branch or not _commit(target.sha):
+            if (
+                not adopted
+                or not target
+                or target.kind not in {"pr", "no_change"}
+                or not _commit(decision.result_sha)
+                or not target.verification_id
+                or target.repository != pair.implementation.canonical_name
+                or target.branch != implementation_branch(pair.implementation, issue)
+                or not _commit(target.sha)
+            ):
                 raise CleanupConflict("The terminal product delivery lacks its attributable revision")
             if target.kind == "no_change" and (target.sha != decision.result_sha or target.pr_number is not None or target.binding_id) or target.kind == "pr" and (type(target.pr_number) is not int or not target.binding_id):
                 raise CleanupConflict("The terminal implementation disposition is inconsistent")

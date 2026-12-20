@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from .issue_destination import implementation_branch
 from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _Issue, _link
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
@@ -250,7 +251,7 @@ class _FamilyReceipts:
             if previous.pair != self.plan.pair or previous.root.native_id != self.plan.root.native_id or previous.member(number) != self.plan.member(number) or not _FamilyReceipts(self.work, previous).owns_group(number):
                 return False
         target = terminal.target
-        if not target or target.repository.casefold() != self.repository.casefold() or target.branch != self.plan.pair.implementation.target_branch or not target.verification_id:
+        if not target or target.repository.casefold() != self.repository.casefold() or target.branch != implementation_branch(self.plan.pair.implementation, number) or not target.verification_id:
             return False
         return (target.kind == "no_change" and terminal.result_sha == target.sha) or (target.kind == "pr" and bool(target.binding_id and target.pr_number and terminal.result_sha))
 

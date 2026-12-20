@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .issue_destination import implementation_branch
 from .prompt_loader import render_prompt
 
 if TYPE_CHECKING:
@@ -77,7 +78,12 @@ def require_cloud_issue_receipt(run, github=None) -> None:
         raise ManagedContractUnavailable("The historical cloud task has no adopted specification and admitted execution")
     resolver = ManagedImplementationContracts(github)
     baseline = resolver.admitted_baseline(run.repo_name, run.issue_number)
-    if (baseline.adoption_id, baseline.pair.implementation.target_branch, baseline.pair.specification.canonical_name, baseline.pair.specification.target_branch) != (run.adoption_id, run.base_branch, run.specification_repository, run.specification_branch):
+    if (baseline.adoption_id, implementation_branch(baseline.pair.implementation, run.issue_number, guard=resolver.dispatch_guard), baseline.pair.specification.canonical_name, baseline.pair.specification.target_branch) != (
+        run.adoption_id,
+        run.base_branch,
+        run.specification_repository,
+        run.specification_branch,
+    ):
         raise ManagedContractUnavailable("The cloud task no longer owns its adopted specification and product target")
     resolver.work.pin_implementation_attempt(baseline, run.implementation_attempt, run.implementation_incarnation, require_existing=True)
     from .issue_dispatch import IssueAttemptIdentity
@@ -100,3 +106,7 @@ def require_cloud_issue_receipt(run, github=None) -> None:
         run.specification_branch,
     ):
         raise ManagedContractUnavailable("The cloud task has no matching retained product publication role")
+    if role.explicit_destination:
+        from .issue_destination import retained_destination
+
+        retained_destination(run.repo_name, run.issue_number, guard=resolver.dispatch_guard, role=role)

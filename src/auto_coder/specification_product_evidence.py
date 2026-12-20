@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from .ci_observation import CIConclusion, WorkflowObservation
 from .github_ci_observer import read_revision_ci_facts
 from .hosted_issue_gate import HostedJob, require_current
+from .issue_destination import implementation_branch
 from .specification_candidate_checks import pending_required_checks
 from .util.gh_cache import GitHubClient
 
@@ -43,7 +44,7 @@ class ProductRevision:
 def product_branch(github: GitHubClient, contract: ManagedImplementationContract) -> ProductRevision:
     adopted = contract.adoption
     product = adopted.pair.implementation
-    repo, branch = product.canonical_name, product.target_branch
+    repo, branch = product.canonical_name, implementation_branch(product, adopted.issue_number)
     owner, name = repo.split("/")
     api = github.api_for(repo, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
     identity = api.repos.get(owner, name)
@@ -61,6 +62,7 @@ def product_pr(github: GitHubClient, contract: ManagedImplementationContract, nu
     binding, adopted = contract.binding, contract.adoption
     product, spec = adopted.pair.implementation, adopted.pair.specification
     repo = product.canonical_name
+    branch = implementation_branch(product, adopted.issue_number)
     if binding is None or (binding.purpose, binding.state, binding.members, binding.repository, binding.pr_number, binding.implementation_repository, binding.target_branch, binding.specification_repository, binding.specification_branch) != (
         "implementation",
         "confirmed",
@@ -68,7 +70,7 @@ def product_pr(github: GitHubClient, contract: ManagedImplementationContract, nu
         repo,
         number,
         repo,
-        product.target_branch,
+        branch,
         spec.canonical_name,
         spec.target_branch,
     ):
@@ -80,14 +82,14 @@ def product_pr(github: GitHubClient, contract: ManagedImplementationContract, nu
         pr.get("number") != number
         or pr.get("state") != "open"
         or pr.get("merged") is not False
-        or base.get("ref") != product.target_branch
+        or base.get("ref") != branch
         or base_repo.get("full_name") != repo
         or (product.repository_id is not None and base_repo.get("id") != product.repository_id)
         or head.get("ref") != binding.head_ref
         or not product.matches_pr_head(binding.head_repository, head_repo)
     ):
         raise ValueError("Native product PR no longer identifies the registered open head and base")
-    return ProductRevision(repo, adopted.issue_number, product.target_branch, full_sha(head.get("sha")), full_sha(base.get("sha")), number, binding.binding_id), pr
+    return ProductRevision(repo, adopted.issue_number, branch, full_sha(head.get("sha")), full_sha(base.get("sha")), number, binding.binding_id), pr
 
 
 def check_product_navigation(contract: ManagedImplementationContract, pr: Mapping) -> None:

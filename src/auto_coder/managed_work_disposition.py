@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .issue_destination import implementation_branch
 from .specification_product_evidence import full_sha
 from .specification_product_merge import ProductMergePolicy, product_merge_policy
 from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
@@ -167,7 +168,7 @@ class ManagedWorkDisposition:
                 or binding.implementation_repository != owner
                 or binding.purpose != WorkflowPrPurpose.IMPLEMENTATION.value
                 or binding.state != "confirmed"
-                or binding.target_branch != pair.implementation.target_branch
+                or binding.target_branch != implementation_branch(pair.implementation, issue)
                 or binding.specification_repository != pair.specification.canonical_name
                 or binding.specification_branch != pair.specification.target_branch
             ):

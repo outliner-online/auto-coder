@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterator
 
+from .issue_destination import implementation_branch
 from .objective_evidence import submitted_native_issue_id
 from .specification_artifact import canonical_specification_path
 from .specification_candidate_state import CandidateIdentity, CandidateTicket
@@ -739,7 +740,7 @@ class WorkStateStore:
             work = self._work(db, *key)
             if work.terminal or work.hold or work.reservation or not work.adopted or work.adopted.adoption_id != adoption_id:
                 raise WorkConflict("Finalization requires the current adopted baseline and no hold, reservation or terminal disposition")
-            if target.branch != work.adopted.pair.implementation.target_branch:
+            if target.branch != implementation_branch(work.adopted.pair.implementation, issue_number):
                 raise WorkConflict("Finalization target branch differs from the admitted product branch")
             db.execute("INSERT INTO finalizations(request,token,repo,issue,adoption,target,state) VALUES(?,?,?,?,?,?,'reserved')", (request_id, uuid.uuid4().hex, *key, adoption_id, _encoded(asdict(target))))
             db.execute("UPDATE work SET reservation=?,generation=generation+1 WHERE repo=? AND issue=?", (request_id, *key))

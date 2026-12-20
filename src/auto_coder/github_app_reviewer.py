@@ -896,6 +896,15 @@ class GitHubAppReviewer:
             refused = new_effect_refusal()
             if refused is not None:
                 return refused
+            if event == "APPROVE":
+                from .issue_destination import require_review_destination
+
+                try:
+                    require_review_destination(repo_name, pr_number, validated_head_sha, lambda: self._request("GET", f"/repos/{repo_name}/pulls/{pr_number}", token).json())
+                except ValueError as exc:
+                    if effective_ledger is not None and unrooted_blocker_ids:
+                        effective_ledger.reject_publication_intent(self._api_url, repo_name, pr_number, intent_id, reason=str(exc))
+                    return ReviewPublicationResult(False, event, str(exc), policy_refusal=True, definitely_not_sent=not effect_entered)
             diagnostic_key = None
             # The ordinary publication path already resolved this App via /app.
             # Bind only standalone diagnostics, never reviews creating threads.

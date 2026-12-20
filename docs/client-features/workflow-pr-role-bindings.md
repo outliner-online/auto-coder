@@ -99,3 +99,21 @@ Both durable publication checkpoints must be confirmed before the publisher is
 entered. Reconciliation also reads the observed base and head repositories and
 refs; a marked PR with coordinates that contradict the reservation remains
 pending and cannot acquire implementation-slot membership.
+
+## Explicit Issue destinations
+
+An implementation reservation records whether it was made for an explicit
+[Issue destination](ordinary-issue-provider-adapter-composition.md#issue-destination-admission).
+This survives a restart even if the declared name was the repository default.
+The controller reads the original repository and Issue binding again before
+accepting the PR. A lost or contradictory binding on such a role stops
+confirmation. Earlier roles without this flag still use any explicit binding
+that exists. An unavailable lookup leaves the decision pending.
+
+For targeted work, native GitHub metadata must identify the PR number, base
+repository and branch, and the independently attributed work head. This applies
+to a create response, a recovered local publication and a cloud handoff,
+including a previously closed PR. PR prose alone cannot confer this role.
+The selected product branch also governs verification, finalization and
+settlement. The adopted repository pair and the specification branch stay
+unchanged. Specification and cleanup PRs retain their own roles.

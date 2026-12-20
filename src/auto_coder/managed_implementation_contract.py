@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .issue_destination import implementation_branch, retained_destination
 from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 from .issue_stage_routing import ImplementationRetryRequest
 from .prompt_loader import render_prompt
@@ -299,7 +300,7 @@ class ManagedImplementationContracts:
         base, head = pr["base"], pr["head"]
         if product.repository_id is not None and base["repo"].get("id") != product.repository_id:
             raise ManagedContractUnavailable("The native Claude product repository differs from the adopted target")
-        if (binding.repository, binding.target_branch, binding.specification_repository, binding.specification_branch) != (product.canonical_name, product.target_branch, pair.specification.canonical_name, pair.specification.target_branch):
+        if (binding.repository, binding.target_branch, binding.specification_repository, binding.specification_branch) != (product.canonical_name, implementation_branch(product, issue, guard=self.dispatch_guard, role=binding), pair.specification.canonical_name, pair.specification.target_branch):
             raise ManagedContractUnavailable("The reserved Claude product target differs from the adopted repository pair")
         _object_id(head.get("sha"))
         confirmed = ledger.confirm(binding.binding_id, pr["number"], repository=base["repo"]["full_name"], target_branch=base["ref"], head_repository=head["repo"]["full_name"], head_ref=head["ref"])
@@ -333,8 +334,15 @@ class ManagedImplementationContracts:
                     raise ManagedContractUnavailable("Native product PR identity is missing or ambiguous")
                 native = (base_ref, head_name.casefold(), head_ref)
                 matching = [b for b in pending if (b.target_branch, b.head_repository.casefold(), b.head_ref) == native]
-                if not matching and any(b.head_repository.casefold() == head_name.casefold() and b.head_ref == head_ref and b.publication_attempt.startswith("claude-routine:") for b in pending):
-                    raise ManagedContractUnavailable("The reserved Claude product branch targets a different base")
+                if not matching:
+                    for pending_role in pending:
+                        if pending_role.head_repository.casefold() != head_name.casefold() or pending_role.head_ref != head_ref:
+                            continue
+                        if pending_role.publication_attempt.startswith("claude-routine:"):
+                            raise ManagedContractUnavailable("The reserved Claude product branch targets a different base")
+                        target = retained_destination(repository, pending_role.members[0], guard=self.dispatch_guard, role=pending_role)
+                        if target and target.explicit:
+                            raise ManagedContractUnavailable("The reserved product branch targets a different base")
                 if matching:
                     if len(matching) == 1 and matching[0].publication_attempt.startswith("codex-cloud:"):
                         from .cloud_run import CloudRunRepository
@@ -367,7 +375,7 @@ class ManagedImplementationContracts:
         pair = contract.adoption.pair
         if (b.repository, b.target_branch, b.implementation_repository, b.specification_repository, b.specification_branch) != (
             pair.implementation.canonical_name,
-            pair.implementation.target_branch,
+            implementation_branch(pair.implementation, b.members[0], guard=self.dispatch_guard, role=b),
             pair.implementation.canonical_name,
             pair.specification.canonical_name,
             pair.specification.target_branch,

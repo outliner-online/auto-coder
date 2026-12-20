@@ -92,11 +92,11 @@ class Wham:
         return FollowUpDeliveryResult(self.outcome, 202 if self.outcome is FollowUpDeliveryOutcome.DELIVERED else 400)
 
 
-def setup(tmp_path: Path, outcome: FollowUpDeliveryOutcome = FollowUpDeliveryOutcome.DELIVERED):
+def setup(tmp_path: Path, outcome: FollowUpDeliveryOutcome = FollowUpDeliveryOutcome.DELIVERED, *, destination=None):
     run = CloudRun("owner/repo", 1864, 3, "codex-cloud", TASK, "codex-prod", "env-prod", "main")
     from tests.issue_execution_support import admitted_cloud_run
 
-    github, run = admitted_cloud_run(run)
+    github, run = admitted_cloud_run(run, destination=destination)
     runs = CloudRunRepository("owner/repo", tmp_path / "runs.json")
     runs.save(run)
     observations = Observations(run)
