@@ -9,6 +9,7 @@ from auto_coder.tested_source_refs import TestedSourcePublisher
 
 from .beta_runtime_smoke import SmokeProfile
 from .child_lifecycle import write_management_drain_receipt
+from .event_delivery import configured_delivery
 from .event_subscriptions import SubscriptionService
 from .identity import FirebaseOperatorIdentity, IdentityConfig
 from .mcp_resource import ManagementTool, create_mcp_resource
@@ -59,9 +60,11 @@ def create_management_app(
         settings, grants, clients, self_update_source_authority=self_update_source_authority, retained_journal=selected_retained, beta_acceptance_source=beta_acceptance_source, beta_acceptance_publisher=beta_acceptance_publisher, beta_acceptance_profile=beta_acceptance_profile
     )
     try:
-        subscriptions = event_factory(runtime) if event_factory else None
+        delivery = configured_delivery(runtime) if event_factory is None else None
+        subscriptions = event_factory(runtime) if event_factory else (delivery.service if delivery else None)
     except Unavailable:
         # A failed optional event store must not disrupt existing tools.
+        delivery = None
         subscriptions = None
     mcp, resource = create_mcp_resource(settings, grants, (*tools, *runtime.tool_registrations()), identity_observer=runtime.observe_authenticated_identity, event_subscriptions=subscriptions)
 
@@ -74,9 +77,13 @@ def create_management_app(
                 try:
                     await runtime.dispatcher.drain()
                     runtime.self_update.startup_reconciled = True
+                    if delivery:
+                        delivery.start()
                     yield
                 finally:
                     runtime.self_update.startup_reconciled = False
+                    if delivery:
+                        await delivery.stop()
                     await runtime.stop_monitor()
                     await runtime.dispatcher.stop()
         finally:

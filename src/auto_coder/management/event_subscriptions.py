@@ -10,7 +10,7 @@ from typing import Protocol
 
 from auto_coder.operating_policy import ActionClass
 
-from .action_scopes import READ_SCOPE, AcceptedAuthority
+from .action_scopes import READ_SCOPE, AcceptedAuthority, PendingAuthorityStatus
 from .event_callback import MAX_ROTATION_SECONDS, validate_callback_url, validate_signing_secret
 from .event_subscription_store import DeliverySubscription, StoredSubscription, Subscription, SubscriptionStore
 from .mcp_runtime_tools import ManagementRuntime, ResolvedWorker
@@ -153,6 +153,22 @@ class SubscriptionService:
     def active(self, target_id: str, *, after: str = "", limit: int = 100) -> tuple[Subscription, ...]:
         """Page unexpired descriptors. Only authorize() may release delivery keys."""
         return self.store.active(target_id, after, limit)
+
+    def may_read_decisions(self, sub: Subscription) -> bool:
+        """Skip private reads for locally revoked or remapped subscriptions.
+
+        This prefilter never authorizes a send. Only authorize() rechecks the
+        external account and releases a signing key.
+        """
+        try:
+            revision, record = self.store.read(sub.subscription_id)
+            if revision != sub.revision or record is None or record.descriptor() != sub:
+                return False
+            if self._target(sub.target_id) != (sub.repository, record.binding):
+                return False
+            return self.grants.check_pending_authority(record.owner, (READ_SCOPE,)).status is PendingAuthorityStatus.PERMITTED
+        except OAuthError:
+            return False
 
     def authorize(self, subscription_id: str, revision: int) -> DeliverySubscription | None:
         """Recheck the original authority and exact revision immediately before a send."""
