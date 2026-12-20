@@ -180,7 +180,8 @@ def management_register_successor(repo: str, prior: int, issue: int, request_id:
 @click.option("--request-id", required=True)
 @click.option("--group", "group_values", multiple=True, metavar="N[,N...]", help="Specify the exact children for each specification PR. Repeat to partition the entire family.")
 @click.option("--expected-plan", help="Current plan ID for an explicit change of the submitted family.")
-def management_submit_work(repo: str, issue: int, request_id: str, group_values: tuple[str, ...], expected_plan: str | None) -> None:
+@click.option("--recover-tracking-parent", is_flag=True, help="Recover an unstarted root-only submission with --expected-plan.")
+def management_submit_work(repo: str, issue: int, request_id: str, group_values: tuple[str, ...], expected_plan: str | None, recover_tracking_parent: bool) -> None:
     """Submit a standalone Issue or the direct children of a tracking Issue."""
     import json
     from dataclasses import asdict
@@ -199,7 +200,7 @@ def management_submit_work(repo: str, issue: int, request_id: str, group_values:
         groups.append(tuple(sorted(int(n) for n in numbers)))
     try:
         workflow = ManagedSpecificationWorkflow(create_controller_client(repo), AutomationConfig(repo_name=repo))
-        submission = workflow.submit(repo, issue, request_id, groups=tuple(groups) if groups else None, expected_plan_id=expected_plan, capture_submission=True)
+        submission = workflow.submit(repo, issue, request_id, groups=tuple(groups) if groups else None, expected_plan_id=expected_plan, capture_submission=True, recover_tracking_parent=recover_tracking_parent)
     except FamilyBlocked as exc:
         raise click.ClickException("Submission blocked: " + redact_string(str(exc))) from exc
     except FamilyDeferred as exc:

@@ -470,3 +470,45 @@ Product reconciliation still sees the family.
 Reopening or replaying the old request does not authorize a draft. Submit the
 open root again with a new request ID and the exact prior plan ID using
 `--expected-plan`. Existing ownership, review and delivery checks still apply.
+
+## Recover a tracking parent recorded before its child links existed
+
+Use this operation only when a tracking Issue was accepted as a standalone
+plan before its native links were complete. Run the management CLI with a
+controller identity whose repository administrator permission GitHub can
+verify. Supply a fresh request ID and the exact active plan ID.
+
+```sh
+auto-coder management submit-work --repo org/product --issue 12 \
+  --expected-plan "$PLAN_ID" --request-id recover-12 --recover-tracking-parent
+```
+
+The original and live parent must each have the following three sections in
+order. Begin Coordination with “Tracking only.” or “Tracking only;” and list
+every child once as an unchecked item with a local Issue number and title.
+
+```md
+## Objective
+Deliver the shared outcome.
+
+## Coordination
+Tracking only. Each child owns its implementation contract.
+
+## Children
+- [ ] #17 First change
+- [ ] #19 Dependent change
+```
+
+Keep all members open. Each child must declare its native parent with
+`Parent-Issue:`. Complete the native links and reconcile sibling prerequisites
+before running the command. Recovery reads the graph without editing GitHub
+relationships. An unverifiable pair, changed identity, missing candidate
+database, publication evidence, active claim, or product work prevents recovery.
+
+The controller retains the original request, plan and group history. It
+replaces the empty root work entry with tracking authority and starts ordinary
+specification processing for the children. Adoption and delivery prerequisites
+still control implementation. After acceptance, repeat the exact command to
+resume interrupted publication. If acceptance never completed, check the
+current plan before using a new request ID. Automatic intake and ordinary
+revisions cannot perform this conversion.

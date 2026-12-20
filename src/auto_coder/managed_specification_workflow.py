@@ -85,10 +85,19 @@ class ManagedSpecificationWorkflow:
         groups: tuple[tuple[int, ...], ...] | None = None,
         expected_plan_id: str | None = None,
         capture_submission: bool = False,
+        recover_tracking_parent: bool = False,
     ) -> FamilySubmission:
+        if recover_tracking_parent:
+            from .tracking_recovery import authorize_recovery
+
+            if not capture_submission or not expected_plan_id:
+                raise FamilyBlocked("Tracking recovery requires management submission and --expected-plan")
+            authorize_recovery(self.github, repository)
         if capture_submission:
-            self.plans.begin_management_request(repository, root, request_id, groups, expected_plan_id)
-        plan = self.authority.submit(repository, root, request_id, pair=self._pair(repository, root), groups=groups, expected_plan_id=expected_plan_id, capture_submission=capture_submission)
+            self.plans.begin_management_request(repository, root, request_id, groups, expected_plan_id, recover_tracking_parent=recover_tracking_parent)
+        plan = self.authority.submit(
+            repository, root, request_id, pair=self._configured_pair(repository) if recover_tracking_parent else self._pair(repository, root), groups=groups, expected_plan_id=expected_plan_id, capture_submission=capture_submission, recover_tracking_parent=recover_tracking_parent
+        )
         return self.advance(plan)
 
     def _closed_group(self, plan: FamilyPlan, group: tuple[int, ...], op: SpecOperation | None) -> GroupPublication:

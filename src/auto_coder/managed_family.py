@@ -258,17 +258,20 @@ class ManagedFamilyStore:
                 raise FamilyBlocked("Closure belongs to a superseded submission")
             db.execute("INSERT OR IGNORE INTO managed_publication_closures VALUES(?,?,'held')", (plan.plan_id, revision))
 
-    def begin_management_request(self, repository: str, root: int, request_id: str, groups: tuple[tuple[int, ...], ...] | None, expected_plan_id: str | None) -> None:
+    def begin_management_request(self, repository: str, root: int, request_id: str, groups: tuple[tuple[int, ...], ...] | None, expected_plan_id: str | None, *, recover_tracking_parent: bool = False) -> None:
         """Record a new request before any pre-plan operation can defer."""
         _number(root)
         if not request_id.strip():
             raise FamilyBlocked("A submitted family requires an explicit stable request identity")
         normalized = sorted(tuple(sorted(group)) for group in groups) if groups is not None else None
-        scope = _encoded((_repo_name(repository), root, normalized, expected_plan_id))
+        fields = (_repo_name(repository), root, normalized, expected_plan_id)
+        scope = _encoded((*fields, "recover-tracking-parent") if recover_tracking_parent else fields)
         with self.work._transaction(write=True) as db:
-            if db.execute("SELECT 1 FROM managed_family_plans WHERE request=?", (request_id,)).fetchone():
-                return
             row = db.execute("SELECT scope FROM managed_family_management_requests WHERE request=?", (request_id,)).fetchone()
+            if db.execute("SELECT 1 FROM managed_family_plans WHERE request=?", (request_id,)).fetchone():
+                if (recover_tracking_parent or (row and len(json.loads(row["scope"])) == 5)) and (not row or row["scope"] != scope):
+                    raise FamilyBlocked("The management recovery request already identifies different work")
+                return
             if row is not None:
                 if row["scope"] != scope:
                     raise FamilyBlocked("The management submission request already identifies different work")
@@ -289,10 +292,10 @@ class ManagedFamilyStore:
         if state.hold or state.reservation or state.adopted or state.terminal or (tracking_root and state.generation):
             raise FamilyBlocked(f"Issue #{state.issue_number} already has independent ordered work")
 
-    def _change_allowed(self, db: sqlite3.Connection, plan: FamilyPlan, previous: FamilyPlan | None) -> None:
+    def _change_allowed(self, db: sqlite3.Connection, plan: FamilyPlan, previous: FamilyPlan | None, *, recover_tracking_parent: bool = False) -> None:
         repo, root = plan.pair.implementation.canonical_name.casefold(), plan.root.issue
         if previous:
-            if previous.pair != plan.pair or previous.root.native_id != plan.root.native_id or previous.tracking != plan.tracking:
+            if previous.pair != plan.pair or previous.root.native_id != plan.root.native_id or (previous.tracking != plan.tracking and not recover_tracking_parent):
                 raise FamilyBlocked("A revision cannot replace the recorded repository pair, root identity or tracking role")
             for old in (previous.root, *previous.children):
                 state = self.work._work(db, repo, old.issue)
@@ -314,7 +317,7 @@ class ManagedFamilyStore:
             if not op:
                 self._require_available(state, tracking_root=plan.tracking and member.issue == root)
 
-    def accept(self, plan: FamilyPlan, pairs: SpecificationPairStore, previous: str | None) -> FamilyPlan:
+    def accept(self, plan: FamilyPlan, pairs: SpecificationPairStore, previous: str | None, *, recover_tracking_parent: bool = False) -> FamilyPlan:
         repo = plan.pair.implementation.canonical_name.casefold()
         with self.work._transaction(write=True) as db:
             existing = db.execute("SELECT * FROM managed_family_plans WHERE request=?", (plan.request_id,)).fetchone()
@@ -333,7 +336,16 @@ class ManagedFamilyStore:
                 closure = db.execute("SELECT revision FROM managed_publication_closures WHERE plan=?", (current_id,)).fetchone()
                 if closure and (not plan.root.submission or datetime.fromisoformat(plan.root.submission.source_identity.rpartition(":updated-at=")[2]) <= datetime.fromisoformat(closure[0])):
                     raise FamilyBlocked("The new request predates root closure")
-            self._change_allowed(db, plan, self._get(db, current_id) if current_id else None)
+            prior = self._get(db, current_id) if current_id else None
+            if recover_tracking_parent:
+                from .tracking_recovery import require_unstarted
+
+                require_unstarted(db, prior, plan)
+            self._change_allowed(db, plan, prior, recover_tracking_parent=recover_tracking_parent)
+            if recover_tracking_parent:
+                # Retire only the proven empty placeholder. Keep the native identity,
+                # pair binding, previous request, plan and attempt for audit.
+                db.execute("DELETE FROM work WHERE repo=? AND issue=?", (repo, plan.root.issue))
             if pairs.path.resolve() != self.work.path.resolve():
                 db.execute("ATTACH DATABASE ? AS family_pairs", (str(pairs.path),))
             pair_json = _encoded(asdict(plan.pair))
@@ -689,6 +701,7 @@ class ManagedFamilyAuthority:
         groups: Sequence[Sequence[int]] | None = None,
         expected_plan_id: str | None = None,
         capture_submission: bool = False,
+        recover_tracking_parent: bool = False,
         submission_graph: tuple[_Issue, ...] | None = None,
         verify_submission: Callable[[tuple[_Issue, ...]], None] | None = None,
     ) -> FamilyPlan:
@@ -712,6 +725,15 @@ class ManagedFamilyAuthority:
             self._pair(repository, pair)
             repo = pair.implementation.canonical_name
             issues = self._stable_issues(repo, root)
+            if recover_tracking_parent:
+                from .tracking_recovery import verify_recovery
+
+                if not previous_plan or not capture_submission or submission_graph is not None:
+                    raise FamilyBlocked("Recovery requires a recorded management target and fresh submission")
+                self._pairs(pair, (root,), previous_plan.request_id, required=True)
+                verify_recovery(self.github, previous_plan, issues)
+                if self._stable_issues(repo, root) != issues:
+                    raise FamilyDeferred("Tracking family changed during recovery")
             if previous_plan and (closed := self.store.closed_revision(previous_plan)):
                 if issues[0].state != "open" or datetime.fromisoformat(issues[0].updated_at) <= datetime.fromisoformat(closed) or not capture_submission:
                     raise FamilyBlocked("A closed plan requires a fresh open submission")
@@ -735,7 +757,7 @@ class ManagedFamilyAuthority:
                 members = tuple(replace(member, submission=previous_plan.member(member.issue).submission) if member.issue in already_intended and self.store.work.work(repo, member.issue).terminal else member for member in members)
             draft = FamilyPlan("", pair, members[0], members[1:], partition, request_id)
             plan = FamilyPlan(_digest(draft, expected_plan_id), pair, draft.root, draft.children, draft.groups, request_id)
-            return self.store.accept(plan, self.pairs, expected_plan_id)
+            return self.store.accept(plan, self.pairs, expected_plan_id, recover_tracking_parent=recover_tracking_parent)
         except (FamilyBlocked, FamilyDeferred):
             raise
         except (ObjectiveEvidenceConflict, WorkConflict) as exc:
