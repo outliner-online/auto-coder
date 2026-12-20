@@ -77,7 +77,7 @@ def cli_review(tmp_path, monkeypatch, mock_github_client, request):
         "title": "Controlled PR",
         "body": "Fixes #42\n<!-- auto-coder:local-llm -->",
         "labels": [],
-        "head": {"ref": "feature", "sha": HEAD, "repo": {"full_name": repository}},
+        "head": {"ref": "feature", "sha": HEAD, "repo": {"full_name": repository, "id": 3}},
         "base": {"ref": "main", "sha": "b" * 40},
         "user": {"login": "maintainer"},
         "mergeable": True,
