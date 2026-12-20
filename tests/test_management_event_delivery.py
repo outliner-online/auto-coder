@@ -268,6 +268,8 @@ def test_redacted_acknowledgement_and_unknown_send(joined, caplog):
 
 @pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep")
 def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event_receiver, tmp_path, monkeypatch, worker_ci):
+    import hashlib
+
     from auto_coder.entity_invalidation import DurableInvalidationQueue
     from auto_coder.management.app import create_management_app
     from tests.ci_ready_support import finish_install, populated_queue, publish_ready
@@ -287,7 +289,8 @@ def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event
     finish_install(installed)
     initial = installed.readiness.reader(REPO).watermark()
     assert initial.watermark == 0
-    with _live_ready(tmp_path, monkeypatch, "a", {}, target_id=TARGET, repository=REPO) as (_, worker, relay, db, _):
+    registry = {}
+    with _live_ready(tmp_path, monkeypatch, "a", registry, target_id=TARGET, repository=REPO) as (_, worker, relay, db, _):
 
         def reload_app():
             return TestClient(create_management_app(settings, grants, worker_clients={TARGET: worker, "release": release}), base_url=settings.oauth.canonical_issuer)
@@ -306,8 +309,11 @@ def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event
         publish_ready(db, REPO, 43, "3" * 40)
         engine.invalidations = DurableInvalidationQueue(db)
         source = relay.watermark()
-        assert source == engine.invalidations.readiness.reader(REPO).watermark()
-        assert source.source_id == initial.source_id and source.watermark == 2
+        native = engine.invalidations.readiness.reader(REPO).watermark()
+        assert native == ReadyPage(initial.source_id, 2, ())
+        scoped_id = hashlib.sha256(f"{registry[TARGET].binding_digest}\n{native.source_id}".encode()).hexdigest()[:32]
+        assert source == ReadyPage(scoped_id, 2, ())
+        assert source.source_id != native.source_id
         assert _deliver(engine).status_code == 200
         assert _deliver(engine).status_code == 200
         assert wire.sent == []
