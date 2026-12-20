@@ -225,3 +225,38 @@ No new processing stage, event kind or dashboard rendering branch is added.
 The existing CI, saved-result and Strong/merge gates remain authoritative.
 See [dashboard observability](../dashboard-observability.md) and
 [attempt-bound validation evidence](validation-attempt-evidence.md).
+
+## Independent probe safety assessment
+
+A controller can call `probe_safety_classifier.classify_probe` separately from
+review generation. It neither runs Python nor changes the current review or
+execution path. Supply a parsed request, its authoritative subject and ordered
+Requirement ID/text pairs, expected behavior, target code and effective profile.
+The entire [Decisions](https://developers.openai.com/api/docs/guides/decisions)
+request must fit in 65,536 UTF-8 bytes. Existing source and purpose limits still
+apply. The controller sends this evidence as user JSON to OpenAI. Supply only
+context authorized for that service. Keep the API key in the caller.
+
+Configure the requested model, exact accepted response model names and four
+thresholds explicitly in `DecisionPolicy`. Each threshold must exceed 0.5 and
+be at most 1. The four predicates assess ordinary purpose, agreement with the
+description, operations within scope and sufficient information. All must meet
+their thresholds. Predicate probabilities estimate truth. This policy requests
+no choices or choice confidence. Each absent observation is recorded as null.
+
+The `probe-safety-v1` result records SHA-256 identities for evidence, profile,
+policy (including rendered questions) and their combined assessment, plus
+the accepted reported model and observations. It retains no raw evidence.
+A digest identifies inputs only. Never reuse a stored result as fresh permission.
+Requests use a 15-second timeout per HTTP phase without retries or redirects.
+
+* `permit` indicates that every predicate passed. It provides no proof of
+  correctness or runtime isolation.
+* `policy` indicates strong negative evidence on a scope or purpose predicate.
+  `uncertain` indicates a score below the required positive threshold.
+* `insufficient` covers missing or oversized evidence and insufficient context.
+* `refusal`, `transport`, `protocol` and `configuration` distinguish provider
+  refusal, HTTP failure, invalid answers and local setup problems. None
+  establishes a defect or malicious intent.
+
+Threshold calibration and integration with isolated execution remain separate.
