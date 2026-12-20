@@ -672,6 +672,19 @@ def test_refresh_replay_revokes_next_mcp_request_and_survives_restart(real_bound
         assert _mcp(client, rotated.json()["access_token"], "tools/list", 4).status_code == 401
 
 
+def test_unprovisioned_events_are_neither_advertised_nor_accepted(real_boundary):
+    settings, grants, _, signed, _, _ = real_boundary
+    with TestClient(create_management_app(settings, grants), base_url=settings.oauth.canonical_issuer) as client:
+        token = _issue(client, settings, signed, "alice", "alice-client")["access_token"]
+        init = _mcp(client, token, "initialize", 1, {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+        assert "events" not in init.json()["result"]["capabilities"]
+        for method in ("events/list", "events/subscribe", "events/unsubscribe"):
+            refused = _mcp(client, token, method, 2)
+            assert refused.headers["cache-control"] == "no-store"
+            assert refused.json() == {"jsonrpc": "2.0", "id": 2, "error": {"code": -32601, "message": "Method not found"}}
+        assert _mcp(client, token, "tools/list", 3).json()["result"]["tools"]
+
+
 @pytest.mark.asyncio
 async def test_live_sdk_http_client_calls_real_resource(real_boundary) -> None:
     settings, grants, _identity, signed, _policy, _state = real_boundary

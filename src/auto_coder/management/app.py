@@ -1,6 +1,7 @@
 """Composition root for the independent management service."""
 
 from contextlib import asynccontextmanager
+from typing import Callable
 
 from fastapi import FastAPI
 
@@ -8,11 +9,12 @@ from auto_coder.tested_source_refs import TestedSourcePublisher
 
 from .beta_runtime_smoke import SmokeProfile
 from .child_lifecycle import write_management_drain_receipt
+from .event_subscriptions import SubscriptionService
 from .identity import FirebaseOperatorIdentity, IdentityConfig
 from .mcp_resource import ManagementTool, create_mcp_resource
 from .mcp_runtime_tools import ManagementRuntime
 from .oauth_config import ManagementSettings
-from .oauth_grants import OAuthGrantService
+from .oauth_grants import OAuthGrantService, Unavailable
 from .oauth_http import create_management_auth_app
 from .retained_journal import RetainedJournal
 from .retained_startup import retained_from_fresh_intent
@@ -32,6 +34,7 @@ def create_management_app(
     beta_acceptance_source: BetaEvidenceReader | None = None,
     beta_acceptance_publisher: SourceAcceptancePublisher | None = None,
     beta_acceptance_profile: SmokeProfile | None = None,
+    event_factory: Callable[[ManagementRuntime], SubscriptionService] | None = None,
 ) -> FastAPI:
     if grants is None:
         identity = FirebaseOperatorIdentity(IdentityConfig(settings.oauth.firebase_project_id, settings.state_root / "allowed_uids.json"))
@@ -55,7 +58,12 @@ def create_management_app(
     runtime = ManagementRuntime(
         settings, grants, clients, self_update_source_authority=self_update_source_authority, retained_journal=selected_retained, beta_acceptance_source=beta_acceptance_source, beta_acceptance_publisher=beta_acceptance_publisher, beta_acceptance_profile=beta_acceptance_profile
     )
-    mcp, resource = create_mcp_resource(settings, grants, (*tools, *runtime.tool_registrations()), identity_observer=runtime.observe_authenticated_identity)
+    try:
+        subscriptions = event_factory(runtime) if event_factory else None
+    except Unavailable:
+        # A failed optional event store must not disrupt existing tools.
+        subscriptions = None
+    mcp, resource = create_mcp_resource(settings, grants, (*tools, *runtime.tool_registrations()), identity_observer=runtime.observe_authenticated_identity, event_subscriptions=subscriptions)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -82,5 +90,6 @@ def create_management_app(
     app = create_management_auth_app(settings.oauth, grants, lifespan=lifespan)
     app.state.worker_network_clients = clients
     app.state.management_runtime = runtime
+    app.state.event_subscriptions = subscriptions
     app.mount("/", resource)
     return app

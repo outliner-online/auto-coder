@@ -1,9 +1,11 @@
 """Authenticated Streamable HTTP resource for management identity."""
 
+from __future__ import annotations
+
 import json
 from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from loguru import logger
@@ -20,6 +22,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .action_scopes import READ_SCOPE, validate_scope_set
 from .oauth_config import ManagementSettings
 from .oauth_grants import AuthenticatedGrant, Denied, InvalidScope, OAuthError, OAuthGrantService, Unavailable
+
+if TYPE_CHECKING:
+    from .event_subscriptions import SubscriptionService
 
 _grant: ContextVar[AuthenticatedGrant | None] = ContextVar("management_authenticated_grant", default=None)
 
@@ -74,6 +79,7 @@ def create_mcp_resource(
     tools: tuple[ManagementTool, ...] = (),
     *,
     identity_observer: Callable[[AuthenticatedGrant, str], Awaitable[None]] | None = None,
+    event_subscriptions: SubscriptionService | None = None,
 ) -> tuple[FastMCP, ASGIApp]:
     verifier = GrantTokenVerifier(settings, grants)
     public_authority = urlsplit(settings.oauth.canonical_issuer).netloc
@@ -121,15 +127,18 @@ def create_mcp_resource(
         server.tool(name=tool.name, annotations=tool.annotations, structured_output=True)(tool.handler)
 
     arguments_by_name = {tool.name: tool.allowed_arguments for tool in tools if tool.allowed_arguments is not None}
-    return server, ResourceAdmission(server.streamable_http_app(), settings, grants, required_by_name, arguments_by_name)
+    return server, ResourceAdmission(server.streamable_http_app(), settings, grants, required_by_name, arguments_by_name, event_subscriptions)
 
 
 class ResourceAdmission:
     """Authenticate every protocol request before the SDK dispatcher runs."""
 
-    def __init__(self, app: ASGIApp, settings: ManagementSettings, grants: OAuthGrantService, required_by_name: dict[str, tuple[str, ...]], arguments_by_name: dict[str, tuple[str, ...]] | None = None) -> None:
+    def __init__(self, app: ASGIApp, settings: ManagementSettings, grants: OAuthGrantService, required_by_name: dict[str, tuple[str, ...]], arguments_by_name: dict[str, tuple[str, ...]] | None = None, event_subscriptions: SubscriptionService | None = None) -> None:
+        from .mcp_events import EventMethods
+
         self.app, self.settings, self.grants, self.required_by_name = app, settings, grants, required_by_name
         self.arguments_by_name = arguments_by_name or {}
+        self.events = EventMethods(event_subscriptions)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope.get("path") == "/.well-known/oauth-protected-resource/mcp":
@@ -175,6 +184,7 @@ class ResourceAdmission:
         try:
             required: tuple[str, ...] = (READ_SCOPE,)
             selected_receive = receive
+            payload: object = None
             if scope.get("method") == "POST":
                 body = b""
                 while True:
@@ -195,11 +205,23 @@ class ResourceAdmission:
 
                 selected_receive = replay_body  # type: ignore[assignment]
 
+                duplicate = False
+
+                def fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+                    nonlocal duplicate
+                    parsed = dict(pairs)
+                    duplicate = duplicate or len(parsed) != len(pairs)
+                    return parsed
+
                 try:
-                    payload = json.loads(body)
+                    payload = json.loads(body, object_pairs_hook=fields)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     payload = None
-                if isinstance(payload, list):
+                except (ValueError, RecursionError):
+                    # Refuse values outside the decoder's numeric or depth limits.
+                    await self._refusal(scope, selected_receive, send, 400, "invalid_request")
+                    return
+                if isinstance(payload, list) or duplicate:
                     await self._refusal(scope, selected_receive, send, 400, "invalid_request")
                     return
                 if isinstance(payload, dict) and payload.get("method") == "tools/call":
@@ -222,6 +244,9 @@ class ResourceAdmission:
             grant = self.grants.authenticate_access(parts[1], self.settings.oauth.resource, required)
             logger.info("Management MCP authentication outcome: authorized")
             context_token = _grant.set(grant)
+            if isinstance(payload, dict) and isinstance(method := payload.get("method"), str) and (method.startswith("events/") or (method == "initialize" and self.events.service is not None)):
+                await self.events.handle(self.app, scope, selected_receive, send, grant, payload)
+                return
             if discovery_argument_error:
                 response = JSONResponse({"jsonrpc": "2.0", "id": discovery_request_id, "error": {"code": -32602, "message": "Invalid params"}})
                 await response(scope, selected_receive, send)

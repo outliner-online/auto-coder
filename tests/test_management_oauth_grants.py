@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
@@ -11,6 +12,7 @@ from auto_coder.management.oauth_grants import (
     Denied,
     InvalidGrant,
     InvalidRequest,
+    InvalidScope,
     OAuthGrantService,
 )
 
@@ -140,3 +142,43 @@ def test_authority_identity_prevents_reuse(service):
     incompatible = OAuthSettings(grants.settings.database_path, "https://other.example", "project", grants.settings.clients)
     with pytest.raises(ValueError, match="another authority"):
         OAuthGrantService(incompatible, identity)
+
+
+def test_delayed_reader_checks_original_grant_beyond_one_access_token(service):
+    grants, identity, now = service
+    initial = issue(service)
+    admitted = grants.authenticate_access(initial.access_token, grants.settings.resource, ("auto-coder.read",))
+    owner = grants.accepted_authority(admitted)
+    deadline = grants.recheck_reader_grant(owner)
+    assert deadline == now[0] + grants.settings.grant_lifetime
+    assert deadline > admitted.expires_at
+    now[0] = admitted.expires_at + 1
+    rotated = grants.refresh("client", initial.refresh_token, grants.settings.resource)
+    assert grants.recheck_reader_grant(owner) == deadline
+    for changed in (replace(owner, grant_id="wrong"), replace(owner, issuer="https://elsewhere.example"), replace(owner, uid="other")):
+        with pytest.raises(InvalidGrant):
+            grants.recheck_reader_grant(changed)
+    with pytest.raises(InvalidScope):
+        grants.recheck_reader_grant(replace(owner, accepted_scopes=()))
+    identity.allowed = False
+    with pytest.raises(Denied):
+        grants.recheck_reader_grant(owner)
+    identity.allowed = True
+    OAuthGrantService(grants.settings, identity, grants.clock).revoke("client", rotated.refresh_token)
+    with pytest.raises(InvalidGrant):
+        grants.recheck_reader_grant(owner)
+
+
+def test_revocation_during_delayed_identity_check_is_visible(service, monkeypatch):
+    grants, identity, _ = service
+    tokens = issue(service)
+    owner = grants.accepted_authority(grants.authenticate_access(tokens.access_token, grants.settings.resource, ("auto-coder.read",)))
+    second_connection = OAuthGrantService(grants.settings, identity, grants.clock)
+
+    def disconnect(_principal):
+        second_connection.revoke("client", tokens.refresh_token)
+        return identity.result()
+
+    monkeypatch.setattr(identity, "recheck_identity", disconnect)
+    with pytest.raises(InvalidGrant):
+        grants.recheck_reader_grant(owner)
