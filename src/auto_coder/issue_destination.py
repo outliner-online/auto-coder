@@ -91,13 +91,19 @@ def implementation_branch(product: ResolvedRepositoryIdentity, issue: int, *, gu
     return destination.branch
 
 
-def synchronous_target_refusal(repository: str, issue: int, body: str, default: str, *, jobs: LocalJobStore | None = None) -> str:
+def synchronous_target_refusal(repository: str, issue: int, body: str, default: str, *, jobs: LocalJobStore | None = None, replay: bool = False) -> str:
     """Legacy synchronous replacement has no job-owned fetch or publication guards."""
+    from .cloud_issue_destination import require_cloud_history
     from .local_job_handoff import LocalJobStore
 
     try:
         prior = retained_destination(repository, issue)
+        require_cloud_history(repository, issue, prior)
         (jobs or LocalJobStore()).check_issue_destination(repository, issue, prior)
+        # A verified retained receipt needs neither a new provider nor a
+        # fresh branch read. Body edits cannot change that handoff.
+        if replay:
+            return ""
         selected = prior or select_destination(body, default)
         if selected.state != Selection.SELECTED:
             return selected.diagnostic

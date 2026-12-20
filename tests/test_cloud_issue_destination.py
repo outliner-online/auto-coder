@@ -203,7 +203,73 @@ def test_quota_rejected_candidate_passes_the_same_target_to_its_ranked_fallback(
     assert [e.facts["implementation_branch"] for e in s.events(17) if e.stage_id == "issue.dispatch.selection"] == [TARGET, TARGET]
 
 
-@pytest.mark.parametrize("conflict", ["base", "missing-base", "repository", "route", "lost-binding", "indeterminate-base", "matching"])
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("fault", ["missing", "contradiction", "matching"])
+def test_unconfigured_high_score_route_rechecks_retained_cloud_dispatch(tmp_path, monkeypatch, retry, fault):
+    s = Dispatch(tmp_path, monkeypatch)
+    authority = s.authorize() if retry else None
+    accepted = s.dispatch(high_score=True, retry=authority)
+    assert accepted.outcome is DispatchOutcome.REMOTE_ACCEPTED
+    runs = CloudRunRepository(REPO)
+    if fault == "missing":
+        with sqlite3.connect(IssueDispatchGuard().database_path) as db:
+            db.execute("DELETE FROM issue_destinations WHERE issue_number=17")
+        if retry:
+            # The independent retry receipt alone still proves an explicit target.
+            runs.storage_path.write_text("{}")
+    elif fault == "contradiction":
+        (run,) = runs.list_for_issue(17)
+        runs.save(replace(run, base_branch="main"))
+    s.branches.heads.clear()
+    s.branches.calls.clear()
+    replay = s.dispatch(field="", routes=(), high_score=True, retry=authority)
+    if fault == "matching":
+        assert replay.outcome is DispatchOutcome.REMOTE_ACCEPTED, replay
+        assert (replay.provider_reference, replay.claim_incarnation) == (accepted.provider_reference, accepted.claim_incarnation)
+    else:
+        assert replay.outcome is DispatchOutcome.DEFERRED and "destination" in replay.diagnostic, replay
+    assert not s.branches.calls and len(s.argv) == 1 and not s.posts
+
+
+@pytest.mark.parametrize("route", ["high-score", "stale-replacement"])
+def test_lost_cloud_target_cannot_start_synchronous_replacement_on_main(tmp_path, monkeypatch, route):
+    from auto_coder.automation_engine import AutomationEngine
+
+    s = Dispatch(tmp_path, monkeypatch)
+    accepted = s.dispatch(high_score=True)
+    assert accepted.outcome is DispatchOutcome.REMOTE_ACCEPTED
+    assert_request(s.argv[0], 17, TARGET)
+    roles = WorkflowPrBindingRepository(REPO)
+    previous = roles.get_active(17, WorkflowPrPurpose.IMPLEMENTATION).binding
+    assert roles.retire(previous.binding_id, prepared_binding=previous, require_unpublished=True).disposition is WorkflowBindingDisposition.CONFIRMED
+    with sqlite3.connect(IssueDispatchGuard().database_path) as db:
+        db.execute("DELETE FROM issue_destinations WHERE issue_number=17")
+    github = s.native(17)
+    github.issues[17]["body"] = s.bodies[17]
+    snapshot = github.get_issue_dispatch_snapshot_strict(REPO, 17)
+    slots = ImplementationSlotRepository(REPO, 8)
+    monkeypatch.setattr(issue_processor, "_take_issue_actions", lambda *args, **kwargs: pytest.fail("Entered synchronous implementation"))
+    if route == "high-score":
+        monkeypatch.setattr(issue_processor, "get_current_attempt", lambda *_: 1)
+        s.settings.backend_with_high_score_cloud_order = []
+        gate = managed_family_gate(github, REPO, 17)
+        assert gate.eligible and slots.start_execution(ImplementationOwner("issue", 17), generation=gate.generation)
+        captured = []
+        issue_processor._process_issue_high_score_cloud(REPO, snapshot, s.config, github, implementation_slots=slots, dispatch_observer=captured.append)
+        (dispatch,) = captured
+        result = dispatch.result
+        assert result.outcome is DispatchOutcome.DEFERRED and "destination" in result.diagnostic, result
+    else:
+        monkeypatch.setattr(issue_processor, "increment_attempt", lambda *_: pytest.fail("Attempt incremented"))
+        engine = AutomationEngine(github, s.config)
+        engine.implementation_slots = slots
+        monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda *_: True)
+        replacement = engine._dispatch_stale_jules_replacement(REPO, 17, dict(snapshot), snapshot, None)
+        assert replacement.target_outcome is ExplicitTargetOutcome.DEFERRED and "destination" in replacement.actions[0], replacement
+    assert len(s.argv) == 1 and not s.posts
+
+
+@pytest.mark.parametrize("conflict", ["base", "missing-base", "repository", "route", "lost-binding", "indeterminate-base", "other-attempt", "duplicate-delivery", "matching"])
 def test_reopened_dispatch_and_actual_reconciler_join_independent_delivery_evidence_before_any_repair(tmp_path, monkeypatch, conflict):
     s = Dispatch(tmp_path, monkeypatch)
     authority = s.authorize()
@@ -230,6 +296,13 @@ def test_reopened_dispatch_and_actual_reconciler_join_independent_delivery_evide
         journal.save(replace(retained, **altered))
     if conflict == "indeterminate-base":
         journal.save(replace(retained, base_branch="main", task_id="", submission_outcome="indeterminate"))
+    if conflict in {"other-attempt", "duplicate-delivery"}:
+        # The retained provider identity is independent of the numeric lookup.
+        journal.save(replace(retained, attempt=2, base_branch="main"))
+        if conflict == "other-attempt":
+            data = json.loads(journal.storage_path.read_text())
+            del data["17:1"]
+            journal.storage_path.write_text(json.dumps(data))
     if conflict == "route":
         changed = {**json.loads(receipt.route_config), "base_branch": "main"}
         with sqlite3.connect(RetryDispatchRepository(REPO).path) as db:

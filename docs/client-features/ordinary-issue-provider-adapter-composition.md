@@ -140,3 +140,8 @@ the Codex Cloud route supplies the repository environment and the selected
 branch to the CLI. Claude Routine cannot select a branch in its text-only
 HTTP request, so explicit targets defer before any POST. A retained launch
 or retry record that contradicts the binding also defers before dispatch.
+When the high-score cloud selector is empty, the controller checks both
+local and cloud history before returning a prior receipt or starting a
+synchronous implementation. A matching receipt keeps its original provider
+claim even if the branch is temporarily unreadable. A missing or conflicting
+binding blocks fallback even after the Issue author removes the field.

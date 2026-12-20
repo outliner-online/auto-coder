@@ -1121,20 +1121,25 @@ def _process_issue_high_score_cloud(
     managed_contract = None
     implementation_incarnation = ""
     diagnostic = ""
-    if admission.pair is not None and retained is None:
-        reason = synchronous_target_refusal(repo_name, issue_number, issue_data.get("body") or "", admission.pair.implementation.target_branch)
+    if admission.pair is not None:
+        reason = synchronous_target_refusal(repo_name, issue_number, issue_data.get("body") or "", admission.pair.implementation.target_branch, replay=retained is not None)
         if reason:
             diagnostic = f"Deferred issue #{issue_number}: {reason}"
     if admission.pair is not None and not diagnostic:
-        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+        from .managed_implementation_contract import ManagedImplementationContracts
 
-        execution_id = retry_authority.ownership_reference if retry_authority else ""
-        if not execution_id and implementation_slots is not None:
-            execution_id = implementation_slots.current_execution_id(ImplementationOwner("issue", issue_number)) or ""
-        implementation_incarnation = execution_id or (retained.claim_incarnation if retained else "")
         try:
+            if retry_authority is not None:
+                retry_authority = _durable_retry_authority(repo_name, issue_number, retry_authority)
+            # Replaying an existing handoff requires its original provider claim.
+            if retained is not None:
+                implementation_incarnation = retained.claim_incarnation
+            elif retry_authority is not None:
+                implementation_incarnation = retry_authority.ownership_reference or ""
+            elif implementation_slots is not None:
+                implementation_incarnation = implementation_slots.current_execution_id(ImplementationOwner("issue", issue_number)) or ""
             managed_contract = ManagedImplementationContracts(github_client).resolve_attempt(repo_name, issue_number, attempt_id, incarnation=implementation_incarnation, expected_pair=admission.pair, slots=implementation_slots)
-        except ManagedContractUnavailable as exc:
+        except ValueError as exc:
             diagnostic = f"Deferred issue #{issue_number}: {exc}"
     if admission.pair is None or diagnostic:
         diagnostic = diagnostic or f"Deferred issue #{issue_number}: {admission.diagnostic}"

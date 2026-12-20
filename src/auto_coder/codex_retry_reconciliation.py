@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .automation_config import ExplicitTargetOutcome
-from .cloud_issue_destination import require_cloud_evidence
+from .cloud_issue_destination import require_cloud_evidence, require_cloud_history
 from .cloud_manager import CloudManager, CloudTaskBinding
 from .cloud_run import CloudRun, CloudRunRepository
 from .codex_cloud_task import canonical_codex_cloud_task_url
@@ -62,6 +62,7 @@ class CodexRetryReconciler:
             recovered_run = matching_runs[0]
             try:
                 target = retained_destination(self.repository, authority.target_number)
+                require_cloud_history(self.repository, authority.target_number, target)
                 require_cloud_evidence(self.repository, authority.target_number, target, run=recovered_run)
                 if target and target.explicit and recovered_run.implementation_attempt != authority.attempt_id:
                     raise ValueError("CloudRun does not identify the original targeted retry attempt")
@@ -113,6 +114,9 @@ class CodexRetryReconciler:
         run_repository = CloudRunRepository(self.repository)
         try:
             target = retained_destination(self.repository, handoff.issue_number)
+            # A missing numeric key is not evidence of a missing projection.
+            # The original launch may have contradictory history under another key.
+            require_cloud_history(self.repository, handoff.issue_number, target)
             run = run_repository.get(handoff.issue_number, handoff.numeric_attempt)
             # An independent accepted or indeterminate projection is evidence,
             # never disposable input to a repair based on a different route.

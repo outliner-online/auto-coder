@@ -110,7 +110,8 @@ cannot revert an existing task to the default. Before repairing an accepted
 receipt, run, owner or current-task pointer, the controller checks the
 independently stored run and retry route against the original repository,
 Issue, destination and delivery identity. Contradictions remain unresolved,
-including when the run still has an uncertain submission outcome.
+including when the run still has an uncertain submission outcome or the
+same provider delivery appears under a conflicting numeric attempt.
 Reconciliation needs no live branch read or new provider request. A new,
 separately authorized submission verifies the current remote head of the
 original branch even when the Issue body has since changed.
