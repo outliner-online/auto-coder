@@ -207,7 +207,7 @@ def run_processing(fixture, meter, monkeypatch, budget=100000, prepare=None):
     return result, admissions
 
 
-@pytest.mark.parametrize("reuse,budget,expected_reads,progresses", [(False, 100000, 588, True), (True, 100000, 219, True), (False, 300, 300, False), (True, 300, 219, True)])
+@pytest.mark.parametrize("reuse,budget,expected_reads,progresses", [(False, 100000, 392, True), (True, 100000, 146, True), (False, 300, 300, False), (True, 300, 146, True)])
 def test_ordinary_recovered_review_has_bounded_native_reads(publication_ingress, six_node_family, monkeypatch, reuse, budget, expected_reads, progresses):
     # Disabling only lexical reuse reproduces the old candidate's independent
     # proofs; no ownership or family gate is replaced by a test verdict.
@@ -221,12 +221,12 @@ def test_ordinary_recovered_review_has_bounded_native_reads(publication_ingress,
     # the denied request must not cross the transport boundary.
     assert six_node_family.adapters.total() == expected_reads + (0 if progresses else 1)
     if progresses:
-        assert six_node_family.other[("owner/repo", "pr-metadata", "get")] == 11
-        assert six_node_family.other[("owner/repo", "pr-branch-list", "get")] == 6
-        assert six_node_family.other[("owner/repo", "pr-identity", "get")] == 6
-        assert six_node_family.other[("owner/spec", "git", "get_blob")] == (13 if not reuse else 4)
-        sweeps = 24 if not reuse else 9
-        assert six_node_family.adapters == Counter(children=6 * sweeps, parent=6 * sweeps, dependencies=6 * sweeps, issue=6 * sweeps + (12 if not reuse else 3))
+        assert six_node_family.other[("owner/repo", "pr-metadata", "get")] == 8
+        assert six_node_family.other[("owner/repo", "pr-branch-list", "get")] == 4
+        assert six_node_family.other[("owner/repo", "pr-identity", "get")] == 4
+        assert six_node_family.other[("owner/spec", "git", "get_blob")] == (9 if not reuse else 3)
+        sweeps = 16 if not reuse else 6
+        assert six_node_family.adapters == Counter(children=6 * sweeps, parent=6 * sweeps, dependencies=6 * sweeps, issue=6 * sweeps + (8 if not reuse else 2))
         assert any("checks are still in progress" in action for action in result.actions_taken)
     else:
         assert "rate_limit_cooldown" in str(result.actions_taken)
@@ -327,7 +327,7 @@ def test_ordinary_recovered_review_keeps_retired_jules_fence(publication_ingress
     assert family_phase._phase.get() is None
 
 
-@pytest.mark.parametrize("repeat_member_reads,latency,reads,progresses", [(True, 1.1, 77, False), (False, 1.1, 219, True), (False, 1.3, 73, False)])
+@pytest.mark.parametrize("repeat_member_reads,latency,reads,progresses", [(True, 1.1, 77, False), (False, 1.1, 146, True), (False, 1.3, 73, False)])
 def test_recovered_family_deadline(publication_ingress, six_node_family, monkeypatch, repeat_member_reads, latency, reads, progresses):
     meter = six_node_family
     if repeat_member_reads:
@@ -351,8 +351,8 @@ def test_recovered_family_deadline(publication_ingress, six_node_family, monkeyp
 
 @pytest.mark.parametrize("change", ["deadline", "generation", "delivery", "adoption", "job", "owner", "fence_timeout"])
 def test_recovered_family_fence_covers_last_pr_read(publication_ingress, six_node_family, monkeypatch, change):
-    # Mutate durable state on the last of three independent ingress proofs.
-    final_read = 219 if change in {"adoption", "job", "owner"} else 73
+    # Mutate durable state on the last of two independent ingress proofs.
+    final_read = 146 if change in {"adoption", "job", "owner"} else 73
     native = publication_ingress.native
     original = native.get_issue_publication_pr_strict
     changed = []

@@ -4266,8 +4266,11 @@ def _process_pull_request_impl(
             if not decision.allow_ordinary_processing:
                 return _defer_pr_at_ingress(processed_pr, decision)
 
-        projection = _link_codex_cloud_pr_to_issue(repo_name, pr_data, github_client)
-        projection_action = _codex_projection_action(projection)
+        # Attribution just cleared caller-supplied markers and verified this
+        # exact PR. A recovered local publication has no Cloud link to write.
+        # Skip only that optional projection, never a later authority gate.
+        recovered = str(pr_data.get("_verified_non_jules_pr_origin", "")).startswith(("operator-recovery:", "operator-recovery-continuation:"))
+        projection_action = "" if recovered else _codex_projection_action(_link_codex_cloud_pr_to_issue(repo_name, pr_data, github_client))
 
         # Claude Routine still uses its durable task binding to recover the
         # source Issue. Retired Jules URLs are no longer parsed by the shared
