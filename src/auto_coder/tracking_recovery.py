@@ -36,7 +36,7 @@ def _children(body: str) -> tuple[int, ...]:
         raise FamilyBlocked("Expected an explicit tracking-only Issue with a Children checklist")
     if not re.match(r"tracking[ -]only(?:[.;]|$)", sections[2].partition("\n")[2].strip(), re.I):
         raise FamilyBlocked("The original and live Issue must be explicitly tracking only")
-    numbers = []
+    numbers: list[int] = []
     for line in sections[3].splitlines()[1:]:
         if not line.strip() or (numbers and line.startswith("Implementation order ") and "#" not in line):
             continue

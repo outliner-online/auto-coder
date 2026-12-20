@@ -127,3 +127,23 @@ def test_refuse_recovery(tmp_path, monkeypatch, case):
     assert result.exit_code == 1, result.output
     assert ManagedFamilyStore().active(PRODUCT) == (old,)
     assert not env.prompts and not env.sends and not env.planning.pulls
+
+
+def test_restart_between_acceptance_and_publication(tmp_path, monkeypatch):
+    from auto_coder.managed_specification_workflow import ManagedSpecificationWorkflow
+
+    env, old = setup_root(tmp_path, monkeypatch)
+
+    def interrupted(self, plan):
+        raise RuntimeError("interrupted after acceptance")
+
+    with monkeypatch.context() as restart:
+        restart.setattr(ManagedSpecificationWorkflow, "advance", interrupted)
+        failed = submit(old.plan_id)
+        assert failed.exit_code == 1 and "interrupted after acceptance" in failed.output
+    (current,) = ManagedFamilyStore().active(PRODUCT)
+    assert current.tracking and not env.planning.pulls and not env.prompts
+    assert submit(old.plan_id, recover=False).exit_code == 1
+    result = submit(old.plan_id)
+    assert result.exit_code == 0 and json.loads(result.output)["plan_id"] == current.plan_id
+    assert len(env.planning.pulls) == len(env.prompts) == 1
