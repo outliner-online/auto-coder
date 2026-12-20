@@ -9,6 +9,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import ClassVar, List, Optional
 
+COVERAGE_QUESTION_SOURCE = "ordinary requirement coverage"
+COVERAGE_QUESTION_LIMIT = "The ordinary review left this question unanswered."
+INCOMPLETE_OBSERVATION_OUTCOMES = frozenset({"PARTIAL", "UNINSPECTED", "UNDECIDED"})
+
 
 @dataclass
 class RequirementObservation:
@@ -46,6 +50,10 @@ class RequirementObservation:
     targeted_verification_detail: str = ""
     targeted_verification_next_step: str = ""
     targeted_verification_dispatched: bool = False
+
+    @property
+    def is_coverage_question(self) -> bool:
+        return not self.owner_concern_id and self.evidence_source == COVERAGE_QUESTION_SOURCE and self.limiting_condition == COVERAGE_QUESTION_LIMIT
 
 
 @dataclass

@@ -24,7 +24,7 @@ from .canonical_pr_blocker_ledger import (
 )
 from .logger_config import get_logger
 from .ordinary_correction_references import CANONICAL_CORRECTION_PREFIX, requirement_identities
-from .reviewer_session_registry import RequirementObservation
+from .reviewer_session_registry import INCOMPLETE_OBSERVATION_OUTCOMES, RequirementObservation, TestOracleGap
 from .util.github_request_outcome import normalize_api_origin
 from .validation_runners import redact_verification_text
 
@@ -203,6 +203,33 @@ def compute_bundle_id(
 # ---------------------------------------------------------------------------
 
 
+def _confirmed_test_concerns(
+    snapshot: BlockerLedgerSnapshot,
+    blocker: BlockerSnapshot,
+    gaps: Sequence[TestOracleGap],
+    observations: Sequence[RequirementObservation],
+    head: str,
+    manifest: str,
+) -> list[ConcernHandoff]:
+    if not head or not manifest or blocker.category != "TEST_ORACLE" or blocker.reconciliation_needs or blocker not in snapshot.get_open_blockers():
+        return []
+    concerns = []
+    for gap in gaps:
+        if gap.status != "OPEN" or not gap.gap_id or not gap.focused_regression_scenario.strip() or not gap.why_tests_still_pass.strip():
+            continue
+        if gap.requirement_id not in requirement_identities(blocker.qualified_requirements) or snapshot.get_blockers_for_alias("test_oracle_gap", gap.gap_id) != (blocker,):
+            continue
+        # Controller-generated coverage questions have no correction owner.
+        # Reviewer observations must point to this exact blocker or gap.
+        owners = {gap.gap_id, f"{CANONICAL_CORRECTION_PREFIX}{blocker.blocker_id}"}
+        if not any(
+            item.requirement_id == gap.requirement_id and item.outcome in INCOMPLETE_OBSERVATION_OUTCOMES and item.assessment_head_sha == head and item.assessment_requirement_manifest_identity == manifest and (item.owner_concern_id in owners or item.is_coverage_question) for item in observations
+        ):
+            continue
+        concerns.append(ConcernHandoff(gap.gap_id, gap.requirement_id, gap.invariant, gap.why_tests_still_pass, f"Tests only. {gap.focused_regression_scenario}"))
+    return concerns
+
+
 def build_repair_handoff_bundle(
     snapshot: BlockerLedgerSnapshot,
     repo_name: str,
@@ -220,6 +247,7 @@ def build_repair_handoff_bundle(
     non_authoritative_contexts: Optional[Dict[str, Sequence[str]]] = None,
     supersedes_bundle_id: Optional[str] = None,
     requirement_observations: Sequence[RequirementObservation] = (),
+    confirmed_gaps: Sequence[TestOracleGap] = (),
 ) -> RepairHandoffBundle:
     """Build an immutable repair handoff bundle from the canonical blocker snapshot.
 
@@ -365,6 +393,10 @@ def build_repair_handoff_bundle(
         linked_observation_ids = {item.observation_id for item in current_observations}
         if has_supplied_progress:
             uncertain.extend(item.observation_id for item in relevant_observations if item.observation_id not in linked_observation_ids)
+        # An incomplete product assessment cannot establish a violation. A
+        # published ordinary gap has its own evidence and exact canonical owner.
+        if has_supplied_progress and not outstanding and confirmed_gaps:
+            outstanding.extend(_confirmed_test_concerns(snapshot, b, confirmed_gaps, relevant_observations, reviewed_head_sha, requirement_manifest_revision))
         if has_supplied_progress and not outstanding:
             continue
         if is_unmet and outstanding:

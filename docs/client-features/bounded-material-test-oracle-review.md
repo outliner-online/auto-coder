@@ -16,6 +16,15 @@ scenario. An open gap produces `NEEDS_TESTS`, requests only committed regression
 protection, and blocks automatic merge without claiming that current production
 behavior is wrong.
 
+A `PARTIAL`, `UNINSPECTED` or `UNDECIDED` observation leaves the implementation
+question open. The review retains its label, evidence and remaining question.
+For `UNVERIFIED` coverage, an independently confirmed ordinary gap can still
+authorize its named regression on the current head and requirement manifest.
+The gap must have a unique canonical test owner. A reviewer observation must
+match that owner, while a controller-generated coverage question carries no
+repair authority. The same publication and delivery checks apply on resumption.
+Acknowledged requests are not sent again.
+
 The reviewer identifies a gap's Issue requirement only by its stable manifest ID.
 Unknown IDs fail closed, while human-readable requirement text used in review
 comments, prompts, and persisted lifecycle state is populated deterministically

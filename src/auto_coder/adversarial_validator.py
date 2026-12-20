@@ -53,7 +53,7 @@ from .requirement_contract import is_explicit_test_deliverable, unique_requireme
 from .review_capture import validation_evidence
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
 from .reviewer_followup import GAP_INSTRUCTION, FollowupRefused, ReviewerFollowup, ReviewTarget, is_gap_type_error
-from .reviewer_session_registry import RecoveredFileEvidence, RequirementObservation, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
+from .reviewer_session_registry import COVERAGE_QUESTION_LIMIT, COVERAGE_QUESTION_SOURCE, INCOMPLETE_OBSERVATION_OUTCOMES, RecoveredFileEvidence, RequirementObservation, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
 from .security_utils import redact_string
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient, PartialPRChangedFilesError
@@ -565,7 +565,7 @@ def _historical_evidence_outcome(observation: RequirementObservation, matches: S
     """Return the outcome established by the selected historical execution."""
     if observation.evidence_outcome:
         return observation.evidence_outcome
-    if observation.reuses_prior_evidence and observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}:
+    if observation.reuses_prior_evidence and observation.outcome in INCOMPLETE_OBSERVATION_OUTCOMES:
         closed_outcomes = {
             entry.evidence_outcome or entry.outcome
             for entry in matches
@@ -719,7 +719,7 @@ def _bind_requirement_observations(
             if same_assessment_target:
                 observation.targeted_verification_dispatched = observation.targeted_verification_dispatched or retained.targeted_verification_dispatched
             reuses_evidence = observation.reuses_prior_evidence
-            current_assessment_open = observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
+            current_assessment_open = observation.outcome in INCOMPLETE_OBSERVATION_OUTCOMES
             if reuses_evidence:
                 # Carry-forward reassesses applicability; it does not rewrite
                 # what the selected historical execution actually established.
@@ -1014,9 +1014,9 @@ def _add_absent_requirement_observations(
                     scope_anchor=scope,
                     outcome="UNINSPECTED",
                     evidence=record.evidence,
-                    evidence_source="ordinary requirement coverage",
+                    evidence_source=COVERAGE_QUESTION_SOURCE,
                     remaining_question=question,
-                    limiting_condition="The ordinary review left this question unanswered.",
+                    limiting_condition=COVERAGE_QUESTION_LIMIT,
                 )
             )
 
@@ -1040,7 +1040,7 @@ def _validate_targeted_observation_results(
             return f"targeted result changed the selected boundary for {entry.observation_id}"
         if entry.outcome in {"ESTABLISHED", "VIOLATED"} and (entry.remaining_question or entry.targeted_verification_status):
             return f"targeted result claimed completion with outstanding work for {entry.observation_id}"
-        if entry.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"} and not entry.targeted_verification_status:
+        if entry.outcome in INCOMPLETE_OBSERVATION_OUTCOMES and not entry.targeted_verification_status:
             return f"targeted result left unfinished observation {entry.observation_id} without a deferred or exhausted disposition"
     return None
 
@@ -2732,7 +2732,7 @@ def parse_adversarial_validation_response(
                     return _parse_error(raw_response, "schema_error", "Malformed requirement observations", "requirement_observations must be a list")
                 requirement_observations: List[RequirementObservation] = []
                 seen_observation_ids: set[str] = set()
-                valid_observation_outcomes = {"ESTABLISHED", "PARTIAL", "UNINSPECTED", "UNDECIDED", "VIOLATED"}
+                valid_observation_outcomes = {"ESTABLISHED", "VIOLATED", *INCOMPLETE_OBSERVATION_OUTCOMES}
                 for item in raw_observations:
                     if not isinstance(item, dict):
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "requirement observation entries must be objects")
@@ -6832,7 +6832,7 @@ def run_adversarial_validation(
         unfinished_requirement_ids = {
             observation.requirement_id
             for observation in result.requirement_observations
-            if observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
+            if observation.outcome in INCOMPLETE_OBSERVATION_OUTCOMES
             and (
                 observation.assessment_head_sha,
                 observation.assessment_base_sha,
