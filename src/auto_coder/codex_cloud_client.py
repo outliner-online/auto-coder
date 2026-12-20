@@ -501,6 +501,7 @@ class CodexCloudClient(CloudTaskClientBase):
         logger.info(f"Starting Codex Cloud task (title={title or 'N/A'}, branch={base_branch or 'N/A'})")
 
         effective_repo = repo_name or self.repo_name
+        launch_environment = self.environment_id
         if effective_repo:
             config = get_llm_config(repo_name=effective_repo)
             self.quota_selection_strategy = config.quota_selection_strategy
@@ -518,6 +519,13 @@ class CodexCloudClient(CloudTaskClientBase):
                     self.base_url = backend_cfg.base_url
                 if backend_cfg.attempts:
                     self.attempts = backend_cfg.attempts
+
+        if base_branch and repo_name and repo_name == self.repo_name:
+            # The controller has already journaled this repository's execution
+            # environment and branch. A late config refresh or trailing option
+            # must not replace either selector on the actual CLI request.
+            if launch_environment != self.environment_id or any(option.partition("=")[0] in {"--branch", "--env"} for option in self.options):
+                return CodexSubmissionResult(CodexSubmissionOutcome.DEFINITELY_NOT_SUBMITTED, diagnostic=f"Codex configuration conflicts with the selected destination {repo_name}:{base_branch}")
 
         if not codex_cloud_quota_allows_task(strategy=self.quota_selection_strategy):
             raise AutoCoderUsageLimitError("Codex weekly quota is unavailable under the configured quota strategy")

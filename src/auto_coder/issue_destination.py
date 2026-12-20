@@ -13,6 +13,7 @@ from .markdown_regions import authored_markdown_lines
 
 if TYPE_CHECKING:
     from .issue_dispatch import IssueDispatchGuard
+    from .local_job_handoff import LocalJobStore
     from .specification_repository import ResolvedRepositoryIdentity
     from .util.gh_cache import GitHubClient
     from .workflow_pr_binding import WorkflowPrBinding
@@ -60,7 +61,7 @@ def verify_destination(client: GitHubClient, repository: str, selected: IssueDes
     return IssueDestination(Selection.UNAVAILABLE, branch, True, f"Expected an exact remote refs/heads/{branch} with a commit")
 
 
-def retained_destination(repository: str, issue: int, *, guard: IssueDispatchGuard | None = None, role: WorkflowPrBinding | None = None) -> IssueDestination | None:
+def retained_destination(repository: str, issue: int, *, guard: IssueDispatchGuard | None = None, role: WorkflowPrBinding | None = None, known_explicit: bool = False) -> IssueDestination | None:
     """Only a successful empty lookup denotes pre-binding work."""
     from .issue_dispatch import IssueDispatchGuard
     from .specification_work_state import WorkConflict
@@ -71,21 +72,40 @@ def retained_destination(repository: str, issue: int, *, guard: IssueDispatchGua
         raise WorkConflict(f"Cannot read Issue destination for {repository}#{issue} ({type(exc).__name__})") from exc
     if destination is not None and (destination.state is not Selection.SELECTED or not destination.branch):
         raise WorkConflict(f"Unresolved Issue destination for {repository}#{issue}")
-    if role and role.explicit_destination and (not destination or not destination.explicit or destination.branch != role.target_branch):
+    if (known_explicit or (role and role.explicit_destination)) and (not destination or not destination.explicit or (role and destination.branch != role.target_branch)):
         raise WorkConflict(f"Missing or contradictory retained Issue destination for {repository}#{issue}")
     return destination
 
 
-def implementation_branch(product: ResolvedRepositoryIdentity, issue: int, *, guard: IssueDispatchGuard | None = None, role: WorkflowPrBinding | None = None) -> str:
+def implementation_branch(product: ResolvedRepositoryIdentity, issue: int, *, guard: IssueDispatchGuard | None = None, role: WorkflowPrBinding | None = None, known_explicit: bool | None = None) -> str:
     """Resolve the effective product branch without rewriting the adopted repository pair."""
     from .specification_work_state import WorkConflict
 
-    destination = retained_destination(product.canonical_name, issue, guard=guard, role=role)
+    destination = retained_destination(product.canonical_name, issue, guard=guard, role=role, known_explicit=bool(known_explicit))
     if destination is None:
         return product.target_branch
+    if known_explicit is False and destination.explicit:
+        raise WorkConflict("An explicit Issue destination contradicts the job's default-branch provenance")
     if not destination.explicit and destination.branch != product.target_branch:
         raise WorkConflict("Recorded default Issue destination differs from the adopted product branch")
     return destination.branch
+
+
+def synchronous_target_refusal(repository: str, issue: int, body: str, default: str, *, jobs: LocalJobStore | None = None) -> str:
+    """Legacy synchronous replacement has no job-owned fetch or publication guards."""
+    from .local_job_handoff import LocalJobStore
+
+    try:
+        prior = retained_destination(repository, issue)
+        (jobs or LocalJobStore()).check_issue_destination(repository, issue, prior)
+        selected = prior or select_destination(body, default)
+        if selected.state != Selection.SELECTED:
+            return selected.diagnostic
+        if selected.explicit:
+            return "Target-Branch requires a destination-aware provider"
+    except Exception as exc:
+        return f"Cannot verify the retained Issue destination ({exc})"
+    return ""
 
 
 def require_pr_destination(

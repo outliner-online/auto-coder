@@ -8,19 +8,20 @@ from .issue_destination import implementation_branch
 from .prompt_loader import render_prompt
 
 if TYPE_CHECKING:
+    from .issue_destination import IssueDestination
     from .local_job_handoff import LocalJobRecord
     from .managed_implementation_contract import ManagedImplementationContract
     from .workflow_pr_binding import WorkflowBindingResult
 
 
-def implementation_prompt(contract: ManagedImplementationContract, *, publication_head: str = "", remote: bool = False) -> str:
+def implementation_prompt(contract: ManagedImplementationContract, *, publication_head: str = "", remote: bool = False, destination: IssueDestination | None = None) -> str:
     """Render the complete adopted requirements and the actual controller-owned publication scope."""
     return render_prompt(
         "issue.adopted_implementation",
         contract=contract.render(),
         navigation=contract.navigation(),
         repository=contract.adoption.pair.implementation.canonical_name,
-        branch=contract.adoption.pair.implementation.target_branch,
+        branch=destination.branch if destination else contract.adoption.pair.implementation.target_branch,
         issue_number=contract.adoption.issue_number,
         publication_head=publication_head,
         local=not remote,

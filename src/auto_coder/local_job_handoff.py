@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
+from .issue_destination import IssueDestination
 from .issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
 from .local_review_repair import LocalReviewRepairRequest, LocalReviewRepairStore, local_review_repair_db_path
 
@@ -155,6 +156,7 @@ class LocalJobOffer:
     adopted_specification_id: str = ""
     cloud_predecessor: str = ""
     cloud_hosted_check: str = ""
+    explicit_destination: bool = False
 
     @property
     def input_identity(self) -> str:
@@ -175,6 +177,7 @@ class LocalJobOffer:
                 self.specification_pair_identity,
                 *([self.cloud_predecessor, self.cloud_hosted_check] if self.cloud_predecessor else []),
                 *([self.adopted_specification_id] if self.adopted_specification_id else []),
+                *([self.implementation_target_branch] if self.explicit_destination else []),
             ],
             separators=(",", ":"),
         )
@@ -263,6 +266,7 @@ class LocalJobRecord:
     cloud_predecessor: str = ""
     cloud_hosted_check: str = ""
     cloud_edit_transport: str = "patch"
+    explicit_destination: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,6 +373,7 @@ class LocalJobStore:
                 specification_repository TEXT NOT NULL DEFAULT '',
                 specification_branch TEXT NOT NULL DEFAULT '',
                 implementation_target_branch TEXT NOT NULL DEFAULT '',
+                explicit_destination INTEGER NOT NULL DEFAULT 0,
                 specification_pair_identity TEXT NOT NULL DEFAULT '', 
                 workspace_device INTEGER NOT NULL DEFAULT 0,
                 workspace_inode INTEGER NOT NULL DEFAULT 0,
@@ -405,6 +410,11 @@ class LocalJobStore:
                     connection.execute(f"ALTER TABLE local_jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")  # nosec B608: fixed names
             if "implementation_target_branch" not in columns:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN implementation_target_branch TEXT NOT NULL DEFAULT ''")
+            if "explicit_destination" not in columns:
+                connection.execute("BEGIN IMMEDIATE")
+                if not any(row[1] == "explicit_destination" for row in connection.execute("PRAGMA table_info(local_jobs)")):
+                    connection.execute("ALTER TABLE local_jobs ADD COLUMN explicit_destination INTEGER NOT NULL DEFAULT 0")
+                connection.commit()
             if "adopted_specification_id" not in columns:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN adopted_specification_id TEXT NOT NULL DEFAULT ''")
             if "specification_pair_identity" not in columns:
@@ -734,6 +744,7 @@ class LocalJobStore:
             specification_repository=str(row["specification_repository"]),
             specification_branch=str(row["specification_branch"]),
             implementation_target_branch=str(row["implementation_target_branch"]),
+            explicit_destination=bool(row["explicit_destination"]),
             specification_pair_identity=str(row["specification_pair_identity"]),
             adopted_specification_id=str(row["adopted_specification_id"]),
             workspace_device=int(row["workspace_device"]),
@@ -768,8 +779,8 @@ class LocalJobStore:
             "(job_id, kind, repository, target_number, upstream_attempt, upstream_incarnation, "
             "backend_name, input_identity, invocation_input, state, execution_incarnation, "
             "invocation_outcome, result_reference, diagnostic, implementation_execution_id, "
-            "specification_repository, specification_branch, implementation_target_branch, specification_pair_identity, adopted_specification_id, cloud_edit_transport, cloud_predecessor, cloud_hosted_check, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "specification_repository, specification_branch, implementation_target_branch, explicit_destination, specification_pair_identity, adopted_specification_id, cloud_edit_transport, cloud_predecessor, cloud_hosted_check, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 offer.job_id,
                 offer.kind.value,
@@ -785,6 +796,7 @@ class LocalJobStore:
                 offer.specification_repository,
                 offer.specification_branch,
                 offer.implementation_target_branch,
+                offer.explicit_destination,
                 offer.specification_pair_identity,
                 offer.adopted_specification_id,
                 "push" if offer.kind in {LocalJobKind.ISSUE_IMPLEMENTATION, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_CI_FAILURE} else "patch",
@@ -806,6 +818,13 @@ class LocalJobStore:
             with self._operation_connection() as connection:
                 self._attach(connection, guard.database_path, "upstream")
                 connection.execute("BEGIN IMMEDIATE")
+                # Keep the selection and transfer in the same transaction.
+                destination = connection.execute(
+                    "SELECT branch, explicit FROM upstream.issue_destinations WHERE repository_owner=? AND repository_name=? AND issue_number=?",
+                    (identity.repository_owner, identity.repository_name, identity.issue_number),
+                ).fetchone()
+                if (destination is not None and tuple(destination) != (offer.implementation_target_branch, offer.explicit_destination)) or (destination is None and offer.explicit_destination):
+                    raise ValueError("The accepted Issue destination changed before local handoff")
                 existing = self._existing(connection, offer, ownership.claim_incarnation)
                 if existing is not None:
                     connection.commit()
@@ -1284,6 +1303,16 @@ class LocalJobStore:
             connection.commit()
         return changed == 1
 
+    def check_issue_destination(self, repository: str, issue_number: int, destination: IssueDestination | None) -> None:
+        """A previous targeted job is evidence of a binding even if that binding was lost."""
+        with self._operation_connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM local_jobs WHERE kind=? AND repository=? COLLATE NOCASE AND target_number=? AND explicit_destination=1 AND implementation_target_branch<>? LIMIT 1",
+                (LocalJobKind.ISSUE_IMPLEMENTATION.value, repository, issue_number, destination.branch if destination and destination.explicit else ""),
+            ).fetchone()
+        if row:
+            raise ValueError("A retained local job contradicts the Issue destination")
+
     def issue_job_evidence(self, repository: str, issue_number: int) -> tuple[LocalIssueJobEvidence, ...]:
         """Read all retained jobs and effects for one exact repository/Issue.
 
@@ -1550,6 +1579,14 @@ class LocalJobStore:
         """Fence a prepared full-job workspace to its exact running incarnation."""
         if not claim.acquired or not workspace_path.is_absolute() or not source_commit or not source_ref or not work_branch or not publication_remote:
             return False
+        previous = claim.record
+        if previous.workspace_path and (
+            previous.kind is not LocalJobKind.ISSUE_IMPLEMENTATION
+            or not previous.explicit_destination
+            or previous.provider_entered
+            or (previous.source_commit, previous.source_ref, previous.work_branch, previous.publication_remote, previous.owner_incarnation, previous.owner_generation) != (source_commit, source_ref, work_branch, publication_remote, owner_incarnation, owner_generation)
+        ):
+            return False
         try:
             incarnation_identity = workspace_path.parent.stat(follow_symlinks=False)
             if workspace_path.is_symlink() or workspace_path.parent.is_symlink() or not workspace_path.is_dir():
@@ -1559,7 +1596,7 @@ class LocalJobStore:
                 cursor = connection.execute(
                     "UPDATE local_jobs SET workspace_path=?, source_commit=?, source_ref=?, work_branch=?, "
                     "publication_remote=?, owner_incarnation=?, owner_generation=?, workspace_device=?, workspace_inode=?, updated_at=? "
-                    "WHERE job_id=? AND state=? AND execution_incarnation=? AND workspace_path=''",
+                    "WHERE job_id=? AND state=? AND execution_incarnation=? AND workspace_path=? AND (workspace_path='' OR provider_entered=0)",
                     (
                         str(workspace_path),
                         source_commit,
@@ -1574,6 +1611,7 @@ class LocalJobStore:
                         claim.record.job_id,
                         LocalJobState.RUNNING.value,
                         claim.record.execution_incarnation,
+                        previous.workspace_path,
                     ),
                 )
                 if cursor.rowcount == 1 and ownership_anchor:

@@ -368,6 +368,24 @@ class CodexPRRecoveryMonitor:
             logger.warning(f"Codex PR recovery could not establish retirement fence for {run.task_id}: {exc}")
             return
 
+        def destination_is_current() -> bool:
+            # Check under the owner lock before even registering the one-shot
+            # publication operation. A temporary missing ref spends no send.
+            from .cloud_issue_destination import CloudDestinationConflict, require_cloud_evidence, require_live_destination
+            from .issue_destination import retained_destination
+
+            target = retained_destination(run.repo_name, run.issue_number)
+            try:
+                require_cloud_evidence(run.repo_name, run.issue_number, target, run=run)
+                if target and target.explicit:
+                    if github is None:
+                        raise CloudDestinationConflict("A GitHub client is required to verify the targeted publication branch")
+                    require_live_destination(github, run.repo_name, run.issue_number, target)
+            except CloudDestinationConflict as exc:
+                logger.warning("Deferring Codex PR reminder for {}#{}: {}", run.repo_name, run.issue_number, exc)
+                return False
+            return True
+
         def reserve_and_send():
             from .managed_implementation_handoff import require_cloud_issue_receipt
 
@@ -382,7 +400,12 @@ class CodexPRRecoveryMonitor:
             provenance = None
             if run.launch_identity and run.publication_head_repository and run.publication_head_ref:
                 provenance = CodexSendProvenance(hashlib.sha256(b"Create PR").hexdigest(), (source_request_id,), publication_launch_identity=run.launch_identity, publication_head_repository=run.publication_head_repository, publication_head_ref=run.publication_head_ref)
-            result = await asyncio.to_thread(fence.execute, work_identity, reserve_and_send, send_provenance=provenance, publication_observation=fresh) if fence is not None and work_identity is not None else await asyncio.to_thread(reserve_and_send)
+            if fence is not None and work_identity is not None:
+                result = await asyncio.to_thread(fence.execute, work_identity, reserve_and_send, send_provenance=provenance, publication_observation=fresh, final_authority_check=destination_is_current)
+            elif await asyncio.to_thread(destination_is_current):
+                result = await asyncio.to_thread(reserve_and_send)
+            else:
+                return
         except Exception as exc:
             logger.warning(f"Codex PR recovery send was fenced for {run.task_id}: {exc}")
             return

@@ -103,6 +103,21 @@ backend, environment, and base provenance; it performs no provider creation,
 attempt allocation, route selection, or Issue review. A superseded or retired
 receipt remains historical instead of becoming current again.
 
+For an explicitly targeted Issue, the retry claim and the final launch
+configuration carry the same branch as the Issue binding. The CloudRun and
+retry configuration retain an explicit-target marker so losing that binding
+cannot revert an existing task to the default. Before repairing an accepted
+receipt, run, owner or current-task pointer, the controller checks the
+independently stored run and retry route against the original repository,
+Issue, destination and delivery identity. Contradictions remain unresolved,
+including when the run still has an uncertain submission outcome.
+Reconciliation needs no live branch read or new provider request. A new,
+separately authorized submission verifies the current remote head of the
+original branch even when the Issue body has since changed.
+An empty legacy route configuration supplies no new launch authority.
+Default-branch work with an independently verified accepted run can still
+reconcile its original receipt after an upgrade.
+
 The pending-work consumer performs the repair itself: it reconstructs a
 missing accepted run from retained launch provenance and conditionally promotes
 only the predecessor captured by the retry admission record (or an earlier

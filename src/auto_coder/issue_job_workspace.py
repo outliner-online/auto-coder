@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 from dataclasses import dataclass
@@ -19,8 +20,10 @@ from loguru import logger
 
 from .checkout_lock import checkout_lock
 from .cli_event_stream import extract_cli_response
+from .git_info import parse_github_repo_from_url
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
-from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobStore
+from .issue_destination import retained_destination
+from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore
 from .security_utils import redact_string
 from .workspace_ownership import create_owned_workspace
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
@@ -73,11 +76,40 @@ class IssueJobWorkspaceProducer:
         self._implementation_slots = implementation_slots
 
     @staticmethod
-    def _git(cwd: Path, *args: str) -> str:
-        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    def _git(cwd: Path, *args: str, timeout: float | None = None) -> str:
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0:
             raise IssueJobWorkspaceError(result.stderr.strip() or f"git {' '.join(args)} failed")
         return result.stdout.strip()
+
+    @classmethod
+    def require_live_target(cls, record: LocalJobRecord) -> None:
+        """Check the pinned source and the separately moving remote branch before a new effect."""
+        if not record.explicit_destination:
+            return
+        destination = retained_destination(record.repository, record.target_number, known_explicit=True)
+        branch = record.implementation_target_branch
+        if not destination or destination.branch != branch or record.source_ref != f"refs/remotes/origin/{branch}" or record.work_branch == branch:
+            raise IssueJobWorkspaceError("Retained workspace provenance contradicts the bound Issue destination")
+        workspace = Path(record.workspace_path)
+        if not workspace.is_absolute() or workspace.is_symlink() or workspace.parent.is_symlink():
+            raise IssueJobWorkspaceError("Unverified workspace location for the bound Issue destination")
+        target = f"refs/heads/{branch}"
+        try:
+            root = workspace.parent.stat(follow_symlinks=False)
+            if (root.st_dev, root.st_ino) != (record.workspace_device, record.workspace_inode):
+                raise IssueJobWorkspaceError("The ownership of the retained Issue workspace changed")
+            pinned = cls._git(workspace, "rev-parse", "--verify", f"{record.source_ref}^{{commit}}")
+            fetch_url = cls._git(workspace, "remote", "get-url", "origin")
+            push_url = cls._git(workspace, "remote", "get-url", "--push", "--all", "origin")
+            if pinned != record.source_commit or fetch_url != record.publication_remote or push_url != fetch_url:
+                raise IssueJobWorkspaceError("Retained workspace source or publication remote contradicts the recorded provenance")
+            observation = cls._git(workspace, "ls-remote", "--exit-code", "--refs", "origin", target, timeout=30)
+        except (OSError, IssueJobWorkspaceError, subprocess.TimeoutExpired) as exc:
+            raise IssueJobWorkspaceError(f"Cannot verify retained source and remote destination {target}: {redact_string(str(exc))}") from exc
+        tip, _, ref = observation.partition("\t")
+        if ref != target or not re.fullmatch("[0-9a-f]{40}", tip) or tip == "0" * 40:
+            raise IssueJobWorkspaceError(f"Remote destination {target} is unavailable")
 
     @staticmethod
     def working_file_identities(root: Path, *, maintained_disposable_directory_names: frozenset[str] = frozenset()) -> dict[str, _FileIdentity]:
@@ -112,6 +144,8 @@ class IssueJobWorkspaceProducer:
         record = claim.record
         if record.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or record.repository != source.repository:
             raise IssueJobWorkspaceError("job source does not match accepted Issue authority")
+        if source.work_branch == source.base_branch or (record.explicit_destination and record.implementation_target_branch != source.base_branch):
+            raise IssueJobWorkspaceError("Issue work branch and admitted destination must be distinct and match the job")
         repository = source.repository_path.resolve()
         workspace = self._root / record.job_id / record.execution_incarnation / "repository"
         if workspace.exists():
@@ -130,11 +164,25 @@ class IssueJobWorkspaceProducer:
             # and stale remote-tracking refs cannot become implementation input.
             with checkout_lock(str(repository)):
                 publication_remote = self._git(repository, "remote", "get-url", "origin")
+            if record.explicit_destination:
+                observed = parse_github_repo_from_url(publication_remote)
+                if observed and observed.casefold() != record.repository.casefold():
+                    raise IssueJobWorkspaceError("Workspace origin contradicts the bound Issue repository")
             self._git(repository, "check-ref-format", f"refs/heads/{source.base_branch}")
             self._git(workspace.parent, "init", str(workspace))
             self._git(workspace, "remote", "add", "origin", publication_remote)
             source_ref = f"refs/remotes/origin/{source.base_branch}"
-            self._git(workspace, "fetch", "--no-tags", "origin", f"+refs/heads/{source.base_branch}:{source_ref}")
+            if record.explicit_destination and record.workspace_path:
+                # The runner can release a prepared, unentered claim, for
+                # example after a failed authority read. Its successor owns
+                # a new root but inherits the original, verified source.
+                self.require_live_target(record)
+                previous = Path(record.workspace_path)
+                if record.provider_entered or record.publication_remote != publication_remote or source.work_branch != record.work_branch or self._git(previous, "rev-parse", "HEAD") != record.source_commit:
+                    raise IssueJobWorkspaceError("Cannot resume a conflicting pre-entry workspace")
+                self._git(workspace, "fetch", "--no-tags", str(previous), f"+{source_ref}:{source_ref}")
+            else:
+                self._git(workspace, "fetch", "--no-tags", "origin", f"+refs/heads/{source.base_branch}:{source_ref}")
             source_commit = self._git(workspace, "rev-parse", f"{source_ref}^{{commit}}")
             self._git(workspace, "switch", "--no-track", "-c", source.work_branch, source_commit)
             if self._git(workspace, "rev-parse", "HEAD") != source_commit or self._git(workspace, "status", "--porcelain"):

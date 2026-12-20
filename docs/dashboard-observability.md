@@ -829,6 +829,17 @@ Run `bash scripts/test.sh tests/test_issue_dispatch.py tests/test_cloud_backend.
 for this admission contract; the existing dashboard suites remain the
 production-to-view oracle for adapter trace emissions.
 
+For an Issue with an explicit target, `issue.dispatch.selection` shows the
+bound branch in `implementation_branch`. A text-only Claude Routine request
+or a Codex Cloud target that disappears during final admission produces
+`issue.dispatch.claude-routine` or `issue.dispatch.codex-cloud` with
+`DEFERRED` and the refusal reason. The mounted Issue detail shows the
+provider's deferred stage. Neither case emits an accepted task. Accepted
+receipt reconciliation retains the original owner and has no new trace
+schema or provider-send stage.
+Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_destination.py`
+to check both mounted detail views, CLI and HTTP effects, and restart recovery.
+
 Issue #3205 reuses the ordinary synchronous job route for `codex-exec-cloud`.
 The model runs remotely while the controller waits for the CLI, so
 `issue.dispatch.selection` reports `candidate_pool=local` and the selected
@@ -3272,6 +3283,16 @@ See `docs/client-features/local-unresolved-review-correction.md` for retention a
 legacy-record limits.
 
 ## Local Issue publication admission
+
+For per-Issue destinations, `issue.dispatch.selection` reports the selected
+`implementation_branch` for each Issue independently. The existing local
+handoff stage identifies the durable job. Unavailable or contradictory
+publication evidence reaches `issue.local-publication-finalization` as
+`DEFERRED` with a diagnostic. The selection and handoff regression
+`tests/test_local_issue_destination.py::test_daemon_jobs_keep_distinct_sources_and_pr_bases_in_reverse_order`
+checks the emitted branch facts and the mounted detail view for both jobs.
+Run `bash scripts/test.sh tests/test_local_issue_destination.py` for this
+trace and the corresponding real Git and publication evidence.
 
 Local Issue implementation continues to emit `issue.local-commit-push` as
 `COMPLETED`, `SKIPPED`, or `FAILED` from the controller publication result. New-PR
