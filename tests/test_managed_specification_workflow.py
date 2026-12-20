@@ -1018,7 +1018,7 @@ def test_operator_amendment(tmp_path, monkeypatch, scenario):
         monkeypatch.setattr(env.github, "get_repository", lambda *_: pytest.fail("closed plan read"))
         monkeypatch.setattr(env.github, "api_for", lambda *a, **kw: pytest.fail("closed plan API"))
         for request in ("approval", "another"):
-            assert "current open single-member" in run("--request-id", request).output
+            assert "current open submission" in run("--request-id", request).output
         assert env.planning.creations == 1
         return
     if scenario == "permission_denied":
@@ -1195,3 +1195,125 @@ def test_unregistered_operator_amendment_cannot_issue(tmp_path, monkeypatch):
     assert env.planning.creations == 1 and env.planning.cas_writes == 0
     assert git(env.s, "show-ref") == refs
     assert store.work(PRODUCT, 7) == before and before.hold is None
+
+
+@pytest.mark.asyncio
+async def test_operator_amends_one_adopted_group_member(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from auto_coder.cli import main
+    from auto_coder.specification_adoption import SpecificationAdoptionService
+    from auto_coder.specification_work_state import FinalTarget, WorkConflict
+
+    children = tuple(range(17, 26))
+    env = FamilyScenario(tmp_path, monkeypatch, children, {25: (17,)})
+    env.submit()
+    store = WorkStateStore()
+    plan = env.workflow.plans.by_root(PRODUCT, 7)
+    assert plan.groups == (children,)
+    with pytest.raises(WorkConflict, match="group"):
+        env.candidates(env.github, PAIR).register_formal_change(store, (17,), plan.group_attempt(children), {17: store.work(PRODUCT, 17).generation})
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    before = store.work(PRODUCT, 17)
+    old = before.adopted
+    assert old and old.pr_number == 61
+    target = FinalTarget("no_change", PRODUCT, "main", env.product_head)
+    final = store.reserve_final(PRODUCT, 19, old.adoption_id, target, "deliver")
+    assert store.complete_final("deliver", final.token, env.product_head).kind == "delivered"
+    store.reserve_final(PRODUCT, 23, old.adoption_id, target, "in-progress")
+    env.github.issues[19]["state"] = "closed"
+
+    def unaffected():
+        return (
+            env.workflow.plans.by_root(PRODUCT, 7),
+            deepcopy((env.github.issues, env.github.children, env.github.parents, env.github.dependencies)),
+            store.specification(old.adoption_id),
+            [(store.work(PRODUCT, n), store.history(PRODUCT, n)) for n in children if n != 17],
+        )
+
+    original = unaffected()
+    document = tmp_path / "17.md"
+
+    def run(*extra):
+        return CliRunner().invoke(main, ["management", "amend-specification", "--repo", PRODUCT, "--issue", "17", "--request-id", "approval", "--expected-commit", old.commit, "--expected-generation", str(before.generation), "--owner-evidence", "decision-12", "--document", str(document), *extra])
+
+    document.write_text(git(env.s, "show", old.commit + ":changes/18.md") + "\n")
+    assert "Restore the confirmed Objective" in run().output
+    amended = git(env.s, "show", old.commit + ":changes/17.md").replace("value 17", "value 170").replace("equals 17", "equals 170") + "\n"
+    document.write_text(amended)
+    for option, value, reason in [("--issue", "7", "Expected current"), ("--issue", "19", "Terminal work"), ("--expected-generation", "99", "Stale work"), ("--expected-commit", "0" * 40, "Expected current")]:
+        denied = run(option, value)
+        assert denied.exit_code == 1 and reason in denied.output, denied.output
+    register = WorkStateStore.register_intent
+
+    def retire_before_registration(state, *args, **kwargs):
+        with state._transaction(write=True) as db:
+            db.execute("UPDATE managed_family_roles SET active=0 WHERE root=issue AND plan=?", (plan.plan_id,))
+        return register(state, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkStateStore, "register_intent", retire_before_registration)
+        assert "ownership changed" in run().output
+    with store._transaction(write=True) as db:
+        db.execute("UPDATE managed_family_roles SET active=1 WHERE root=issue AND plan=?", (plan.plan_id,))
+    assert store.work(PRODUCT, 17) == before and unaffected() == original
+    assert env.planning.creations == 1
+    gate = managed_family_gate(env.github, PRODUCT, 17)
+    assert gate.eligible
+    create = env.planning.api.pulls.create
+
+    def lost(*args, **kwargs):
+        create(*args, **kwargs)
+        raise TimeoutError("lost response")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.planning.api.pulls, "create", lost)
+        failed = run()
+        assert "lost response" in failed.output, (failed.output, failed.exception)
+    store = WorkStateStore()
+    pending = store.work(PRODUCT, 17)
+    assert pending.hold and pending.adopted == old and pending.generation == before.generation + 1
+    assert store.specification(pending.hold).binding.pr_number is None
+    assert "different inputs" in run("--issue", "18").output
+    result = run()
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.output)["binding_id"] == pending.hold
+    assert json.loads(run().output)["specification_pr"] == 62
+    assert env.planning.creations == 2
+    head = env.planning.pulls[62]["head"]["ref"]
+    assert git(env.s, "diff", "--name-only", old.commit, head) == "changes/17.md"
+    assert git(env.s, "show", head + ":changes/17.md") == amended.strip()
+    binding = store.specification(pending.hold).binding
+    assert binding.members == (17,)
+    assert managed_family_gate(env.github, PRODUCT, 17) == gate
+    with pytest.raises(WorkConflict, match="no hold"):
+        store.reserve_final(PRODUCT, 17, old.adoption_id, target, "blocked")
+    assert env.workflow.plans.by_attempt(PRODUCT, binding.publication_attempt) == (plan, (17,))
+    assert store.work(PRODUCT, 17) == pending and unaffected() == original
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    assert store.work(PRODUCT, 17).adopted == old
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    current = store.work(PRODUCT, 17)
+    assert current.adopted.adoption_id == pending.hold and current.hold is None and current.generation == pending.generation + 1
+    assert current.adopted.commit == git(env.s, "rev-parse", "planned")
+    assert store.history(PRODUCT, 17) == (old, current.adopted)
+    assert unaffected() == original
+    assert len(env.sends) == 2
+    assert env.prompts[-1]["family"]["selected"] == [17]
+    assert env.prompts[-1]["family"]["groups"] == [list(children)]
+    fresh = managed_family_gate(env.github, PRODUCT, 17)
+    assert fresh.eligible and fresh.generation != gate.generation and fresh.adoption_id == pending.hold
+    assert not managed_family_gate(env.github, PRODUCT, 25).eligible
+
+    # A merged PR with a plausible attempt name has no operator registration.
+    forged = replace(binding, binding_id="unregistered", publication_attempt="operator-amendment-" + "-".join(["a" * 64] * 3), pr_number=63)
+    env.planning.pulls[63] = dict(env.planning.pulls[62], number=63)
+    with pytest.raises(WorkConflict, match="Missing operator amendment registration"):
+        store.register(forged, PAIR, {17: current.generation})
+    with pytest.raises(WorkConflict, match="group differs"):
+        store.register(replace(forged, publication_attempt="ordinary-partial"), PAIR, {17: current.generation})
+    adoption = SpecificationAdoptionService(env.candidates(env.github, PAIR), store)
+    assert adoption.reconcile(forged.binding_id).status == "pending"
+    assert store.work(PRODUCT, 17) == current and unaffected() == original

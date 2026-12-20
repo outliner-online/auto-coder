@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, FamilyMember, FamilyPlan, ManagedFamilyAuthority, _Issue
+from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, FamilyMember, FamilyPlan, ManagedFamilyAuthority, OperatorAmendment, _Issue
 from .objective_evidence import SubmittedIssueText
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher, _checkout_objects, _missing_ref, _sha
@@ -167,10 +167,11 @@ def family_evidence(
     checkout: Path,
     *,
     registering: bool = False,
+    amendment: OperatorAmendment | None = None,
     before_publication: CandidateFamilyEvidence | None = None,
     require_open: bool = False,
 ) -> CandidateFamilyEvidence | None:
-    """Match the initial submission or a formally ordered amendment of that exact group."""
+    """Match the initial submission or a formally ordered amendment."""
     record = authority.store.by_attempt(repository, attempt)
     if record is not None:
         plan, group = record
@@ -184,6 +185,8 @@ def family_evidence(
         if any(item != plan for item in claimed) or plan.tracking and plan.root.issue in members:
             raise FamilyBlocked("A candidate cannot combine tracking, unrelated or cross-family work")
         group = plan.group_for(members[0])
+        if amendment and registering and amendment.plan == plan and amendment.attempt == attempt and members == (amendment.revision.issue_number,):
+            group = members
         for n in members:
             current = authority.store.work.work(repository, n)
             operation = authority.store.work.specification(current.hold) if current.hold else None
