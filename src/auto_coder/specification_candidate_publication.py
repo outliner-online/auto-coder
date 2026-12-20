@@ -237,6 +237,10 @@ def _planned_tree(api: GhApi, owner: str, repo: str, parent: str, additions: lis
     return _sha(api.git.create_tree(owner, repo, tree=files, base_tree=base_tree)["sha"])
 
 
+def specification_candidate_branch(publication_attempt: str) -> str:
+    return "auto-coder/specification/" + hashlib.sha256(publication_attempt.encode()).hexdigest()
+
+
 class SpecificationCandidatePublisher:
     """The controller owns all writes. The supplied GitHub client must have access to S."""
 
@@ -264,7 +268,7 @@ class SpecificationCandidatePublisher:
             or (product.repository_id is not None and product.repository_id == spec.repository_id)
         ):
             raise ValueError("Distinct repository pair and exact owned specification member set are required")
-        branch = "auto-coder/specification/" + hashlib.sha256(publication_attempt.encode()).hexdigest()
+        branch = specification_candidate_branch(publication_attempt)
         if branch == spec.target_branch:
             raise ValueError("Specification candidate branch must differ from the target branch")
         ledger = self.ledger_for(spec.canonical_name)

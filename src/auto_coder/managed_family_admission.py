@@ -180,7 +180,10 @@ def _revision_matches(work: WorkStateStore, plan: FamilyPlan, issue: int, revisi
     binding = op.binding
     member = plan.member(issue)
     ticket = op.ticket
-    if ticket is None or not ticket.identity.family_digest or ticket.identity.head_sha != revision.head_sha or (issue, member.objective, member.source_identity) not in ticket.identity.members:
+    # The fixed Objective may predate this accepted submission. The candidate
+    # ticket binds the exact submitted text used during specification review.
+    source = (member.submission or member).source_identity
+    if ticket is None or not ticket.identity.family_digest or ticket.identity.head_sha != revision.head_sha or (issue, member.objective, source) not in ticket.identity.members:
         return False
     return (
         op.state == "adopted"
