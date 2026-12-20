@@ -14,14 +14,19 @@ import sqlite3
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
+import uvicorn
 from starlette.testclient import TestClient
 
 from auto_coder.github_pending_work import WorkIdentity, resolve_pending_work_store
 from auto_coder.management.action_scopes import OPERATE_SCOPE, READ_SCOPE
 from auto_coder.management.app import create_management_app
+from auto_coder.management.event_callback import WebhookTransport
+from auto_coder.management.event_subscriptions import SubscriptionService
 from auto_coder.management.oauth_config import ManagementSettings, OAuthClient, OAuthSettings
 from auto_coder.management.oauth_grants import OAuthGrantService
 from auto_coder.management.operations import ActionParameter, AdmissionStatus, ManagedTarget, OperationIntent, OperationPhase
@@ -39,6 +44,7 @@ from auto_coder.pr_review_cycle import (
 from auto_coder.pr_review_effects import AcceptedReviewPayload, EffectAttempt, ReviewEffectExecutor, ReviewEffectRepository
 from auto_coder.runtime_locks import ensure_lock_directory, lock_path
 from auto_coder.worker_network_protocol import MAX_RESPONSE_BYTES
+from tests.management_event_receiver import event_receiver
 from tests.test_management_mcp import _authorize_code, _issue, _mcp, real_boundary
 from tests.test_worker_supervisor_bridge import _bridge, _supervisor
 
@@ -938,3 +944,204 @@ def test_retired_issue_guidance_tools_cannot_reach_either_worker(runtime_boundar
             assert response.status_code == 403
         for worker in (beta, release):
             assert (worker.inspect_calls, worker.read_calls, worker.send_calls) == (0, 0, 0)
+
+
+_INIT = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "event-test", "version": "1"}}
+
+
+def _event_app(boundary, *, enabled=True):
+    settings, grants, _, _, beta, release = boundary
+    return create_management_app(
+        settings,
+        grants,
+        worker_clients={"beta": beta, "release": release},
+        event_factory=lambda runtime: SubscriptionService(runtime, WebhookTransport(), lambda _: "a" * 32 + ":42", lambda target: enabled and target == "beta-worker"),
+    )
+
+
+def _subscribe_params(receiver):
+    return {
+        "name": "pr.ci_ready",
+        "arguments": {"target_id": "beta-worker", "pr_number": 7},
+        "delivery": {"mode": "webhook", "url": receiver.url, "secret": receiver.secret},
+        "cursor": None,
+    }
+
+
+def test_event_discovery_and_lifecycle_preserve_existing_tools_and_owner(runtime_boundary, real_boundary, event_receiver):
+    settings, grants, signed, _policy, beta, release = runtime_boundary
+    state = real_boundary[-1]
+    origin = settings.oauth.canonical_issuer
+    with TestClient(_application(runtime_boundary), base_url=origin) as original:
+        credentials = _issue(original, settings, signed, "alice", "alice-client")
+        token = credentials["access_token"]
+        previous = _mcp(original, token, "initialize", "init", _INIT).json()
+        tools = _mcp(original, token, "tools/list", 2).json()
+    app = _event_app(runtime_boundary)
+    params = _subscribe_params(event_receiver)
+    with TestClient(app, base_url=origin) as client:
+        initialized = _mcp(client, token, "initialize", "init", _INIT)
+        assert initialized.status_code == 200 and initialized.headers["cache-control"] == "no-store"
+        expected = previous
+        expected["result"]["capabilities"]["events"] = {}
+        assert initialized.json() == expected
+        assert _mcp(client, token, "tools/list", 2).json() == tools
+        listed = _mcp(client, token, "events/list", "list-1")
+        assert listed.headers["cache-control"] == "no-store" and listed.json()["id"] == "list-1"
+        (definition,) = listed.json()["result"]["events"]
+        assert definition["name"] == "pr.ci_ready" and definition["delivery"] == ["webhook"]
+        assert definition["inputSchema"]["additionalProperties"] is False
+        assert definition["inputSchema"]["required"] == ["target_id"]
+        assert set(definition["inputSchema"]["properties"]) == {"target_id", "pr_number"}
+        assert definition["inputSchema"]["properties"]["pr_number"] == {"type": "integer", "minimum": 1}
+        assert definition["payloadSchema"]["additionalProperties"] is False
+        assert set(definition["payloadSchema"]["required"]) == set(definition["payloadSchema"]["properties"]) == {"repository", "pr_number", "head_sha"}
+        assert not event_receiver.requests
+        first = _mcp(client, token, "events/subscribe", "new", dict(params, ttlMs=90_000))
+        assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
+        (item,) = app.state.event_subscriptions.active("beta-worker")
+        expected_result = {"id": item.subscription_id, "refreshBefore": datetime.fromtimestamp(state["now"] + 90, timezone.utc).isoformat().replace("+00:00", "Z"), "cursor": None, "truncated": False}
+        assert first.json() == {"jsonrpc": "2.0", "id": "new", "result": expected_result}
+        assert len(event_receiver.verifications) == 1 and event_receiver.verifications[0].signed_by(event_receiver.secret)
+        assert event_receiver.url not in first.text and event_receiver.secret not in first.text
+        assert app.state.management_runtime.journal.list_operations().records == ()
+
+    restarted = _event_app(runtime_boundary)
+    with TestClient(restarted, base_url=origin) as client:
+        state["now"] += 31
+        assert _mcp(client, token, "events/list", 4).status_code == 401
+        refresh = client.post("/token", data={"grant_type": "refresh_token", "refresh_token": credentials["refresh_token"], "client_id": "alice-client", "resource": settings.oauth.resource})
+        assert refresh.status_code == 200
+        token = refresh.json()["access_token"]
+        refreshed = _mcp(client, token, "events/subscribe", 0, dict(params, arguments={"pr_number": 7, "target_id": "beta-worker"}, ttlMs=None))
+        expected_result["refreshBefore"] = datetime.fromtimestamp(state["now"] + 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+        assert refreshed.json() == {"jsonrpc": "2.0", "id": 0, "result": expected_result}
+        bob = _issue(client, settings, signed, "bob", "bob-client")["access_token"]
+        remove = {"name": params["name"], "arguments": params["arguments"], "delivery": {"mode": "webhook", "url": event_receiver.url}}
+        assert _mcp(client, bob, "events/unsubscribe", 8, remove).json()["result"] == {}
+        assert restarted.state.event_subscriptions.active("beta-worker")[0].subscription_id == item.subscription_id
+        for identifier in (9, 10):
+            response = _mcp(client, token, "events/unsubscribe", identifier, remove)
+            assert response.json() == {"jsonrpc": "2.0", "id": identifier, "result": {}}
+        assert not restarted.state.event_subscriptions.active("beta-worker")
+        assert not event_receiver.events and beta.inspect_calls == release.inspect_calls == beta.send_calls == release.send_calls == 0
+
+
+def test_event_transport_checks_and_invalid_envelopes_cannot_reach_verification(runtime_boundary, real_boundary, event_receiver):
+    settings, grants, signed, policy, _, _ = runtime_boundary
+    app = _event_app(runtime_boundary)
+    params = _subscribe_params(event_receiver)
+    delivery = params["delivery"]
+    with TestClient(app, base_url=settings.oauth.canonical_issuer) as client:
+        token = _issue(client, settings, signed, "alice", "alice-client")["access_token"]
+        for headers, status in (
+            ({"Host": "wrong.example"}, 421),
+            ({"Origin": "https://wrong.example"}, 403),
+            ({"MCP-Protocol-Version": "unknown"}, 400),
+            ({"Accept": "text/plain"}, 406),
+            ({"Content-Type": "text/plain"}, 400),
+            ({"Authorization": ""}, 401),
+        ):
+            response = _mcp(client, token, "events/subscribe", 1, params, headers)
+            assert response.status_code == status, (headers, response.status_code)
+            assert response.headers["cache-control"] == "no-store"
+        for invalid in (
+            dict(params, name="other.ready"),
+            dict(params, cursor="history"),
+            dict(params, operation=True),
+            dict(params, arguments={"target_id": "beta-worker", "pr_number": False}),
+            dict(params, arguments={"target_id": "beta-worker", "repository": "override/repo"}),
+            dict(params, arguments={}),
+            dict(params, ttlMs=False),
+            dict(params, delivery=dict(delivery, mode="stream")),
+            dict(params, delivery=dict(delivery, extra="data")),
+            dict(params, delivery={"mode": "webhook", "url": event_receiver.url}),
+        ):
+            response = _mcp(client, token, "events/subscribe", 7, invalid)
+            assert response.json() == {"jsonrpc": "2.0", "id": 7, "error": {"code": -32602, "message": "Invalid params"}}
+        assert _mcp(client, token, "events/subscribe", 1, dict(params, arguments={"target_id": "missing"})).status_code == 403
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        request = {"jsonrpc": "2.0", "method": "events/subscribe", "params": params, "id": 1}
+        assert client.post("/mcp", headers=headers, json=[request, dict(request, method="tools/list")]).status_code == 400
+        duplicate = json.dumps(request).replace('"pr_number": 7', '"pr_number": 7, "pr_number": 8')
+        assert client.post("/mcp", headers=headers, content=duplicate).status_code == 400
+        for extra in ([("Origin", settings.oauth.canonical_issuer), ("Origin", "https://wrong.example")], [("Authorization", f"Bearer {token}")]):
+            assert client.post("/mcp", headers=[*headers.items(), *extra], json=request).status_code == 400
+        invalid_identifier = json.dumps(dict(request, id="\ud800"))
+        assert client.post("/mcp", headers=headers, content=invalid_identifier).json()["error"]["code"] == -32600
+        oversized_number = json.dumps(request).replace('"pr_number": 7', '"pr_number": ' + "7" * 5000)
+        assert client.post("/mcp", headers=headers, content=oversized_number).status_code == 400
+        assert _mcp(client, token, "events/subscribe", True, params).json()["error"]["code"] == -32600
+        with grants.store.connect() as db:
+            db.execute("UPDATE access_tokens SET scope=?", (OPERATE_SCOPE,))
+        denied = _mcp(client, token, "events/subscribe", 1, params)
+        assert denied.status_code == 403 and 'scope="auto-coder.read"' in denied.headers["www-authenticate"]
+        with grants.store.connect() as db:
+            db.execute("UPDATE access_tokens SET scope=?", (READ_SCOPE,))
+        policy.unlink()
+        assert _mcp(client, token, "events/subscribe", 1, params).status_code == 503
+        grants.revoke("alice-client", token)
+        assert _mcp(client, token, "events/subscribe", 1, params).status_code == 401
+        assert not app.state.event_subscriptions.active("beta-worker")
+        assert event_receiver.lookups == event_receiver.attempts == event_receiver.requests == []
+
+
+def test_event_unavailable_or_failed_challenge_never_creates_subscription(runtime_boundary, event_receiver):
+    settings, _, signed, _, _, _ = runtime_boundary
+    params = _subscribe_params(event_receiver)
+    with TestClient(_event_app(runtime_boundary, enabled=False), base_url=settings.oauth.canonical_issuer) as client:
+        token = _issue(client, settings, signed, "alice", "alice-client")["access_token"]
+        assert "events" not in _mcp(client, token, "initialize", 2, _INIT).json()["result"]["capabilities"]
+        assert _mcp(client, token, "events/list", 3).json()["result"] == {"events": []}
+        assert _mcp(client, token, "events/subscribe", 4, params).status_code == 503
+        assert not event_receiver.lookups
+    app = _event_app(runtime_boundary)
+    with TestClient(app, base_url=settings.oauth.canonical_issuer) as client:
+        event_receiver.status = 503
+        failure = _mcp(client, token, "events/subscribe", 5, params)
+        assert failure.headers["cache-control"] == "no-store"
+        assert failure.json() == {"jsonrpc": "2.0", "id": 5, "error": {"code": -32015, "message": "CallbackEndpointError", "data": {"reason": "challenge_failed"}}}
+        assert len(event_receiver.verifications) == 1 and not app.state.event_subscriptions.active("beta-worker")
+        assert _mcp(client, token, "tools/list", 6).json()["result"]["tools"]
+
+
+def test_event_expiry_and_reactivation_over_streamable_http(runtime_boundary, real_boundary, event_receiver):
+    settings, _, signed, _, _, _ = runtime_boundary
+    state = real_boundary[-1]
+    with TestClient(_application(runtime_boundary), base_url=settings.oauth.canonical_issuer) as browser:
+        token = _issue(browser, settings, signed, "alice", "alice-client")["access_token"]
+    app = _event_app(runtime_boundary)
+    server = uvicorn.Server(uvicorn.Config(app, host=settings.bind_host, port=settings.port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server.started
+        origin = f"http://{settings.bind_host}:{settings.port}"
+        with httpx.Client(base_url=origin, headers={"Host": "management.example.com"}, trust_env=False) as client:
+            assert _mcp(client, token, "initialize", 1, _INIT).json()["result"]["capabilities"]["events"] == {}
+            assert _mcp(client, token, "events/list", 2).json()["result"]["events"][0]["name"] == "pr.ci_ready"
+            params = dict(_subscribe_params(event_receiver), arguments={"target_id": "beta-worker"}, ttlMs=1000)
+            response = _mcp(client, token, "events/subscribe", 3, params)
+            service = app.state.event_subscriptions
+            (first,) = service.active("beta-worker")
+            assert response.json()["result"]["id"] == first.subscription_id
+            assert first.expires_at == state["now"] + 1 and first.pr_number is None
+            assert service.authorize(first.subscription_id, first.revision) is not None
+            state["now"] += 1
+            assert not service.active("beta-worker") and service.authorize(first.subscription_id, first.revision) is None
+            again = _mcp(client, token, "events/subscribe", 4, params)
+            (second,) = service.active("beta-worker")
+            assert again.json()["result"]["id"] == first.subscription_id == second.subscription_id
+            assert second.activation_id != first.activation_id and second.revision > first.revision
+            assert service.authorize(first.subscription_id, first.revision) is None
+            remove = {"name": params["name"], "arguments": params["arguments"], "delivery": {"mode": "webhook", "url": event_receiver.url}}
+            assert _mcp(client, token, "events/unsubscribe", 5, remove).json() == {"jsonrpc": "2.0", "id": 5, "result": {}}
+            assert service.authorize(second.subscription_id, second.revision) is None
+            assert event_receiver.verifications and not event_receiver.events
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        assert not thread.is_alive()

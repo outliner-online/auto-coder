@@ -9,6 +9,10 @@ The separately opted-in management self-update tool is documented in
 stop containers, or schedule a new retry system. Only the existing worker UDS
 producer can accept a single Issue/PR reevaluation.
 
+On deployments with [MCP Events](management-mcp-events.md), eligible
+readers can subscribe to `pr.ci_ready` over the same authenticated endpoint.
+The subscription leaves worker tools and operation permissions unchanged.
+
 ## Trusted deployment configuration
 
 Runtime tools use a retained operation store and a read-only operating policy.
