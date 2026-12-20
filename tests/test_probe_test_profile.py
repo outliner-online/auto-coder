@@ -20,6 +20,8 @@ def test_only_the_relevant_source_shard_gets_a_delegated_runner():
     assert required_profile(["tests/test_probe_resource_limits.py::test_case"]) == "owned"
     assert required_profile(["tests/test_probe_admission_integration.py::test_case"]) == "owned"
     assert required_profile(["tests/test_probe_recovery_integration.py::test_case"]) == "owned"
+    assert required_profile(["tests/test_probe_recovery_integration.py::test_six_actual_submissions_separate_verification_loss_and_launch_failure"]) == "owned"
+    assert required_profile(["tests/test_probe_admission_metrics.py::test_case", "tests/test_dashboard_probe_admission.py::test_case"]) == "none"
     assert required_profile(["tests/test_verification_probes.py::test_case"]) == "owned"
     audit = "tests/test_pr_adversarial_validation_evidence.py::test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard"
     assert required_profile([audit + "[transport-probe]"]) == "owned"

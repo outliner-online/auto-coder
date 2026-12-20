@@ -138,6 +138,32 @@ class ValidationEvidenceReadResult:
 
 
 VALIDATION_EVIDENCE_SCHEMA_VERSION = 1
+MAX_VALIDATION_EVIDENCE_BYTES = 256 * 1024
+PROBE_REVIEW_WINDOW = 200
+
+
+@dataclasses.dataclass(frozen=True)
+class ProbeReviewRow:
+    """One local PR evaluation and only its own diagnostic projection."""
+
+    review_id: str
+    pr_number: str
+    head_sha: Optional[str]
+    creation_time: str
+    attempt_id: Optional[str]
+    attempt_sequence: Optional[int]
+    completeness: Optional[str]
+    identity: Optional[str]
+    capture: Optional[str]
+    validation_snapshot: Optional[str]
+    episode: Optional[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class ProbeReviewWindow:
+    health: StorageHealth
+    rows: tuple[ProbeReviewRow, ...] = ()
+    omitted: int = 0
 
 
 @dataclasses.dataclass
@@ -682,6 +708,59 @@ class ReviewAuditStore:
         except Exception as e:
             logger.error(f"Failed to record validation evidence {row.review_id}: {e}")
             return False
+        finally:
+            conn.close()
+
+    def get_probe_reviews(self, repository: str, review_id: Optional[str] = None) -> ProbeReviewWindow:
+        """Read one exact PR review or a bounded, repository-wide attempt window.
+
+        Start from evaluations so a failed evidence write remains visible.
+        Keep running and local-only observations, including those for which
+        interaction capture failed. Reuse and bypass never submit candidates.
+        """
+        conn, health = self._connect_readonly(repository)
+        if conn is None:
+            return ProbeReviewWindow(health)
+        try:
+            selection = "AND review_id = ?" if review_id is not None else ""
+            params = [repository] if review_id is None else [repository, review_id]
+            # Select the window before reading any JSON. A missing, corrupt or
+            # incompatible payload leaves the evaluation in the sample.
+            cursor = conn.execute(
+                f"""WITH sample AS (
+                    SELECT review_id, repository, target_number, reviewed_generation, creation_time, creation_sequence,
+                           COUNT(*) OVER () AS total
+                    FROM evaluation
+                    WHERE repository = ? AND target_type = 'pr' AND review_kind = 'pr_adversarial'
+                      AND execution_mode NOT IN ('REUSED', 'BYPASSED') {selection}
+                    ORDER BY creation_sequence DESC, review_id DESC LIMIT ?
+                )
+                SELECT s.review_id, s.target_number, s.reviewed_generation, s.creation_time, s.total,
+                       v.attempt_id, v.attempt_sequence, v.completeness,
+                       json_extract(v.payload, '$.identity') AS identity,
+                       json_extract(v.payload, '$.probe_capture') AS capture,
+                       json_extract(v.payload, '$.verification_execution.validation_snapshot') AS validation_snapshot,
+                       json_extract(v.payload, '$.verification_execution.episode') AS episode
+                FROM sample s LEFT JOIN validation_evidence v
+                  ON v.review_id = s.review_id AND v.repository = s.repository AND v.pr_number = s.target_number
+                 AND v.role = 'producer' AND v.schema_version = ?
+                 AND CASE WHEN length(CAST(v.payload AS BLOB)) > ? THEN 0 WHEN json_valid(v.payload) THEN
+                    json_extract(v.payload, '$.schema_version') = v.schema_version
+                    AND json_extract(v.payload, '$.role') = v.role
+                    AND json_extract(v.payload, '$.completeness') = v.completeness
+                 END
+                ORDER BY s.creation_sequence DESC, s.review_id DESC""",
+                (*params, PROBE_REVIEW_WINDOW, VALIDATION_EVIDENCE_SCHEMA_VERSION, MAX_VALIDATION_EVIDENCE_BYTES),
+            )
+            rows = []
+            total = 0
+            for row in cursor:
+                total = row["total"]
+                rows.append(ProbeReviewRow(row["review_id"], row["target_number"], row["reviewed_generation"], row["creation_time"], row["attempt_id"], row["attempt_sequence"], row["completeness"], row["identity"], row["capture"], row["validation_snapshot"], row["episode"]))
+            return ProbeReviewWindow(health, tuple(rows), total - len(rows))
+        except sqlite3.Error:
+            logger.warning("Retained probe observations unavailable for {}", repository)
+            return ProbeReviewWindow(StorageHealth.UNAVAILABLE)
         finally:
             conn.close()
 

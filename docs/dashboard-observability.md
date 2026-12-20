@@ -250,6 +250,33 @@ Run `bash scripts/test.sh --ci-tests-only -q tests/test_pr_adversarial_validatio
 to exercise policy denial, unsuccessful recovery and final adjudication
 through the ordinary handler and mounted detail view.
 
+The [probe admission panel](client-features/probe-admission-metrics.md)
+uses durable attempt evidence on `/dashboard/reviews` and in a selected PR
+review. The ordinary validation controller supplies pending and completed
+episode observations through `observe_verification_execution`. The dashboard
+reads the retained producer and the independently verified held-out report.
+The existing `pr.adversarial-validation` trace still describes a single
+execution. Replay, rendering and refresh emit no stage events and cannot
+change admission, adjudication, retry, publication or merge.
+
+Run the following focused checks with real headless Chromium installed.
+They cover processor effects under capture and read failure, a paused
+classification, an accepted native counterexample, interrupted adjudication,
+overlapping reasons, exact history selection, missing scores and both matching
+and mismatched synthetic evaluation reports.
+
+```sh
+AUTO_CODER_REQUIRE_BROWSER=1 bash scripts/test.sh --ci-tests-only -q \
+  tests/test_probe_admission_metrics.py tests/test_dashboard_probe_admission.py \
+  tests/test_dashboard_reviews.py tests/test_dashboard_detail.py
+```
+
+On the [delegated Linux profile](client-features/probe-process-ownership.md),
+run `bash scripts/test.sh --ci-tests-only -q tests/test_probe_recovery_integration.py::test_six_actual_submissions_separate_verification_loss_and_launch_failure`
+to verify six real submissions across five root requests, including a
+nonzero generated counterexample accepted as evidence of a defect. The source
+shard owning that test receives the required cgroup delegation.
+
 Opt-in native environment preparation retains nested typed `preparation`
 metadata in that receipt and adds `preparation_*` facts to the same stage
 events. Status, failed stage, profile/configuration/request digests, original and

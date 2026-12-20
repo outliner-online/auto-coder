@@ -158,6 +158,15 @@ older page pins that page's high-water snapshot. Target detail history reads
 the latest 500 records and explicitly labels the view when older records are
 omitted by that bound.
 
+**Probe admission** on `/dashboard/reviews` is a separately refreshed snapshot
+of up to 200 retained ordinary PR reviews in the mounted repository. It is
+independent of list filters and pagination. **Inspect here** and the selected
+PR review show the attempt's own controller receipt, including candidate
+decisions, missing scores and linked alternative evidence. Open
+**Reasons, scores and held-out evaluations** to compare cohorts. See
+[probe admission measurements](probe-admission-metrics.md) for the observation
+window, denominators and limits of independently labeled comparisons.
+
 Review history is historical evidence, not authorization or live state.
 `EXECUTED`, `REUSED`, `LOCAL_ONLY`, and `BYPASSED` retain their distinct
 meanings; a native PASS or READY is not merge, publication, or implementation

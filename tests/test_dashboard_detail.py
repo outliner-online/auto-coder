@@ -250,7 +250,9 @@ def test_repository_history_first_page_refreshes_while_older_page_is_pinned(mock
     mock_ui.select.return_value.value = ""
     mock_ui.input.return_value.value = ""
     mock_ui.number.return_value.value = 50
-    pages["/reviews"]()
+    with patch("src.auto_coder.dashboard_probe_admission.ui", mock_ui):
+        pages["/reviews"]()
+    mock_ui.label.assert_any_call("Probe admission")
     refresh_callback = mock_ui.timer.call_args.args[1]
 
     assert store.record_evaluation(audit_record("review-11", 11))
