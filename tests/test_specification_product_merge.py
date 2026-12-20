@@ -146,7 +146,7 @@ def test_external_native_result_uses_retained_matching_approval_without_controll
     assert not env.operations.get(OP) and not env.sends
 
 
-@pytest.mark.parametrize("signal", ["local", "review", "different-head"])
+@pytest.mark.parametrize("signal", ["local", "review", "different-head", "external"])
 def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monkeypatch, signal):
     env = Scenario(tmp_path, monkeypatch)
     # Produce real approved open-PR evidence, then model its delayed availability.
@@ -155,6 +155,8 @@ def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monk
     with sqlite3.connect(env.work.path) as db:
         db.execute("DELETE FROM product_merge_approvals")
     result = env.integrate()
+    if signal != "external":
+        merged_at = env.github.pr.pop("merged_at")
     clock = [1800000000.0]
     monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "queue.db"))
@@ -185,8 +187,25 @@ def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monk
 
     current = engine()
     identity = EntityIdentity(PRODUCT, "pr", 31)
+    if signal == "external":
+        current._schedule_pr_owner_reclamation = lambda *_: None
     current.invalidations.invalidate(identity, "merged-31")
     consume_invalidations(current, PRODUCT)
+    if signal == "external":
+        decision = WorkStateStore(env.work.path).work(PRODUCT, 17).terminal
+        assert decision.kind == "delivered" and decision.result_sha == result
+        assert decision.request_id.startswith("external-delivery:")
+        assert current.invalidations.pending_count(PRODUCT) == 0
+        current = engine()
+        current._schedule_pr_owner_reclamation = lambda *_: None
+        current.invalidations.invalidate(identity, "duplicate-31")
+        consume_invalidations(current, PRODUCT)
+        assert env.work.work(PRODUCT, 17).terminal == decision
+        assert env.work.merge_approval(PRODUCT, 31) is None
+        assert settlements and all(item == decision for item in settlements)
+        assert env.sends == [] and env.operations.get(OP) is None
+        return
+    env.github.pr["merged_at"] = merged_at
     assert reads == [clock[0]]
     assert current.invalidations.get_deferred(identity).reason == EXTERNAL_MERGE_APPROVAL_WAIT
     assert env.work.work(PRODUCT, 17).terminal is None
@@ -215,10 +234,12 @@ def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monk
     assert env.sends == [] and env.operations.get(OP) is None
 
 
-@pytest.mark.parametrize("fault", ["no-prior-approval", "different-head", "changed-review", "later-activity", "changed-generation", "cancelled", "different-base", "different-tree", "unmerged", "unavailable"])
+@pytest.mark.parametrize("fault", ["missing-association", "different-head", "changed-review", "later-activity", "changed-generation", "cancelled", "different-base", "different-tree", "unmerged", "unavailable"])
 def test_unverified_external_outcome_never_releases_delivery(tmp_path, monkeypatch, fault):
     env = Scenario(tmp_path, monkeypatch)
-    if fault != "no-prior-approval":
+    if fault == "missing-association":
+        (env.path / "verification.db").unlink()
+    else:
         env.policy().capture_approval(PRODUCT, 31, env.head)
     if fault == "changed-generation":
         env.adopt("amended", 72)

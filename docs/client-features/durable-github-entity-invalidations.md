@@ -137,8 +137,10 @@ refresh restores existing watch history through the normal reopening path.
 Successful PR-local retirement emits `pr.closed-nondelivery` as `COMPLETED` with
 `work_settled=false`; it is not a successful merge-delivery event.
 
-For an exact, authoritatively closed and merged product PR whose only missing
-evidence is the retained complete open-PR approval, the policy returns the typed
+For a closed and merged product PR without retained approval, an exact retained
+implementation revision and dated merge bypass the passive wait for
+[external delivery proof](external-product-delivery.md). If those inputs
+are missing on an otherwise matching PR, the policy returns the typed
 `MISSING_RETAINED_APPROVAL` pending cause. The strict refresh supplies both
 the closed state and the exact native evidence for this wait. The worker
 requires a confirmed implementation binding, the adopted repository pair,

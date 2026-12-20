@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -485,6 +486,16 @@ class MergeOperationStore:
         )
 
     # -- public API ---------------------------------------------------------
+
+    @contextmanager
+    def inspect_external(self, identity: MergeOperationIdentity, *, fence: bool = False):
+        """Exclude a concurrent sender during the short local settlement only."""
+        if not fence and not self._db_path.exists():
+            yield None
+            return
+        with closing(self._connect() if fence else sqlite3.connect(self._db_path.absolute().as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("BEGIN IMMEDIATE" if fence else "BEGIN")
+            yield self._load_operation(connection, identity)
 
     def get(self, identity: MergeOperationIdentity) -> MergeOperation | None:
         try:

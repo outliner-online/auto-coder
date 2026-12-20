@@ -187,8 +187,12 @@ def _revision(row: sqlite3.Row) -> AdoptedRevision:
 class WorkStateStore:
     """Every conflicting decision commits against the same per-work rows. All I/O inside a transaction is local."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, existing: bool = False) -> None:
         self.path = path or Path.home() / ".auto-coder" / "specification_work.sqlite3"
+        if existing:
+            if not self.path.is_file():
+                raise WorkConflict("Existing work database is required")
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
@@ -876,6 +880,39 @@ class WorkStateStore:
             data["target"] = FinalTarget(**data["target"])
             return ProductMergeApproval(**data)
 
+    def record_external_delivery(self, expected: WorkState, target: FinalTarget, result: str, *, apply: bool) -> TerminalDecision:
+        """Compare-and-set an observed integration, without a finalization or approval."""
+        adopted = expected.adopted
+        key = _key(expected.repository, expected.issue_number)
+        if not adopted or expected.hold or expected.reservation or expected.terminal or target.kind != "pr" or target.repository != expected.repository or not target.pr_number or not target.binding_id or not _commit(target.sha) or not _commit(result):
+            raise WorkConflict("External delivery requires an available adopted work and exact PR")
+        request = f"external-delivery:{target.binding_id}:{expected.generation}:{result}"
+        if target.verification_id != request:
+            raise WorkConflict("Incorrect external evidence reference")
+        decision = TerminalDecision(*key, "delivered", request, adopted.adoption_id, target, result, "Externally merged product verified without Auto-Coder merge approval")
+        with self._transaction(write=apply) as db:
+            work = self._work(db, *key)
+            if work.terminal == decision:
+                return decision
+            spec = self._get_spec(db, adopted.adoption_id)
+            if work != expected or spec.state != "adopted" or spec.pair != adopted.pair or spec.result_sha != adopted.commit or spec.binding.pr_number != adopted.pr_number or expected.issue_number not in spec.member_digests or not spec.ticket or spec.ticket.identity.head_sha != adopted.head_sha:
+                raise WorkConflict("Work changed before external delivery")
+            pr_key = _key(target.repository, target.pr_number)
+            if not db.execute("SELECT 1 FROM implementation_contract_prs WHERE repo=? AND pr=? AND binding=? AND issue=?", (*pr_key, target.binding_id, expected.issue_number)).fetchone():
+                raise WorkConflict("Missing retained implementation association")
+            if db.execute("SELECT 1 FROM product_merge_approvals WHERE repo=? AND pr=?", pr_key).fetchone():
+                raise WorkConflict("A retained approval requires ordinary reconciliation")
+            if apply:
+                self._insert_delivery(db, decision)
+            return decision
+
+    @staticmethod
+    def _insert_delivery(db: sqlite3.Connection, decision: TerminalDecision) -> None:
+        assert decision.target
+        key = decision.repository, decision.issue_number
+        db.execute("INSERT INTO terminal VALUES(?,?,'delivered',?,?,?,?,?)", (*key, decision.request_id, decision.adoption_id, _encoded(asdict(decision.target)), decision.result_sha, decision.reason))
+        db.execute("UPDATE work SET terminal=?,generation=generation+1 WHERE repo=? AND issue=?", (decision.request_id, *key))
+
     def complete_external_merge(self, approval: ProductMergeApproval, result_sha: str) -> TerminalDecision:
         """Order independently observed native delivery without claiming a controller send."""
         target = approval.target
@@ -891,9 +928,9 @@ class WorkStateStore:
             row = db.execute("SELECT approval FROM product_merge_approvals WHERE repo=? AND pr=?", _key(target.repository, target.pr_number)).fetchone()
             if not row or row["approval"] != _encoded(asdict(approval)):
                 raise WorkConflict("The open approval changed before external delivery was recorded")
-            db.execute("INSERT INTO terminal VALUES(?,?,'delivered',?,?,?,?,?)", (*key, request, approval.adoption, _encoded(asdict(target)), result_sha, "Confirmed independent native merge of the approved product revision"))
-            db.execute("UPDATE work SET terminal=?,generation=generation+1 WHERE repo=? AND issue=?", (request, *key))
-            return _terminal(db.execute("SELECT * FROM terminal WHERE request=?", (request,)).fetchone())
+            decision = TerminalDecision(*key, "delivered", request, approval.adoption, target, result_sha, "Confirmed independent native merge of the approved product revision")
+            self._insert_delivery(db, decision)
+            return decision
 
     def fence_unsent_product_attempt(self, request: str, binding: WorkflowPrBinding, expected_head: str) -> bool:
         """Choose pre-wire retirement or a competing final claim under the same work transaction."""
