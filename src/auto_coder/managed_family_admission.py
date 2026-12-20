@@ -281,6 +281,21 @@ class _FamilyReceipts:
         return native.get("state") == "open"
 
 
+def parent_presentation(work: WorkStateStore, plan: FamilyPlan, gate: FamilyAdmission) -> FamilyAdmission:
+    """Bind display only to complete current adoption, independently of delivery."""
+    if not plan.tracking or gate.status != "tracking" or not plan.children:
+        return gate
+    receipts = _FamilyReceipts(work, plan)
+    revisions = []
+    for number in plan.member_numbers:
+        revision = receipts.state(number).adopted
+        if not revision or not receipts.owns_group(number) or not _revision_matches(work, plan, number, revision):
+            return gate
+        revisions.append(adopted_implementation_generation(plan, number, revision))
+    generation = "spec-adopted:" + hashlib.sha256("".join(revisions).encode()).hexdigest()
+    return FamilyAdmission("tracking", gate.reason, plan.plan_id, generation, plan.root.native_id)
+
+
 def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> dict[int, FamilyAdmission]:
     return family_routing_decision(github, plan, store=store, routing_pass=routing_pass, member_failure=member_failure).gates
 

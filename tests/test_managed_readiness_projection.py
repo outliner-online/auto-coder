@@ -97,7 +97,7 @@ class NativeLabels:
         return SimpleNamespace(issues=SimpleNamespace(add_labels=self.add, remove_label=self.remove))
 
     def add(self, owner, repo, n, *, labels):
-        assert owner + "/" + repo == PRODUCT and labels == ["implementation-ready"]
+        assert owner + "/" + repo == PRODUCT and labels == ["spec-adopted" if n == 10 or (n == 7 and 17 in self.events) else "implementation-ready"]
         self.writes.append(("add", n))
         if self.fail_add:
             if self.add_error is not None:
@@ -150,11 +150,14 @@ async def reconcile(env, *, dispatch=True):
 
 async def retry(env):
     pending = get_pending_work_store(PRODUCT)
-    [obligation] = pending.all_pending()
-    assert obligation.reason == PendingReason.EVALUATION_FAILED or obligation.automatically_retryable
-    if not obligation.automatically_retryable:
-        obligation = pending.manual_retry(obligation.identity)
-        assert obligation is not None
+    retries = []
+    for obligation in pending.all_pending():
+        assert obligation.reason == PendingReason.EVALUATION_FAILED or obligation.automatically_retryable
+        if not obligation.automatically_retryable:
+            obligation = pending.manual_retry(obligation.identity)
+            assert obligation is not None
+        retries.append(obligation)
+    obligation = max(retries, key=lambda item: item.not_before)
     # A new engine and scheduler, backed by the same durable repositories.
     env.engine = AutomationEngine(env.github, env.config)
     env.engine._bind_pending_work_scheduler(PRODUCT)
@@ -185,7 +188,7 @@ async def test_production_entry_projects_ready_with_full_slots_and_excludes_wait
     generation = managed_family_gate(env.github, PRODUCT, number).generation
     await reconcile(env, dispatch=False)
     assert not native.writes and writer_reads == []
-    [intent] = get_pending_work_store(PRODUCT).all_pending()
+    [intent] = [i for i in get_pending_work_store(PRODUCT).all_pending() if i.identity.revision == generation]
     assert intent.identity.revision == generation
     env.engine._bind_pending_work_scheduler(PRODUCT)
     shutdown = asyncio.Event()
@@ -205,14 +208,15 @@ async def test_production_entry_projects_ready_with_full_slots_and_excludes_wait
     assert writer_reads and set(writer_reads) == {PRODUCT}
     assert slots.available_normal_slots() == 0
     assert native.names(number) == {"implementation-ready", "keep-me"}
-    assert native.writes == [("add", number), ("remove", number)]
+    assert native.writes == [("add", number), ("remove", number)] + ([("add", 7), ("remove", 7)] if children else [])
     row = env.engine.issue_stage_routing.get(PRODUCT, "implementation", number)
     assert row and row.generation == generation
     if children:
-        assert native.names(7) == native.names(19) == {"review-ready", "keep-me"}
+        assert native.names(7) == {"spec-adopted", "keep-me"}
+        assert native.names(19) == {"review-ready", "keep-me"}
         assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 19) is None
     await reconcile(env)
-    assert native.writes == [("add", number), ("remove", number)]
+    assert native.writes == [("add", number), ("remove", number)] + ([("add", 7), ("remove", 7)] if children else [])
     assert env.planning.creations == 1 and len(env.sends) == 1
 
 
@@ -429,7 +433,7 @@ async def test_tracking_root_submission_withdrawal_protects_child_projection(tmp
         withdraw(7)
         native.fail_remove = False
         await retry(env)
-    assert native.writes == ([] if when == "before" else [("add", 17)] if when == "between" else [("add", 17), ("remove", 17)])
+    assert native.writes == ([] if when == "before" else [("add", 17)] if when == "between" else [("add", 17), ("remove", 17), ("add", 7), ("remove", 7)])
     assert native.names(7) == {"keep-me"}
     assert WorkStateStore().work(PRODUCT, 17).terminal is None
 
@@ -653,7 +657,7 @@ async def test_queued_intent_cannot_project_a_replaced_adopted_generation(tmp_pa
     native = NativeLabels(env, monkeypatch)
     old = scenario.gate(13)
     await reconcile(env, dispatch=False)
-    [intent] = get_pending_work_store(PRODUCT).all_pending()
+    [intent] = [i for i in get_pending_work_store(PRODUCT).all_pending() if i.identity.entity == "issue:13"]
     assert intent.identity.revision == old.generation and native.writes == []
     scenario.ledger.retire(first.binding_id)
     scenario.adopt((13,), "amend")
@@ -663,7 +667,7 @@ async def test_queued_intent_cannot_project_a_replaced_adopted_generation(tmp_pa
     assert get_pending_work_store(PRODUCT).get(intent.identity) is None
     assert native.writes == []
     await reconcile(env)
-    assert native.writes == [("add", 13), ("remove", 13)]
+    assert native.writes == [("add", 13), ("remove", 13), ("add", 10), ("remove", 10)]
     assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 13).generation == current.generation
 
 
@@ -867,16 +871,16 @@ async def test_family_owner_readd_before_first_projection_preserves_fresh_review
     plan = env.workflow.plans.for_issue(PRODUCT, 17)
     before = WorkStateStore().work(PRODUCT, 17)
     await reconcile(env, dispatch=False)
-    [intent] = get_pending_work_store(PRODUCT).all_pending()
+    [intent] = [i for i in get_pending_work_store(PRODUCT).all_pending() if i.identity.entity == "issue:17"]
     assert intent.identity.revision == gate.generation and native.writes == []
     env.github.issues[subject]["labels"] = [{"name": "keep-me"}]
     native.event(subject, "unlabeled", "review-ready", 7001)
     env.github.issues[subject]["labels"].append({"name": "review-ready"})
     native.event(subject, "labeled", "review-ready", 7001)
     await dispatch_pending(env)
-    assert native.writes == []
+    assert native.writes == ([] if subject == 7 else [("add", 7), ("remove", 7)])
     assert native.names(subject) == native.names(17) == {"review-ready", "keep-me"}
-    [pending] = get_pending_work_store(PRODUCT).all_pending()
+    [pending] = [i for i in get_pending_work_store(PRODUCT).all_pending() if i.identity.entity == "issue:17"]
     assert pending.reason is PendingReason.EVALUATION_FAILED
     assert "exact submission ancestry" in pending.last_error
     assert env.workflow.plans.for_issue(PRODUCT, 17) == plan
@@ -1114,9 +1118,10 @@ async def test_native_parent_admits_preexisting_child_readiness(tmp_path, monkey
     await reconcile(env)
     assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 17).generation == ready.generation
     assert slots.available_normal_slots() == 0
-    assert native.writes == [("add", 17), ("remove", 17)], get_pending_work_store(PRODUCT).all_pending()
+    assert native.writes == [("add", 17), ("remove", 17), ("add", 7), ("remove", 7)], get_pending_work_store(PRODUCT).all_pending()
     assert native.names(17) == {"implementation-ready", "keep-me"}
-    assert native.names(7) == native.names(19) == {"review-ready", "keep-me"}
+    assert native.names(7) == {"spec-adopted", "keep-me"}
+    assert native.names(19) == {"review-ready", "keep-me"}
 
 
 @pytest.mark.asyncio
@@ -1184,7 +1189,7 @@ async def test_native_admission_boundary_preserves_post_admission_owner_action(t
         event["created_at"] = "2026-11-06T00:00:00Z"
     env.engine = AutomationEngine(env.github, env.config)
     await dispatch_pending(env)
-    assert native.writes == []
+    assert native.writes == ([("add", 7), ("remove", 7)] if children else [])
     assert native.names(number) == ({"keep-me"} if action == "withdraw" else {"review-ready", "keep-me"})
     assert env.planning.creations == 1
     assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", number).generation == gate.generation
@@ -1356,3 +1361,52 @@ async def test_opened_parent_boundary_holds_after_owner_change_or_without_exact_
         [pending] = get_pending_work_store(PRODUCT).all_pending()
         assert pending.reason == PendingReason.EVALUATION_FAILED
         assert pending.identity.revision == ready.generation
+
+
+@pytest.mark.asyncio
+async def test_tracking_parent_waits_for_separate_adoptions_and_recovers_lost_add(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    native = NativeLabels(env, monkeypatch)
+    assert [g["specification_pr"] for g in env.submit("17", "19")["groups"]] == [61, 62]
+    env.planning.pulls[62]["draft"] = True
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    await reconcile(env)
+    work = WorkStateStore()
+    assert work.work(PRODUCT, 17).adopted and not work.work(PRODUCT, 19).adopted
+    assert native.names(7) == {"review-ready", "keep-me"}
+    assert native.names(17) == {"implementation-ready", "keep-me"}
+    second = env.planning.pulls[62]
+    second.update(merged=True, state="closed")
+    await reconcile(env)
+    assert native.names(7) == {"review-ready", "keep-me"}
+    assert not work.work(PRODUCT, 19).adopted
+    second.update(merged=False, state="open", draft=False)
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    assert work.work(PRODUCT, 19).adopted
+    native.lose_add = True
+    await reconcile(env)
+    assert native.names(7) == {"review-ready", "spec-adopted", "keep-me"}
+    await retry(env)
+    await reconcile(env)
+    assert native.names(7) == {"spec-adopted", "keep-me"}
+    assert native.names(19) == {"review-ready", "keep-me"}
+    assert native.writes == [("add", 17), ("remove", 17), ("add", 7), ("remove", 7)]
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 7) is None
+    assert env.planning.creations == 2
+
+
+@pytest.mark.asyncio
+async def test_controller_parent_removal_is_not_an_owner_withdrawal_for_pending_child(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    native = NativeLabels(env, monkeypatch)
+    await adopt(env)
+    native.lose_add = True
+    await reconcile(env)
+    assert native.names(7) == {"spec-adopted", "keep-me"}
+    assert native.names(17) == {"review-ready", "implementation-ready", "keep-me"}
+    await retry(env)
+    assert native.names(17) == {"implementation-ready", "keep-me"}
+    assert native.names(19) == {"review-ready", "keep-me"}
+    assert env.planning.creations == len(env.sends) == 1

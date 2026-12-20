@@ -10,7 +10,7 @@ from datetime import datetime
 from .github_pending_work import PendingObligation, PendingReason, StageOutcome, WorkIdentity, get_pending_work_store, is_current_pending_work_claim, repository_ownership_key
 from .logger_config import get_logger
 from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyStore
-from .managed_family_admission import FamilyAdmission, family_gates
+from .managed_family_admission import FamilyAdmission, family_gates, parent_presentation
 from .managed_issue_projection import ManagedIssueProjector, _definitely_refused
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
@@ -37,6 +37,15 @@ class _Progress:
     receipts: tuple[int, ...] = ()
 
 
+def _presentable(gate: FamilyAdmission) -> bool:
+    return gate.eligible or (gate.status == "tracking" and gate.generation.startswith("spec-adopted:"))
+
+
+def _current(github: GitHubClient, plans: ManagedFamilyStore, plan: FamilyPlan, number: int) -> FamilyAdmission:
+    gate = family_gates(github, plan, store=plans)[number]
+    return parent_presentation(plans.work, plan, gate)
+
+
 class ManagedReadinessProjection:
     def __init__(self, github: GitHubClient, plans: ManagedFamilyStore | None = None) -> None:
         self.github = github
@@ -45,7 +54,7 @@ class ManagedReadinessProjection:
     def schedule(self, plan: FamilyPlan, number: int, gate: FamilyAdmission) -> None:
         """Persist presentation intent only; the producer never performs label I/O."""
         repository = plan.pair.implementation.canonical_name
-        if not gate.eligible or (gate.plan_id, gate.native_id) != (plan.plan_id, plan.member(number).native_id):
+        if not _presentable(gate) or (gate.plan_id, gate.native_id) != (plan.plan_id, plan.member(number).native_id):
             raise FamilyBlocked("Readiness intent differs from the admitted native generation")
         state = _Progress(plan.plan_id, gate.generation, gate.native_id, 0, "")
         with self.plans.work._transaction(write=True) as db:
@@ -73,12 +82,12 @@ class ManagedReadinessProjection:
 
     def _observe(self, plan: FamilyPlan, number: int, expected: FamilyAdmission, actor: int, state: _Progress | None = None) -> tuple[set[str], str]:
         repository = plan.pair.implementation.canonical_name
-        gate = family_gates(self.github, plan, store=self.plans)[number]
+        gate = _current(self.github, self.plans, plan, number)
         if gate.status == "deferred":
             if gate.failure is not None:
                 raise gate.failure
             raise ValueError(gate.reason)
-        if not gate.eligible or gate != expected:
+        if not _presentable(gate) or gate != expected:
             raise FamilyBlocked("The admitted readiness generation is no longer current")
         if ManagedIssueProjector(self.github, self.plans.work.path)._actor_id(repository) != actor:
             raise FamilyBlocked("The readiness writer identity changed")
@@ -88,14 +97,21 @@ class ManagedReadinessProjection:
             raise FamilyBlocked("The readiness destination is no longer the admitted repository")
         baseline = {(row[0], row[1]) for row in json.loads(state.owner_events)} if state else set()
         permitted = set()
-        if state and state.add_sent:
+        if state and state.add_sent and expected.eligible:
             permitted.add(("labeled", "implementation-ready"))
         if state and state.remove_sent:
             permitted.add(("unlabeled", "review-ready"))
         observed_receipts: list[int] = []
         root_events: list[tuple] = []
         if plan.root.issue != number:
-            _, root_events = self._labels(plan, plan.root.issue, actor, baseline, set(), [])
+            with self.plans.work._transaction() as db:
+                rows = db.execute("SELECT progress FROM managed_readiness_projections WHERE repository=? AND issue=?", (repository.casefold(), plan.root.issue)).fetchall()
+            own_removals: set[int] = set()
+            for row in rows:
+                parent = _Progress(**json.loads(row[0]))
+                if parent.plan == plan.plan_id and parent.native_id == plan.root.native_id and parent.remove_sent:
+                    own_removals.update(parent.receipts)
+            _, root_events = self._labels(plan, plan.root.issue, actor, baseline, set(), [], own_removals=own_removals)
         labels, events = self._labels(plan, number, actor, baseline, permitted, observed_receipts, root_events)
         events.extend(root_events)
         fingerprint = json.dumps(sorted(events), separators=(",", ":"))
@@ -104,7 +120,7 @@ class ManagedReadinessProjection:
             self._save(repository, number, state)
         return labels, fingerprint
 
-    def _labels(self, plan: FamilyPlan, number: int, actor: int, baseline: set[tuple[int, int]], permitted: set[tuple[str, str]], receipts: list[int], root_events: list[tuple] | None = None) -> tuple[set[str], list[tuple]]:
+    def _labels(self, plan: FamilyPlan, number: int, actor: int, baseline: set[tuple[int, int]], permitted: set[tuple[str, str]], receipts: list[int], root_events: list[tuple] | None = None, *, own_removals: set[int] | None = None) -> tuple[set[str], list[tuple]]:
         from .managed_issue_intake import _time
 
         repository = plan.pair.implementation.canonical_name
@@ -139,6 +155,8 @@ class ManagedReadinessProjection:
             stamp = _time(event.get("created_at")).isoformat()
             if label in _LABELS:
                 latest[label] = kind
+            if own_removals and event_id in own_removals and (kind, label) == ("unlabeled", "review-ready"):
+                continue
             if (number, event_id) in baseline or user["id"] != actor or (kind, label) not in permitted:
                 external.append((number, event_id, kind, label, user["id"], stamp))
             else:
@@ -310,13 +328,16 @@ class ManagedReadinessProjection:
                 raise FamilyBlocked("Owner readiness or lifecycle changes ended this projection")
             return labels
 
+        target = "implementation-ready" if gate.eligible else "spec-adopted"
         labels = observe()
-        if "implementation-ready" not in labels:
+        if not gate.eligible and "review-ready" not in labels and not state.remove_sent:
+            raise FamilyBlocked("No submitted parent label remains")
+        if target not in labels:
             prior_possible_add = state.add_sent
             state.add_sent = True
             self._save(repository, number, state)
             try:
-                self.github.add_labels(repository, number, ["implementation-ready"])
+                self.github.add_labels(repository, number, [target])
             except Exception as exc:
                 if _definitely_refused(exc):
                     # A definite refusal settles this send only. Never erase
@@ -325,14 +346,14 @@ class ManagedReadinessProjection:
                     self._save(repository, number, state)
                 raise
         labels = observe()
-        if "implementation-ready" not in labels:
+        if target not in labels:
             raise ValueError("The added readiness label has not been confirmed")
         if "review-ready" in labels:
             state.remove_sent = True
             self._save(repository, number, state)
             self.github.remove_labels(repository, number, ["review-ready"])
         labels = observe()
-        if "implementation-ready" not in labels or "review-ready" in labels:
+        if target not in labels or "review-ready" in labels:
             raise ValueError("The readiness label transition has not been confirmed")
         state.done = True
         self._save(repository, number, state)
@@ -399,7 +420,7 @@ def is_controller_readiness_event(work: WorkStateStore, repository: str, number:
         rows = db.execute("SELECT progress FROM managed_readiness_projections WHERE repository=? AND issue=?", (repository.casefold(), number)).fetchall()
     for row in rows:
         state = _Progress(**json.loads(row[0]))
-        if state.native_id != native_id or event.get("actor", {}).get("id") != state.actor or event.get("event") != "labeled" or event.get("label", {}).get("name") != "implementation-ready":
+        if state.generation.startswith("spec-adopted:") or state.native_id != native_id or event.get("actor", {}).get("id") != state.actor or event.get("event") != "labeled" or event.get("label", {}).get("name") != "implementation-ready":
             continue
         event_id = event.get("id")
         if type(event_id) is not int or event_id <= 0:
@@ -425,12 +446,12 @@ class ManagedReadinessHandler:
             plan = plans.for_issue(self.repository, number)
             if plan is None:
                 return StageOutcome(superseded=True)
-            gate = family_gates(self.github, plan, store=plans)[number]
+            gate = _current(self.github, plans, plan, number)
             if gate.status == "deferred":
                 if isinstance(gate.failure, GitHubRequestError):
                     return StageOutcome(error=gate.failure)
                 return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error=gate.reason)
-            if not gate.eligible or gate.generation != identity.revision:
+            if not _presentable(gate) or gate.generation != identity.revision:
                 return StageOutcome(superseded=True)
             ManagedReadinessProjection(self.github, plans).reconcile(plan, number, gate, obligation=obligation)
             return StageOutcome()
