@@ -148,6 +148,40 @@ jobs:
         with:
           name: source-test-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/source-plan
+      - name: Provision rootless probe input tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          required=$(uv run python - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from auto_coder.ci_shard_plan import read_plan
+          plan, _ = read_plan(Path(os.environ["RUNNER_TEMP"]) / "source-plan/plan.json")
+          print(any(node.startswith("tests/test_probe_input_runtime.py::") for node in plan.shards[int(os.environ["SHARD"]) - 1]))
+          PYTHON
+          )
+          if [ "$required" != True ]; then exit 0; fi
+          if ! test -x /usr/bin/bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          test ! -u /usr/bin/bwrap
+          /usr/bin/bwrap --version
+          # On hosted Ubuntu runners, use the distro's executable-specific
+          # namespace policy. Never switch off the host-wide restriction.
+          if [ -r /etc/apparmor.d/bwrap ]; then
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          elif [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = 1 ]; then
+            # Grant namespace creation to the packaged executable only on
+            # this disposable runner, without changing the kernel setting.
+            sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          profile ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+          /usr/bin/bwrap --unshare-user --unshare-pid --unshare-net --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev -- /usr/bin/true
       - name: Prepare Python-only management test fixture
         run: uv run python scripts/prepare_management_test_image.py
       - name: Install Chromium
