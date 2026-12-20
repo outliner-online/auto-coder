@@ -33,6 +33,11 @@ timeout = 1800
 # model = "..."                     # Optional model supported by Cloud
 ```
 
+For Issue implementations, the worker re-reads the durable job after the
+provider-entry checkpoint. Only the entry flag may differ from the authorized
+workspace record. The Cloud client checks the resulting job, execution owner,
+source and workspace again before submission. A mismatch stops dispatch.
+
 For managed staging pushes, explicitly set the environment for the admitted
 backend in `~/.auto-coder/<owner>/<repo>/llm_config.toml`, for example
 
