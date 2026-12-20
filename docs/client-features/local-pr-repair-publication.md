@@ -19,6 +19,18 @@ workspace's effective `origin` push URL must still equal the URL captured with t
 artifact. Both newly created and recovered candidates are authenticated by their
 immutable committed tree as well as their parent lineage and working-file evidence.
 
+Worktree checks require every captured permission bit to remain unchanged.
+Only when comparing the authenticated result with a Git tree does the finalizer
+use the owner execute bit to select regular-file mode `100644` or `100755`.
+For example, an editor can replace a file under umask `0077` and publish its
+`0600` contents as `100644`. Changing that file to `0644` after capture still
+blocks publication. Paths, bytes, symlink types and targets must match exactly.
+The same comparison applies at staging, prepared dispatch recovery, commit
+verification and retained candidate reconciliation. The existing finalizer can
+resume a preserved result without another editor invocation.
+`tests/test_pr_repair_finalizer.py::test_private_result_publication` exercises
+umasks `0022` and `0077` and interrupted publication in disposable Git repositories.
+
 An interrupted or ambiguous push is recovered by observing the original PR ref.
 Only an exact match with the retained candidate confirms publication. Seeing the
 old head, a newer head, or an unavailable target never authorizes another push.

@@ -217,7 +217,7 @@ class PRRepairJobFinalizer:
                 self._ci_workspace_binding(record, manifest)
                 tree = self._git(workspace, "write-tree")
                 expected = self._evidence(phase="prepared", artifact_id=verified.artifact_id, expected_parents=[manifest.head_sha], tree=tree, binding=binding)
-                if commit_effect.evidence != expected or self._workspace._commit_files(workspace, tree) != dict(manifest.workspace_files):
+                if commit_effect.evidence != expected or not self._workspace.matches_result_tree(workspace, tree, manifest):
                     raise PRRepairWorkspaceError("CI commit preparation no longer matches")
                 # Attribution can require a remote account lookup. Resolve it
                 # once after local checks and before PR metadata or history.
@@ -451,7 +451,7 @@ class PRRepairJobFinalizer:
             if changed:
                 self._git(workspace, "add", "-A", "--", *changed)
         staged_tree = self._git(workspace, "write-tree")
-        if self._workspace._commit_files(workspace, staged_tree) != dict(manifest.workspace_files):
+        if not self._workspace.matches_result_tree(workspace, staged_tree, manifest):
             raise PRRepairWorkspaceError("staged tree does not match authenticated output")
         if ci:
             prepared = self._ci_preparation(record, manifest, attribution, staged_tree)
@@ -484,7 +484,7 @@ class PRRepairJobFinalizer:
             raise PRRepairWorkspaceError("strict repair commit outcome is uncertain")
         candidate = self._git(workspace, "rev-parse", "HEAD")
         actual_parents = self._git(workspace, "show", "-s", "--format=%P", candidate).split()
-        if actual_parents != parents or self._workspace._commit_files(workspace, candidate) != dict(manifest.workspace_files) or tuple(sorted(self._workspace._files(workspace).items())) != manifest.workspace_files:
+        if actual_parents != parents or tuple(sorted(self._workspace._files(workspace).items())) != manifest.workspace_files or not self._workspace.matches_result_tree(workspace, candidate, manifest):
             raise PRRepairWorkspaceError("commit hooks changed authenticated output or ancestry")
         if not self._store.record_effect(claim, "commit", "completed", self._evidence(candidate_sha=candidate, artifact_id=artifact_id, expected_parents=parents)):
             raise PRRepairWorkspaceError("candidate checkpoint was not retained")
