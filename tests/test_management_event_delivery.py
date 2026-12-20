@@ -270,7 +270,7 @@ def test_redacted_acknowledgement_and_unknown_send(joined, caplog):
 def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event_receiver, tmp_path, monkeypatch, worker_ci):
     from auto_coder.entity_invalidation import DurableInvalidationQueue
     from auto_coder.management.app import create_management_app
-    from tests.ci_ready_support import publish_ready
+    from tests.ci_ready_support import finish_install, populated_queue, publish_ready
     from tests.test_ci_ready_worker import BRANCH_READS, HEAD, INVENTORY, REPO, _deliver, _process
     from tests.test_management_mcp import _mcp
     from tests.test_management_runtime_mcp import _call
@@ -280,6 +280,13 @@ def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event
     policy.write_text(policy.read_text().replace("fixture/beta", REPO))
     engine, wire, effects = worker_ci
     receiver = event_receiver
+    history = tmp_path / "a" / "invalidations.sqlite3"
+    populated_queue(history, REPO, monkeypatch)
+    monkeypatch.setenv("AUTO_CODER_CI_READY_ENABLED", "1")
+    installed = DurableInvalidationQueue(history)
+    finish_install(installed)
+    initial = installed.readiness.reader(REPO).watermark()
+    assert initial.watermark == 0
     with _live_ready(tmp_path, monkeypatch, "a", {}, target_id=TARGET, repository=REPO) as (_, worker, relay, db, _):
 
         def reload_app():
@@ -299,6 +306,8 @@ def test_authenticated_reload_worker_to_verified_webhook(runtime_boundary, event
         publish_ready(db, REPO, 43, "3" * 40)
         engine.invalidations = DurableInvalidationQueue(db)
         source = relay.watermark()
+        assert source == engine.invalidations.readiness.reader(REPO).watermark()
+        assert source.source_id == initial.source_id and source.watermark == 2
         assert _deliver(engine).status_code == 200
         assert _deliver(engine).status_code == 200
         assert wire.sent == []

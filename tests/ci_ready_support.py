@@ -33,3 +33,29 @@ def publish_ready(path: Path, repository: str, number: int, head_sha: str) -> Re
         assert event
         assert not queue.complete(claim)
         return event
+
+
+def populated_queue(path: Path, repository: str, monkeypatch, rows: int = 288423) -> None:
+    """Create native history without ever enabling readiness or importing worker data."""
+    with monkeypatch.context() as disabled:
+        disabled.delenv("AUTO_CODER_CI_READY_ENABLED", raising=False)
+        queue = DurableInvalidationQueue(path)
+        assert queue.readiness is None
+        with closing(queue._connection) as db, db:
+            db.execute(
+                """WITH RECURSIVE history(i) AS (
+                          VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i < ?)
+                          INSERT INTO ci_webhook_deliveries
+                          (repository,delivery_id,event_type,action,head_sha,received_at)
+                          SELECT ?,printf('history-%032x',i),'check_run','completed',printf('%040x',i),i FROM history""",
+                (rows, repository),
+            )
+            assert db.execute("SELECT COUNT(*) FROM ci_webhook_deliveries").fetchone() == (rows,)
+            assert not db.execute("SELECT name FROM sqlite_master WHERE name GLOB 'ci_ready_*'").fetchall()
+
+
+def finish_install(queue: DurableInvalidationQueue) -> None:
+    thread = queue._readiness_thread
+    assert thread is not None
+    thread.join(timeout=10)
+    assert not thread.is_alive()

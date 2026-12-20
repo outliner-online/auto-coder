@@ -330,3 +330,163 @@ def test_file_replacement_cannot_rebind_an_active_worker_reader(path):
         reader.current(stream.source_id, event)
     with pytest.raises(ReadyUnavailable):
         queue.readiness.reader(REPO).watermark()
+
+
+def test_large_native_history_has_separate_one_time_budget(path, monkeypatch):
+    from types import SimpleNamespace
+
+    from auto_coder import ci_ready
+    from auto_coder.ci_ready import _SCHEMA, _database
+    from tests.ci_ready_support import finish_install, populated_queue
+
+    populated_queue(path, REPO, monkeypatch)
+
+    def clock(elapsed):
+        readings = iter((0, 0))
+        monkeypatch.setattr(ci_ready, "time", SimpleNamespace(monotonic=lambda: next(readings, elapsed)))
+
+    # Execute the former first statement under the actual live guard.
+    clock(0.3)
+    with pytest.raises(ReadyUnavailable) as failure:
+        with _database(path, write=True) as db:
+            db.execute(_SCHEMA[0])
+    assert failure.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+
+    clock(2)
+    failed = DurableInvalidationQueue(path)
+    finish_install(failed)
+    assert failed.readiness is None
+    assert failed._connection.execute("SELECT name FROM sqlite_master WHERE name GLOB 'ci_ready_*'").fetchall() == []
+    assert failed.invalidate(EntityIdentity("other/repo", "issue", 2))
+    clock(0.3)
+    queue = DurableInvalidationQueue(path)
+    finish_install(queue)
+    assert queue.readiness is not None
+    reader = queue.readiness.reader(REPO)
+    initial = reader.watermark()
+    assert initial.watermark == 0
+    assert queue._connection.execute("SELECT COUNT(*) FROM ci_ready_receipts").fetchone() == (0,)
+    assert queue._connection.execute("SELECT COUNT(*) FROM ci_webhook_deliveries").fetchone() == (288423,)
+    assert queue._connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    for write in (False, True):
+        clock(0.3)
+        with pytest.raises(ReadyUnavailable) as failure:
+            with _database(path, write=write) as db:
+                db.execute("SELECT sum(received_at) FROM ci_webhook_deliveries")
+        assert failure.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+    reopened = DurableInvalidationQueue(path)
+    assert reopened._readiness_thread is None
+    assert reopened.readiness.reader(REPO).watermark() == initial
+    assert reopened.claim("other/repo").identity == EntityIdentity("other/repo", "issue", 2)
+
+
+def test_install_is_invisible_until_commit_and_rolls_back_after_ddl(path, monkeypatch):
+    from auto_coder import ci_ready_store
+    from tests.ci_ready_support import finish_install, populated_queue
+
+    populated_queue(path, REPO, monkeypatch, 10)
+    entered, release = Event(), Event()
+
+    def interrupt():
+        entered.set()
+        release.wait(5)
+        raise OSError("interrupted before seed")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ci_ready_store, "uuid4", interrupt)
+        queue = DurableInvalidationQueue(path)
+        try:
+            assert entered.wait(5)
+            assert queue.readiness is None
+            assert queue._connection.execute("SELECT COUNT(*) FROM ci_webhook_deliveries").fetchone() == (10,)
+            assert not queue._connection.execute("SELECT name FROM sqlite_master WHERE name GLOB 'ci_ready_*'").fetchall()
+            assert ci_ready_store.CIReadyStore.open(path) is None
+            with pytest.raises(ReadyUnavailable):
+                CIReadyReader(REPO, path).watermark()
+        finally:
+            release.set()
+            finish_install(queue)
+    assert queue.readiness is None
+    assert not queue._connection.execute("SELECT name FROM sqlite_master WHERE name GLOB 'ci_ready_*'").fetchall()
+    assert queue.accept_ci_delivery(successful_check(REPO, 7, HEAD, "missed"))
+    retry = DurableInvalidationQueue(path)
+    finish_install(retry)
+    assert retry.readiness.reader(REPO).watermark().watermark == 0
+    assert not retry.accept_ci_delivery(successful_check(REPO, 7, HEAD, "missed"))
+    assert retry._connection.execute("SELECT COUNT(*) FROM ci_ready_receipts").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("damage", ["index", "table", "seed", "missing"])
+def test_no_repair_or_auxiliary_receipt_on_invalid_schema(path, damage):
+    queue = DurableInvalidationQueue(path)
+    reader = queue.readiness.reader(REPO)
+    with queue._connection as db:
+        if damage == "index":
+            db.execute("DROP INDEX ci_ready_head_history")
+            db.execute("CREATE INDEX ci_ready_head_history ON ci_webhook_deliveries(delivery_id)")
+        elif damage == "table":
+            db.execute("ALTER TABLE ci_ready_states ADD COLUMN unknown")
+        elif damage == "seed":
+            db.execute("UPDATE ci_ready_source SET seed='invalid'")
+        else:
+            db.execute("DELETE FROM ci_ready_source")
+    before = db.execute("SELECT * FROM ci_ready_source").fetchall()
+    assert DurableInvalidationQueue(path).readiness is None
+    assert queue.accept_ci_delivery(successful_check(REPO, 7, HEAD))
+    assert db.execute("SELECT * FROM ci_ready_source").fetchall() == before
+    assert db.execute("SELECT COUNT(*) FROM ci_ready_receipts").fetchone() == (0,)
+    with pytest.raises(ReadyUnavailable):
+        reader.watermark()
+
+
+def test_active_store_cannot_follow_changed_source_in_same_file(path):
+    queue = DurableInvalidationQueue(path)
+    reader = queue.readiness.reader(REPO)
+    original = reader.watermark()
+    with queue._connection as db:
+        db.execute("UPDATE ci_ready_source SET seed=?", ("f" * 32,))
+    assert queue.accept_ci_delivery(successful_check(REPO, 7, HEAD))
+    assert db.execute("SELECT COUNT(*) FROM ci_ready_receipts").fetchone() == (0,)
+    with pytest.raises(ReadyUnavailable):
+        reader.watermark()
+    with pytest.raises(ReadyUnavailable):
+        CIReadyReader(REPO, path).read(original.source_id, 0)
+
+
+def test_unrelated_completion_cannot_supply_missed_native_receipt(path):
+    queue = DurableInvalidationQueue(path)
+    missed = successful_check(REPO, 7, HEAD, "old")
+    assert queue.accept_ci_delivery(replace(missed, completion=None))
+    assert queue.accept_ci_delivery(replace(missed, delivery_id="new"))
+    assert queue._connection.execute("SELECT COUNT(*) FROM ci_ready_receipts").fetchone() == (0,)
+
+
+def test_index_alone_and_incomplete_native_schema_cannot_create_source(path, monkeypatch):
+    from auto_coder.ci_ready_store import CIReadyStore
+    from tests.ci_ready_support import populated_queue
+
+    populated_queue(path, REPO, monkeypatch, 10)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE INDEX ci_ready_head_history ON ci_webhook_deliveries(repository,head_sha)")
+        assert CIReadyStore.open(path) is None
+        db.execute("DROP INDEX ci_ready_head_history")
+        db.execute("ALTER TABLE github_deliveries RENAME TO saved")
+        assert CIReadyStore.open(path) is None
+        db.execute("CREATE TABLE github_deliveries AS SELECT * FROM saved")
+        assert CIReadyStore.open(path) is None
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name GLOB 'ci_ready_*'").fetchall()
+
+
+def test_only_original_wal_queue_can_initialize(path, monkeypatch):
+    from auto_coder.ci_ready_store import CIReadyStore
+    from tests.ci_ready_support import populated_queue
+
+    populated_queue(path, REPO, monkeypatch, 1)
+    original = path.stat()
+    path.rename(path.with_suffix(".lost"))
+    populated_queue(path, REPO, monkeypatch, 1)
+    assert CIReadyStore.open(path, identity=(original.st_dev, original.st_ino)) is None
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        assert CIReadyStore.open(path) is None
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name GLOB 'ci_ready_*'").fetchall()

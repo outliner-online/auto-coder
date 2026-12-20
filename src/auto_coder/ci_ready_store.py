@@ -9,31 +9,10 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from .ci_ready import _TABLES, CIReadyReader, Completion, ReadyBatch, ReadyEvent, ReadyTarget, ReadyUnavailable, ReadyVerdict, _completion, _database, _event, _pr_revision, _revision, _source, _unchanged, ci_ready_enabled, invalidation_path
+from .ci_ready import _SCHEMA, CIReadyReader, Completion, ReadyBatch, ReadyEvent, ReadyTarget, ReadyUnavailable, ReadyVerdict, _completion, _database, _deadline, _event, _pr_revision, _revision, _schema_seed, _source, _unchanged, ci_ready_enabled, invalidation_path
 from .logger_config import get_logger
 
 logger = get_logger(__name__)
-
-_SCHEMA = (
-    "CREATE INDEX IF NOT EXISTS ci_ready_head_history ON ci_webhook_deliveries(repository,head_sha)",
-    """CREATE TABLE ci_ready_source (
-        version INTEGER PRIMARY KEY CHECK(version=1), seed TEXT NOT NULL, total_events INTEGER NOT NULL)""",
-    """CREATE TABLE ci_ready_streams (
-        repository TEXT PRIMARY KEY, watermark INTEGER NOT NULL)""",
-    """CREATE TABLE ci_ready_events (
-        repository TEXT NOT NULL, sequence INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
-        occurred_at TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL,
-        PRIMARY KEY(repository, sequence), UNIQUE(repository, pr_number, head_sha))""",
-    """CREATE TABLE ci_ready_receipts (
-        repository TEXT NOT NULL, delivery_id TEXT NOT NULL, pr_number INTEGER NOT NULL,
-        operation TEXT NOT NULL, PRIMARY KEY(repository, delivery_id, pr_number))""",
-    """CREATE TABLE ci_ready_states (
-        repository TEXT NOT NULL, pr_number INTEGER NOT NULL, token TEXT NOT NULL,
-        phase TEXT NOT NULL, head_sha TEXT NOT NULL, branch TEXT NOT NULL, generation INTEGER NOT NULL,
-        receipt_count INTEGER NOT NULL, position INTEGER NOT NULL, head_count INTEGER NOT NULL,
-        head_position INTEGER NOT NULL, start_position INTEGER, sequence INTEGER, delivery_id TEXT, verified_at TEXT,
-        PRIMARY KEY(repository, pr_number))""",
-)
 
 
 def _processing(db: sqlite3.Connection, repository: str, number: int, generation: int) -> bool:
@@ -64,10 +43,11 @@ class CIReadyStore:
         self.path = path
         info = path.stat()
         self._identity = info.st_dev, info.st_ino
+        self._seed: str | None = None
 
     def reader(self, repository: str) -> CIReadyReader:
         """Bind private reads to the native file opened by this worker."""
-        return CIReadyReader(repository, self.path, identity=self._identity)
+        return CIReadyReader(repository, self.path, identity=self._identity, seed=self._seed)
 
     @classmethod
     def confirmed_merge(cls, repository: str, number: int) -> None:
@@ -79,21 +59,44 @@ class CIReadyStore:
                 logger.warning("CI readiness storage unavailable for confirmed merge {}#{}", repository, number)
 
     @classmethod
-    def open(cls, path: Path) -> CIReadyStore | None:
-        if not ci_ready_enabled():
-            return None
+    def open(cls, path: Path, *, identity: tuple[int, int] | None = None) -> CIReadyStore | None:
+        """Publish this file-bound handle only after a complete commit."""
         try:
+            if not ci_ready_enabled():
+                return None
             store = cls(path)
+            if identity is not None and identity != store._identity:
+                raise ReadyUnavailable()
             with _database(path, write=True, identity=store._identity) as db:
-                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'ci_ready_*'")}
-                if not tables:
+                if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                    raise ReadyUnavailable()
+                # Prepare native queries without reading or backfilling any history.
+                db.execute("SELECT rowid, repository, delivery_id, event_type, action, head_sha, run_id, run_attempt, job_id, conclusion, received_at FROM ci_webhook_deliveries LIMIT 0")
+                db.execute("SELECT rowid, repository, delivery_id, entity_type, entity_number, event_type FROM github_deliveries LIMIT 0")
+                db.execute("SELECT repository, entity_type, entity_number, generation, claimed_generation, state FROM entity_invalidations LIMIT 0")
+                db.execute("SELECT repository, pr_number FROM ci_pending_prs LIMIT 0")
+                # Same-named columns alone do not establish native deduplication.
+                for table, key in (
+                    ("ci_webhook_deliveries", ("repository", "delivery_id")),
+                    ("github_deliveries", ("repository", "delivery_id", "entity_type", "entity_number")),
+                    ("entity_invalidations", ("repository", "entity_type", "entity_number")),
+                    ("ci_pending_prs", ("repository", "pr_number")),
+                ):
+                    columns = db.execute("SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk", (table,))
+                    if tuple(row[0] for row in columns) != key:
+                        raise ReadyUnavailable()
+                seed = _schema_seed(db)
+                if seed is None:
+                    # Only first installation scans the native journal. Keep the
+                    # normal busy timeout and abort before commit on overrun.
+                    expired = _deadline(db, 1.5)
                     for statement in _SCHEMA:
                         db.execute(statement)
-                    db.execute("INSERT INTO ci_ready_source VALUES(1, ?, 0)", (uuid4().hex,))
-                elif tables != _TABLES:
-                    raise ReadyUnavailable()
-                if db.execute("SELECT COUNT(*) FROM ci_ready_source WHERE version=1").fetchone()[0] != 1:
-                    raise ReadyUnavailable()
+                    seed = uuid4().hex
+                    db.execute("INSERT INTO ci_ready_source VALUES(1, ?, 0)", (seed,))
+                    if _schema_seed(db) != seed or expired():
+                        raise ReadyUnavailable()
+            store._seed = seed
             return store
         except (OSError, ReadyUnavailable):
             logger.warning("CI readiness retention unavailable at startup")
@@ -102,7 +105,7 @@ class CIReadyStore:
     def retain(self, repository: str, numbers: tuple[int, ...], completion: Completion) -> None:
         """Optional operation identity follows the native commit. Never replay a duplicate."""
         try:
-            with _database(self.path, write=True, identity=self._identity) as db:
+            with _database(self.path, write=True, identity=self._identity, seed=self._seed) as db:
                 # Zero denotes a native SHA-only delivery. The durable queue
                 # must still associate that delivery with this particular PR.
                 operation = json.dumps(asdict(completion), separators=(",", ":"))
@@ -121,7 +124,7 @@ class CIReadyStore:
     def begin(self, repository: str, number: int, generation: int) -> None:
         """Reserve newly promoted rows at claim start, even if strict admission later stops."""
         try:
-            with _database(self.path, write=True, identity=self._identity) as db:
+            with _database(self.path, write=True, identity=self._identity, seed=self._seed) as db:
                 if not _processing(db, repository, number, generation):
                     return
                 key = repository, number
@@ -150,7 +153,7 @@ class CIReadyStore:
         """A strict lifecycle discovery can revoke a decision even before admission."""
         target = ReadyTarget.from_pr(repository, number, pr) if pr else None
         try:
-            with _database(self.path, write=True, identity=self._identity) as db:
+            with _database(self.path, write=True, identity=self._identity, seed=self._seed) as db:
                 if target is None:
                     phase = "terminal" if pr is None or pr.get("state") == "closed" or pr.get("merged") is True else "fenced"
                     db.execute("UPDATE ci_ready_states SET phase=? WHERE repository=? AND pr_number=?", (phase, repository, number))
@@ -166,13 +169,13 @@ class CIReadyStore:
         """Consume each promoted completion at most once, including across retries."""
         repo, number, head = target.repository, target.pr_number, target.head_sha
         try:
-            with _database(self.path, write=True, identity=self._identity) as db:
+            with _database(self.path, write=True, identity=self._identity, seed=self._seed) as db:
                 if not _processing(db, repo, number, generation) or db.execute("SELECT 1 FROM ci_pending_prs WHERE repository=? AND pr_number=?", (repo, number)).fetchone():
                     return None
                 previous = db.execute("SELECT * FROM ci_ready_states WHERE repository=? AND pr_number=? AND generation=? AND phase='reserved'", (repo, number, generation)).fetchone()
                 if previous is None or (previous["head_sha"] and (previous["head_sha"], previous["branch"]) != (head, target.branch)):
                     return None
-                _source(db, repo)
+                _source(db, repo, self._seed)
                 revision = _revision(db, repo, number, head)
                 if (previous["receipt_count"], previous["position"]) != revision[:2]:
                     raise ReadyUnavailable()
@@ -202,7 +205,7 @@ class CIReadyStore:
             return None
 
     def current(self, batch: ReadyBatch) -> bool:
-        with _database(self.path, identity=self._identity) as db:
+        with _database(self.path, identity=self._identity, seed=self._seed) as db:
             return _current(db, batch)
 
     def publish(self, verdict: ReadyVerdict) -> ReadyEvent | None:
@@ -210,10 +213,10 @@ class CIReadyStore:
         batch = verdict.batch
         target = batch.target
         key = target.repository, target.pr_number, target.head_sha
-        with _database(self.path, write=True, identity=self._identity) as db:
+        with _database(self.path, write=True, identity=self._identity, seed=self._seed) as db:
             if not _current(db, batch) or verdict.completion not in batch.completions:
                 return None
-            stream = _source(db, target.repository)
+            stream = _source(db, target.repository, self._seed)
             known = db.execute("SELECT * FROM ci_ready_events WHERE repository=? AND pr_number=? AND head_sha=?", key).fetchone()
             if known is None:
                 sequence = stream.watermark + 1

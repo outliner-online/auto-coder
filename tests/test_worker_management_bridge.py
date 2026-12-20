@@ -1285,3 +1285,35 @@ def test_actual_daemon_unexpected_loop_exit_never_persists_receipt(monkeypatch: 
     assert engine.lifecycle is EngineLifecycle.DRAINING
     assert engine.daemon_serving is False
     assert not endpoint.with_name("last-terminal.json").exists()
+
+
+def test_bridge_requires_the_committed_queue_store(monkeypatch, tmp_path):
+    from auto_coder.ci_ready import ReadyUnavailable
+    from tests.ci_ready_support import finish_install, populated_queue, publish_ready
+
+    configure(monkeypatch, tmp_path)
+    identity = configured_identity("owner/repo")
+    assert identity
+    path = tmp_path / "native.sqlite3"
+    populated_queue(path, identity.repository, monkeypatch, 10)
+    monkeypatch.setenv("AUTO_CODER_CI_READY_ENABLED", "1")
+    engine = ObservedEngine()
+    engine.daemon_serving = engine.startup_reconciled = True
+    engine.invalidations = DurableInvalidationQueue(path)
+    bridge = WorkerManagementBridge(identity, engine)
+    finish_install(engine.invalidations)
+    store = engine.invalidations.readiness
+    initial = store.reader(identity.repository).watermark()
+    other = tmp_path / "other.sqlite3"
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(other))
+    publish_ready(other, identity.repository, 42, "b" * 40)
+    query = ReadyQuery("watermark", initial.source_id)
+    response = json.loads(bridge._ready_response(query, "a" * 32))
+    assert (response["source_id"], response["watermark"], response["events"]) == (initial.source_id, 0, [])
+    engine.invalidations.readiness = None
+    with pytest.raises(ReadyUnavailable):
+        bridge._ready_response(query, "b" * 32)
+    engine.invalidations.readiness = store
+    other.replace(path)
+    with pytest.raises(ReadyUnavailable):
+        bridge._ready_response(query, "c" * 32)
