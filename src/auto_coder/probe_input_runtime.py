@@ -26,7 +26,7 @@ import hashlib, json, os, sys
 source = open('/input/probe.py', 'rb').read()
 ready = json.load(open('/input/identity.json'))
 ready['source_digest'] = hashlib.sha256(source).hexdigest()
-ready['namespaces'] = {n: os.readlink('/proc/self/ns/'+n) for n in ('user','mnt','pid')}
+ready['namespaces'] = {n: os.readlink('/proc/self/ns/'+n) for n in ('user','mnt','pid','net')}
 print(json.dumps(ready), flush=True)
 if os.read(0, 8) != b'release\\n':
     sys.exit(125)
@@ -40,6 +40,10 @@ exec(compile(source, sys.argv[0], 'exec'), {'__name__':'__main__','__file__':sys
 
 class InputsUnavailable(RuntimeError):
     """The trusted helper could not prepare or attest the declared inputs."""
+
+
+class NetworkUnavailable(InputsUnavailable):
+    """No verified, invocation-local network is available for release."""
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,48 @@ class InputReceipt:
     snapshot_digest: str
     synthetic_digest: str
     profile: str = "rootless-python-inputs-v1"
+
+
+@dataclass(frozen=True)
+class NetworkReceipt:
+    """Observed by the controller and the isolated interpreter before release."""
+
+    inputs: InputReceipt
+    child_pid: int
+    namespace: str
+    profile: str = "private-loopback-v1"
+
+
+def _observe_network(process: subprocess.Popen[bytes], inputs: InputReceipt, child_pid: int) -> NetworkReceipt:
+    """Check the live namespace of this bubblewrap instance's private PID 1."""
+    if type(child_pid) is not int or child_pid <= 0 or process.poll() is not None:
+        raise NetworkUnavailable("missing network namespace owner")
+    child = Path("/proc") / str(child_pid)
+    try:
+        if not re.search(rf"^PPid:\s+{process.pid}$", (child / "status").read_text(), re.MULTILINE):
+            raise NetworkUnavailable("unrelated network namespace owner")
+        namespace = os.readlink(child / "ns/net")
+        if not re.fullmatch(r"net:\[[1-9]\d*\]", namespace) or namespace == os.readlink("/proc/self/ns/net"):
+            raise NetworkUnavailable("shared or unknown network namespace")
+        devices = (child / "net/dev").read_text().splitlines()[2:]
+        if [row.partition(":")[0].strip() for row in devices] != ["lo"]:
+            raise NetworkUnavailable("expected only private loopback")
+        # The IPv6 table normally contains the loopback address and kernel
+        # unreachable entries on lo. No route may use another interface.
+        routes = (child / "net/route").read_text().splitlines()
+        if not routes or not routes[0].startswith("Iface") or any(row.split()[:1] != ["lo"] for row in routes[1:]):
+            raise NetworkUnavailable("unexpected IPv4 routing")
+        try:
+            routes6 = (child / "net/ipv6_route").read_text().splitlines()
+        except FileNotFoundError:
+            if (child / "net/if_inet6").exists():
+                raise NetworkUnavailable("missing IPv6 routing evidence")
+        else:
+            if any(row.split()[-1:] != ["lo"] for row in routes6):
+                raise NetworkUnavailable("unexpected IPv6 routing")
+        return NetworkReceipt(inputs, child_pid, namespace)
+    except (OSError, ValueError) as exc:
+        raise NetworkUnavailable("cannot observe private network") from exc
 
 
 def tree_digest(root: Path) -> str:
@@ -121,21 +167,28 @@ def _snapshot(repository: Path, commit: str, target: Path) -> None:
 class PreparedInputs:
     """One-shot release. The caller owns the released process inside the context."""
 
-    def __init__(self, process: subprocess.Popen[bytes], receipt: InputReceipt):
+    def __init__(self, process: subprocess.Popen[bytes], receipt: InputReceipt, network: NetworkReceipt):
         self._process = process
         self._receipt = receipt
+        self._network = network
         self._consumed = False
 
     @property
     def receipt(self) -> InputReceipt:
         return self._receipt
 
-    def release(self, expected: InputReceipt) -> subprocess.Popen[bytes]:
+    @property
+    def network(self) -> NetworkReceipt:
+        return self._network
+
+    def release(self, expected: InputReceipt, network: NetworkReceipt) -> subprocess.Popen[bytes]:
         if self._consumed:
             raise InputsUnavailable("release already consumed")
         self._consumed = True
         if self._receipt != expected or self._process.poll() is not None:
             raise InputsUnavailable("prepared identity unavailable or mismatched")
+        if network != self._network or _observe_network(self._process, expected, self._network.child_pid) != self._network:
+            raise NetworkUnavailable("network identity unavailable or mismatched")
         stream = self._process.stdin
         assert stream is not None
         try:
@@ -147,10 +200,10 @@ class PreparedInputs:
         return self._process
 
 
-def _ready(process: subprocess.Popen[bytes], receipt: InputReceipt) -> None:
+def _ready(process: subprocess.Popen[bytes], receipt: InputReceipt) -> object:
     assert process.stdout is not None
     if not select.select([process.stdout], [], [], 15)[0]:
-        raise InputsUnavailable("input readiness timed out")
+        raise NetworkUnavailable("private namespace launch timed out")
     line = os.read(process.stdout.fileno(), 4096)
     if not line.endswith(b"\n"):
         # No release has been sent. Only the trusted bootstrap can have
@@ -158,16 +211,18 @@ def _ready(process: subprocess.Popen[bytes], receipt: InputReceipt) -> None:
         detail = ""
         if process.stderr is not None and select.select([process.stderr], [], [], 0)[0]:
             detail = redact_string(os.read(process.stderr.fileno(), 1024).decode(errors="replace")).strip()
-        raise InputsUnavailable(f"missing input readiness: {detail}")
+        raise NetworkUnavailable(f"private namespace launch unavailable: {detail}")
     report = json.loads(line)
     if not isinstance(report, dict) or line != json.dumps(report).encode() + b"\n":
         raise InputsUnavailable("malformed readiness")
     namespaces = report.pop("namespaces", None)
+    network = namespaces.pop("net", None) if isinstance(namespaces, dict) else None
     if report != asdict(receipt) or not isinstance(namespaces, dict) or set(namespaces) != {"user", "mnt", "pid"}:
         raise InputsUnavailable("input identity mismatch")
     for name, value in namespaces.items():
         if not isinstance(value, str) or not re.fullmatch(name + r":\[\d+\]", value) or value == os.readlink("/proc/self/ns/" + name):
             raise InputsUnavailable("private namespace unavailable")
+    return network
 
 
 def _prepare(inputs: ProbeInputs, repository: Path, runtime: Path, root: Path) -> PreparedInputs:
@@ -231,13 +286,27 @@ def _prepare(inputs: ProbeInputs, repository: Path, runtime: Path, root: Path) -
         "-c",
         _BOOTSTRAP,
     ]
-    process = subprocess.Popen(argv, env={**_ENV, "HOME": "/tmp/home", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/tmp/cache"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
-    try:
-        _ready(process, receipt)
-        return PreparedInputs(process, receipt)
-    except BaseException:
-        _stop(process)
-        raise
+    # This private setup channel is consumed by bubblewrap before exec. Even
+    # the trusted interpreter cannot choose which process we inspect.
+    with tempfile.TemporaryFile() as info:
+        argv[1:1] = ["--info-fd", str(info.fileno())]
+        process = subprocess.Popen(argv, env={**_ENV, "HOME": "/tmp/home", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/tmp/cache"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, pass_fds=(info.fileno(),))
+        try:
+            namespace = _ready(process, receipt)
+            try:
+                info.seek(0)
+                metadata = json.loads(info.read(4096))
+                if not isinstance(metadata, dict) or "child-pid" not in metadata:
+                    raise NetworkUnavailable("missing launcher metadata")
+                network = _observe_network(process, receipt, metadata["child-pid"])
+                if network.namespace != namespace:
+                    raise NetworkUnavailable("interpreter and launcher network mismatch")
+            except (OSError, ValueError) as exc:
+                raise NetworkUnavailable("invalid launcher network evidence") from exc
+            return PreparedInputs(process, receipt, network)
+        except BaseException:
+            _stop(process)
+            raise
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:

@@ -38,12 +38,29 @@ descriptors are passed through.
 
 The trusted isolated interpreter reports the invocation, repository, commit,
 profile and source, snapshot, runtime and synthetic digests before importing
-target code. Compare this receipt to the admitted work before one-shot
-release. A mismatched receipt consumes the release opportunity. The
+target code. Compare this receipt to the admitted work and pass both
+the input and network receipts to the one-shot release method.
+A mismatched receipt consumes the release opportunity. The
 bootstrap closes the release pipe and executes the bytes it hashed.
 Exit the context to abort or clean up. Missing capabilities and invalid
 input preparation raise `InputsUnavailable` without a fallback.
 
-This receipt establishes input isolation only. Network attestation, resource
-limits, descendant settlement and admission policy need separate evidence.
-No worker, provider, native runner or host configuration changes are required.
+## Invocation-local networking
+
+The only supported network profile is `private-loopback-v1`. Every launch
+uses a fresh network namespace. The controller reads the child PID from
+bubblewrap's private setup descriptor and checks its parent, live namespace,
+interfaces and routes in procfs. The trusted interpreter must report the
+same namespace. Only loopback is allowed. The controller checks again at
+release and rejects stale or substituted evidence with `NetworkUnavailable`,
+a subtype of `InputsUnavailable`. There is no shared-network fallback.
+The descriptor is closed before the program starts. No ports are published
+and no external services or dependency installation are available inside.
+
+The real launcher tests above exercise IPv4 and IPv6 loopback, including
+two probes and a controller using the same address and port concurrently.
+Use a runner with both loopback families enabled and readable child procfs.
+The controller and native test and provider processes keep their existing
+connectivity. Successful CI only covers that runner. Check the actual
+deployment separately before relying on support in Beta or Release.
+Resource limits, descendant settlement and admission require separate evidence.
