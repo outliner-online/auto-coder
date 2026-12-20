@@ -1046,12 +1046,12 @@ def test_log_search_limits_and_unavailable(tmp_path, case):
     if case in ("unsafe", "too-many", "compressed", "archive"):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("../escape" if case == "unsafe" else "0_Environment verification.txt", "line\n" * 900000 if case == "compressed" else "a")
+            archive.writestr("../escape" if case == "unsafe" else "0_Environment verification.txt", ("line" * 255 + "end\n") * 40961 if case == "compressed" else "a")
             for index in range(2000 if case == "too-many" else 1):
                 archive.writestr(str(index), "b")
         api.archive = buf.getvalue()
     elif case == "oversized":
-        api.log = "A\n" * 2100000
+        api.log = ("A" * 1023 + "\n") * 40961
     elif case == "bad-utf8":
         api.log = b"abc\xff"
     elif case == "broken-zip":
