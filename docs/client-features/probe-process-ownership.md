@@ -5,7 +5,8 @@ combines [private inputs and networking](probe-input-runtime.md) with a
 dedicated, non-root Linux [cgroup-v2 delegation](https://docs.kernel.org/admin-guide/cgroup-v2.html).
 Its scope is a single invocation. It leaves the provider supervisor,
 ordinary review dispatch and repository-native test policy unchanged.
-This ownership layer alone enforces no aggregate memory or task ceiling.
+Use [aggregate resource limits](probe-resource-limits.md) to require
+finite memory, swap and task ceilings on the same invocation.
 
 ## Operator profile
 

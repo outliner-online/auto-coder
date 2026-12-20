@@ -202,14 +202,17 @@ class PreparedInputs:
     def network(self) -> NetworkReceipt:
         return self._network
 
-    def release(self, expected: InputReceipt, network: NetworkReceipt, *, before_release: Callable[[], None] | None = None) -> subprocess.Popen[bytes]:
-        if self._consumed:
-            raise InputsUnavailable("release already consumed")
-        self._consumed = True
+    def verify_ready(self, expected: InputReceipt, network: NetworkReceipt) -> None:
         if self._receipt != expected or self._process.poll() is not None:
             raise InputsUnavailable("prepared identity unavailable or mismatched")
         if network != self._network or _observe_network(self._process, expected, self._network.child_pid) != self._network:
             raise NetworkUnavailable("network identity unavailable or mismatched")
+
+    def release(self, expected: InputReceipt, network: NetworkReceipt, *, before_release: Callable[[], None] | None = None) -> subprocess.Popen[bytes]:
+        if self._consumed:
+            raise InputsUnavailable("release already consumed")
+        self._consumed = True
+        self.verify_ready(expected, network)
         stream = self._process.stdin
         assert stream is not None
         if before_release is not None:

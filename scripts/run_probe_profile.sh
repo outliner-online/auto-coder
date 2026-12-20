@@ -16,6 +16,8 @@ if [[ "$1" == --in-unit ]]; then
     export AUTO_CODER_TEST_PROBE_DELEGATION="/sys/fs/cgroup$unit_path"
     mkdir "$AUTO_CODER_TEST_PROBE_DELEGATION/controller"
     echo "$$" >"$AUTO_CODER_TEST_PROBE_DELEGATION/controller/cgroup.procs"
+    # Enable controls only in this disposable, predelegated test domain.
+    echo "+memory +pids" >"$AUTO_CODER_TEST_PROBE_DELEGATION/cgroup.subtree_control"
     printf 'Delegated probe tests on %s, uid %s, membership ' "$(uname -r)" "$(id -u)"
     cat /proc/self/cgroup
     exec /usr/bin/bash -e "$4"

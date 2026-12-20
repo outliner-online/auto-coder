@@ -64,4 +64,5 @@ The controller and native test and provider processes keep their existing
 connectivity. Successful CI only covers that runner. Check the actual
 deployment separately before relying on support in Beta or Release.
 For delegated descendant settlement use the [probe owner](probe-process-ownership.md).
-Resource limits and admission require separate evidence.
+Require [aggregate resource limits](probe-resource-limits.md) and separate
+execution admission before releasing reviewer-authored source.

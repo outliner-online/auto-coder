@@ -17,6 +17,7 @@ def test_only_the_relevant_source_shard_gets_a_delegated_runner():
     assert required_profile([plain]) == "none"
     assert required_profile([plain, inputs]) == "inputs"
     assert required_profile([inputs, plain, owner]) == "owned"
+    assert required_profile(["tests/test_probe_resource_limits.py::test_case"]) == "owned"
     workflow = yaml.safe_load((ROOT / ".github/workflows/test-source-for-runtime.yml").read_text())
     steps = {step.get("name"): step for step in workflow["jobs"]["complete-source-shard"]["steps"]}
     selection = steps["Provision rootless probe input tests"]["run"]
