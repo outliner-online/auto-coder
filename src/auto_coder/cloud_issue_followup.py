@@ -191,13 +191,30 @@ def claim_send(store: CloudProgressStore, identity: CloudInvocationIdentity, pay
 
 def _marked_check(command: str, execution: str) -> bool:
     try:
-        words = shlex.split(command)
+        words = shlex.split(command, comments=True)
         if len(words) == 3 and Path(words[0]).name in ("bash", "sh", "zsh") and words[1] in ("-c", "-lc"):
             command = words[2]
-            words = shlex.split(command)
+            words = shlex.split(command, comments=True)
     except ValueError:
         return False
-    return len(words) >= 2 and words[0] == f"AUTO_CODER_LOCAL_CHECK={execution}" and words[1] not in {"true", ":", "echo", "printf", "exit"} and not any(token in command for token in (";", "|", "&", "\n", "`", "$("))
+    if not words or words[0] != f"AUTO_CODER_LOCAL_CHECK={execution}" or any(token in command for token in (";", "|", "&", "\n", "`", "$(")):
+        return False
+
+    # A shell can exit zero with only assignments, comments or redirections.
+    # Require a literal executable after any additional environment settings.
+    for index, word in enumerate(words[1:], 1):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_./+@-]+", word):
+            return False
+        name = Path(word).name
+        if name in {"true", "echo", "printf", "exit"}:
+            return False
+        if name in {"bash", "sh", "zsh", "dash"}:
+            # Accept script invocations, not a second layer of shell code.
+            return len(words) > index + 1 and not words[index + 1].startswith("-")
+        return True
+    return False
 
 
 def confirm_turn(store: CloudProgressStore, identity: CloudInvocationIdentity, before: tuple[str, ...], payload: str, answer: str | None, pending: str) -> None:
