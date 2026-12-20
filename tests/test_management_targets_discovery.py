@@ -12,15 +12,50 @@ from starlette.testclient import TestClient
 
 from auto_coder.management.action_scopes import READ_SCOPE
 from auto_coder.management.app import create_management_app
+from auto_coder.management.event_callback import WebhookTransport
+from auto_coder.management.event_subscriptions import EVENT_NAME, SubscriptionService
 from auto_coder.management.mcp_runtime_tools import ManagementRuntime
-from auto_coder.management.oauth_grants import InvalidScope
+from auto_coder.management.oauth_grants import Denied, InvalidRequest, InvalidScope, Unavailable
 from auto_coder.management.worker_network_client import WorkerNetworkClient
+from tests.management_event_receiver import event_receiver
 from tests.test_management_mcp import _issue, _mcp, real_boundary
 from tests.test_management_runtime_mcp import _application, _call, runtime_boundary
 
 
 def _policy(path, targets: str, profile: str = "observe") -> None:
     path.write_text(f"profile: {profile}\ntargets:\n{targets}", encoding="utf-8")
+
+
+def test_subscriptions_use_exact_inspection_policy_before_any_callback(runtime_boundary, event_receiver):
+    settings, grants, signed, policy, beta, release = runtime_boundary
+    app = _application(runtime_boundary)
+    with TestClient(app, base_url=settings.oauth.canonical_issuer) as client:
+        token = _issue(client, settings, signed, "alice", "alice-client", READ_SCOPE)["access_token"]
+        reader = grants.authenticate_access(token, settings.oauth.resource, (READ_SCOPE,))
+        service = SubscriptionService(app.state.management_runtime, WebhookTransport(), lambda _: pytest.fail("unexpected watermark"), lambda target: target == "beta-worker")
+        assert service.targets() == ("beta-worker", "release-worker") and service.discover(reader)
+        args = {"target_id": "beta-worker"}
+
+        def request(arguments):
+            return service.subscribe(reader, EVENT_NAME, arguments, event_receiver.url, event_receiver.secret)
+
+        for invalid in ({}, dict(args, repository="fixture/beta"), dict(args, worker="10.0.0.1"), dict(args, action="operate"), *(dict(args, pr_number=value) for value in (True, False, 0, -1, None, 3.0, "3"))):
+            with pytest.raises(InvalidRequest):
+                request(invalid)
+        with pytest.raises(Denied):
+            request({"target_id": "missing"})
+        with pytest.raises(Unavailable):
+            request({"target_id": "release-worker"})
+        _policy(policy, "  beta-worker:\n    channel: beta\n    repositories: [fixture/wrong]\n")
+        assert not service.discover(reader)
+        with pytest.raises(Denied):
+            request(args)
+        policy.unlink()
+        with pytest.raises(Unavailable):
+            request(args)
+        assert not service.active("beta-worker")
+        assert event_receiver.lookups == event_receiver.attempts == event_receiver.requests == []
+        assert beta.inspect_calls == release.inspect_calls == beta.send_calls == release.send_calls == 0
 
 
 def test_authenticated_read_only_discovery_lists_actual_aliases_without_worker_io(runtime_boundary) -> None:

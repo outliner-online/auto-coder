@@ -7,6 +7,7 @@ The service deliberately exposes protocol-neutral typed values.  HTTP adapters m
 import base64
 import binascii
 import hashlib
+import math
 import secrets
 import sqlite3
 import time
@@ -478,6 +479,44 @@ class OAuthGrantService:
         """Capture non-secret authority from a successfully authenticated request."""
 
         return AcceptedAuthority(grant.grant_id, grant.principal.project_id, grant.principal.uid, grant.principal.auth_time, grant.client_id, self.settings.canonical_issuer, grant.resource, grant.scopes, self.clock())
+
+    def recheck_reader_grant(self, reference: AcceptedAuthority) -> float:
+        """Return the original grant deadline after a fresh account and policy check.
+
+        An event subscription can outlive an access token. Neither a bearer token
+        nor the right to mint one is needed by the delivery process.
+        """
+        if reference.issuer != self.settings.canonical_issuer or reference.project_id != self.settings.firebase_project_id:
+            raise InvalidGrant()
+        self._resource(reference.resource)
+        if READ_SCOPE not in reference.accepted_scopes:
+            raise InvalidScope()
+        principal = VerifiedPrincipal(reference.project_id, reference.uid, reference.auth_time)
+
+        def deadline() -> float:
+            self._scopes(reference.client_id, (READ_SCOPE,), False)
+            with self.store.connect() as db:
+                row = db.execute("SELECT * FROM grants WHERE id=?", (reference.grant_id,)).fetchone()
+            if row is None or (row["project"], row["uid"], row["auth_time"], row["client_id"], row["resource"]) != (principal.project_id, principal.uid, principal.auth_time, reference.client_id, reference.resource):
+                raise InvalidGrant()
+            expires = float(row["expires"])
+            if row["revoked"] is not None or not math.isfinite(expires) or not self.clock() < expires:
+                raise InvalidGrant()
+            if READ_SCOPE not in row["scope"].split():
+                raise InvalidScope()
+            return expires
+
+        try:
+            deadline()
+            # No SQLite transaction spans the external identity read. A revoke
+            # committed during it must be visible to the final grant check.
+            if self._admit(self.identity.recheck_identity(principal)) != principal or self._admit(self.identity.check_operator_policy(principal)) != principal:
+                raise Denied()
+            return deadline()
+        except OAuthError:
+            raise
+        except Exception:
+            raise Unavailable() from None
 
     def check_pending_authority(self, reference: AcceptedAuthority, required_scopes: tuple[str, ...]) -> PendingAuthorityDecision:
         """Reread durable grant and operator policy at delayed dispatch time."""
