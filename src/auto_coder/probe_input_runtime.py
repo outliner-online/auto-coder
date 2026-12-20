@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -23,6 +24,23 @@ _BWRAP = Path("/usr/bin/bwrap")
 _ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 _BOOTSTRAP = """
 import hashlib, json, os, sys
+status = None
+if len(sys.argv) == 2:
+    # Retain an isolated, trusted parent until the controller settles the
+    # group. Otherwise PID namespace teardown can hide detached descendants.
+    import ctypes, signal
+    status = int(sys.argv[1])
+    if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        sys.exit(125)
+    child = os.fork()
+    if child:
+        os.close(0)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        os.write(status, b'D%d\\n' % code)
+        os.close(status)
+        while True:
+            signal.pause()
+    os.write(status, b'R%d\\n' % os.getpid())
 source = open('/input/probe.py', 'rb').read()
 ready = json.load(open('/input/identity.json'))
 ready['source_digest'] = hashlib.sha256(source).hexdigest()
@@ -32,6 +50,9 @@ if os.read(0, 8) != b'release\\n':
     sys.exit(125)
 os.close(0)
 assert os.open('/dev/null', os.O_RDONLY) == 0
+if status is not None:
+    os.write(status, b'S\\n')
+    os.close(status)
 sys.path[:0] = ['/repo/src','/repo']
 sys.argv = ['/input/probe.py']
 exec(compile(source, sys.argv[0], 'exec'), {'__name__':'__main__','__file__':sys.argv[0]})
@@ -181,7 +202,7 @@ class PreparedInputs:
     def network(self) -> NetworkReceipt:
         return self._network
 
-    def release(self, expected: InputReceipt, network: NetworkReceipt) -> subprocess.Popen[bytes]:
+    def release(self, expected: InputReceipt, network: NetworkReceipt, *, before_release: Callable[[], None] | None = None) -> subprocess.Popen[bytes]:
         if self._consumed:
             raise InputsUnavailable("release already consumed")
         self._consumed = True
@@ -191,6 +212,8 @@ class PreparedInputs:
             raise NetworkUnavailable("network identity unavailable or mismatched")
         stream = self._process.stdin
         assert stream is not None
+        if before_release is not None:
+            before_release()
         try:
             stream.write(b"release\n")
             stream.close()
@@ -225,7 +248,7 @@ def _ready(process: subprocess.Popen[bytes], receipt: InputReceipt) -> object:
     return network
 
 
-def _prepare(inputs: ProbeInputs, repository: Path, runtime: Path, root: Path) -> PreparedInputs:
+def _prepare(inputs: ProbeInputs, repository: Path, runtime: Path, root: Path, *, owned_launcher: Callable[[list[str], dict[str, str], int], subprocess.Popen[bytes]] | None = None) -> PreparedInputs:
     if os.geteuid() == 0 or _BWRAP.is_symlink() or _BWRAP.stat().st_mode & (stat.S_ISUID | stat.S_ISGID) or _BWRAP.stat().st_uid != 0:
         raise InputsUnavailable("rootless bubblewrap required")
     if not re.fullmatch("[a-zA-Z0-9._-]{1,128}", inputs.invocation) or not re.fullmatch("[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", inputs.repository):
@@ -290,7 +313,11 @@ def _prepare(inputs: ProbeInputs, repository: Path, runtime: Path, root: Path) -
     # the trusted interpreter cannot choose which process we inspect.
     with tempfile.TemporaryFile() as info:
         argv[1:1] = ["--info-fd", str(info.fileno())]
-        process = subprocess.Popen(argv, env={**_ENV, "HOME": "/tmp/home", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/tmp/cache"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, pass_fds=(info.fileno(),))
+        environment = {**_ENV, "HOME": "/tmp/home", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/tmp/cache"}
+        if owned_launcher is None:
+            process = subprocess.Popen(argv, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, pass_fds=(info.fileno(),))
+        else:
+            process = owned_launcher(argv, environment, info.fileno())
         try:
             namespace = _ready(process, receipt)
             try:
@@ -305,7 +332,8 @@ def _prepare(inputs: ProbeInputs, repository: Path, runtime: Path, root: Path) -
                 raise NetworkUnavailable("invalid launcher network evidence") from exc
             return PreparedInputs(process, receipt, network)
         except BaseException:
-            _stop(process)
+            if owned_launcher is None:
+                _stop(process)
             raise
 
 

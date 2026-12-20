@@ -1,0 +1,37 @@
+"""The real cgroup profile is isolated to the assigned source shards."""
+
+import os
+import subprocess
+from pathlib import Path
+
+import yaml
+from scripts.probe_test_profile import required_profile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_only_the_relevant_source_shard_gets_a_delegated_runner():
+    plain = "tests/test_other.py::test_case"
+    inputs = "tests/test_probe_input_runtime.py::test_case"
+    owner = "tests/test_probe_process_owner.py::test_case"
+    assert required_profile([plain]) == "none"
+    assert required_profile([plain, inputs]) == "inputs"
+    assert required_profile([inputs, plain, owner]) == "owned"
+    workflow = yaml.safe_load((ROOT / ".github/workflows/test-source-for-runtime.yml").read_text())
+    steps = {step.get("name"): step for step in workflow["jobs"]["complete-source-shard"]["steps"]}
+    selection = steps["Provision rootless probe input tests"]["run"]
+    assert "required_profile(plan.shards[" in selection
+    assert 'echo "AUTO_CODER_CI_PROBE_OWNERSHIP=1" >> "$GITHUB_ENV"' in selection
+    runner = steps["Run complete required source selection"]
+    assert runner["shell"] == "bash scripts/run_probe_profile.sh {0}"
+    assert runner["run"].startswith("uv run python -m pytest")
+
+
+def test_script_keeps_ordinary_tests_in_their_original_leaf(tmp_path):
+    command = tmp_path / "original command.sh"
+    command.write_text('cat /proc/self/cgroup\nprintf "%s" "$TEST_VALUE"\nexit 3\n')
+    env = {"TEST_VALUE": "space\nmultiline", "PATH": os.environ["PATH"]}
+    result = subprocess.run(["bash", "scripts/run_probe_profile.sh", str(command)], cwd=ROOT, text=True, capture_output=True, env=env)
+    assert result.returncode == 3
+    assert result.stdout == Path("/proc/self/cgroup").read_text() + env["TEST_VALUE"]
+    assert result.stderr == ""
