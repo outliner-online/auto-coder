@@ -293,8 +293,11 @@ def _member_bytes(archive: zipfile.ZipFile, source: io.BytesIO, member: zipfile.
     marker = _OMISSION.encode()[:budget]
     window = budget - len(marker)
     first, last = (window + 1) // 2, window // 2
-    while remaining or pending:
-        if pending:
+    # Deflate can consume the last input byte while a full output chunk
+    # leaves decoded bytes buffered. Drain under the same expansion bound.
+    drain = False
+    while remaining or pending or drain:
+        if pending or not remaining:
             compressed = pending
         else:
             read_size = min(65536, remaining)
@@ -306,6 +309,7 @@ def _member_bytes(archive: zipfile.ZipFile, source: io.BytesIO, member: zipfile.
             remaining -= len(compressed)
         data = decoder.decompress(compressed, min(65536, member.file_size - total + 1)) if decoder is not None else compressed
         pending = decoder.unconsumed_tail if decoder is not None else b""
+        drain = decoder is not None and not decoder.eof and len(data) == 65536
         total += len(data)
         # The aggregate archive reservation already includes file_size. Never
         # expand past that reservation except for one byte detecting a forgery.
@@ -405,10 +409,12 @@ def collect_ci_review_evidence(
     retrieval_hints: str = "",
     review_logs: ReviewLogs | None = None,
     merge_sha: object = None,
-    limits: CIReviewEvidenceLimits = CIReviewEvidenceLimits(),
+    limits: CIReviewEvidenceLimits | None = None,
     current: Callable[[CIObservationSnapshot], bool] = is_current_ci_observation,
 ) -> CIReviewEvidence:
     """Collect identified logs without manufacturing test or Requirement proof."""
+    if limits is None:
+        limits = CIReviewEvidenceLimits(max_log_bytes=40 * 1024 * 1024) if review_logs is not None and not hosted_only else CIReviewEvidenceLimits()
     evidence = CIReviewEvidence(repository, pr_number, head_sha, limits=limits)
     if observation is None:
         return replace(evidence, diagnostic="No CI observation supplied")
@@ -626,7 +632,8 @@ def collect_ci_review_evidence(
                     log = _decode_log(data, limits)
                     kind, sha = ordinary_checkout(native if native.get("_checkout_eligible") else {}, log, repository, head_sha, merge_sha, pr_number) if not over_budget else ("unknown", "")
                     if (run_index, job_index) in hosted_positions and run_index in eligible and kind == "standalone_head" and item.conclusion == "success" and name == item.name:
-                        if (run_index, job_index) == named_position or member.file_size <= slice_bytes:
+                        # Searchable review files have a separate budget from hosted proof.
+                        if member.file_size <= slice_bytes or ((run_index, job_index) == named_position and member.file_size <= MAX_JOB_LOG_BYTES and len(log.encode()) <= MAX_JOB_LOG_BYTES):
                             hosted_logs[run_index, job_index] = log
                     excerpt = ""
                     if (run_index, job_index) in previews and preview_count < limits.max_preview_logs and remaining_characters > 0:
