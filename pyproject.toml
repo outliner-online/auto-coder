@@ -57,6 +57,7 @@ dependencies = [
     "nicegui>=1.4.0",
     "firebase-admin>=7.0.0",
     "mcp==1.30.0",
+    "h11>=0.16.0,<1",
 ]
 
 [project.optional-dependencies]
