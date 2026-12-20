@@ -20,6 +20,10 @@ def ci_ready_enabled() -> bool:
     return os.environ.get("AUTO_CODER_CI_READY_ENABLED") == "1"
 
 
+def invalidation_path() -> Path:
+    return Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser()
+
+
 class ReadyUnavailable(RuntimeError):
     """The caller cannot establish continuity and must retain its cursor."""
 
@@ -195,7 +199,7 @@ class CIReadyReader:
 
     def __init__(self, repository: str, path: Path | None = None, *, identity: tuple[int, int] | None = None) -> None:
         self.repository = repository
-        self.path = path or Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser()
+        self.path = path or invalidation_path()
         self._identity = identity
 
     def watermark(self) -> ReadyPage:

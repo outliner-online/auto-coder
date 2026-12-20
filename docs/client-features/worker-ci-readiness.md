@@ -64,6 +64,9 @@ record, including after a clean restart. A new head receives its own position.
 An accepted invalidation fences delivery immediately, including before a CI
 batch becomes due. The ordinary strict PR path also revokes a superseded,
 retargeted, closed, merged or confirmed absent subject before author filtering.
+The same rule applies to existing strict resumption reads. A confirmed merge
+revokes the decision even while product settlement is pending and before
+the closed webhook arrives.
 A fresh positive is necessary for release. Loss of operation evidence, native
 history, event continuity or the open worker's database identity prevents
 confirmation. Keep the entire SQLite database and journal together during

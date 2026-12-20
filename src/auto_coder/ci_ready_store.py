@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from .ci_ready import _TABLES, CIReadyReader, Completion, ReadyBatch, ReadyEvent, ReadyTarget, ReadyUnavailable, ReadyVerdict, _completion, _database, _event, _pr_revision, _revision, _source, _unchanged, ci_ready_enabled
+from .ci_ready import _TABLES, CIReadyReader, Completion, ReadyBatch, ReadyEvent, ReadyTarget, ReadyUnavailable, ReadyVerdict, _completion, _database, _event, _pr_revision, _revision, _source, _unchanged, ci_ready_enabled, invalidation_path
 from .logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -68,6 +68,15 @@ class CIReadyStore:
     def reader(self, repository: str) -> CIReadyReader:
         """Bind private reads to the native file opened by this worker."""
         return CIReadyReader(repository, self.path, identity=self._identity)
+
+    @classmethod
+    def confirmed_merge(cls, repository: str, number: int) -> None:
+        """A durable merge receipt can precede the webhook or product settlement."""
+        if ci_ready_enabled():
+            try:
+                cls(invalidation_path()).observe(repository, number, None)
+            except OSError:
+                logger.warning("CI readiness storage unavailable for confirmed merge {}#{}", repository, number)
 
     @classmethod
     def open(cls, path: Path) -> CIReadyStore | None:

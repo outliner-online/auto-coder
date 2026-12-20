@@ -6,6 +6,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -14,12 +15,13 @@ from fastapi.testclient import TestClient
 
 from auto_coder import pr_processor
 from auto_coder.automation_config import AutomationConfig
-from auto_coder.automation_engine import AutomationEngine
+from auto_coder.automation_engine import AutomationEngine, _MergeOperationResumeHandler, _PrProcessingStageHandler
 from auto_coder.ci_ready import CIReadyReader
 from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
 from auto_coder.execution_trace import get_trace_collector
 from auto_coder.util.github_request_outcome import boundary_hooks, configure_github_request_boundary
 from auto_coder.webhook_server import create_app
+from tests.ci_ready_support import publish_ready
 from tests.test_ci_ready_evaluation import BRANCH_READS, CHECK, HEAD, INVENTORY, REPO, STATUS, NativeCI
 from tests.test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from tests.test_pr_ci_diagnostic_reads import ordinary_ci as ordinary_ci
@@ -209,3 +211,36 @@ def test_final_metadata_read_fenced_across_independent_acceptance(worker, change
     assert store.reader(REPO).watermark().watermark == 0
     assert second.pending_count(REPO) == 1
     assert _observations()[0].facts["status"] == ("superseded" if change == "before-commit" else "unconfirmed")
+
+
+@pytest.mark.parametrize("origin", ["pending", "merge-resumption", "confirmed-merge", "absent"])
+def test_revoke_without_waiting_for_lifecycle_webhook(worker, origin, monkeypatch):
+    engine, wire, effects = worker
+    store = engine.invalidations.readiness
+    event = publish_ready(store.path, REPO, 7, HEAD)
+    reader = store.reader(REPO)
+    source = reader.watermark().source_id
+    assert reader.current(source, event)
+    if origin == "pending":
+        wire.pr["head"]["sha"] = "c" * 40
+        outcome, _ = _PrProcessingStageHandler(engine, REPO)._run_impl(SimpleNamespace(identity=SimpleNamespace(revision=HEAD)), 7)
+        assert outcome.superseded
+    elif origin == "merge-resumption":
+        wire.pr.update(state="closed", merged=True)
+        monkeypatch.setattr(engine, "_reconcile_terminal_pr_resumption", lambda *_: False)
+        operation = SimpleNamespace(identity=SimpleNamespace(repository=REPO), status=None)
+        assert _MergeOperationResumeHandler(engine, REPO)._run_impl(operation, 7).value == "deferred"
+    elif origin == "confirmed-merge":
+        # The durable merge receipt is authoritative even when unrelated
+        # product settlement has not finished and the callback must defer.
+        deferred = SimpleNamespace(permitted_to_finalize=False, reason="product settlement pending")
+        monkeypatch.setattr("auto_coder.specification_product_merge.product_merge_policy", lambda _: SimpleNamespace(reconcile=lambda *_: deferred))
+        assert not pr_processor._finalize_merge_success(REPO, 7, "squash", engine.github)
+        assert wire.sent == []
+    else:
+        monkeypatch.setattr(wire, "respond", lambda _: httpx.Response(404, json={"message": "Not Found"}))
+        monkeypatch.setattr(engine, "_schedule_pr_owner_reclamation", lambda *_: None)
+        assert engine._create_candidate_from_single(REPO, "pr", 7, propagate_errors=True) is None
+    assert not reader.current(source, event)
+    assert effects == []
+    assert all(endpoint == "pulls/7" for endpoint, _ in wire.sent)
