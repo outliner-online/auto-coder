@@ -131,3 +131,16 @@ race/readback uncertainty at Git ref and Actions boundaries. Controlled
 transport tests do not claim an actual release-worker deployment; a live
 end-to-end release and external-admin race remain independently observable
 operational checks.
+
+### Maintenance branches for Promote Release
+
+The separate OCI workflow `Promote Release` creates a branch named
+`release/<catalog tag without release->` at the catalog source SHA. The
+original Actions run ID distinguishes promotions of the same image. Copy the
+Maintenance Target-Branch from the GitHub Release to target a maintenance fix.
+
+Promotion verifies the exact remote commit before moving the release channel.
+An incomplete publication can resume only with the recorded channel digest
+and a branch at the original commit or a verified descendant. Recovery never
+moves the branch. Published runs remain read-only after branch retirement.
+Historical restoration and accepted Git-source promotion do not create branches.
