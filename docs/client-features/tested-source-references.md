@@ -409,3 +409,29 @@ uses a dedicated trusted-main launch and read-only reconstruction of native
 evidence for `refs/heads/release-maintenance`. It creates no
 main tested-source record and does not alter main/Beta eligibility or install a
 worker. Its external operator-stage handoff must be completed before any switch.
+
+## Verify a Release maintenance push
+
+A push to a single-level `release/<id>` branch carrying this workflow runs
+the normal quality, plan, complete shards and aggregate on the destination
+commit. This includes a merge into that branch. The main-only publication
+condition excludes maintenance pushes even for the same SHA. Verification
+does not publish a tag, select an image or change a worker.
+
+Select the exact branch and full destination SHA from the merge or push.
+Find the push under Actions → Test Source for Runtime and choose a numbered
+attempt. With Actions read access (set `GITHUB_TOKEN` for private repositories)
+run the following from a trusted checkout, substituting the selected values.
+
+```sh
+uv run python -m auto_coder.maintenance_push "$repo" "$branch" "$sha" "$run_id" "$attempt"
+```
+
+Record the printed branch, commit and attempt URL together only on exit zero.
+The verifier reads the workflow identity, pinned run attempt and its complete
+job list. The attempt and both required jobs must have completed successfully.
+The current source profile fits one 100-job page. An incomplete inventory,
+unavailable metadata, PR or manual event, or a different branch, SHA or attempt
+leaves the selection unverified. Select a retry explicitly. An earlier green
+commit remains independently verifiable and cannot qualify a later commit.
+An older branch without this workflow has no proof until a matching push runs.

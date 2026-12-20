@@ -62,7 +62,7 @@ def test_existing_trigger_checkout_and_check_identities_are_preserved() -> None:
         assert set(_load(name)["on"]) == {"pull_request", "workflow_dispatch"}
 
     source = _load("Test Source for Runtime")
-    assert source["on"] == {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None}
+    assert source["on"] == {"push": {"branches": ["main", "release/*"]}, "pull_request": None, "workflow_dispatch": None}
     assert source["jobs"]["source-quality"]["name"] == "Source identity and quality"
     assert source["jobs"]["complete-source-tests"]["name"] == "Complete source tests with Chromium"
     for job in source["jobs"].values():
