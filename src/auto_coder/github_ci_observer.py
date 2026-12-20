@@ -21,12 +21,14 @@ from .ci_observation import (
     CheckObservation,
     CIConclusion,
     CIObservationSnapshot,
+    NativeCheckRun,
     ObservationAvailability,
     ObservationRequest,
     ObservationSubject,
     WorkflowExecutionIdentity,
     WorkflowObservation,
 )
+from .ci_ready import ci_ready_enabled
 from .logger_config import get_logger
 from .util.github_request_outcome import GitHubRequestError
 
@@ -208,7 +210,7 @@ def _check_retrieval_executions(runs: list[dict[str, object]], checks: list[dict
     return associated
 
 
-def read_revision_ci_facts(api: Any, repository: str, head_sha: str, *, retrieval: dict[CheckExecutionIdentity, WorkflowExecutionIdentity] | None = None) -> list[CheckObservation | WorkflowObservation]:
+def read_revision_ci_facts(api: Any, repository: str, head_sha: str, *, retrieval: dict[CheckExecutionIdentity, WorkflowExecutionIdentity] | None = None, native_checks: list[NativeCheckRun] | None = None) -> list[CheckObservation | WorkflowObservation]:
     """Read all native workflow and check facts for one immutable commit, including branch-only work."""
     owner, repo = repository.split("/", 1)
     facts: list[CheckObservation | WorkflowObservation] = []
@@ -279,6 +281,11 @@ def read_revision_ci_facts(api: Any, repository: str, head_sha: str, *, retrieva
         if not check_id or not app_id:
             raise ValueError("check run lacks check/app identity")
         identity = CheckExecutionIdentity(str(app_id), str(check_id))
+        if native_checks is not None:
+            name, status, conclusion = item.get("name"), item.get("status"), item.get("conclusion")
+            if type(check_id) is int and check_id > 0 and type(app_id) is int and app_id > 0 and isinstance(name, str) and isinstance(status, str) and isinstance(conclusion, str):
+                details, slug = item.get("details_url"), app.get("slug") if isinstance(app, dict) else None
+                native_checks.append(NativeCheckRun(check_id, app_id, name, status, conclusion, details if isinstance(details, str) else None, slug if isinstance(slug, str) else None))
         if retrieval is not None and type(check_id) is int and check_id in retrieval_executions:
             retrieval[identity] = retrieval_executions[check_id]
         facts.append(CheckObservation(identity, _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or "")))
@@ -304,9 +311,10 @@ def observe_ci(api: Any, authority_key: str, repository: str, pr_number: int, he
         facts: list[CheckObservation | WorkflowObservation] = []
         try:
             retrieval: dict[CheckExecutionIdentity, WorkflowExecutionIdentity] = {}
-            facts = read_revision_ci_facts(api, repository, head_sha, retrieval=retrieval)
+            native_checks: list[NativeCheckRun] | None = [] if ci_ready_enabled() else None
+            facts = read_revision_ci_facts(api, repository, head_sha, retrieval=retrieval, native_checks=native_checks)
             availability = ObservationAvailability.KNOWN if facts else ObservationAvailability.KNOWN_EMPTY
-            snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, availability, tuple(facts), retrieval_executions=tuple(retrieval.items()))
+            snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, availability, tuple(facts), retrieval_executions=tuple(retrieval.items()), native_checks=tuple(native_checks) if native_checks is not None else None)
         except GitHubRequestError as exc:
             classification = getattr(getattr(exc, "outcome", None), "classification", None)
             availability = ObservationAvailability.THROTTLED if str(getattr(classification, "value", classification)) in {"throttled", "forbidden", "authentication"} else ObservationAvailability.UNAVAILABLE
