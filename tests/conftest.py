@@ -984,7 +984,7 @@ def _opencode_live_function_name(nodeid: str) -> str:
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Start the two long container scenarios on separate live workers."""
+    """Start the three long container scenarios on separate live workers."""
     if os.environ.get("AUTO_CODER_REQUIRE_OPENCODE_LIVE") != "1":
         return
     # LoadScheduling gives each worker two consecutive items initially,
@@ -992,6 +992,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for index, name in (
         (0, "test_ac002_effective_home_and_runtime_authentication"),
         (2, "test_ac001_container_executes_opencode_task_against_controlled_provider"),
+        (4, "test_codex_private_repository_checkpoint_uses_production_worker_boundary"),
     ):
         for position, item in enumerate(items):
             if item.name == name and item.get_closest_marker("opencode_live") is not None:
