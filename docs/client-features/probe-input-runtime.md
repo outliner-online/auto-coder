@@ -63,4 +63,5 @@ Use a runner with both loopback families enabled and readable child procfs.
 The controller and native test and provider processes keep their existing
 connectivity. Successful CI only covers that runner. Check the actual
 deployment separately before relying on support in Beta or Release.
-Resource limits, descendant settlement and admission require separate evidence.
+For delegated descendant settlement use the [probe owner](probe-process-ownership.md).
+Resource limits and admission require separate evidence.

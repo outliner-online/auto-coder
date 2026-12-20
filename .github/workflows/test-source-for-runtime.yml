@@ -156,11 +156,15 @@ jobs:
           import os
           from pathlib import Path
           from auto_coder.ci_shard_plan import read_plan
+          from scripts.probe_test_profile import required_profile
           plan, _ = read_plan(Path(os.environ["RUNNER_TEMP"]) / "source-plan/plan.json")
-          print(any(node.startswith("tests/test_probe_input_runtime.py::") for node in plan.shards[int(os.environ["SHARD"]) - 1]))
+          print(required_profile(plan.shards[int(os.environ["SHARD"]) - 1]))
           PYTHON
           )
-          if [ "$required" != True ]; then exit 0; fi
+          if [ "$required" = none ]; then exit 0; fi
+          if [ "$required" = owned ]; then
+            echo "AUTO_CODER_CI_PROBE_OWNERSHIP=1" >> "$GITHUB_ENV"
+          fi
           if ! test -x /usr/bin/bwrap; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends bubblewrap
@@ -195,6 +199,7 @@ jobs:
       - name: Verify real headless Chromium
         run: uv run python scripts/browser_preflight.py
       - name: Run complete required source selection
+        shell: bash scripts/run_probe_profile.sh {0}
         env:
           COVERAGE_FILE: ${{ runner.temp }}/source-shard/coverage/coverage.db
           AUTO_CODER_CI_TIMING_DIR: ${{ runner.temp }}/source-shard/timing
