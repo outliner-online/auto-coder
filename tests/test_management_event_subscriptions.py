@@ -108,6 +108,33 @@ def test_canonical_creation_during_two_real_challenges_and_isolated_removal(scen
     assert not s.receiver.events
 
 
+@pytest.mark.parametrize("winner_ttl_ms", [5000, 7000])
+def test_concurrent_creation_checks_granted_lifetime_at_the_transaction_boundary(scenario, real_boundary, monkeypatch, winner_ttl_ms):
+    s = scenario
+    state = real_boundary[-1]
+    start = state["now"]
+    other = s.reopen()
+    activate = s.service.store.activate
+    winners = []
+
+    def commit_later_request_first(record, **options):
+        # The first caller has already calculated its expiration. Another
+        # connection verifies the same callback and commits before the first.
+        state["now"] += 0.25
+        winners.append(s.subscribe(service=other, ttl=winner_ttl_ms))
+        return activate(record, **options)
+
+    monkeypatch.setattr(s.service.store, "activate", commit_later_request_first)
+    if winner_ttl_ms == 5000:
+        assert s.subscribe(ttl=5000) == winners[0]
+    else:
+        with pytest.raises(Unavailable):
+            s.subscribe(ttl=5000)
+    assert len(s.receiver.verifications) == 2
+    assert winners[0].expires_at == start + 0.25 + winner_ttl_ms / 1000
+    assert s.reopen().active(TARGET) == (winners[0],)
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_remove_while_challenge_is_in_flight_cannot_be_undone_by_delayed_activation(scenario, existing):
     s = scenario

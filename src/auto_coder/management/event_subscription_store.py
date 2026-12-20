@@ -132,7 +132,7 @@ class SubscriptionStore:
                 return row["revision"], None
             return row["revision"], _decode(row)
 
-    def activate(self, record: StoredSubscription, *, preserve_until: float | None) -> Subscription:
+    def activate(self, record: StoredSubscription, *, preserve_until: float | None, lifetime: float, grant_deadline: float) -> Subscription:
         item = record.delivery
         encoded = json.dumps(asdict(record), allow_nan=False)
         with self.connection(write=True) as db:
@@ -150,7 +150,9 @@ class SubscriptionStore:
             row = db.execute("SELECT * FROM subscriptions WHERE id=? AND revision=? AND expires>?", (item.subscription_id, item.revision, now)).fetchone()
             if row is not None:
                 current = _decode(row)
-                if current.binding == record.binding and current.delivery.secret == item.secret and current.delivery.expires_at <= item.expires_at:
+                # A later request can commit first. Compare remaining lifetime
+                # when the lock is held, respecting this caller's grant and TTL.
+                if current.binding == record.binding and current.delivery.secret == item.secret and current.delivery.expires_at <= min(now + lifetime, grant_deadline):
                     return current.descriptor()
             raise Unavailable()
 

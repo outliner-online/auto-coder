@@ -139,7 +139,7 @@ class SubscriptionService:
             elif old.previous_until and old.previous_until > now:
                 previous, previous_until = old.previous_secret, min(old.previous_until, expires)
         active = DeliverySubscription(identity, revision + 1, old.activation_id if old else secrets.token_hex(16), target, binding[0], number, watermark, expires, callback_url, secret, previous, previous_until)
-        return self.store.activate(StoredSubscription(active, owner, binding[1]), preserve_until=old.expires_at if old else None)
+        return self.store.activate(StoredSubscription(active, owner, binding[1]), preserve_until=old.expires_at if old else None, lifetime=lifetime, grant_deadline=deadline)
 
     def unsubscribe(self, grant: AuthenticatedGrant, name: str, arguments: object, callback_url: str) -> None:
         target, number = _filters(name, arguments)
