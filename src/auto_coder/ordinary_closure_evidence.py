@@ -428,11 +428,15 @@ def deserialize_ordinary_result(payload: str) -> "AdversarialValidationResult":
     if receipt and (receipt.probe_episode_id or receipt.episode is not None or receipt.probe is not None or receipt.execution_kind == "probe"):
         from .probe_recovery import restored_episode
 
-        # There is no executable continuation for an interrupted episode.
-        # Missing legacy fields are unknown and cannot imply a fresh budget.
-        episode = restored_episode(receipt, restored.attempt_id)
-        restored = replace(restored, verification_execution=replace(receipt, episode=episode), dynamic_check_requested=None, native_recovery_request=None, native_recovery_opening_token="")
-        unresolved = episode.disposition not in {"original", "recovered"} if receipt.episode or receipt.probe_episode_id else not original_probe_adjudicated(receipt)
+        # A missing episode on a receipt that names one signals lost evidence.
+        # Preserve pre-episode receipts exactly, without creating a continuation.
+        if receipt.episode is not None or receipt.probe_episode_id:
+            episode = restored_episode(receipt, restored.attempt_id)
+            receipt = replace(receipt, episode=episode)
+            unresolved = episode.disposition not in {"original", "recovered"}
+        else:
+            unresolved = not original_probe_adjudicated(receipt)
+        restored = replace(restored, verification_execution=receipt, dynamic_check_requested=None, native_recovery_request=None, native_recovery_opening_token="")
         if restored.result.strip().upper() == "PASS" and unresolved:
             return replace(restored, result="INCONCLUSIVE")
     return restored

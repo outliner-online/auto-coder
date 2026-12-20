@@ -152,6 +152,20 @@ def test_typed_receipt_and_ci_hierarchy_survive_ordinary_and_deferred_restart(tm
     assert without_diagnostics.allows_auto_merge == original.allows_auto_merge
 
 
+@pytest.mark.parametrize("episode_id", ["", "interrupted"])
+def test_missing_episode_never_reopens_a_request_or_promotes_incomplete_evidence(episode_id):
+    original = _result("probe", "PASS")
+    receipt = replace(original.verification_execution, probe_episode_id=episode_id, completed=bool(episode_id))
+    interrupted = replace(original, verification_execution=receipt, dynamic_check_requested="tests/previous.py", native_recovery_opening_token="expired")
+    for restored in (deserialize_ordinary_result(serialize_ordinary_result(interrupted)), _proposal(interrupted).restore_result()):
+        assert restored.result == "INCONCLUSIVE" and not restored.allows_auto_merge
+        assert not restored.dynamic_check_requested and not restored.native_recovery_opening_token
+        if episode_id:
+            assert restored.verification_execution.episode.disposition == "unknown"
+        else:
+            assert restored.verification_execution == receipt
+
+
 def test_metadata_projections_redact_before_bounds_and_durable_storage(tmp_path, monkeypatch):
     secret = "configured-metadata-secret-123456789"
     monkeypatch.setenv("METADATA_RETENTION_TEST_TOKEN", secret)
