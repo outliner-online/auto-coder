@@ -18,8 +18,13 @@ A normalized ordinary `NEEDS_FIX` result may dispatch implementation repair
 when its coverage includes `VIOLATED` requirements with matching concrete
 findings. Each selected finding must have settled coverage for every requirement
 it names; a missing or unverified association cannot enter its repair scope.
-A complete material test gap similarly requires covered evidence for its own
-explicit requirement. Unrelated `UNVERIFIED` requirements do not suppress those
+For `NEEDS_TESTS`, an open, fully evidenced test gap can request focused
+regression protection even when the associated behavior is `UNVERIFIED`.
+The gap must resolve to a qualified requirement with current manifest text.
+The controller keeps the unanswered coverage question in the review. It omits
+that unowned, automatically generated question from the focused test request
+so it cannot mask the missing regression. Explicit observations and stale
+evidence still follow the normal concern checks. Unrelated `UNVERIFIED` requirements do not suppress those
 independently substantiated corrections. Their coverage remains unchanged and
 must still be resolved before approval. Such a violation is adjudicated evidence
 for correction, not approval clearance. Unmatched violations, specification gaps,

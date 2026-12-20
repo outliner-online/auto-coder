@@ -499,3 +499,16 @@ def test_independent_implementation_violation_takes_priority_over_accepted_test_
     assert decision.blocker_ids == ("blocker-gap",)
     assert decision.ordinary_findings == tuple(raw.findings)
     assert not decision.approval_eligible
+
+
+@pytest.mark.parametrize("requirement,text", [("REQ-001", "Known behavior"), ("#2401/REQ-001", "")])
+def test_unverified_gap_requires_qualified_manifest_evidence(requirement, text):
+    raw = ordinary_correction("NEEDS_TESTS")
+    raw.requirement_coverage[0].status = "UNVERIFIED"
+    raw.requirement_coverage[0].requirement_id = requirement
+    gap = raw.test_oracle_gaps[0]
+    gap.requirement_id = requirement
+    gap.requirement_text = text
+    decision = derive_effective_review_decision(raw, projection())
+    assert decision.next_action == EffectiveNextAction.RECONCILIATION
+    assert not decision.approval_eligible and not decision.ordinary_gaps
