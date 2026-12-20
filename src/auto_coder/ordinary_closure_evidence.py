@@ -425,8 +425,16 @@ def deserialize_ordinary_result(payload: str) -> "AdversarialValidationResult":
     if not isinstance(restored, AdversarialValidationResult):
         raise ValueError("Retained ordinary result could not be restored")
     receipt = restored.verification_execution
-    if restored.result.strip().upper() == "PASS" and receipt and (receipt.execution_kind == "probe" or receipt.probe is not None) and not original_probe_adjudicated(receipt):
-        return replace(restored, result="INCONCLUSIVE")
+    if receipt and (receipt.probe_episode_id or receipt.episode is not None or receipt.probe is not None or receipt.execution_kind == "probe"):
+        from .probe_recovery import restored_episode
+
+        # There is no executable continuation for an interrupted episode.
+        # Missing legacy fields are unknown and cannot imply a fresh budget.
+        episode = restored_episode(receipt, restored.attempt_id)
+        restored = replace(restored, verification_execution=replace(receipt, episode=episode), dynamic_check_requested=None, native_recovery_request=None, native_recovery_opening_token="")
+        unresolved = episode.disposition not in {"original", "recovered"} if receipt.episode or receipt.probe_episode_id else not original_probe_adjudicated(receipt)
+        if restored.result.strip().upper() == "PASS" and unresolved:
+            return replace(restored, result="INCONCLUSIVE")
     return restored
 
 

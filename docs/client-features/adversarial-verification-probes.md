@@ -1,6 +1,6 @@
 # Classified Python programs for adversarial verification
 
-An ordinary adversarial reviewer can propose one free-form Python experiment
+An ordinary adversarial reviewer can propose a free-form Python experiment
 against the admitted PR commit. Execution requires an independently qualified
 Decisions policy and the controller's isolated Linux profile. A missing
 configuration, an unsuccessful assessment or unavailable isolation leaves the
@@ -178,10 +178,46 @@ discarded before redaction. A timeout, interruption, denial of resources,
 unknown settlement or identity drift supplies no usable success. The controller
 rechecks inputs after execution and after final adjudication.
 
+## One alternative after a confirmed non-start
+
+Each ordinary attempt owns its verification episode. A normally admitted
+program runs once and the reviewer evaluates the observation. A denied,
+uncertain or failed assessment, or a failed preparation, may instead leave
+positive evidence that no generated program started. The controller can
+then ask the reviewer once for **one** alternative. Cancellation or changed
+input bindings cannot open this route.
+
+* A distinct Python program must name the original target, behavior and exact
+  Requirement IDs. Both candidates have separate invocation identities.
+  The replacement needs its own complete classification and release grant.
+* A native alternative selects an existing test through the configured
+  runner. Refused source is never installed as a test.
+* Static evidence cites a regular tracked file, a one-based line and an
+  exact excerpt for each requested Requirement at the admitted commit.
+  The controller checks the citation without launching a program.
+
+There are at most two generated candidates and one actual verification
+execution. The controller spends the selection turn before delivering the
+request. A repeated candidate, invalid answer, lost selection or second
+refusal goes to final ordinary adjudication with whatever evidence remains.
+These turns cannot rotate providers to retry a failed delivery. Once a
+program may have started, the execution budget stays consumed.
+
+For example, if policy denies a proposed sum experiment, the reviewer may
+select an existing test that reports the computed sum. A linked accepted
+result of 54 instead of the required 55 can recover verification and support
+`NEEDS_FIX`. A clean exit without evidence leaves the question unresolved.
+If the acknowledgement of program launch is lost, start remains unknown
+and a second program cannot run.
+
 ## Evidence and restoration
 
-One final ordinary semantic follow-up receives the declarations, source,
-actual observations and bounded redacted output. Successful temporary
+One final ordinary semantic follow-up receives the available observations
+and bounded redacted output. For an alternative, the reviewer links evidence
+to the supplied episode and alternative IDs in `probe_resolution`. The
+controller compares excerpts with the cited lines or observed output and
+the accepted coverage or demonstrated finding. An unfinished or contradictory
+observation cannot establish positive coverage. Successful temporary
 verification cannot replace a required committed test. A nonzero counterexample
 can be useful evidence. The reviewer still applies ordinary coverage, finding
 and lifecycle rules. Missing or failed adjudication leaves the review
@@ -192,8 +228,13 @@ review IDs when available, invocation and subject identities, digests, model
 and item scores, decision and reason, preparation, release, observed start,
 settlement, evidence usability and adjudication. Null means unknown. Ordinary
 and deferred storage retain no launch handle, pending program or execution
-permission. Restoring a classified probe result requires coherent completed
-execution and adjudication facts to retain PASS. A missing acknowledgement,
+permission. A restored direct probe PASS requires coherent completed
+execution and adjudication. A recovery preserves its native attempt, episode,
+candidate ancestry, budget consumption, accepted evidence digest and method.
+For a static recovery, a confirmed non-start and adjudicated citations are
+retained without inventing an execution. Incomplete or unlinked recovery
+remains unknown, even across restart. Only a newly authorized ordinary review
+starts a new episode. A missing acknowledgement,
 denied decision or incomplete observation cannot gain approval from the
 outer status alone. This projection contains neither raw source nor process output.
 The existing review interaction log has its own retention policy.
@@ -207,6 +248,7 @@ following bounded regressions. The positive cases require working isolation.
 export AUTO_CODER_TEST_PROBE_DELEGATION=/sys/fs/cgroup/example.service
 INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only -q \
   tests/test_verification_probes.py tests/test_probe_admission.py \
+  tests/test_probe_recovery.py tests/test_probe_recovery_integration.py \
   tests/test_probe_admission_integration.py tests/test_probe_safety_classifier.py \
   tests/test_probe_safety_evaluation.py tests/test_pr_adversarial_validation_evidence.py
 ```
