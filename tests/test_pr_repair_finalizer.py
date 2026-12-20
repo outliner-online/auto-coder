@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import stat
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -61,6 +65,7 @@ def completed_job(
     kind: LocalJobKind = LocalJobKind.PR_CI_FAILURE,
     target: int = 7,
     edit: bool = True,
+    write_result=None,
     execution_id: str = "",
     repo="owner/repo",
     ref="feature",
@@ -98,6 +103,8 @@ def completed_job(
     git(prepared.workspace, "config", "user.name", "Test")
     if kind is LocalJobKind.PR_MERGE_CONFLICT:
         assert not LocalConflictRepairJobAdapter._prepare_merge(prepared.workspace, base).conflicted
+    elif write_result is not None:
+        write_result(prepared.workspace)
     elif edit:
         (prepared.workspace / "feature.txt").write_text("repaired\n" * round_number)
     manifest = producer.capture_result(
@@ -111,6 +118,159 @@ def completed_job(
     assert artifact is not None
     assert store.record_result(claim, InvocationOutcome.COMPLETED, artifact.artifact_id, executor_token="runner")
     return store, claim, prepared, artifact
+
+
+def write_private_result(workspace: Path) -> None:
+    # Replacing the checkout file creates a new inode under the worker mask.
+    (workspace / "feature.txt").unlink()
+    for name in ("feature.txt", "a", "b", "c"):
+        (workspace / name).write_text(f"repair {name}\n")
+    with os.fdopen(os.open(workspace / "tool", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o777), "w") as tool:
+        tool.write("exit 0\n")
+    (workspace / "link").symlink_to("feature.txt")
+
+
+def _publication_worker(tmp_path: Path, mask: int, interrupt: bool) -> None:
+    from auto_coder.controller_git_identity import ControllerGitIdentity
+
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, artifact = completed_job(tmp_path, source, head, base, write_result=write_private_result)
+    key = claim.record.job_id, claim.record.execution_incarnation
+    workspace = prepared.workspace
+    assert store.mark_downstream_pending(claim)
+    files = dict(json.loads(artifact.output)["workspace_files"])
+    for name in ("feature.txt", "a", "b", "c"):
+        assert files[name]["mode"] == stat.S_IMODE((workspace / name).stat().st_mode) == (0o666 & ~mask)
+    assert files["tool"]["mode"] == (0o777 & ~mask)
+    trace = tmp_path / "trace"
+    os.environ["GIT_TRACE2_EVENT"] = str(trace)
+    wakes = []
+
+    def wake(repo, number, sha):
+        wakes.append((repo, number, sha))
+        return True
+
+    identity = ControllerGitIdentity("owner/repo", "repair-controller[bot]", 4321, 987)
+    with patch("auto_coder.pr_repair_finalizer.resolve_controller_git_identity", return_value=identity):
+        if interrupt:
+            with patch.object(store, "authorize_ci_commit_dispatch", side_effect=RuntimeError("before dispatch")):
+                first = PRRepairJobFinalizer(store, observer(remote, base), wake).finalize(key[0])
+            assert first.diagnostic == "before dispatch", first
+            assert json.loads(store.get_effect_strict(*key, "commit").evidence)["phase"] == "prepared"
+            store = LocalJobStore(store.path)
+            with patch.object(store, "record_effect", return_value=False):
+                second = PRRepairJobFinalizer(store, observer(remote, base), wake).finalize(key[0])
+            assert second.diagnostic == "candidate checkpoint was not retained", second
+            assert git(workspace, "rev-parse", "HEAD") != head
+            assert git(remote, "rev-parse", "feature") == head and not wakes
+
+        reopened = LocalJobStore(store.path)
+        finalizer = PRRepairJobFinalizer(reopened, observer(remote, base), wake)
+        (result,) = finalizer.resume_all("owner/repo")
+        assert result.disposition is PRRepairPublicationDisposition.PUBLISHED, result
+        assert finalizer.finalize(key[0]).candidate_sha == result.candidate_sha
+
+    candidate = git(remote, "rev-parse", "feature")
+    assert candidate == result.candidate_sha
+    assert git(remote, "show", "-s", "--format=%P", candidate) == head
+    assert wakes == [("owner/repo", 7, candidate)]
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    commands = [event["name"] for event in events if event["event"] == "cmd_name"]
+    assert commands.count("commit") == commands.count("push") == 1
+    assert reopened.get_execution_result_artifact(*key) == artifact
+    for effect in ("commit", "push", "ci_wake"):
+        assert reopened.get_effect_strict(*key, effect).state == "completed"
+    expected = {name: ("100644", f"repair {name}\n") for name in ("feature.txt", "a", "b", "c")}
+    expected.update({"shared.txt": ("100644", "base\n"), "tool": ("100755", "exit 0\n"), "link": ("120000", "feature.txt")})
+    entries = git(remote, "ls-tree", "-r", candidate).splitlines()
+    assert [entry.split("\t")[1] for entry in entries] == sorted(expected)
+    for entry in entries:
+        metadata, name = entry.split("\t")
+        mode, contents = expected[name]
+        assert metadata.split()[:2] == [mode, "blob"]
+        assert subprocess.check_output(["git", "cat-file", "blob", metadata.split()[2]], cwd=remote) == contents.encode()
+
+
+@pytest.mark.parametrize(("mask", "interrupt"), [(0o022, False), (0o077, False), (0o077, True)])
+def test_private_result_publication(tmp_path, mask, interrupt, _use_real_commands):
+    worker = "import runpy,sys; from pathlib import Path; runpy.run_path(sys.argv[1])['_publication_worker'](Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == 'True')"
+    env = dict(os.environ, HOME=str(tmp_path), PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run([sys.executable, "-B", "-c", worker, __file__, str(tmp_path), str(mask), str(interrupt)], env=env, umask=mask, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("change", ["content", "missing", "extra", "executable", "link-type", "link-target"])
+def test_changed_git_tree_fails_after_commit_and_on_recovery(tmp_path, change, _use_real_commands):
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, artifact = completed_job(tmp_path, source, head, base, write_result=write_private_result)
+    key = claim.record.job_id, claim.record.execution_incarnation
+    workspace = prepared.workspace
+    # Change only the index. For the type change retain the identical target bytes.
+    commands = {
+        "content": "git update-index --cacheinfo 100644,$other,a",
+        "missing": "git update-index --force-remove a",
+        "extra": "git update-index --add --cacheinfo 100644,$other,extra",
+        "executable": "git update-index --chmod=-x tool",
+        "link-type": "git update-index --cacheinfo 100644,$(git rev-parse :link),link",
+        "link-target": "git update-index --cacheinfo 120000,$other,link",
+    }
+    hook = workspace / ".git/hooks/pre-commit"
+    hook.write_text(f"#!/bin/sh -e\nother=$(printf b | git hash-object -w --stdin)\n{commands[change]}\n")
+    hook.chmod(0o700)
+    wake = MagicMock(return_value=True)
+    first = PRRepairJobFinalizer(store, observer(remote, base), wake).finalize(key[0])
+    assert first.diagnostic == "commit hooks changed authenticated output or ancestry"
+    candidate = git(workspace, "rev-parse", "HEAD")
+    assert git(workspace, "rev-parse", "HEAD^") == head
+    assert PRRepairWorkspaceProducer._files(workspace) == {name: FileIdentity(**value) for name, value in json.loads(artifact.output)["workspace_files"]}
+    recovered = PRRepairJobFinalizer(LocalJobStore(store.path), observer(remote, base), wake).finalize(key[0])
+    assert recovered.diagnostic == "retained candidate tree does not match the result artifact"
+    assert recovered.indeterminate_commit
+    assert git(workspace, "rev-parse", "HEAD") == candidate
+    assert store.get_effect_strict(*key, "commit").state == "pending"
+    assert store.get_effect_strict(*key, "push") is store.get_effect_strict(*key, "ci_wake") is None
+    assert git(remote, "rev-parse", "feature") == head
+    wake.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["storage", "ownership", "protection", "permission", "index-mode", "base"])
+def test_private_result_refuses_changed_authority(tmp_path, change, _use_real_commands):
+    from auto_coder.workspace_ownership import MARKER
+
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, artifact = completed_job(tmp_path, source, head, base, write_result=write_private_result)
+    key = claim.record.job_id, claim.record.execution_incarnation
+    workspace = prepared.workspace
+    root = workspace.parent
+    diagnostic = "CI commit workspace authority changed"
+    if change == "storage":
+        moved = root.rename(root.with_name("original"))
+        root.mkdir(mode=0o700)
+        for path in moved.iterdir():
+            path.rename(root / path.name)
+    elif change == "ownership":
+        (root / MARKER).unlink()
+    elif change == "protection":
+        root.chmod(0o500)
+    elif change == "permission":
+        (workspace / "a").chmod(0o400)
+        diagnostic = "retained result files were altered"
+    elif change == "index-mode":
+        git(workspace, "config", "core.fileMode", "false")
+        diagnostic = "staged tree does not match authenticated output"
+    elif change == "base":
+        base = head
+        diagnostic = "PR target or publication ownership changed"
+
+    wake = MagicMock(return_value=True)
+    result = PRRepairJobFinalizer(store, observer(remote, base), wake).finalize(key[0])
+    assert result.diagnostic == diagnostic
+    assert result.disposition is (PRRepairPublicationDisposition.STALE if change == "base" else PRRepairPublicationDisposition.PENDING)
+    assert store.get_execution_result_artifact(*key) == artifact
+    for name in ("commit", "push", "ci_wake"):
+        assert store.get_effect_strict(*key, name) is None
+    assert git(workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+    wake.assert_not_called()
 
 
 def test_published_repair_retires_execution_but_preserves_owner(tmp_path: Path, _use_real_commands) -> None:

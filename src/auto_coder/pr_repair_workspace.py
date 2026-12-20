@@ -34,6 +34,12 @@ class FileIdentity:
     mode: int
     symlink: bool
 
+    def git_identity(self) -> FileIdentity:
+        """Git derives regular-file executability from the owner's execute bit."""
+        if self.symlink:
+            return self
+        return FileIdentity(self.checksum, 0o755 if self.mode & stat.S_IXUSR else 0o644, False)
+
 
 @dataclass(frozen=True)
 class PreparedPRRepairWorkspace:
@@ -134,6 +140,11 @@ class PRRepairWorkspaceProducer:
                 mode == 0o120000,
             )
         return files
+
+    @classmethod
+    def matches_result_tree(cls, workspace: Path, tree: str, manifest: PRRepairResultManifest) -> bool:
+        """Compare Git objects only after exact worktree authentication."""
+        return cls._commit_files(workspace, tree) == {name: identity.git_identity() for name, identity in manifest.workspace_files}
 
     @staticmethod
     def _changed(initial: dict[str, FileIdentity], final: dict[str, FileIdentity]) -> tuple[tuple[str, FileIdentity | None], ...]:
@@ -339,7 +350,7 @@ class PRRepairWorkspaceProducer:
             raise PRRepairWorkspaceError("retained merge lineage changed")
         if tuple(sorted(self._files(workspace).items())) != manifest.workspace_files:
             raise PRRepairWorkspaceError("retained result files were altered")
-        if retained_candidate and self._commit_files(workspace, candidate_sha) != dict(manifest.workspace_files):
+        if retained_candidate and not self.matches_result_tree(workspace, candidate_sha, manifest):
             raise PRRepairWorkspaceError("retained candidate tree does not match the result artifact")
         expected_changes = self._changed(self._commit_files(workspace, authority.head_sha), dict(manifest.workspace_files))
         if manifest.changed_files != expected_changes:

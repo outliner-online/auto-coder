@@ -18,9 +18,9 @@ adapter may enter a provider.
 Checkout and conflict preparation materialize Git's canonical regular and
 executable permissions (`0644` and `0755`) using a `0022` mask in the Git
 checkout and merge subprocesses. This includes files introduced or replaced
-by the retained base. The finalizer compares their exact modes to the staged
-tree, including when recovering a push after a lost receipt.
-Before doing so, the producer requires its ownership anchor and an owned `0700`
+by the retained base. A later editor may replace a file under the worker's
+private mask. Capture records the replacement's actual mode.
+Before checkout, the producer requires its ownership anchor and an owned `0700`
 execution directory. The parent worker's mask (including `0077`), controller
 checkout permissions, and private directory protection remain unchanged. Source
 comparison still requires exact paths, bytes, executable modes and symlink targets;
