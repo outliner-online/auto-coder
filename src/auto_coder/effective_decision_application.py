@@ -203,6 +203,9 @@ class RetainedDecision:
     # True only when publication withholding retained these inputs without
     # revoking the still-current producing ordinary binding.
     discussion_revalidation_preserves_authority: bool = False
+    # Only for omissions discovered on a later published decision. These
+    # scopes expire when another producer takes over the pending inputs.
+    closure_discussion_scopes: dict[str, str] = field(default_factory=dict)
     ordinary_correction: Optional[OrdinaryCorrectionEvidence] = None
     prior_discussion_bindings: list[OrdinaryCorrectionEvidence] = field(default_factory=list)
     attempt_id: str = ""
@@ -303,6 +306,9 @@ class EffectiveDecisionStore:
             raise DecisionRetentionError("Retained discussion identities are invalid")
         if not isinstance(values.get("discussion_revalidation_preserves_authority", False), bool):
             raise DecisionRetentionError("Retained discussion authority mode is invalid")
+        scopes = values.get("closure_discussion_scopes", {})
+        if not isinstance(scopes, dict) or any(not isinstance(key, str) or not isinstance(value, str) or not value for key, value in scopes.items()):
+            raise DecisionRetentionError("Invalid closure discussion scope")
         ordinary = values.get("ordinary_correction")
         if ordinary is not None:
             if not isinstance(ordinary, dict):
@@ -336,7 +342,7 @@ class EffectiveDecisionStore:
             raise DecisionRetentionError(f"Effective-decision state is unreadable: {exc}") from exc
         return self._decode(raw) if raw is not None else None
 
-    def save(self, record: RetainedDecision) -> RetainedDecision:
+    def save(self, record: RetainedDecision, *, expected: Optional[RetainedDecision] = None) -> RetainedDecision:
         """Durably write one record; failure is reported so dependent effects are suppressed."""
         stamped = replace(record, updated_at=time.time())
         try:
@@ -344,6 +350,8 @@ class EffectiveDecisionStore:
                 state = self._read()
                 previous_raw = state.get(str(record.pr_number))
                 previous = self._decode(previous_raw) if previous_raw is not None else None
+                if expected is not None and previous != expected:
+                    raise DecisionRetentionError("Discussion admission changed before acceptance")
                 if previous is not None and previous.has_uncertain_ordinary_publication and stamped.ordinary_correction is None:
                     raise DecisionRetentionError("Retained ordinary publisher publication is pending; its payload cannot be discarded")
                 if previous is not None and previous.publication_producer == stamped.publication_producer:
@@ -358,7 +366,7 @@ class EffectiveDecisionStore:
             raise DecisionRetentionError(f"Effective decision could not be retained: {exc}") from exc
         return stamped
 
-    def retain(self, record: RetainedDecision) -> RetainedDecision:
+    def retain(self, record: RetainedDecision, *, expected: Optional[RetainedDecision] = None) -> RetainedDecision:
         """Retain a newly accepted decision without erasing spent target-bound attempts.
 
         Reconciliation keys already include their target, so historical keys
@@ -400,6 +408,7 @@ class EffectiveDecisionStore:
             same_delivery = same_ordinary or (legacy_continuity and previous.blocker_ids == record.blocker_ids)
             carried = replace(
                 carried,
+                closure_discussion_scopes=previous.closure_discussion_scopes if same_producer else record.closure_discussion_scopes,
                 blocker_ids=list(previous.blocker_ids) if same_ordinary else list(record.blocker_ids),
                 closure_attempts=list(previous.closure_attempts),
                 # Generations are historical delivery accounting, not a receipt
@@ -412,7 +421,7 @@ class EffectiveDecisionStore:
                 publication_identity_version=previous.publication_identity_version if same_producer else record.publication_identity_version,
                 publication_publisher_app_id=previous.publication_publisher_app_id if same_producer else record.publication_publisher_app_id,
             )
-        return self.save(carried)
+        return self.save(carried, expected=expected)
 
     def pin_publication_publisher(self, expected: RetainedDecision, app_id: int) -> RetainedDecision:
         """Bind a fresh intent before effects, or require its original App.
@@ -479,7 +488,7 @@ class EffectiveDecisionStore:
         except (OSError, ValueError, TypeError) as exc:
             raise DecisionRetentionError("Retained ordinary publisher unsent release could not be persisted") from exc
 
-    def add_pending_discussion_markers(self, expected: RetainedDecision, thread_ids: Sequence[str]) -> bool:
+    def add_pending_discussion_markers(self, expected: RetainedDecision, thread_ids: Sequence[str], *, closure_scope: str = "") -> bool:
         """Merge concurrent omissions for one producer without restoring revoked authority."""
         try:
             with self._locked():
@@ -490,9 +499,13 @@ class EffectiveDecisionStore:
                 current = self._decode(raw)
                 if current.publication_producer != expected.publication_producer:
                     return False
+                if closure_scope and current != expected:
+                    return False
                 pending = current.discussion_revalidation_thread_ids
                 merged = sorted(set(pending).union(thread_ids))
                 if merged != pending:
+                    if closure_scope:
+                        raw["closure_discussion_scopes"] = {**current.closure_discussion_scopes, **dict.fromkeys(thread_ids, closure_scope)}
                     raw.update(discussion_revalidation_thread_ids=merged, discussion_revalidation_preserves_authority=not pending or current.discussion_revalidation_preserves_authority, updated_at=time.time())
                     self._write(state)
                 return True
@@ -511,7 +524,7 @@ class EffectiveDecisionStore:
                 raw = state.get(str(expected.pr_number))
                 if raw is None or self._decode(raw) != expected:
                     raise DecisionRetentionError("Retained decision changed during discussion verification")
-                raw.update(discussion_revalidation_thread_ids=[], discussion_revalidation_preserves_authority=False, updated_at=time.time())
+                raw.update(closure_discussion_scopes={}, discussion_revalidation_thread_ids=[], discussion_revalidation_preserves_authority=False, updated_at=time.time())
                 self._write(state)
         except DecisionRetentionError:
             raise
@@ -537,8 +550,8 @@ class EffectiveDecisionStore:
         self.save(replace(previous, closure_attempts=[*previous.closure_attempts, key]))
         return True
 
-    def spend_reconciliation(self, pr_number: int, key: str, head_sha: str, base_sha: str) -> bool:
-        """Atomically admit one legacy recovery before its reviewer can be invoked.
+    def spend_reconciliation(self, pr_number: int, key: str, head_sha: str, base_sha: str, *, expected: Optional[RetainedDecision] = None) -> Optional[RetainedDecision]:
+        """Return the exact post-spend snapshot, or None if admission lost the race.
 
         The key binds the evaluated target and evidence. An older envelope must
         neither suppress a new target's admission nor have its old binding
@@ -549,11 +562,14 @@ class EffectiveDecisionStore:
                 state = self._read()
                 raw = state.get(str(pr_number))
                 record = self._decode(raw) if raw is not None else RetainedDecision(pr_number=pr_number, head_sha=head_sha, base_sha=base_sha)
+                if (expected is not None or record.closure_discussion_scopes) and record != expected:
+                    return None
                 if key in record.reconciliation_attempts:
-                    return False
-                state[str(pr_number)] = asdict(replace(record, reconciliation_attempts=[*record.reconciliation_attempts, key], updated_at=time.time()))
+                    return None
+                spent = replace(record, reconciliation_attempts=[*record.reconciliation_attempts, key], updated_at=time.time())
+                state[str(pr_number)] = asdict(spent)
                 self._write(state)
-                return True
+                return spent
         except DecisionRetentionError:
             raise
         except (OSError, ValueError, TypeError) as exc:

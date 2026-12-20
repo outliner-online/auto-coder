@@ -7,15 +7,17 @@ from unittest.mock import Mock, patch
 import pytest
 
 from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
+from auto_coder.deferred_pr_validation import DeferredPRValidationStore
 from auto_coder.effective_decision_application import EffectiveDecisionStore
 from auto_coder.pr_processor import _invalidate_retained_discussion_authority
 from auto_coder.pr_review_effects import ReviewEffectRepository
 from tests.test_accepted_finding_bridge import REPO, env  # noqa: F401
+from tests.test_deferred_pr_validation import HeadEndpoint, _outage, clock  # noqa: F401
 from tests.test_effective_decision_pr_flow import ClosureScript, SimulatedCrash, _reconstruct_flow_stores, flow_env, ordinary_response  # noqa: F401
 from tests.test_single_review_ordinary_closure_flow import ADDRESSED, _repaired_flow
 
 
-def _completed_review_without_binding(flow_env, monkeypatch):
+def _pending_with_successor(flow_env, monkeypatch):
     """Retain the historical interrupted effect through real production stores."""
     flow = _repaired_flow(flow_env, monkeypatch, 7480, resolve_on_approve=True)
     flow.production_thread_collection = True
@@ -42,6 +44,11 @@ def _completed_review_without_binding(flow_env, monkeypatch):
     assert retained is not None and retained.status == "PASS" and retained.publication == "CONFIRMED", second
     assert retained.ordinary_correction is not None
     assert len([key for key in retained.reconciliation_attempts if key.startswith("discussion-revalidation-v1:")]) == 1, second
+    return flow, operations[0]
+
+
+def _completed_review_without_binding(flow_env, monkeypatch):
+    flow, operation = _pending_with_successor(flow_env, monkeypatch)
     # The historical transport invalidated the later successful binding while
     # trying to consume the immutable effect with its empty original digest.
     _invalidate_retained_discussion_authority(REPO, flow.pr, [flow.thread_id])
@@ -49,7 +56,7 @@ def _completed_review_without_binding(flow_env, monkeypatch):
     assert retained.ordinary_correction is None
     assert retained.discussion_revalidation_thread_ids == [flow.thread_id]
     _reconstruct_flow_stores(flow)
-    return flow, operations[0]
+    return flow, operation
 
 
 def test_completed_discussion_review_recovers_binding_and_original_effect_once(flow_env, monkeypatch):
@@ -458,9 +465,9 @@ def test_confirmed_resolve_with_retained_marker(flow_env, monkeypatch, published
     if interleave:
         verify = pr_processor._confirmed_marker_binding
 
-        def write_after_verification(client, retained):
-            confirmed = verify(client, retained)
-            if confirmed and not competing:
+        def write_after_verification(client, retained, **kwargs):
+            confirmed = verify(client, retained, **kwargs)
+            if confirmed[0] and not competing:
                 writer = EffectiveDecisionStore(REPO)
                 if interleave == "publisher":
                     writer.pin_publication_publisher(retained, 4765828)
@@ -549,3 +556,322 @@ def test_omitted_root_callbacks_merge_only_for_the_same_producer(tmp_path, monke
     assert retained.discussion_revalidation_preserves_authority is (interleave != "invalidated")
     assert omitted("Z").status == UNCERTAIN
     assert store.load(payload.pr_number) == retained
+
+
+def _restore_plain_pass(flow):
+    from auto_coder.ordinary_closure_evidence import serialize_ordinary_result
+
+    retained = flow.retained()
+    assert retained.attempt_sequence == 406
+    ordinary = retained.ordinary_correction
+    # Historical 406 was a plain approval, without any discussion admission.
+    bare = replace(ordinary, payload=serialize_ordinary_result(replace(ordinary.restore(), thread_dispositions=[])))
+    EffectiveDecisionStore(REPO).update(flow.pr, ordinary_correction=bare, reconciliation_attempts=[])
+    assert flow.retained().discussion_revalidation_thread_ids == []
+    _reconstruct_flow_stores(flow)
+
+
+def _advanced_slot(flow_env, monkeypatch):
+    from auto_coder.review_thread_closure_receipt import parse_owned_receipt
+
+    attempts = AdversarialValidationAttemptRepository(REPO)
+    attempts.storage_path.parent.mkdir(parents=True, exist_ok=True)
+    attempts.storage_path.write_text(json.dumps({"next_sequence": 404, "attempts": []}))
+    flow, operation = _pending_with_successor(flow_env, monkeypatch)
+    assert json.loads(operation["exact_payload"])["ordinary_attempt_sequence"] == 405
+    _restore_plain_pass(flow)
+    receipt = parse_owned_receipt(flow.threads()[0], flow.client.get_authenticated_user_login())
+    assert receipt and receipt.phase == "RESOLVED" and receipt.validated_head_sha == flow.head
+    return flow, operation
+
+
+def test_advanced_slot_requests_independent_discussion(flow_env, monkeypatch):
+    flow, operation = _advanced_slot(flow_env, monkeypatch)
+    before = flow.retained()
+    calls, handoffs = flow.model_calls, flow.handoffs
+    strong = flow.env.cycle.snapshot(flow.pr).strong_rounds
+    approvals = len(flow.reviews)
+    with patch("auto_coder.pr_processor._record_pr_stage") as stages:
+        wake = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    facts = [call.args[4] for call in stages.call_args_list if call.args[1] == "pr.review-thread-closure" and call.args[4].get("effect") == "accepted-ordinary-closure"]
+    assert facts[-1]["unfinished"] == [{"thread_id": flow.thread_id, "phase": "effect-confirmation", "reason": "Validated review-thread discussion is missing or changed"}]
+    assert len(flow.reviews) == approvals
+    assert flow.model_calls == calls, wake
+    assert flow.retained().discussion_revalidation_thread_ids == [flow.thread_id], wake
+    marked = flow.retained()
+    assert list(marked.closure_discussion_scopes) == [flow.thread_id]
+    assert marked == replace(before, discussion_revalidation_thread_ids=[flow.thread_id], discussion_revalidation_preserves_authority=True, closure_discussion_scopes=marked.closure_discussion_scopes, updated_at=marked.updated_at)
+    assert ReviewEffectRepository(REPO).get(operation["operation_id"]).status == "UNCERTAIN"
+    flow.merge.assert_not_called()
+    _reconstruct_flow_stores(flow)
+    flow.model_responses = [ordinary_response(flow.thread_id, status="ADDRESSED", evidence="tests/test_state.py independently evaluates the complete current root")]
+    with patch("auto_coder.pr_processor._record_pr_stage") as stages:
+        recovered = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    (admission,) = [call.args[4] for call in stages.call_args_list if call.args[1] == "pr.adversarial-validation" and call.args[4].get("effect") == "saved-discussion-reassessment"]
+    assert admission["thread_ids"] == [flow.thread_id] and admission["requires_reassessment"] is True and admission["examined_head"] == flow.head
+    assert flow.model_calls == calls + 1, recovered
+    _reconstruct_flow_stores(flow)
+    again = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    assert flow.model_calls == calls + 1, again
+    assert flow.handoffs == handoffs
+    assert flow.thread_id in flow.review_prompts[-1]
+    assert flow.env.cycle.snapshot(flow.pr).strong_rounds == strong
+    assert [review["event"] for review in flow.reviews[approvals:]] == ["APPROVE"]
+    retained = flow.retained()
+    assert retained.attempt_sequence == 407 and retained.publication == "CONFIRMED"
+    assert retained.discussion_revalidation_thread_ids == [] and retained.closure_discussion_scopes == {}
+    assert len(retained.reconciliation_attempts) == 1 and retained.reconciliation_attempts[0].startswith("discussion-revalidation-v1:")
+    (proof,) = retained.ordinary_correction.restore().thread_dispositions
+    assert (proof.thread_id, proof.status) == (flow.thread_id, "ADDRESSED") and proof.evidence and proof.discussion_evidence_digest
+    operations = json.loads(ReviewEffectRepository(REPO).storage_path.read_text())["operations"].values()
+    assert [op["operation_id"] for op in operations if op["purpose"] == "finding-thread-resolution"] == [operation["operation_id"]]
+    assert flow.merge.call_count == 1, (recovered, again)
+    effect = ReviewEffectRepository(REPO).get(operation["operation_id"])
+    assert effect.exact_payload == operation["exact_payload"]
+    assert effect.status == "CONFIRMED"
+
+
+@pytest.mark.parametrize("change", ["bare", "truncated", "root", "ambiguous", "policy_drift", "base", "strong_round_id", "contract_identity", "policy_identity", "open_epoch", "finding_set_revision", "competing", "invalidated"])
+def test_advanced_slot_does_not_bypass_discussion_gates(flow_env, monkeypatch, change):
+    flow, operation = _advanced_slot(flow_env, monkeypatch)
+    store = EffectiveDecisionStore(REPO)
+    calls = flow.model_calls
+    before = flow.retained()
+    competitors = []
+    if change in {"competing", "invalidated"}:
+        add = EffectiveDecisionStore.add_pending_discussion_markers
+
+        def compete(self, expected, ids, **kwargs):
+            if kwargs.get("closure_scope") and not competitors:
+                if change == "invalidated":
+                    store.update(flow.pr, ordinary_correction=None, discussion_revalidation_thread_ids=["other"], discussion_revalidation_preserves_authority=False)
+                else:
+                    store.update(flow.pr, attempt_id="another", attempt_sequence=407)
+                competitors.append(flow.retained())
+            return add(self, expected, ids, **kwargs)
+
+        monkeypatch.setattr(EffectiveDecisionStore, "add_pending_discussion_markers", compete)
+    elif change == "base":
+        store.update(flow.pr, base_sha="different")
+    elif change not in {"bare", "truncated", "root", "ambiguous", "policy_drift"}:
+        value = getattr(before.ordinary_correction, change)
+        store.update(flow.pr, ordinary_correction=replace(before.ordinary_correction, **{change: value + 1 if isinstance(value, int) else "different"}))
+    wake = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    assert flow.model_calls == calls, wake
+    if change in {"competing", "invalidated"}:
+        assert competitors == [flow.retained()]
+    elif change not in {"bare", "truncated", "root", "ambiguous", "policy_drift"}:
+        assert flow.retained().discussion_revalidation_thread_ids == []
+    else:
+        assert flow.retained().discussion_revalidation_thread_ids == [flow.thread_id]
+        assert flow.retained().attempt_id == before.attempt_id
+        if change == "truncated":
+            threads = flow.threads
+            monkeypatch.setattr(flow, "threads", lambda: tuple(replace(thread, comments_truncated=True) for thread in threads()))
+        elif change == "ambiguous":
+            threads = flow.threads
+            monkeypatch.setattr(flow, "threads", lambda: threads() * 2)
+        elif change == "policy_drift":
+            from tests import test_effective_decision_pr_flow as boundary
+
+            monkeypatch.setattr(boundary, "POLICY", replace(boundary.POLICY, protocol_version="changed"))
+        elif change == "root":
+            flow.root_body += "changed"
+        flow.model_responses = [json.dumps({**json.loads(ADDRESSED), "thread_dispositions": []})]
+        reviews = len(flow.reviews)
+        for _ in range(2):
+            _reconstruct_flow_stores(flow)
+            again = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+            assert flow.model_calls == calls + int(change == "bare"), again
+            assert len(flow.reviews) == reviews
+    flow.merge.assert_not_called()
+    effect = ReviewEffectRepository(REPO).get(operation["operation_id"])
+    assert effect.status == "UNCERTAIN" and effect.exact_payload == operation["exact_payload"]
+
+
+@pytest.mark.parametrize("change", ["replacement", "invalidation", "scope"])
+def test_advanced_slot_spend_fences_competing_decision(flow_env, monkeypatch, change):
+    flow, operation = _advanced_slot(flow_env, monkeypatch)
+    flow.run(closure=ClosureScript(), public_origin=True)
+    expected = flow.retained()
+    assert list(expected.closure_discussion_scopes) == [flow.thread_id]
+    _reconstruct_flow_stores(flow)
+    calls, reviews = flow.model_calls, len(flow.reviews)
+    spend = EffectiveDecisionStore.spend_reconciliation
+    competitors = []
+
+    def interleave(self, number, key, *args, **kwargs):
+        assert key.startswith("discussion-revalidation-v1:")
+        store = EffectiveDecisionStore(REPO)
+        assert store.load(number) == expected
+        if change == "replacement":
+            store.update(number, attempt_id="replacement", attempt_sequence=407)
+        elif change == "invalidation":
+            _invalidate_retained_discussion_authority(REPO, number, ["other"])
+        else:
+            store.update(number, closure_discussion_scopes={flow.thread_id: "changed"})
+        competitors.append(store.load(number))
+        return spend(self, number, key, *args, **kwargs)
+
+    monkeypatch.setattr(EffectiveDecisionStore, "spend_reconciliation", interleave)
+    actions = flow.run(closure=ClosureScript(), public_origin=True)
+    assert flow.model_calls == calls, actions
+    assert competitors == [flow.retained()]
+    assert len(flow.reviews) == reviews
+    assert AdversarialValidationAttemptRepository(REPO).latest_sequence(flow.pr, flow.head) == 406
+    assert ReviewEffectRepository(REPO).get(operation["operation_id"]).status == "UNCERTAIN"
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["current", "changed_sibling", "bare", "deferred"])
+def test_advanced_slot_mixed_original(flow_env, monkeypatch, clock, change):
+    from auto_coder.review_thread_closure_receipt import ClosureReceipt, format_receipt
+    from auto_coder.util.gh_cache import ReviewThreadComment
+    from tests.test_effective_decision_pr_flow import CONTROLLER_LOGIN, _repair_to, make_flow
+
+    attempts = AdversarialValidationAttemptRepository(REPO)
+    attempts.storage_path.parent.mkdir(parents=True, exist_ok=True)
+    attempts.storage_path.write_text(json.dumps({"next_sequence": 405, "attempts": []}))
+    flow = make_flow(flow_env, monkeypatch, 7495, "cloud", saved_status=None, resolve_on_approve=True)
+    script = ClosureScript(additional_finding_ids=("finding-b",))
+    flow.accept_finding(additional_resolved=script.additional_finding_ids)
+    _repair_to(flow, "repair-head")
+    flow.production_thread_collection = flow.auto_status = flow.thread_resolved = True
+    b = flow.extra_threads[0].id
+    root = flow.extra_threads[0].comments[0].database_id
+    receipt = ClosureReceipt(repository=REPO, pr_number=flow.pr, thread_id=b, root_comment_database_id=root, operation_key=f"{root:064x}", validated_head_sha=flow.head, phase="RESOLVED")
+    flow.extra_threads[0].comments.append(ReviewThreadComment(database_id=root + 100, author_login=CONTROLLER_LOGIN, body=format_receipt(receipt), in_reply_to_id=root))
+    flow.model_responses = [ADDRESSED]
+    first = flow.run(closure=script, public_origin=True)
+    effects = ReviewEffectRepository(REPO)
+    ops = {item["destination"]: item for item in json.loads(effects.storage_path.read_text())["operations"].values() if item["purpose"] == "finding-thread-resolution"}
+    assert len(ops) == 2, first
+    a_op, b_op = (ops[f"github-thread:{tid}"] for tid in (flow.thread_id, b))
+    assert a_op["status"] == "CONFIRMED" and b_op["status"] == "UNCERTAIN"
+    payload = json.loads(b_op["exact_payload"])
+    assert payload["ordinary_attempt_sequence"] == 405
+    assert [tid for tid, digest in payload["discussion_evidence"] if digest] == [flow.thread_id]
+    flow.model_responses = [ordinary_response(b, status="ADDRESSED", evidence="tests/test_state.py verifies finding B")]
+    with patch("auto_coder.pr_processor._consume_pending_two_tier_publication", return_value=(False, "awaiting reconciliation")):
+        second = flow.run(closure=script, public_origin=True)
+    assert flow.retained().publication == "CONFIRMED", second
+    _restore_plain_pass(flow)
+    calls = flow.model_calls
+    prior_resolutions = list(flow.client.resolve_review_thread.call_args_list)
+    wake = flow.run(closure=script, public_origin=True)
+    assert flow.model_calls == calls
+    assert flow.retained().discussion_revalidation_thread_ids == [b], wake
+    assert effects.get(a_op["operation_id"]).status == "CONFIRMED"
+    assert effects.get(b_op["operation_id"]).status == "UNCERTAIN"
+    flow.merge.assert_not_called()
+    assert list(flow.retained().closure_discussion_scopes) == [b]
+    assert flow.retained().ordinary_correction.restore().thread_dispositions == []
+    _reconstruct_flow_stores(flow)
+    if change == "changed_sibling":
+        flow.thread_replies.append(ReviewThreadComment(database_id=root + 200, author_login="human", body="Check the later sibling example", in_reply_to_id=flow.root_id))
+    response = json.loads(flow.model_responses[0])
+    response["thread_dispositions"].extend(json.loads(ADDRESSED)["thread_dispositions"])
+    if change == "bare":
+        response["thread_dispositions"] = []
+    flow.model_responses = [json.dumps(response)]
+    if change == "deferred":
+        saved = _defer_scoped_review(flow, clock, script)
+        assert list(saved.closure_discussion_scopes) == [b]
+    recovered = flow.run(closure=script, public_origin=True)
+    assert flow.model_calls == calls + 1, recovered
+    assert b in flow.validation_sections[-1] and flow.thread_id in flow.validation_sections[-1]
+    _reconstruct_flow_stores(flow)
+    resumed = flow.run(closure=script, public_origin=True)
+    assert flow.model_calls == calls + 1, resumed
+    if change == "changed_sibling":
+        assert "Check the later sibling example" in flow.validation_sections[-1]
+    assert effects.get(a_op["operation_id"]).status == "CONFIRMED"
+    assert effects.get(b_op["operation_id"]).exact_payload == b_op["exact_payload"]
+    assert effects.get(a_op["operation_id"]).exact_payload == a_op["exact_payload"]
+    assert flow.client.resolve_review_thread.call_args_list == prior_resolutions
+    if change == "bare":
+        assert effects.get(b_op["operation_id"]).status == "UNCERTAIN"
+        flow.merge.assert_not_called()
+        return
+    assert effects.get(b_op["operation_id"]).status == "CONFIRMED", (recovered, resumed)
+    assert flow.merge.call_count == 1
+
+
+def _defer_scoped_review(flow, clock, script):
+    endpoint = HeadEndpoint()
+    flow.client.get_pull_request_head_sha_strict = endpoint
+    deadline = clock[0] + 120
+    first = flow.run(closure=script, public_origin=True, on_review=lambda: setattr(endpoint, "error", _outage(flow, deadline)))
+    proposal = DeferredPRValidationStore(REPO).load(flow.pr)
+    assert proposal and proposal.attempt_sequence == 407 and proposal.retry_not_before == deadline, first
+    saved = flow.retained()
+    assert saved.attempt_sequence == 406 and len(saved.reconciliation_attempts) == 1
+    _reconstruct_flow_stores(flow)
+    endpoint.error = None
+    flow.model_responses = []
+    flow.run(closure=script, public_origin=True)
+    assert flow.retained() == saved and DeferredPRValidationStore(REPO).load(flow.pr) == proposal
+    flow.merge.assert_not_called()
+    clock[0] = deadline + 1
+    _reconstruct_flow_stores(flow)
+    return saved
+
+
+@pytest.mark.parametrize("change", ["current", "wrong_proposal", "wrong_marker", "new_attempt", "head", "concurrent", "changed_discussion"])
+def test_advanced_slot_deferred(flow_env, monkeypatch, clock, change):
+    flow, operation = _advanced_slot(flow_env, monkeypatch)
+    flow.run(closure=ClosureScript(), public_origin=True)
+    assert list(flow.retained().closure_discussion_scopes) == [flow.thread_id]
+    calls, reviews = flow.model_calls, len(flow.reviews)
+    flow.model_responses = [ADDRESSED]
+    saved = _defer_scoped_review(flow, clock, ClosureScript())
+    store = DeferredPRValidationStore(REPO)
+    proposal = store.load(flow.pr)
+    (proof,) = proposal.restore_result().thread_dispositions
+    assert proof.status == "ADDRESSED" and proof.thread_id == flow.thread_id and proof.discussion_evidence_digest
+    assert flow.model_calls == calls + 1 and len(flow.reviews) == reviews
+    assert ReviewEffectRepository(REPO).get(operation["operation_id"]).status == "UNCERTAIN"
+    competitors = []
+    if change == "wrong_proposal":
+        assert store.remove(proposal.attempt_id)
+        store.retain(replace(proposal, review_id="foreign-review"))
+    elif change == "wrong_marker":
+        saved = EffectiveDecisionStore(REPO).update(flow.pr, closure_discussion_scopes={flow.thread_id: "different"})
+    elif change == "new_attempt":
+        AdversarialValidationAttemptRepository(REPO).start(flow.pr, flow.head)
+    elif change == "head":
+        flow.live_head = "a" * 40
+    elif change == "changed_discussion":
+        from auto_coder.util.gh_cache import ReviewThreadComment
+
+        flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 300, author_login="human", body="New counterexample", in_reply_to_id=flow.root_id))
+    elif change == "concurrent":
+        save = EffectiveDecisionStore.save
+
+        def invalidate(self, record, **kwargs):
+            if record.attempt_id == proposal.attempt_id and not competitors:
+                _invalidate_retained_discussion_authority(REPO, flow.pr, ["other"])
+                competitors.append(flow.retained())
+            return save(self, record, **kwargs)
+
+        monkeypatch.setattr(EffectiveDecisionStore, "save", invalidate)
+    resumed = flow.run(closure=ClosureScript(), public_origin=True)
+    if change != "current":
+        if change == "concurrent":
+            (saved,) = competitors
+        assert flow.retained() == saved, resumed
+        assert flow.model_calls == calls + 1 and len(flow.reviews) == reviews
+        assert ReviewEffectRepository(REPO).get(operation["operation_id"]).status == "UNCERTAIN"
+        flow.merge.assert_not_called()
+        return
+    assert flow.retained().attempt_id == proposal.attempt_id, resumed
+    assert flow.retained().reconciliation_attempts == saved.reconciliation_attempts
+    assert flow.retained().publication == "CONFIRMED"
+    assert DeferredPRValidationStore(REPO).load(flow.pr) is None
+    _reconstruct_flow_stores(flow)
+    flow.run(closure=ClosureScript(), public_origin=True)
+    assert flow.model_calls == calls + 1
+    assert [r["event"] for r in flow.reviews[reviews:]] == ["APPROVE"]
+    assert flow.merge.call_count == 1
+    effect = ReviewEffectRepository(REPO).get(operation["operation_id"])
+    assert effect.status == "CONFIRMED" and effect.exact_payload == operation["exact_payload"]

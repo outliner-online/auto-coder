@@ -53,6 +53,7 @@ class DeferredPRValidation:
     source_response_id: str = ""
     retry_not_before: float = 0.0
     reason: str = ""
+    discussion_admission: str = ""
 
     @classmethod
     def from_result(
@@ -145,7 +146,7 @@ class DeferredPRValidation:
         required_strings = ("repository", "head_sha", "base_sha", "attempt_id", "policy_identity", "thread_snapshot", "validation_snapshot", "context_identity", "result_payload")
         if any(not isinstance(getattr(self, name), str) or not getattr(self, name) for name in required_strings):
             raise DeferredPRValidationStateError("Retained PR-validation binding is incomplete")
-        if any(not isinstance(getattr(self, name), str) for name in ("review_id", "reviewer_session_payload", "source_response_id", "input_snapshot", "reason")):
+        if any(not isinstance(getattr(self, name), str) for name in ("review_id", "reviewer_session_payload", "source_response_id", "input_snapshot", "reason", "discussion_admission")):
             raise DeferredPRValidationStateError("Retained PR-validation metadata is invalid")
         if type(self.pr_number) is not int or self.pr_number <= 0 or type(self.attempt_sequence) is not int or self.attempt_sequence <= 0:
             raise DeferredPRValidationStateError("Retained PR-validation attempt identity is invalid")
@@ -188,7 +189,7 @@ class DeferredPRValidationStore:
         records = {}
         expected = {item.name for item in fields(DeferredPRValidation)}
         for attempt_id, raw in state["records"].items():
-            if not isinstance(attempt_id, str) or not isinstance(raw, dict) or set(raw) != expected:
+            if not isinstance(attempt_id, str) or not isinstance(raw, dict) or set(raw) not in (expected, expected - {"discussion_admission"}):
                 raise DeferredPRValidationStateError("Retained PR-validation record has an invalid schema")
             record = DeferredPRValidation(**raw)
             record.validate()

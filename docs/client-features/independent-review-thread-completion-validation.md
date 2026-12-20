@@ -368,6 +368,39 @@ regression supplies that orthogonal model response before normal retention,
 reconstructs the stores and resumes the original immutable uncertain effect;
 it must remain nonauthorizing without another resolve or false confirmation.
 
+### Missing discussion after a later approval (#3346)
+
+If the pending accepted closure and a later published ordinary PASS both
+omit the authenticated finding thread, settlement records that thread on
+the later decision. The write compares the whole saved decision under lock.
+A concurrent replacement or independent invalidation wins. The marker binds
+the accepted source and closure to the native thread and root. It leaves
+the original effect, ordinary verdict and prior retry history intact.
+
+On restart, ordinary admission checks the active closure, target, Strong
+round, finding revision, opening and root again. It includes the complete
+discussion even for an already resolved thread. Unchanged input uses the
+existing single discussion reassessment allowance. Only a published
+independent ADDRESSED result with current evidence can satisfy the missing
+binding. A marker, a receipt or another bare PASS leaves settlement pending.
+
+If the original closure covered A but omitted B and the later PASS
+omits both, only B gets a pending request. The independent review also
+receives resolved A so a replacement can satisfy the existing coverage
+rule. A keeps its original evidence and needs no duplicate native action.
+A new substantive reply is included in the review.
+
+Immediately before admission the store compares the complete saved
+decision, including the producer and scoped request, under the lock used
+to spend the retry. A changed decision leaves the new owner’s state
+untouched and stops the stale reviewer. Discarding an outdated deferred
+result cannot renew a spent reassessment for unchanged input.
+
+If acceptance of that reassessment waits for a head lookup, the controller
+can [resume the deferred proposal](deferred-pr-validation-results.md#deferred-discussion-reassessment)
+on its original spent decision. The unpublished attempt still blocks
+closure effects while it awaits acceptance.
+
 ### Resolved Strong findings in the first ordinary closure
 
 When a repair head needs ordinary closure, Auto-Coder supplies the complete
