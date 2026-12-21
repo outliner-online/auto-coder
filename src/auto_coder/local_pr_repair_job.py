@@ -109,7 +109,13 @@ def offer_local_pr_repair_job(
     failed: tuple[str, ...] = ()
     complete_failure = False
     if request.kind is RepairKind.CI_FAILURE:
-        if ci_authority is None or ci_authority.head_sha != request.head_sha or not ci_authority.allowed or ci_authority.snapshot is None:
+        if ci_authority is None or not ci_authority.allowed or ci_authority.snapshot is None:
+            return refuse("Complete current-head CI failure authority is unavailable")
+        if request.recovered_origin.startswith("cloud-publication:"):
+            subject = ci_authority.snapshot.subject
+            if (subject.repository, subject.pr_number, subject.head_sha) != (request.repository, request.pr_number, ci_authority.head_sha):
+                return refuse("CI evidence does not identify this PR and tested revision")
+        elif ci_authority.head_sha != request.head_sha:
             return refuse("Complete current-head CI failure authority is unavailable")
         complete_failure, _ = evaluate_ci_repair_snapshot(ci_authority.snapshot)
         failed = ci_authority.failure_identities

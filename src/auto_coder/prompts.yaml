@@ -2528,6 +2528,18 @@ codex_exec_cloud:
     operation was denied or required local evidence is missing, do not push
     and return CANNOT_FIX.
   issue_source: 'git merge-base --is-ancestor $base FETCH_HEAD'
+  ci_correction: |-
+    Original implementation thread CI correction for $pr_url
+    Tested SHA: $tested
+    Failed CI:
+    $urls
+
+    The tested SHA identifies the failure evidence only. Inspect the latest
+    PR code at $base even if it differs from the tested SHA. Correct only a
+    defect that still exists. For edits, the sole parent of the staged commit
+    reports the exact edit base. If the defect has already been resolved,
+    override the commit, push and answer instructions above: do not commit
+    or push anything and return exactly NO_CHANGE.
   exact_source: 'test "$$(git rev-parse FETCH_HEAD)" = "$base"'
   push: |-
     Managed Cloud implementation for GitHub repository $repository.

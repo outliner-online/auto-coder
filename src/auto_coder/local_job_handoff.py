@@ -41,6 +41,7 @@ class LocalJobState(str, Enum):
 
 class InvocationOutcome(str, Enum):
     COMPLETED = "completed"
+    NO_CHANGE = "no_change"
     CANNOT_FIX = "cannot_fix"
     FAILED = "failed"
     INTERRUPTED = "interrupted"
@@ -444,7 +445,7 @@ class LocalJobStore:
                 retired_at REAL NOT NULL, released_at REAL)""")
             connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS pending_ci_release ON local_ci_retirements(repository, pr_number) WHERE released_at IS NULL")
             claim_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(local_pr_repair_claims)")}
-            for name in ("head_repository", "head_ref", "base_repository", "base_ref"):
+            for name in ("head_repository", "head_ref", "base_repository", "base_ref", "edit_base"):
                 if name not in claim_columns:
                     connection.execute(f"ALTER TABLE local_pr_repair_claims ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")  # nosec B608: fixed names
             connection.execute("""CREATE TABLE IF NOT EXISTS dependabot_repair_participation (
@@ -1059,7 +1060,7 @@ class LocalJobStore:
         """Snapshot attempted publications for one PR, including unresolved and competing pushes."""
         with self._operation_connection() as connection:
             rows = connection.execute(
-                """SELECT j.*, c.head_sha FROM local_pr_repair_claims c
+                """SELECT j.*, COALESCE(NULLIF(c.edit_base, ''), c.head_sha) AS head_sha FROM local_pr_repair_claims c
                    JOIN local_jobs j ON j.job_id=c.job_id
                    JOIN local_job_effects e ON e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation
                    WHERE c.repository=? AND c.pr_number=? AND e.name='push' LIMIT ?""",
@@ -1083,7 +1084,7 @@ class LocalJobStore:
                 int(row["pr_number"]),
                 str(row["head_repository"]),
                 str(row["head_ref"]),
-                str(row["head_sha"]),
+                str(row["edit_base"] or row["head_sha"]),
                 str(row["base_repository"]),
                 str(row["base_ref"]),
                 str(row["base_identity"]),
@@ -1250,7 +1251,7 @@ class LocalJobStore:
                 "AND provider_entered=0 AND result_reference='' AND invocation_outcome IS NULL "
                 "AND EXISTS (SELECT 1 FROM local_pr_repair_claims c WHERE c.job_id=local_jobs.job_id AND c.repository=local_jobs.repository "
                 "AND c.pr_number=local_jobs.target_number AND c.upstream_incarnation=local_jobs.upstream_incarnation AND c.repair_kind='ci_failure' "
-                "AND c.head_repository=? AND c.head_ref=? AND c.head_sha=? AND c.base_repository=? AND c.base_ref=? AND c.base_identity=? "
+                "AND c.head_repository=? AND c.head_ref=? AND COALESCE(NULLIF(c.edit_base, ''), c.head_sha)=? AND c.base_repository=? AND c.base_ref=? AND c.base_identity=? "
                 "AND c.source_evidence_identity=? AND c.failed_check_identities_json=?) "
                 "AND NOT EXISTS (SELECT 1 FROM local_job_continuations WHERE job_id=local_jobs.job_id) "
                 "AND NOT EXISTS (SELECT 1 FROM local_job_results WHERE job_id=local_jobs.job_id) "
@@ -1509,7 +1510,7 @@ class LocalJobStore:
                         LocalJobState.RUNNING.value,
                         record.execution_incarnation,
                         executor_token,
-                        int(str(artifact["outcome"]) in {InvocationOutcome.COMPLETED.value, InvocationOutcome.CANNOT_FIX.value}),
+                        int(str(artifact["outcome"]) in {InvocationOutcome.COMPLETED.value, InvocationOutcome.NO_CHANGE.value, InvocationOutcome.CANNOT_FIX.value}),
                         ContinuationState.FINAL_CONFIRMED.value,
                     ),
                 )
@@ -1540,7 +1541,7 @@ class LocalJobStore:
                         LocalJobState.RUNNING.value,
                         claim.record.execution_incarnation,
                         executor_token,
-                        int(outcome in {InvocationOutcome.COMPLETED, InvocationOutcome.CANNOT_FIX}),
+                        int(outcome in {InvocationOutcome.COMPLETED, InvocationOutcome.NO_CHANGE, InvocationOutcome.CANNOT_FIX}),
                         ContinuationState.FINAL_CONFIRMED.value,
                     ),
                 ).fetchone()
@@ -1575,6 +1576,7 @@ class LocalJobStore:
         owner_generation: Optional[str],
         ownership_anchor: str = "",
         reconstruction_source: str = "",
+        advanced_from: str = "",
     ) -> bool:
         """Fence a prepared full-job workspace to its exact running incarnation."""
         if not claim.acquired or not workspace_path.is_absolute() or not source_commit or not source_ref or not work_branch or not publication_remote:
@@ -1614,6 +1616,20 @@ class LocalJobStore:
                         previous.workspace_path,
                     ),
                 )
+                if cursor.rowcount == 1 and advanced_from:
+                    # Preserve the original admission and bind the edit base
+                    # atomically to this private checkout before provider entry.
+                    if (
+                        previous.kind is not LocalJobKind.PR_CI_FAILURE
+                        or previous.provider_entered
+                        or connection.execute(
+                            "UPDATE local_pr_repair_claims SET edit_base=? WHERE job_id=? AND upstream_incarnation=? " "AND COALESCE(NULLIF(edit_base, ''), head_sha)=?",
+                            (source_commit, previous.job_id, previous.upstream_incarnation, advanced_from),
+                        ).rowcount
+                        != 1
+                    ):
+                        connection.rollback()
+                        return False
                 if cursor.rowcount == 1 and ownership_anchor:
                     connection.execute(
                         "INSERT INTO local_job_workspace_ownership (job_id, execution_incarnation, workspace_root, anchor, version, source_repository) VALUES (?, ?, ?, ?, 1, ?)",
@@ -1726,7 +1742,7 @@ class LocalJobStore:
                         claim.record.execution_incarnation,
                         outcome.value,
                         executor_token,
-                        int(outcome in {InvocationOutcome.COMPLETED, InvocationOutcome.CANNOT_FIX}),
+                        int(outcome in {InvocationOutcome.COMPLETED, InvocationOutcome.NO_CHANGE, InvocationOutcome.CANNOT_FIX}),
                         ContinuationState.FINAL_CONFIRMED.value,
                     ),
                 ).fetchone()

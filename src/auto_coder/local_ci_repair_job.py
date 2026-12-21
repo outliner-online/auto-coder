@@ -83,6 +83,8 @@ class LocalCIRepairJobAdapter:
         raise LocalJobProviderEntryRefused("CI repair entry requires the runner checkpoint callback")
 
     def invoke_at_provider_entry(self, job: LocalJobRecord, checkpoint: Callable[[], bool]) -> LocalJobExecutionResult:
+        from .cloud_pr_followup import ci_evidence, follows_pr_head
+
         begin_invocation_observation()
         claim = self._claim(job)
         retained = self._store.get_pr_repair_claim(job.job_id)
@@ -90,6 +92,9 @@ class LocalCIRepairJobAdapter:
             raise LocalJobProviderEntryRefused("retained CI failure authority is unavailable")
         try:
             prepared = self._workspace.prepare(claim, self._ports.source(job))
+            cloud_ci = isinstance(job, LocalJobRecord) and follows_pr_head(job)
+            if cloud_ci:
+                retained = prepared.authority
             correction = self._ports.correction(job, prepared)
             github = self._ports.github_client(job)
         except Exception as exc:
@@ -97,8 +102,21 @@ class LocalCIRepairJobAdapter:
         if correction is None or github is None or correction.request.expected_head != retained.head_sha:
             raise LocalJobProviderEntryRefused("captured backend or correction inputs are unavailable")
 
-        with self._ports.authority(github, job.repository, job.target_number, retained.head_sha) as authority, correction.entry_reads():
-            if not authority.allowed or authority.failure_identities != retained.failed_check_identities:
+        if cloud_ci:
+            # Native failure evidence belongs to the tested revision, even
+            # when the verified branch advanced before workspace preparation.
+            try:
+                captured = json.loads(json.loads(job.invocation_input)["invocation_input"])
+                expected = ci_evidence(job.repository, captured["ci_tested_sha"], retained.failed_check_identities)
+                if any(captured.get(k) != v for k, v in expected.items()):
+                    raise ValueError("Captured CI evidence changed")
+            except (KeyError, ValueError, TypeError) as exc:
+                raise LocalJobProviderEntryRefused("Captured CI evidence is missing or inconsistent") from exc
+            authority_context: AbstractContextManager[CIRepairAuthority | None] = nullcontext(None)
+        else:
+            authority_context = self._ports.authority(github, job.repository, job.target_number, retained.head_sha)
+        with authority_context as authority, correction.entry_reads():
+            if authority is not None and (not authority.allowed or authority.failure_identities != retained.failed_check_identities):
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
             try:
                 ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
@@ -136,8 +154,10 @@ class LocalCIRepairJobAdapter:
         output = json.dumps(asdict(result), sort_keys=True, default=str)
         invocations = observed_invocations()
         changed = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=invocations).changed_files
-        if result.failure_reason:
+        if result.failure_reason or (result.no_change and (changed or not cloud_ci)):
             outcome = InvocationOutcome.FAILED
+        elif result.no_change:
+            outcome = InvocationOutcome.NO_CHANGE
         elif result.attempt_started and changed:
             outcome = InvocationOutcome.COMPLETED
         else:

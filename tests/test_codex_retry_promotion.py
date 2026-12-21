@@ -794,7 +794,9 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
         release_checkpoint.set()
         await asyncio.wait_for(producer_entered.wait(), 5)
         for _ in range(300):
-            if issue_poll_count and RetryDispatchRepository("owner/repo").get(authority.request_id).handoff_complete:
+            # The handler records completion before the scheduler acknowledges
+            # the obligation. Observe both commits within the same deadline.
+            if issue_poll_count and RetryDispatchRepository("owner/repo").get(authority.request_id).handoff_complete and not any(item.identity.revision == authority.request_id for item in pending.all_pending()):
                 break
             await asyncio.sleep(0.01)
         assert worker_entries == 2

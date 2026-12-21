@@ -6,9 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -17,7 +15,6 @@ from .markdown_regions import authored_markdown_lines
 from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, ObjectiveExtraction, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
-from .shutdown_context import new_work_allowed
 from .sibling_dependencies import BlockedByDeclarationStatus, GraphValidity, IssueEvidence, IssueState, IssueType, evaluate_family_graph, parse_blocked_by_declaration
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
 from .specification_work_state import AdoptedRevision, WorkConflict, WorkState, WorkStateStore, _encoded, _pair
@@ -34,30 +31,6 @@ class FamilyBlocked(WorkConflict):
 
 class FamilyDeferred(WorkConflict):
     """Current, complete and attributable family evidence is unavailable."""
-
-
-_startup_inspection = ContextVar("startup_family_inspection", default=False)
-
-
-@contextmanager
-def startup_family_inspection() -> Iterator[None]:
-    """Only startup may interrupt an ordinary family authority check mid-read."""
-    token = _startup_inspection.set(True)
-    try:
-        yield
-    finally:
-        _startup_inspection.reset(token)
-
-
-def family_inspection_allowed() -> bool:
-    # Other callers own their dispatch deferral and checkpoint semantics.
-    return not _startup_inspection.get() or new_work_allowed()
-
-
-def require_family_inspection() -> None:
-    """Stop between observations even when a cache hit needs no wire admission."""
-    if not family_inspection_allowed():
-        raise FamilyDeferred("Managed family inspection interrupted by shutdown")
 
 
 class DependencySyncPending(FamilyDeferred):
@@ -579,7 +552,6 @@ class ManagedFamilyAuthority:
         if _repo_name(repository) != _repo_name(p.canonical_name) or _repo_name(p.canonical_name) == _repo_name(s.canonical_name) or _number(p.repository_id) == _number(s.repository_id):
             raise FamilyBlocked("A submitted family must use the fixed distinct implementation and specification repositories")
         for identity in (p, s):
-            require_family_inspection()
             repo = identity.canonical_name
             owner, name = repo.split("/")
             github = workflow_repository_client(self.github, repo)
@@ -590,7 +562,6 @@ class ManagedFamilyAuthority:
                 raise FamilyDeferred("A native repository identity is unavailable")
             if _number(native.get("id")) != identity.repository_id or name_on_github.casefold() != repo.casefold():
                 raise FamilyBlocked("The current repository differs from the submitted pair")
-            require_family_inspection()
             ref = api.git.get_ref(owner, name, "heads/" + identity.target_branch)
             obj = ref.get("object") or {}
             if not identity.target_branch or not isinstance(ref.get("ref"), str) or obj.get("type") != "commit" or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(obj.get("sha", ""))):
@@ -607,7 +578,6 @@ class ManagedFamilyAuthority:
             if root_snapshot.get("state") == "closed":
                 self.store.fence_closed_root(publication, root_snapshot["updated_at"])
                 raise FamilyBlocked("The submitted root closed before publication")
-        require_family_inspection()
         members = _links(repo, self.github.get_direct_sub_issues_strict(repo, root, fresh=True))
         native_count = len(members)
         if declared_members and not members.keys() <= set(declared_members):
@@ -617,7 +587,6 @@ class ManagedFamilyAuthority:
         if root_snapshot is not None:
             snapshots[root] = root_snapshot
         for number in missing:
-            require_family_inspection()
             snapshots[number] = self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
             _, members[number] = _link(repo, snapshots[number])
         if root in members:
@@ -627,7 +596,6 @@ class ManagedFamilyAuthority:
         evidence: dict[int, IssueEvidence] = {}
         incoming: dict[int, frozenset[int]] = {}
         for number in (root, *sorted(members)):
-            require_family_inspection()
             raw = snapshots[number] if number in snapshots else self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
             n, issue_id = _link(repo, raw)
             if n != number or issue_id in known_ids.values() or (number in members and members[number] != issue_id):
@@ -636,7 +604,6 @@ class ManagedFamilyAuthority:
             body, updated = raw.get("body"), raw.get("updated_at")
             if not isinstance(body, str) or not isinstance(updated, str) or not updated or raw.get("state") not in {"open", "closed"}:
                 raise FamilyDeferred(f"Current Issue text, revision or state is unavailable for #{n}")
-            require_family_inspection()
             parent = self.github.get_parent_issue_details_strict(repo, n, fresh=True)
             parent_declaration = parse_parent_declaration(body)
             if parent_declaration.status is ParentDeclarationStatus.INVALID:
@@ -658,10 +625,8 @@ class ManagedFamilyAuthority:
                     raise FamilyDeferred(f"Direct child #{n} has no reciprocal native parent observation")
                 if (parent is not None and _link(repo, parent) != (root, known_ids[root])) or parent_declaration.parent_number not in (None, root):
                     raise FamilyBlocked(f"Child #{n} identifies a different native or declared tracking parent")
-                require_family_inspection()
                 if _links(repo, self.github.get_direct_sub_issues_strict(repo, n, fresh=True)):
                     raise FamilyBlocked("A tracking member cannot also be an implementation child")
-            require_family_inspection()
             native = _links(repo, self.github.get_blocked_by_strict(repo, n, fresh=True))
             declared = parse_blocked_by_declaration(body, parent_declaration.status, standalone=n == root)
             if declared.status is BlockedByDeclarationStatus.INVALID:
@@ -672,7 +637,6 @@ class ManagedFamilyAuthority:
                 if target not in members:
                     if target not in native and target != root:
                         # An unreadable edge target is not proof of an unrelated work.
-                        require_family_inspection()
                         target_raw = self.github.get_issue_dispatch_snapshot_strict(repo, target, fresh=True)
                         target_number, _ = _link(repo, target_raw)
                         if target_number != target:
@@ -734,7 +698,6 @@ class ManagedFamilyAuthority:
             verify_submission(current.issues)
             if current.missing_parents:
                 for number in current.missing_parents:
-                    require_family_inspection()
                     child = members[number]
                     live = self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
                     if _link(repo, live) != (number, child.native_id) or live.get("updated_at") != child.updated_at or live.get("body") != child.body or live.get("state") != "open":

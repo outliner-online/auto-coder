@@ -559,10 +559,20 @@ authority. A diagnostic disconnect receipt, an extra turn after the follow-up,
 or a missing predecessor blocks correction. Each confirmed PR turn extends
 this history. The four-turn limit includes the original and follow-up turns.
 
-Current-head CI failure and actionable review feedback retain their existing
-admission, allowance and exact branch checks. The durable PR job captures the
-original backend and publication identity. Revalidation follows confirmed
-controller repair publications and checks native ancestry after HEAD advances.
+The durable PR job captures the original backend and publication identity.
+Ordinary specification-backed PRs use the adopted Git contract without
+reconstructing the Issue family. A missing or conflicting thread binding
+blocks correction. Branch ownership, allowance and review gates still apply.
+
+For a failed CI observation, the original thread receives the PR URL, links
+to the failed native workflow attempts or checks, and the SHA they tested.
+An advance on the same branch can leave those observations relevant. The
+controller verifies ancestry and prepares the latest head as the edit base.
+Codex examines that code and repairs only a defect that still exists.
+An exact `NO_CHANGE` answer ends the attempt without staging a commit or
+authorizing publication, CI success, review resolution or merge. For a fix,
+the staged commit's sole parent identifies the edit base. The controller
+conditionally updates the PR branch only while its head matches that base.
 A foreign branch, unrelated advance, conflicting task, missing evidence or
 changed backend stops delivery. Only the original configured Cloud backend
 can run this job. The separate [operator recovery route](recovered-synchronous-review-correction.md)

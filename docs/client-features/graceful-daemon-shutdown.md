@@ -36,54 +36,29 @@ waiting for another queue item, and a failed producer operation does not enter
 its error backoff during draining. Shutdown therefore reaches the existing
 STOPPED transition without a second interrupt or the normal polling deadline.
 
-## Startup family reconciliation
+## Startup recovery and readiness
 
-Open-entity sync completes its own observation before the managed-family sweep.
-Startup readiness and the retained startup effect remain incomplete until the
-sweep returns while admission is open. During this sweep, a drain stops new
-family routing and parent settlement. The governor cancels waiting reads and
-the daemon interrupts an active GitHub read, including a stalled response body.
-Received rate-limit headers still count. The routing thread remains owned
-through cleanup, and mutation delivery evidence keeps its existing authority.
+The daemon resumes interrupted implementation arrivals using their exact
+adopted generation. It also recovers durable invalidations, unsettled jobs,
+ownership and pending effects. Open Issue and PR collections supply identities
+for work missed while offline. Startup readiness follows successful recovery
+and identity synchronization while the engine is running. Draining before
+completion still prevents worker admission. A retained startup obligation
+uses the same recovery path through the pending scheduler.
 
-The daemon drains its recovery tasks without starting the producer or workers.
-The next normal startup reads active plans again and checks fresh native
-relationships. A retained startup obligation still goes through the pending
-scheduler with its existing retry history. The status view uses the existing
-startup completion flag and drain lifecycle. No new dashboard event or
-projection is needed. The process regression in
-`tests/test_startup_family_drain.py` covers both entry paths and restart.
+Startup no longer enumerates managed plans or reads every family's Issue
+bodies, parents, children and prerequisites. The existing producer and
+individual operations retain their normal routing and authorization checks.
+No replacement startup pass is scheduled.
 
-During a cancellable startup relationship read, pages of one resource reuse
-one default async HTTP transport on the same event loop. The synchronous
-reader closes the pool and loop on success, failure or drain. Concurrent
-resource reads own separate pools. Each page still passes through cache,
-governor admission and response accounting independently. The offline
-pagination cases in `tests/test_issue_relationship_http_cache.py` exercise
-reuse, overlapping readers and shutdown between pages or during a response.
+On 2026-12-21 at revision `4a504f29`, Outliner's development worker finished
+open-entity sync at 08:18:33.303 UTC and started its first worker at
+08:28:45.358 UTC. The 612-second gap included 602 Issue and relationship
+reads among 793 GitHub responses. The preceding launch took 627 seconds
+between those milestones, with 576 such reads. These are pre-change
+observations from [#3373](https://github.com/outliner-online/auto-coder/issues/3373).
 
-The checkpoints between family observations apply only to the startup sweep.
-Ordinary workers and capacity refill retain their existing dispatch checks and
-deferral reasons. Periodic reconciliation continues to offload routing and
-parent settlement directly with their original arguments.
-
-During startup, controller authentication reads on the default client
-also participate in cancellation, including discovery of the specification
-repository's App installation. Each attempt keeps its admitting governor's
-observation hook. HTTPX selects the route, including environment proxies and
-NO_PROXY exclusions. Owned proxy reads use the same proxy and TLS options
-as the synchronous route. Supplied clients retain their configured transports
-and mounts.
-
-Drain stops a new startup credential mint before admission or releases its
-unsent reservation if admission has just finished. Once dispatched, the mint
-remains synchronous and its result is processed normally. The offline tests in
-`tests/test_github_request_outcomes.py` and `tests/test_github_controller_auth.py`
-cover proxy routing, discovery acceptance, admission and an in-flight mint.
-
-On the standard asyncio loop, the startup read runs only the blocking system
-hostname lookup on a daemon thread. It passes the original resolver arguments
-and uses the returned addresses in order. Cancellation closes the HTTP task
-and pool without joining a stalled lookup. A late result cannot resume the
-request. The process tests above hold installation discovery and resolution
-separately and check graceful exit and normal restart.
+Run `bash scripts/test.sh tests/test_startup_family_drain.py` for fresh and
+retained recovery, worker startup, first claim and graceful termination.
+The offline process fixture records each milestone separately. It provides
+no production latency guarantee.

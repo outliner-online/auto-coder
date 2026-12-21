@@ -24,6 +24,7 @@ from auto_coder.specification_repository import ResolvedRepositoryIdentity, Reso
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.util.github_request_outcome import DiagnosticTransport, configure_github_request_boundary
 from tests import issue_execution_support
+from tests import test_cloud_pr_followup as ordinary_cloud
 from tests import test_issue_publication_recovery as recovery_support
 from tests import test_issue_publication_recovery_ingress as ingress_support
 from tests.ci_observation_fakes import authoritative_ci_status
@@ -132,6 +133,7 @@ class SixNodeNative(issue_execution_support.AdmittedIssueNative):
 
 @pytest.fixture(autouse=True)
 def six_node_family(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     meter = ReadMeter()
     monkeypatch.setattr(SixNodeNative, "meter", meter)
     monkeypatch.setattr(issue_execution_support, "AdmittedIssueNative", SixNodeNative)
@@ -404,3 +406,18 @@ def test_recovered_family_fence_covers_last_pr_read(publication_ingress, six_nod
         assert "validation invalidated" in str(result.actions_taken)
     assert six_node_family.wire.total() == final_read
     assert family_phase._phase.get() is None
+
+
+client = ordinary_cloud.client
+published = ordinary_cloud.published
+native_target_test_script = ordinary_cloud.native_target_test_script
+
+
+@pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep", "repair_controller_identity")
+def test_ordinary_cloud_ci_does_not_read_source_family(published, six_node_family, monkeypatch):
+    meter = six_node_family
+    meter.reset()
+    meter.fault = lambda request: httpx.Response(403, json={"message": "Issue reads denied"}, request=request)
+    result = ordinary_cloud.offer_ci(published, monkeypatch, ordinary=True)
+    assert any("Durably admitted" in action for action in result.actions_taken), result.actions_taken
+    assert meter.adapters == meter.wire == Counter()

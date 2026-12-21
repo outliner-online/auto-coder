@@ -1,4 +1,4 @@
-"""SIGTERM during a real managed-family HTTP exchange, then a normal restart."""
+"""A missed Issue reaches a real daemon worker despite unreadable retained families."""
 
 import json
 import os
@@ -16,75 +16,73 @@ from tests.test_managed_family import FamilyNative
 from tests.test_specification_work_state import PAIR, PRODUCT
 
 
-@pytest.mark.parametrize("retained,stage", [(False, "family"), (True, "dependency"), (False, "installation"), (False, "resolver")])
-def test_startup_family_drain(retained, stage, tmp_path, monkeypatch, _use_real_commands, _use_real_sleep):
+@pytest.mark.parametrize("retained", [False, True])
+def test_startup_without_family_sweep(retained, tmp_path, monkeypatch, _use_real_commands, _use_real_sleep):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    roots = (10, 20)
-    issues = {}
+    roots = (10, 20, 30)
     for n in roots:
-        native = FamilyNative(PAIR, n)
-        ManagedFamilyAuthority(native).submit(PRODUCT, n, f"submit-{n}", pair=PAIR, capture_submission=True)
-        issues.update(native.issues)
+        ManagedFamilyAuthority(FamilyNative(PAIR, n)).submit(PRODUCT, n, f"submit-{n}", pair=PAIR, capture_submission=True)
 
     startup = WorkIdentity(PRODUCT, "startup", STARTUP_RECONCILIATION_STAGE)
     store = get_pending_work_store(PRODUCT)
     if retained:
         store.ensure_reevaluation(startup, (STARTUP_RECONCILIATION_EFFECT,))
-    Path("issues.json").write_text(json.dumps(issues))
-    boundary = "/dependencies/blocked_by" if retained else "/sub_issues"
-    if stage == "installation":
-        from tests.test_github_controller_auth import key
+    # No webhook or local invalidation for this independent open Issue.
+    Path("missed.json").write_text(json.dumps(FamilyNative(PAIR, 77).issues[77]))
+    events = Path("events")
+    events.touch()
+    log = tmp_path / "daemon.log"
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "AUTO_CODER_DISABLE_AUTO_UPDATE": "1", "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    start = time.monotonic()
+    with log.open("w") as output, subprocess.Popen([sys.executable, "-u", str(Path(__file__).resolve().parent / "fixtures/startup_family_daemon.py")], env=env, cwd=tmp_path, stdout=output, stderr=subprocess.STDOUT) as child:
+        try:
+            while "claim issue 77" not in events.read_text() or store.get(startup) is not None:
+                assert child.poll() is None and time.monotonic() < start + 20, (events.read_text(), log.read_text()[-2500:])
+                time.sleep(0.02)
+            child.terminate()
+            assert child.wait(timeout=5) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+    assert "terminal stopped True" in log.read_text()
+    records = [line.split(" ", 1) for line in events.read_text().splitlines()]
+    names = [event for _, event in records]
+    assert [event for event in names if event.startswith("startup ")] == [f"startup /repos/{PRODUCT}/pulls", f"startup /repos/{PRODUCT}/issues", f"startup /repos/{PRODUCT}/pulls"]
+    milestones = ("sync", "worker", "claim issue 77")
+    assert [event for event in names if event in milestones] == list(milestones)
+    times = [float(records[names.index(event)][0]) for event in milestones]
+    assert start <= times[0] <= times[1] <= times[2]
+    print("process start, sync, worker, claim (seconds):", 0, *(stamp - start for stamp in times))
+    assert sorted(p.root.issue for p in ManagedFamilyStore().active(PRODUCT)) == list(roots)
+    assert store.get(startup) is None
 
-        config = tmp_path / ".auto-coder/org/changes"
-        config.mkdir(parents=True, exist_ok=True)
-        key(config / "test.pem")
-        (config / "config.toml").write_text(f'[github-app-auto-coder-controller]\napp_id = 123\nprivate_key_path = "{config}/test.pem"\n')
-        boundary = "/repos/org/changes/installation"
-    Path("stage").write_text(stage)
-    Path("hold").write_text(boundary)
-    for interrupt in (True, False):
-        reads = Path("reads")
-        reads.write_text("")
-        log = tmp_path / f"{interrupt}.log"
-        env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "AUTO_CODER_DISABLE_AUTO_UPDATE": "1", "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
-        with log.open("w") as output, subprocess.Popen([sys.executable, "-u", str(Path(__file__).resolve().parent / "fixtures/startup_family_daemon.py")], env=env, cwd=tmp_path, stdout=output, stderr=subprocess.STDOUT) as child:
-            try:
-                deadline = time.monotonic() + 20
-                while not (Path("held").exists() if interrupt else "Worker 0 started" in log.read_text()):
-                    assert child.poll() is None and time.monotonic() < deadline, (reads, log.read_text()[-2500:])
-                    time.sleep(0.02)
-                assert "Startup GitHub reconciliation completed" in log.read_text()
-                before = reads.read_text().splitlines()
-                child.terminate()
-                assert child.wait(timeout=4) == 0
-                result = log.read_text()
-                assert "Automation engine graceful drain completed" in result
-                assert f"terminal stopped {not interrupt}" in result
-                if interrupt:
-                    assert Path("cancelled").exists()
-                    assert before[-1].startswith("startup ") and before[-1].endswith(boundary)
-                    if stage == "installation":
-                        failures = [json.loads(line) for line in result.splitlines() if line.startswith('{"event":"wire_failure"')]
-                        assert [(event["subsystem"], event["auth_kind"], event["app_id"], event["endpoint_template"]) for event in failures] == [("controller-auth", "app_jwt", 123, boundary)]
-                        assert before[-2] == "startup /app"
-                        assert "startup /repos/org/changes" not in before
-                    else:
-                        assert sum(path.endswith("/sub_issues") for path in before) == 1
-                    assert reads.read_text().splitlines() == before
-                    assert "No protected LLM invocation" in result
-                    assert "Worker 0 started" not in result
-                    assert sorted(p.root.issue for p in ManagedFamilyStore().active(PRODUCT)) == list(roots)
-                    if retained:
-                        pending = store.get(startup)
-                        assert pending is not None and pending.unfinished_effects == (STARTUP_RECONCILIATION_EFFECT,)
-                    Path("hold").unlink()
-                else:
-                    assert store.get(startup) is None
-                    if stage == "installation":
-                        assert "startup /app/installations/456/access_tokens" in before
-                    for n in roots:
-                        assert before.count(f"startup /repos/{PRODUCT}/issues/{n}/dependencies/blocked_by") == 2, before
-            finally:
-                if child.poll() is None:
-                    child.kill()
+
+def test_restart_recovers_only_interrupted_matching_adoption(tmp_path, monkeypatch, _use_real_commands):
+    from auto_coder.automation_config import AutomationConfig
+    from auto_coder.automation_engine import AutomationEngine
+    from auto_coder.issue_stage_routing import IMPLEMENTATION_STAGE, implementation_classification
+    from auto_coder.managed_family_admission import adopted_implementation_generation
+    from tests.test_managed_family_admission import Scenario
+    from tests.test_specification_candidate_publication import PRODUCT as repo
+
+    scenario = Scenario(tmp_path, monkeypatch)
+    scenario.adopt((11, 12))
+    routing = AutomationEngine(scenario.github, AutomationConfig(repo_name=repo)).issue_stage_routing
+    generation = adopted_implementation_generation(scenario.plan, 11, scenario.work.work(repo, 11).adopted)
+    for number, value in ((11, generation), (12, "stale-generation"), (13, "unadopted")):
+        arrival = routing.reconcile(implementation_classification(repo, number, value, 0, True, ()))
+        assert routing.begin(arrival)
+
+    scenario.github.reads.clear()
+    engine = AutomationEngine(scenario.github, AutomationConfig(repo_name=repo))
+    engine._recover_startup_stores(repo)
+    recovered = engine.issue_stage_routing.pending(repo, IMPLEMENTATION_STAGE)
+    assert [(row.target_number, row.generation) for row in recovered] == [(11, generation)]
+    assert engine.issue_stage_routing.interrupted_implementations(repo) == (12, 13)
+    assert engine.issue_stage_routing.begin(recovered[0])
+    assert engine.issue_stage_routing.mark_implementation_owned(recovered[0])
+    engine._recover_startup_stores(repo)
+    assert engine.issue_stage_routing.pending(repo, IMPLEMENTATION_STAGE) == ()
+    assert engine.issue_stage_routing.is_implementation_owned(repo, 11, generation)
+    assert scenario.github.reads == []

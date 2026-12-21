@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .issue_destination import implementation_branch
-from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _Issue, _link, require_family_inspection
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _Issue, _link
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
 from .specification_artifact import canonical_specification_path
@@ -316,7 +316,6 @@ def family_routing_decision(github: Any, plan: FamilyPlan, *, store: ManagedFami
         return FamilyRoutingDecision(plan, None, dict.fromkeys(numbers, _failure(exc, plan.plan_id)))
     gates = {}
     for number in numbers:
-        require_family_inspection()
         if member_failure is not None and member_failure.failure_member == number:
             # Preserve this decision's failed receipt without retrying it into
             # readiness. The siblings use the newly verified family above.
@@ -489,7 +488,6 @@ def _close_tracking_parent(github: Any, store: ManagedFamilyStore, plan: FamilyP
         nonlocal wire_claimed
         if wire_claimed:
             raise FamilyDeferred("The previous native close attempt requires reconciliation")
-        require_family_inspection()
         advance("possible")
         wire_claimed = True
 

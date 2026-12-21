@@ -723,6 +723,15 @@ class IssueStageRoutingStore:
         with self._lock, self._connection:
             self._connection.execute("UPDATE issue_lane_arrivals SET state='pending' WHERE repository=? AND state IN ('starting','deferred')", (repository,))
 
+    def interrupted_implementations(self, repository: str) -> tuple[int, ...]:
+        """Return only durable arrivals eligible for generation-checked recovery."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT target_number FROM issue_lane_arrivals WHERE repository=? AND stage=? AND state IN ('starting','deferred') ORDER BY target_number",
+                (repository, IMPLEMENTATION_STAGE),
+            )
+            return tuple(row[0] for row in rows)
+
     def recover_implementation(self, repository: str, number: int, generation: str) -> None:
         """Recover only a retained arrival for the exact admitted specification."""
         with self._lock, self._connection:

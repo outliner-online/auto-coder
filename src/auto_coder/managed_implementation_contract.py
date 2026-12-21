@@ -283,8 +283,6 @@ class ManagedImplementationContracts:
         current = self.resolve_pr(repository, pr_number, require_managed=bool(captured_id))
         if current and current.adoption.adoption_id != captured_id:
             raise ManagedContractUnavailable("The retained repair does not identify the active adopted specification")
-        if current:
-            self._require_family(repository, current.adoption.issue_number, adoption=captured_id)
         return current
 
     def _confirm_claude_publication(self, ledger: WorkflowPrBindingRepository, binding: WorkflowPrBinding, pr: dict) -> WorkflowPrBinding:

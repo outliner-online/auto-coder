@@ -2842,6 +2842,15 @@ def _offer_selected_local_pr_repair(
     head_sha = str(head.get("sha") or "")
     base_identity = str(base.get("sha") or "")
     failed = tuple(getattr(ci_authority, "failure_identities", ()) or ())
+    provenance: dict[str, object] = {}
+    if origin and publication and publication.evidence and ci_authority is not None:
+        from .cloud_pr_followup import ci_evidence
+
+        head_sha = publication.evidence.head_sha
+        try:
+            provenance = ci_evidence(repo_name, ci_authority.head_sha, failed)
+        except ValueError as exc:
+            return PRRepairResult(RepairDisposition.DEFERRED, reason=str(exc))
     # Observation cycle IDs identify one read, not one repair operation. Stable
     # workflow execution identities make independently repeated current-head
     # reads replay the same durable envelope across controller restarts.
@@ -2905,6 +2914,7 @@ def _offer_selected_local_pr_repair(
         adopted_specification_id=adoption_id,
         invocation_input=json.dumps(
             {
+                **provenance,
                 "failed_check_identities": failed,
                 "failed_checks": list(failed_checks),
                 "dependabot_compatibility_repair": _has_dependabot_repair_participation(repo_name, pr_data),
@@ -10998,6 +11008,19 @@ def _handle_pr_merge(
                 details={"result": result},
             )
 
+        # A previously observed failure is evidence for the original thread.
+        # Ordinary checks and all other providers retain exact-head authority.
+        def repair_authority(client: Any, repository: str, number: int, head: str):
+            if publication.recovered_origin and publication.evidence and publication.evidence.head_sha != watched_head and github_checks.observation:
+                from .ci_repair_authority import CIRepairAuthority, evaluate_ci_repair_snapshot
+
+                allowed, reason = evaluate_ci_repair_snapshot(github_checks.observation)
+                return contextlib.nullcontext(CIRepairAuthority(allowed, reason, watched_head, github_checks.observation))
+            return current_ci_failure_authority(client, repository, number, head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ()))
+
+        if publication.recovered_origin and publication.evidence:
+            expected_head = publication.evidence.head_sha
+            pr_data = {**pr_data, "head": {**pr_data["head"], "sha": expected_head}}
         local_request = LocalCIRepairRequest(
             repository=repo_name,
             pr_number=pr_number,
@@ -11009,7 +11032,7 @@ def _handle_pr_merge(
             github_client=github_client,
         )
         local_ports = LocalCIRepairPorts(
-            authority=lambda client, repository, number, head: current_ci_failure_authority(client, repository, number, head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())),
+            authority=repair_authority,
             prepare_branch=lambda: _checkout_pr_branch(repo_name, pr_data, config, perform_checkout=False),
             branch_context=BranchManager,
             automatic_fix_enabled=lambda: _is_automatic_test_fix_enabled(config, repo_name),
@@ -12688,7 +12711,9 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             return cloud
         if ci:
             evidence = _read_review_repair_routing_metadata(repo_name, int(pr_data["number"]), pr_data, github_client)
-        origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client, ordinary_cloud=True) if ordinary else resolve_recovered_publication_origin(repo_name, pr_data, github_client)
+            if ordinary and evidence:
+                pr_data = {**pr_data, "head": {**pr_data["head"], "sha": evidence.head_sha}}
+        origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client, ordinary_cloud=True, ci=ci) if ordinary else resolve_recovered_publication_origin(repo_name, pr_data, github_client)
         if origin is None:
             raise ValueError("identified synchronous publication recovery authority is unavailable")
         if store.get(record.job_id) != record or origin.split(":", 2 if ordinary else 1)[-1] != record.job_id:
@@ -16194,7 +16219,7 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
             return None
         captured = json.loads(captured_input)
         failed_checks = captured["failed_checks"]
-        if not isinstance(failed_checks, list) or not failed_checks:
+        if not isinstance(failed_checks, list) or (not failed_checks and not captured.get("failed_ci_urls")):
             return None
         pr_data = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
         pr_data = dict(pr_data)
@@ -16218,7 +16243,7 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
                 models={job.backend_name: backend_config.get_model_for_backend(job.backend_name) or job.backend_name},
                 automatic_session_resume=False,
             )
-        diagnostics = _get_github_actions_logs(job.repository, config, failed_checks, pr_data, github_client=github_client)
+        diagnostics = _get_github_actions_logs(job.repository, config, failed_checks, pr_data, github_client=github_client) if failed_checks else ""
         failed_tests = extract_all_failed_tests(diagnostics)
     except Exception:
         return None
@@ -16353,6 +16378,10 @@ def _apply_github_actions_fix(
             if on_invocation_started is not None:
                 on_invocation_started()
             response = run_llm_prompt(fix_prompt, backend_manager=backend_manager)
+            if response == "NO_CHANGE" and _managed_cloud_ci():
+                from .local_ci_repair_execution import NoCICorrectionRequired
+
+                raise NoCICorrectionRequired()
             if response == "CANNOT_FIX" and _managed_cloud_ci():
                 raise RuntimeError("Cloud CI delivery refused")
 

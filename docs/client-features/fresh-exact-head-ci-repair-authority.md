@@ -1,6 +1,11 @@
 # Fresh exact-head CI repair authority
 
-Every Codex Cloud continuation and Jules feedback request triggered by CI is
+The [original implementation thread](codex-exec-cloud.md#ordinary-pr-corrections-on-the-implementation-thread)
+uses the observed failure as diagnostic evidence and can inspect a newer
+descendant. The exact edit base gates publication. This exception grants
+no authority to pass CI, approve a review or merge the PR.
+
+Each provider-task Codex Cloud continuation and Jules feedback request triggered by CI is
 admitted again at its actual provider-mutation boundary. The admission bypasses
 cached PR metadata, requires the PR to remain open at the proposed head, and
 uses one complete production checks-and-workflows observation whose selected
