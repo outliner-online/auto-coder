@@ -491,7 +491,8 @@ def test_production_pending_lane_excludes_unrelated_threads_and_reports_missing_
     assert any("local-validation-scoped" in str(call) and "target-2" in str(call) for call in ui.table.call_args_list)
 
 
-def test_scoped_human_root_verification_does_not_authorize_thread_resolution(verification_case):
+@pytest.mark.parametrize("claimed", [False, True])
+def test_scoped_thread_resolution_requires_eligible_ordinary_claim(verification_case, claimed):
     from auto_coder.adversarial_validator import AdversarialValidationResult, ReviewThreadDisposition
     from auto_coder.automation_config import ProcessedPRResult
     from auto_coder.pr_processor import ClaimedReviewThreadGateState, _verify_pending_local_correction
@@ -499,14 +500,22 @@ def test_scoped_human_root_verification_does_not_authorize_thread_resolution(ver
     _repo, head, targets, _identities, _request_value, ledger, _store, authority = verification_case
     client = MagicMock()
     client.get_pull_request_head_sha_strict.return_value = head
-    roots = [ReviewThread(id=target.thread_id, is_resolved=True, comments=[ReviewThreadComment(database_id=target.root_comment_database_id, author_login="human-reviewer", body="Please correct this original boundary")]) for target in targets]
+    roots = [
+        ReviewThread(
+            id=target.thread_id, is_resolved=not claimed, comments=[ReviewThreadComment(database_id=target.root_comment_database_id, author_login=target.root_author_login if claimed else "human-reviewer", body=target.original_finding if claimed else "Please correct this original boundary")]
+        )
+        for target in targets
+    ]
     client.get_pr_review_threads_strict.return_value = roots
     result = AdversarialValidationResult(result="INCONCLUSIVE", local_repair_generation_id=authority.generation_id, thread_dispositions=[ReviewThreadDisposition(**_disposition(target.thread_id, "ADDRESSED")) for target in targets])
 
     def verify(*args, **kwargs):
         selected = kwargs["select_threads"]()
         assert [thread.thread_id for thread in selected] == [thread.thread_id for thread in targets]
-        assert all(thread.original_finding == "Please correct this original boundary" for thread in selected)
+        if claimed:
+            assert tuple(selected) == targets
+        else:
+            assert all(thread.original_finding == "Please correct this original boundary" for thread in selected)
         return result
 
     pr_data = {"number": 42, "head": {"sha": head}}
@@ -514,12 +523,16 @@ def test_scoped_human_root_verification_does_not_authorize_thread_resolution(ver
     actions = []
     with (
         patch("auto_coder.durable_repair_allowance.RepairAllowanceLedger", return_value=ledger),
-        patch("auto_coder.pr_processor._get_claimed_review_thread_state", return_value=ClaimedReviewThreadGateState()),
+        patch("auto_coder.pr_processor._get_claimed_review_thread_state", return_value=ClaimedReviewThreadGateState(claimed=targets if claimed else ())),
         patch("auto_coder.local_review_validation.run_pending_local_repair_verification", side_effect=verify),
         patch("auto_coder.pr_processor.resolve_addressed_review_threads") as close,
     ):
         _verify_pending_local_correction(client, "owner/repo", pr_data, AutomationConfig(), actions, status)
-    close.assert_not_called()
+    if claimed:
+        close.assert_called_once()
+        assert close.call_args.args[4] == targets
+    else:
+        close.assert_not_called()
     client.resolve_review_thread.assert_not_called()
     assert status.target_reason == "Scoped local correction verification completed; full PR validation is still required"
 

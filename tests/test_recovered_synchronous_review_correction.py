@@ -1014,3 +1014,129 @@ def test_recovered_correction_provider_entry_read_order(recovered, monkeypatch):
     # Retain the managed contract read and both independent recovery proofs.
     proof = [routing, metadata, metadata]
     assert reads == [metadata, history, routing, *proof, *proof, threads]
+
+
+@pytest.mark.parametrize("recovery_case", ["codex-exec-cloud"], indirect=True)
+def test_external_recovered_verification(recovered, monkeypatch, tmp_path):
+    """Observed workspace owner, continued publication, native CI and independent settlement."""
+    from auto_coder import external_correction as external
+    from auto_coder.canonical_pr_blocker_ledger import BlockerAdmissionPayload, BlockerAlias, CanonicalPRBlockerLedger
+    from auto_coder.local_job_handoff import InvocationOutcome
+    from tests.test_external_correction import command
+    from tests.test_local_review_validation import _disposition
+
+    f = recovered
+    native = f.native
+    native.pr["merged"] = False
+    native.token = "fixture"
+    root = f.thread.comments[0]
+    marker = "<!-- auto-coder-two-tier-finding:v1:" + "a" * 64 + ":" + "b" * 64 + " -->\n"
+    f.thread.comments[0] = replace(root, body=marker + "Original unresolved finding", author_login="fixture-reviewer[bot]")
+    ns = (external.ORIGIN, "owner/repo", 91)
+    blockers = CanonicalPRBlockerLedger()
+    snapshot = blockers.initialize_namespace(*ns)
+    blockers.admit_blocker(*ns, "strong", snapshot.ledger_revision, BlockerAdmissionPayload(category="IMPLEMENTATION", aliases=(BlockerAlias("strong_audit_finding", "round:original"), BlockerAlias("github_root_comment", "201"))))
+    first = ordinary(f)
+    pending = f.store.discover_unsettled_strict()
+    assert len(pending) == 1, first.actions_taken
+    job = pending[0]
+    request = PRCorrectionJobAdapter._request(job)
+    assert request.recovered_origin == "operator-recovery:" + f.case.record.job_id
+    claim = f.store.claim(job.job_id)
+    # Run production entry and workspace binding with a fixed offline response.
+    adapter = PRCorrectionJobAdapter(native, lambda *_: lambda *_args: "CANNOT_FIX", f.store)
+    assert adapter.authorize_provider_entry(claim.record)
+    result = adapter.invoke(claim.record)
+    assert result.outcome == InvocationOutcome.CANNOT_FIX, result.diagnostic
+    artifact = f.store.persist_result_artifact(claim, result.outcome, result.output)
+    assert f.store.record_result(claim, result.outcome, artifact.artifact_id)
+    assert f.store.mark_downstream_pending(claim)
+    assert f.store.settle(claim)
+    retained = f.store.get(job.job_id)
+    store = LocalReviewRepairStore(local_review_repair_db_path("owner/repo"))
+    repair = store.get(request)
+    assert retained.owner_incarnation == retained.upstream_incarnation == f"{repair.incarnation}:{job.owner_generation}"
+    workspace = f.case.checkpoint.workspace
+
+    def child(parent, tree):
+        return git(workspace, "commit-tree", git(workspace, "rev-parse", tree + "^{tree}"), "-p", parent, "-m", "fixture child")
+
+    head = child(request.head_sha, request.base_sha)
+    native.pr["head"]["sha"] = head
+    native.pr["base"]["sha"] = child(request.base_sha, request.base_sha)
+    monkeypatch.setattr(external, "get_origin_push_url", lambda _: "https://github.com/owner/repo.git")
+    monkeypatch.setattr(external, "_remote_head", lambda *_: (True, head))
+    monkeypatch.setattr("auto_coder.cli_commands_pr_repair.GitHubClient", lambda **_: native)
+    from auto_coder.github_app_reviewer import ReviewerAppIdentity
+
+    monkeypatch.setattr(pr_processor, "resolve_reviewer_app_identity", lambda _: ReviewerAppIdentity("fixture-reviewer[bot]", 7))
+    run = {"id": 50689531935, "workflow_id": 8, "run_attempt": 2, "status": "completed", "conclusion": "success", "event": "pull_request", "head_sha": head}
+    native.actions = SimpleNamespace(list_workflow_runs_for_repo=lambda *a, **kw: {"workflow_runs": [run], "total_count": 1})
+    native.checks = SimpleNamespace(list_for_ref=lambda *a, **kw: {"check_runs": [{"id": 17, "app": {"id": 33}, "head_sha": head, "status": "completed", "conclusion": "success"}], "total_count": 1})
+    spec = external.ExternalCorrection("owner/repo", 91, job.owner_generation, request.feedback_identities[0].split(":")[-1], head, "operator-91", 50689531935)
+    route = pr_processor._select_review_repair_route("owner/repo", native.pr, native)
+    assert route.recovered_origin.startswith("operator-recovery-continuation:"), route.reason
+    monkeypatch.setattr(pr_processor, "_check_github_actions_status", external._check_github_actions_status)
+    run["head_sha"] = request.head_sha
+    assert "Current exact-head CI" in command(spec, True).output
+    run["head_sha"] = head
+    run["conclusion"] = "failure"
+    assert "Current exact-head CI" in command(spec, True).output
+    run["conclusion"] = "success"
+    native.get_pull_request_head_sha_strict = lambda *_: native.pr["head"]["sha"]
+    actions = []
+    with patch.object(pr_processor, "publish_adversarial_review", return_value=SimpleNamespace(success=True)) as diagnostic:
+        pr_processor._verify_pending_local_correction(native, "owner/repo", native.pr, f.config, actions, None)
+    diagnostic.assert_called_once()
+    assert "completed correction has no retained result commit" in str(actions)
+    base = native.pr["base"]["sha"]
+    native.pr["base"]["ref"] = "other"
+    assert "PR correction origin changed" in command(spec, True).output
+    native.pr["base"]["ref"] = request.base_ref
+    with patch.object(native, "require_pr_publication_descendant_strict", wraps=native.require_pr_publication_descendant_strict) as compare:
+
+        def reject_base(repo, old, current):
+            if (old, current) == (request.base_sha, base):
+                raise ValueError("base ancestry unavailable")
+            return ingress_support.IngressNative.require_pr_publication_descendant_strict(native, repo, old, current)
+
+        compare.side_effect = reject_base
+        assert "base ancestry unavailable" in command(spec, True).output
+    preview = command(spec)
+    assert preview.exit_code == 0, preview.output
+    evidence = json.loads(preview.stdout)["evidence"]
+    assert evidence["incarnation"] == repair.incarnation and evidence["run_attempt"] == 2
+    assert evidence["recovered_origin"] == "operator-recovery-continuation:" + f.case.record.job_id
+    assert evidence["base_sha"] == base
+    assert command(spec, True).exit_code == 0
+    checkout = tmp_path / "verification-head"
+    git(workspace, "worktree", "add", "--detach", str(checkout), head)
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(pr_processor, "isolated_pr_head_worktree", lambda *_: nullcontext(checkout))
+    monkeypatch.setattr("auto_coder.cli_helpers.resolve_adversarial_validation_availability", lambda **kw: SimpleNamespace(backend_manager=object()))
+    f.config.ENABLE_ADVERSARIAL_VALIDATION = True
+    with (
+        patch("auto_coder.local_review_validation.run_llm_prompt", return_value=json.dumps({"thread_dispositions": [_disposition(f.thread.id, "ADDRESSED")]})) as review,
+        patch.object(pr_processor, "publish_adversarial_review", return_value=SimpleNamespace(success=True)) as publish,
+        patch.object(pr_processor, "resolve_addressed_review_threads", return_value=()) as closure,
+        patch.object(pr_processor, "run_adversarial_validation") as broad,
+        patch("auto_coder.pr_correction_job.offer_pr_correction_job") as offer,
+    ):
+        processed = ordinary(f)
+    assert review.call_count == 1, processed.actions_taken
+    assert review.call_args.kwargs["is_noedit"] is True
+    publish.assert_called_once()
+    closure.assert_not_called()
+    assert not publish.call_args.args[3].allows_auto_merge
+    assert not f.thread.is_resolved
+    assert len(blockers.get_snapshot(*ns).get_open_blockers()) == 1
+    broad.assert_not_called()
+    offer.assert_not_called()
+    assert RepairAllowanceLedger().get_snapshot(*ns).get_outstanding_generation() is None
+    assert store.get(request) == repair and f.store.get(job.job_id) == retained
+    from auto_coder.local_review_validation import LocalRepairVerificationStore
+
+    checkpoint = LocalRepairVerificationStore(store.path.with_name("local_review_verifications.sqlite3")).get(job.owner_generation, head)
+    assert (checkpoint.phase, checkpoint.attempt, checkpoint.published) == ("completed", 1, True)
+    assert json.loads(checkpoint.response)["dispositions"][0]["status"] == "ADDRESSED"

@@ -578,19 +578,27 @@ class RepairAllowanceLedger:
 
         return self.get_snapshot(norm_origin, repository, pr_number, require_retained_state=True)
 
-    def get_snapshot(self, api_origin: str, repository: str, pr_number: int, require_retained_state: bool = True) -> RepairAllowanceLedgerSnapshot:
+    def get_snapshot(self, api_origin: str, repository: str, pr_number: int, require_retained_state: bool = True, *, read_only: bool = False) -> RepairAllowanceLedgerSnapshot:
         """Return an immutable read-only snapshot for the namespace.
 
         Raises RepairAllowanceUnavailableError if the database is corrupt,
         unreadable, unsupported version, or if retained state is missing.
         """
-        self._check_db_integrity()
+        if not read_only:
+            self._check_db_integrity()
         norm_origin = normalize_api_origin(api_origin)
         key = _make_namespace_key(norm_origin, repository, pr_number)
 
         with self._lock:
-            conn = self._connect()
+            conn = sqlite3.connect(self._db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30) if read_only else self._connect()
             try:
+                if read_only:
+                    conn.execute("BEGIN")
+                    if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                        raise sqlite3.DatabaseError("Ledger integrity check failed")
+                    # Existing schema statements are no-ops. Any required migration
+                    # must fail on this connection rather than repair retained state.
+                    self._ensure_schema(conn)
                 cursor = conn.execute("SELECT epoch, created_at, updated_at FROM namespaces WHERE namespace_key = ?", (key,))
                 ns_row = cursor.fetchone()
                 if ns_row is None:
