@@ -88,6 +88,11 @@ real configuration and SQLite stores, and mounted detail projection for CI,
 conflict, corrupt-storage, and disabled-backend cases. Run
 `bash scripts/test.sh tests/test_local_pr_repair_admission_regression.py`.
 
+For an authenticated same-target upgrade, the mounted PR detail shows
+`CI_ORIGIN_UPGRADED` and the superseded job ID. This event records release
+before provider entry. The successor has its own admission and execution.
+Run `bash scripts/test.sh --ci-tests-only 'tests/test_cloud_pr_followup.py::test_original_thread[False-upgrade]'`.
+
 Explicit PR restart attachment uses that stage with `admission_status=retained`
 and `execution_restored`, retaining the original job/backend identity and a
 deferred outcome. `tests/test_local_pr_repair_recovery.py` drives the production

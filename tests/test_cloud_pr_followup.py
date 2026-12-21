@@ -155,7 +155,7 @@ def offer_ci(fixture, monkeypatch, *, ordinary=False):
     authority = ci_authority(fixture)
     monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Wrong value in fixture output")
     monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", lambda *_a, **_k: None)
-    with pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(fixture.store, "execution-91")):
+    with pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(fixture.store, getattr(fixture, "execution", "execution-91"))):
         if ordinary:
             monkeypatch.setattr(pr_processor, "current_ci_failure_authority", lambda *_a, **_k: nullcontext(authority))
             monkeypatch.setattr(pr_processor, "_check_github_actions_status", support.authoritative_ci_status(success=False, ids=[1]))
@@ -167,7 +167,9 @@ def offer_ci(fixture, monkeypatch, *, ordinary=False):
                 return SimpleNamespace(failed_checks=[{"name": "fixture"}])
 
             monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", detail)
-            return support.ordinary(fixture, local_repair_context=pr_processor.LocalPRRepairContext(fixture.store, "execution-91"))
+            if getattr(fixture, "upgraded", False):
+                return upgraded_observation(fixture)
+            return support.ordinary(fixture, local_repair_context=pr_processor.LocalPRRepairContext(fixture.store, getattr(fixture, "execution", "execution-91")))
         return pr_processor._offer_selected_local_pr_repair("owner/repo", pr, RepairKind.CI_FAILURE, fixture.native, ci_authority=authority, failed_checks=({"name": "fixture"},))
 
 
@@ -181,9 +183,50 @@ def run_job(fixture, job):
         runner.close(wait=True)
 
 
+def legacy_ci(fixture, monkeypatch):
+    """Persist the old ordinary offer before same-thread routing was available."""
+    from auto_coder.implementation_slots import ImplementationOwner
+
+    repo = "owner/repo"
+    owner = ImplementationOwner("issue", fixture.case.record.target_number)
+    slots = ImplementationSlotRepository(repo, 1)
+    fixture.native.pr.update(merged=False, merged_at=None)
+    fixture.native.get_issue = lambda repo, number: {"number": number, "state": "open"}
+    execution = slots.start_execution(owner, implementation_pr=91)
+    assert execution
+    fixture.execution = execution
+    with monkeypatch.context() as before:
+        before.setattr(pr_processor, "_selected_local_backend_name", lambda *_: "hosted")
+        before.setattr(pr_processor, "_select_recovered_review_repair_route", lambda *_a, **_k: pr_processor.ReviewRepairRouteDecision(pr_processor.ReviewRepairRouteDisposition.CLOUD, "legacy"))
+        result = offer_ci(fixture, before, ordinary=True)
+        assert any("Durably admitted" in action for action in result.actions_taken), result.actions_taken
+    (old,) = LocalJobStore().discover_unsettled()
+    assert "recovered_origin" not in json.loads(old.invocation_input)
+    assert old.implementation_execution_id == execution and not old.provider_entered
+    return old, owner
+
+
+def upgraded_observation(fixture):
+    from unittest.mock import patch
+
+    from auto_coder.automation_engine import AutomationEngine, Candidate
+    from tests.test_local_pr_repair_engine_entry import _production_scope
+
+    engine = AutomationEngine(fixture.native, fixture.config)
+    engine.local_job_store = LocalJobStore()
+    collector = support.get_trace_collector()
+    collector.clear()
+    with _production_scope(engine), patch.object(pr_processor, "LabelManager") as labels:
+        labels.return_value.__enter__.return_value = True
+        engine._check_and_handle_closed_branch = lambda *_: True
+        result = engine._process_single_candidate_unified("owner/repo", Candidate("pr", dict(fixture.native.pr), 0), fixture.config, origin="worker")
+        fixture.events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events
+        return result
+
+
 @pytest.mark.parametrize(
     "published,kind",
-    [(False, kind) for kind in ("review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
+    [(False, kind) for kind in ("upgrade", "upgrade_counters", "upgrade_restart", "review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
     + [(True, kind) for kind in ("ci", "review", "unknown", "busy", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal")]
     + [("ui", "review"), ("queued", "ci")],
     indirect=["published"],
@@ -193,7 +236,7 @@ def test_original_thread(published, monkeypatch, kind):
     source = fixture.case.record
     head = fixture.native.pr["head"]["sha"]
     tested = head
-    cloud_ci = kind in ("ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner")
+    cloud_ci = kind in ("upgrade", "upgrade_counters", "upgrade_restart", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner")
     stale_publication = kind in ("stale_ci", "ci_unavailable")
     if fixture.queued or kind == "no_change":
         # Prepare B before moving the branch at the selected handoff boundary.
@@ -256,7 +299,65 @@ def test_original_thread(published, monkeypatch, kind):
             fixture.native.pr["head"]["sha"] = head
 
         fixture.advance = advance
-    if cloud_ci:
+    if kind in ("upgrade", "upgrade_counters", "upgrade_restart"):
+        old, owner = legacy_ci(fixture, monkeypatch)
+        fixture.upgraded = True
+        observations = []
+
+        def current_failure(*args, **kwargs):
+            # The first strict read has already completed. Only unrelated REST
+            # fields change while the controller verifies the same failure.
+            if kind == "upgrade_counters":
+                fixture.native.pr.update(comments=7, review_comments=3, updated_at="2026-12-21T14:24:00Z")
+                observations.append(fixture.native.pr["comments"])
+            return nullcontext(ci_authority(fixture))
+
+        monkeypatch.setattr("auto_coder.ci_repair_authority.current_ci_failure_authority", current_failure)
+        if kind == "upgrade_restart":
+            running = LocalJobStore().claim(old.job_id, "runner")
+            assert running.acquired
+            old = running.record
+            with monkeypatch.context() as interrupted:
+
+                def crash(*args):
+                    raise RuntimeError("release acknowledgement interrupted")
+
+                interrupted.setattr(LocalJobStore, "confirm_ci_release", crash)
+                stopped = offer_ci(fixture, interrupted, ordinary=True)
+                assert stopped.repair_result is None and not calls
+                assert LocalJobStore().pending_ci_release("owner/repo", 91)["job_id"] == old.job_id
+                assert not LocalJobStore().mark_provider_entered(running)
+        result = offer_ci(fixture, monkeypatch, ordinary=True)
+        if kind == "upgrade_counters":
+            assert observations == [7]
+        assert LocalJobStore().pending_ci_release("owner/repo", 91) is None
+        assert result.repair_result and result.repair_result.local_handoff, (result.actions, result.error, result.target_reason)
+        releases = [event.facts for event in fixture.events if (event.facts or {}).get("admission_status") == "superseded"]
+        if kind == "upgrade_restart":
+            assert releases == []
+        else:
+            assert len(releases) == 1 and releases[0]["job_id"] == old.job_id
+            assert releases[0]["reason"] == "CI_ORIGIN_UPGRADED" and releases[0]["provider_started"] is False
+            assert releases[0]["current_head"] == releases[0]["prior_head"] == head
+            from unittest.mock import patch
+
+            from tests.test_dashboard_observability import _mounted_detail
+
+            with patch("auto_coder.dashboard.ui") as ui:
+                _mounted_detail(ui, "pr", 91)
+                rows = [row for call in ui.table.call_args_list for row in call.kwargs.get("rows", [])]
+                assert any("CI_ORIGIN_UPGRADED" in row.get("facts", "") and old.job_id in row["facts"] for row in rows)
+        retired = LocalJobStore().get(old.job_id)
+        assert retired == replace(old, state=type(old.state).SETTLED)
+        (replacement,) = LocalJobStore().discover_unsettled()
+        with fixture.store._connect() as db:
+            assert db.execute("SELECT successor_attempt FROM local_ci_route_upgrades WHERE job_id=?", (old.job_id,)).fetchone()[0] == replacement.upstream_attempt
+            assert db.execute("SELECT COUNT(*) FROM local_ci_retirements WHERE job_id=? AND released_at IS NOT NULL", (old.job_id,)).fetchone()[0] == 1
+        assert replacement.job_id != old.job_id and replacement.upstream_incarnation == old.upstream_incarnation
+        assert ImplementationSlotRepository("owner/repo", 1).active_execution_ids(owner) == (replacement.implementation_execution_id,)
+        offer_ci(fixture, monkeypatch, ordinary=True)
+        assert LocalJobStore().discover_unsettled() == (replacement,)
+    elif cloud_ci:
         with monkeypatch.context() as ci:
             result = offer_ci(fixture, ci, ordinary=True)
             assert any("Durably admitted" in action for action in result.actions_taken), result.actions_taken
@@ -354,6 +455,9 @@ def test_original_thread(published, monkeypatch, kind):
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_pr_sends'").fetchone():
                 assert db.execute("SELECT COUNT(*) FROM cloud_pr_sends WHERE job_id=?", (job.job_id,)).fetchone()[0] == 0
         return
+    if kind in ("upgrade", "upgrade_counters", "upgrade_restart"):
+        assert run_job(fixture, job) == 0
+        assert LocalJobStore().get(job.job_id) == completed
     assert len(calls) == 1, completed
     argv, prompt = calls[0]
     if fixture.queued:
@@ -498,3 +602,96 @@ def test_resumed_publication_requires_complete_lineage(published, monkeypatch, f
     assert decision.defer_correction
     assert not offer_ci(published, monkeypatch).receipt
     assert LocalJobStore().discover_unsettled() == ()
+
+
+@pytest.mark.parametrize("fault", ["entered", "entry_race", "intent", "sent", "start", "head", "base", "closed", "merged", "number", "author", "pending", "labels_unavailable", "draft", "unmergeable", "body", "route_changed", "owner", "missing", "conflict", "native", "obsolete", "unavailable"])
+def test_upgrade_refusals(published, monkeypatch, fault):
+    from auto_coder.automation_engine import AutomationEngine, Candidate
+    from auto_coder.cloud_manager import CloudManager
+    from auto_coder.implementation_slots import ImplementationOwner
+
+    f = published
+    old, owner = legacy_ci(f, monkeypatch)
+    store = LocalJobStore()
+    engine = AutomationEngine(f.native, f.config)
+    engine.local_job_store = store
+    slots = ImplementationSlotRepository("owner/repo", 3)
+    unrelated = ImplementationOwner("pr", 93)
+    other = slots.start_execution(unrelated)
+    assert other
+    candidate = Candidate("pr", dict(f.native.pr), 0)
+    authority = ci_authority(f)
+    attempts = []
+    original = store.retire_ci_repair
+    if fault in ("entered", "entry_race"):
+        running = store.claim(old.job_id, "runner")
+        assert running.acquired
+        if fault == "entered":
+            assert store.mark_provider_entered(running)
+    if fault == "missing":
+        pr_processor.WorkflowPrBindingRepository("owner/repo").path.unlink()
+    if fault == "conflict":
+        CloudManager("owner/repo").cloud_file_path.write_text("issue_number,session_id,provider\n91,other,codex-cloud\n")
+    if fault == "native":
+        f.history("extra", "other request", "untracked answer")
+    if fault == "owner":
+        candidate_owner = unrelated
+    else:
+        candidate_owner = owner
+
+    def check(*args, **kwargs):
+        if fault in ("head", "base"):
+            f.native.pr[fault]["sha"] = "a" * 40
+        if fault == "closed":
+            f.native.pr["state"] = "closed"
+        if fault == "merged":
+            f.native.pr["merged"] = True
+        if fault == "number":
+            f.native.pr["number"] = 92
+        if fault == "author":
+            f.native.pr["user"]["id"] = 777
+        if fault == "pending":
+            f.native.pr["labels"] = [{"name": "pending"}]
+        if fault == "labels_unavailable":
+            f.native.pr.pop("labels")
+        if fault == "unmergeable":
+            f.native.pr["mergeable"] = False
+        if fault == "draft":
+            f.native.pr["draft"] = True
+        if fault == "body":
+            f.native.pr["body"] += "\nCloses #92"
+        if fault == "route_changed":
+            with store._connect() as db:
+                assert db.execute("UPDATE local_job_effects SET evidence='accepted:92' WHERE name='pr_dispatch' AND job_id=?", (f.case.record.job_id,)).rowcount == 1
+        if fault == "obsolete":
+            (fact,) = authority.snapshot.facts
+            newer = replace(fact, execution=replace(fact.execution, run_id="303"))
+            return nullcontext(replace(authority, snapshot=replace(authority.snapshot, facts=(newer,))))
+        return nullcontext(replace(authority, allowed=fault != "unavailable"))
+
+    def interleave(*args, **kwargs):
+        attempts.append(args[0].job_id)
+        if fault == "entry_race":
+            assert store.mark_provider_entered(running)
+        with store._connect() as db:
+            if fault in ("intent", "sent"):
+                db.execute("CREATE TABLE cloud_pr_sends(job_id TEXT PRIMARY KEY,execution_id TEXT,origin TEXT,thread_id TEXT,prior_turns TEXT,request_sha256 TEXT,native_turn TEXT)")
+                db.execute("INSERT INTO cloud_pr_sends VALUES (?,?,?,?,?,?,?)", (old.job_id, "execution", f.case.record.job_id, THREAD_ID, '["first"]', "digest", "repair" if fault == "sent" else None))
+            if fault == "start":
+                db.execute("INSERT INTO codex_cloud_starts VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("other", "invocation", "workspace", old.job_id, "owner/repo", 91, "execution", "runner", "", None, "unknown"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("auto_coder.ci_repair_authority.current_ci_failure_authority", check)
+    monkeypatch.setattr(store, "retire_ci_repair", interleave)
+    assert not engine._reconcile_ci_retirement("owner/repo", candidate, slots, candidate_owner, False)
+    assert attempts == ([old.job_id] if fault in ("entry_race", "intent", "sent", "start") else [])
+    assert slots.active_execution_ids(owner) == (old.implementation_execution_id,)
+    assert slots.active_execution_ids(unrelated) == (other,)
+    assert store.pending_ci_release("owner/repo", 91) is None
+    (current,) = LocalJobStore().discover_unsettled()
+    assert current == (replace(running.record, provider_entered=True) if fault in ("entered", "entry_race") else old)
+    assert f.calls == []
+    with store._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM local_ci_route_upgrades").fetchone()[0] == 0
+        if fault in ("intent", "sent"):
+            assert db.execute("SELECT native_turn FROM cloud_pr_sends WHERE job_id=?", (old.job_id,)).fetchone()[0] == ("repair" if fault == "sent" else None)
