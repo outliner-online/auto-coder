@@ -828,6 +828,27 @@ def _send_pending_publication(
     )
 
 
+IDENTITY_FAILURE = "PR correction Git identity unavailable before commit. Check Controller App and [pr-repair.git-identity]: "
+
+
+def commit_review_edits(request: LocalReviewRepairRequest, workspace: Path, *, durable: bool, environment: dict[str, str] | None = None) -> str:
+    """Return a diagnostic on failure. Never repair or restage durable output."""
+    message = f"Fix unresolved review findings for PR #{request.pr_number}"
+    if durable:
+        from .controller_git_identity import ControllerGitIdentityError
+        from .pr_repair_finalizer import PRRepairJobFinalizer
+
+        if environment is None:
+            try:
+                environment, _ = PRRepairJobFinalizer.commit_environment(request.repository, workspace)
+            except ControllerGitIdentityError as exc:
+                return IDENTITY_FAILURE + str(exc)
+        commit = git_commit_with_retry(message, cwd=str(workspace), max_retries=0, allow_repair=False, commit_env=environment)
+    else:
+        commit = git_commit_with_retry(message, cwd=str(workspace))
+    return "" if commit.success else commit.stderr or "Git commit failed"
+
+
 def execute_local_review_repair(
     request: LocalReviewRepairRequest,
     *,
@@ -952,11 +973,11 @@ def execute_local_review_repair(
             store.transition(request, claim, "indeterminate", reason=stage.stderr, workspace_path=worktree)
             preserve_worktree = True
             return LocalReviewRepairOutcome("indeterminate", f"corrective output could not be staged: {stage.stderr}", executed=True)
-        commit = git_commit_with_retry(f"Fix unresolved review findings for PR #{request.pr_number}", cwd=worktree)
-        if not commit.success:
-            store.transition(request, claim, "indeterminate", reason=commit.stderr, workspace_path=worktree)
+        failure = commit_review_edits(request, Path(worktree), durable=bool(local_job_id))
+        if failure:
+            store.transition(request, claim, "indeterminate", reason=failure, workspace_path=worktree)
             preserve_worktree = True
-            return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after execution: {commit.stderr}", executed=True)
+            return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after execution: {failure}", executed=True)
         sha_result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True)
         result_sha = sha_result.stdout.strip()
         if not store.transition(request, claim, "publication_pending", result_sha=result_sha):
@@ -1035,9 +1056,10 @@ def recover_confirmed_local_review_repair(
     stage = subprocess.run(["git", "add", "-A"], cwd=worktree, capture_output=True, text=True)
     if stage.returncode != 0:
         return LocalReviewRepairOutcome("indeterminate", f"corrective output could not be staged: {stage.stderr}")
-    commit = git_commit_with_retry(f"Fix unresolved review findings for PR #{request.pr_number}", cwd=str(worktree))
-    if not commit.success:
-        return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after recovery: {commit.stderr}")
+    failure = commit_review_edits(request, worktree, durable=bool(record.local_job_id))
+    if failure:
+        store.transition(request, claim, "indeterminate", reason=failure, workspace_path=str(worktree))
+        return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after recovery: {failure}")
     result_sha = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=str(worktree),
