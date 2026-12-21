@@ -101,6 +101,9 @@ def publication_origin(store: LocalJobStore, source: LocalJobRecord) -> str:
 def correction_origin(job: LocalJobRecord) -> str:
     if job.kind not in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION):
         return ""
+    # Local repair jobs can carry a plain prompt instead of a captured PR offer.
+    if not job.invocation_input.lstrip().startswith("{"):
+        return ""
     raw = json.loads(job.invocation_input)
     origin = raw.get("recovered_origin", "")
     return origin if origin.startswith("cloud-publication:") else ""
