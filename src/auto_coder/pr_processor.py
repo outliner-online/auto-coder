@@ -2811,14 +2811,21 @@ def _offer_selected_local_pr_repair(
     store: Any = None,
     repair_store: Any = None,
     failed_checks: Sequence[object] = (),
+    selected_publication: Optional["ReviewRepairRouteDecision"] = None,
 ) -> Optional[PRRepairResult]:
     """Stop a selected local route at its durable first-effect boundary."""
     from .local_pr_repair_job import LocalPRRepairAdmissionDiagnostic, LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
     from .pr_repair_dispatch import LocalPRRepairHandoff
 
+    publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True) if kind is RepairKind.CI_FAILURE else None
+    if selected_publication is not None and publication != selected_publication:
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="Synchronous publication authority changed before CI admission")
+    if publication and publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE):
+        return PRRepairResult(RepairDisposition.DEFERRED, reason=publication.reason)
+    origin = publication.recovered_origin if publication else ""
     context = _local_pr_repair_context.get()
     if context is None or not context.implementation_execution_id:
-        return None
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="Cloud correction requires durable PR admission") if origin else None
     if store is None:
         store = context.store
 
@@ -2828,7 +2835,7 @@ def _offer_selected_local_pr_repair(
     # authority always supplies a snapshot and therefore cannot bypass durable
     # admission through this compatibility boundary.
     if kind is RepairKind.CI_FAILURE and getattr(ci_authority, "snapshot", None) is None:
-        return None
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="Cloud correction requires current CI evidence") if origin else None
 
     head = pr_data.get("head") or {}
     base = pr_data.get("base") or {}
@@ -2846,7 +2853,7 @@ def _offer_selected_local_pr_repair(
         return PRRepairResult(RepairDisposition.DEFERRED, reason=f"Local repair awaits the adopted specification: {exc}")
     adoption_id = managed.adoption.adoption_id if managed else ""
     evidence_identity = local_pr_repair_evidence_identity(adoption_id, head_sha, base_identity, kind, failed)
-    backend_name = _selected_local_backend_name(repo_name)
+    backend_name = publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
     try:
         operation_identity, settled_prior = _local_pr_repair_operation_identity(
             store,
@@ -2891,6 +2898,7 @@ def _offer_selected_local_pr_repair(
         base_identity=base_identity,
         kind=kind,
         backend_name=backend_name,
+        recovered_origin=origin,
         upstream_attempt=operation_identity,
         upstream_incarnation=evidence_identity,
         source_evidence_identity=evidence_identity,
@@ -2918,6 +2926,8 @@ def _offer_selected_local_pr_repair(
         # for exact H/B admission. Cloud and dependency-bot ownership cannot be
         # converted into local ownership merely because H/B stayed unchanged.
         if kind is RepairKind.CI_FAILURE:
+            if _select_recovered_review_repair_route(repo_name, {"number": _request.pr_number, **final_metadata}, github_client, None, ci=True) != publication:
+                return False
             local_route = explicit_local_checkout or _is_local_llm_pr(final_metadata, controller_identity) or _has_dependabot_repair_participation(repo_name, final_metadata)
         else:
             local_route = explicit_local_checkout or _has_dependabot_repair_participation(repo_name, final_metadata) or not (_has_retired_provider_bot_origin(final_metadata) or _is_codex_or_claude_pr(final_metadata) or _is_dependabot_pr(final_metadata, controller_identity))
@@ -3119,6 +3129,7 @@ class ReviewRepairRouteDecision:
     base_ref: str = ""
     base_sha: str = ""
     source_role: Optional[WorkflowPrBinding] = None
+    defer_correction: bool = False
 
     @property
     def synchronous(self) -> bool:
@@ -10847,9 +10858,14 @@ def _handle_pr_merge(
             _record_pr_stage(pr_number, "pr.repair-exhaustion", f"pr#{pr_number} repair exhaustion", Outcome.BLOCKED, {"reason": "repair allowance exhausted", "blocker_ids": list(exhaustion_info.exhausted_blocker_ids), "machine_readable_reason": exhaustion_info.machine_readable_reason})
             return actions
 
-        # Codex Cloud owns corrective work for its PRs regardless of the local
-        # checkout state. Resolve this execution origin before inspecting the
-        if _is_codex_pr(pr_data):
+        # Resolve controller publication before body hints and checkout state.
+        publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True)
+        if publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE):
+            actions.append(f"Deferred CI repair: {publication.reason}")
+            actions.repair_result = PRRepairResult(RepairDisposition.DEFERRED, reason=publication.reason)
+            _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.DEFERRED, {"effect": "ci-failure-repair", "reason": publication.reason})
+            return actions
+        if not publication.recovered_origin and _is_codex_pr(pr_data):
             if _is_pr_review_thread_gate_enabled(config, repo_name):
                 thread_state = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config)
                 if thread_state.lookup_error:
@@ -11009,6 +11025,7 @@ def _handle_pr_merge(
                 RepairKind.CI_FAILURE,
                 github_client,
                 ci_authority=authority,
+                selected_publication=publication,
                 explicit_local_checkout=already_on_pr_branch,
                 failed_checks=tuple(failed_checks),
             ),
@@ -12570,7 +12587,7 @@ def _read_review_repair_routing_metadata(repo_name: str, pr_number: int, pr_data
     return metadata
 
 
-def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_client: Any, evidence: Optional[PullRequestRoutingMetadata]) -> ReviewRepairRouteDecision:
+def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_client: Any, evidence: Optional[PullRequestRoutingMetadata], *, ci: bool = False) -> ReviewRepairRouteDecision:
     """Authenticate synchronous recovery independently of markers and task history."""
     from .cloud_run import CloudRunRepository
     from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
@@ -12580,6 +12597,7 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
     from .workflow_pr_binding import WorkflowPrPurpose
 
     cloud = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CLOUD, "no authoritative explicit local declaration", evidence)
+    ordinary = False
     try:
         # The role is only a locator; unrelated provider/external PRs never
         # acquire synchronous authority from absent Cloud association evidence.
@@ -12594,6 +12612,11 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
         if located.disposition is WorkflowBindingDisposition.NOT_FOUND and role is None:
             if recovered_at_ingress:
                 raise ValueError("recovered publication ownership disappeared after ingress")
+            if default_local_job_db_path().is_file():
+                from .cloud_pr_followup import has_unbound_publication
+
+                if has_unbound_publication(repo_name, int(pr_data["number"])):
+                    raise ValueError("retained Issue publication lacks its confirmed product role")
             # A direct PR owner can still qualify. A later Issue lookup cannot
             # acquire a publication role that was absent from this decision.
             return cloud
@@ -12624,6 +12647,9 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             raise ValueError("published implementation backend type changed")
         if current_type != "codex-exec-cloud":
             return cloud
+        operator = store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery")
+        dispatch = store.get_effect_strict(record.job_id, record.execution_incarnation, "pr_dispatch")
+        ordinary = operator is None and dispatch is not None and dispatch.state == "completed"
         backend = config.get_backend_config(record.backend_name)
         if backend is None or not backend.enabled:
             raise ValueError("published implementation backend is unavailable")
@@ -12654,12 +12680,18 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "identified synchronous publication conflicts with exact-PR provider ownership", evidence)
         if CodexPrAttributionRepository(repo_name).get(int(pr_data["number"])).disposition is AttributionDisposition.VERIFIED:
             return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "identified synchronous publication conflicts with exact-PR Codex attribution", evidence)
-        if store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") is None:
-            raise ValueError("identified synchronous publication operator recovery proof is missing")
-        origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client)
+        if operator and dispatch and dispatch.state == "completed":
+            raise ValueError("controller and operator publication evidence conflict")
+        if not ordinary and operator is None:
+            raise ValueError("identified synchronous publication lacks controller or operator receipts")
+        if operator and (ci or (evidence and any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS))):
+            return cloud
+        if ci:
+            evidence = _read_review_repair_routing_metadata(repo_name, int(pr_data["number"]), pr_data, github_client)
+        origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client, ordinary_cloud=True) if ordinary else resolve_recovered_publication_origin(repo_name, pr_data, github_client)
         if origin is None:
             raise ValueError("identified synchronous publication recovery authority is unavailable")
-        if store.get(record.job_id) != record or origin.split(":", 1)[1] != record.job_id:
+        if store.get(record.job_id) != record or origin.split(":", 2 if ordinary else 1)[-1] != record.job_id:
             raise ValueError("recovered implementation changed")
         if evidence is None or (evidence.repository, evidence.number, evidence.state, evidence.head_repository, evidence.head_ref, evidence.head_sha) != (repo_name, pr_data["number"], "open", repo_name, record.work_branch, pr_data["head"]["sha"]):
             raise ValueError("recovered routing observation is absent or stale")
@@ -12678,7 +12710,7 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             raise ValueError("exact recovered base is unavailable")
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS, "authenticated recovered synchronous correction", evidence, origin, record.backend_name, base["ref"], base["sha"])
     except Exception as exc:
-        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"recovered synchronous authority is unavailable: {exc}", evidence)
+        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"recovered synchronous authority is unavailable: {exc}", evidence, defer_correction=ordinary)
 
 
 def _select_review_repair_route(
@@ -12698,8 +12730,9 @@ def _select_review_repair_route(
     except LocalJobStoreUnavailable as exc:
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, str(exc), evidence)
     explicit_local = evidence is not None and any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS)
-    if evidence is None or (not explicit_local and not participating):
-        return _select_recovered_review_repair_route(repo_name, pr_data, github_client, evidence)
+    publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, evidence)
+    if publication.disposition is not ReviewRepairRouteDisposition.CLOUD or evidence is None or (not explicit_local and not participating):
+        return publication
     if evidence.repository != repo_name or evidence.number != pr_number or evidence.state.lower() != "open":
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, "authoritative PR routing evidence does not identify the open target PR", evidence)
 
@@ -13289,7 +13322,7 @@ def _delegate_cloud_review_thread_repair(
             message = f"LOCAL_REQUIRED for PR #{pr_number}: {route.reason}; local review repair has not been executed"
         else:
             message = f"Review repair routing {route.disposition.value} for PR #{pr_number}: {route.reason}"
-        return CloudReviewRepairResult([message], route_disposition=route.disposition.value)
+        return CloudReviewRepairResult([message], deferred=route.defer_correction, route_disposition=route.disposition.value)
     exhaustion_info = check_pr_repair_exhaustion(repo_name, pr_number)
     if exhaustion_info and exhaustion_info.is_exhausted:
         publish_exhaustion_comment_deduped(github_client, repo_name, pr_number, exhaustion_info)
@@ -14627,7 +14660,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
         if repair_only_thread_ids is not None:
             return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} requires an existing cloud owner"], deferred=True)
         if not route.synchronous:
-            return CloudReviewRepairResult([f"Review repair routing {route.disposition.value} for PR #{pr_number}: {route.reason}"], route_disposition=route.disposition.value)
+            return CloudReviewRepairResult([f"Review repair routing {route.disposition.value} for PR #{pr_number}: {route.reason}"], deferred=route.defer_correction, route_disposition=route.disposition.value)
         if github_client is None:
             return CloudReviewRepairResult([f"Cannot identify actionable adversarial feedback for PR #{pr_number}; GitHub client is unavailable"], route_disposition="UNAVAILABLE")
         try:

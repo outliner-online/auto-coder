@@ -537,3 +537,48 @@ The repaired head needs its own exact checkout and named job. The existing
 current-pass check revalidates the native workflow attempt and successful
 check before merge approval. This local lookup adds no GitHub reads, wake,
 event or dashboard state. It uses the existing hosted pending and pass paths.
+
+## Ordinary PR corrections on the implementation thread
+
+After a successful synchronous Issue push and controller publication, the
+confirmed implementation role locates the original Issue job. Auto-Coder
+reopens the settled result, dispatch, owner, adoption, publication receipts
+and invocation-bound start from controller storage. This also works for
+earlier publications retaining those records. A local marker, a pasted URL,
+a UUID by itself and a later PR job cannot designate the thread. No public
+thread link or additional access grant is required.
+
+If the publishing job completed a supported stopped-Issue follow-up, its
+predecessor supplies the original thread. The controller verifies the settled
+refusal and dispatch, continuity of ownership and source, both invocation
+receipts, and the confirmed follow-up send. Native history must reproduce the
+original refusal and the exact follow-up turn, request digest, staging ref,
+successful marked check, hosted obligation and published answer. Earlier UI
+items pinned before the follow-up stay in the recorded history but grant no
+authority. A diagnostic disconnect receipt, an extra turn after the follow-up,
+or a missing predecessor blocks correction. Each confirmed PR turn extends
+this history. The four-turn limit includes the original and follow-up turns.
+
+Current-head CI failure and actionable review feedback retain their existing
+admission, allowance and exact branch checks. The durable PR job captures the
+original backend and publication identity. Revalidation follows confirmed
+controller repair publications and checks native ancestry after HEAD advances.
+A foreign branch, unrelated advance, conflicting task, missing evidence or
+changed backend stops delivery. Only the original configured Cloud backend
+can run this job. The separate [operator recovery route](recovered-synchronous-review-correction.md)
+and provider-task routes retain their own authority.
+
+Before sending, the runner checks the original staging request and answer in
+authenticated history and accounts for subsequent turns using confirmed PR
+send records. The existing four-turn history bound applies. Active work,
+incomplete history or unavailable resume requires reconciliation. The runner
+records intent before invoking `codex exec --cloud --json resume` with the
+correction and a fresh staging ref. An uncertain send stays blocked across
+restart. Never retry by creating a thread or rerunning the Issue. A confirmed
+turn must match the request and answer. Normal staged delivery verification,
+existing-branch publication, independent checks, review and merge gates still
+apply. A queue receipt or thread start alone proves no repair.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py`
+for synthetic Git publications, reopened controller stores and controlled
+CLI and history transports.

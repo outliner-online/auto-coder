@@ -1,0 +1,364 @@
+"""Offline synchronous publication, ordinary correction and provider transport."""
+
+import json
+import shutil
+from contextlib import nullcontext
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from auto_coder import pr_processor
+from auto_coder.ci_repair_authority import CIRepairAuthority
+from auto_coder.implementation_slots import ImplementationSlotRepository
+from auto_coder.invocation_admission import InvocationAdmissionGate
+from auto_coder.local_execution_boundary import get_current_local_execution_boundary
+from auto_coder.local_job_handoff import LocalJobKind, LocalJobStore
+from auto_coder.local_job_runner import LocalJobRunner
+from auto_coder.muse_background_observation import bind_muse_job_observation
+from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
+from auto_coder.pr_repair_dispatch import RepairKind
+from auto_coder.utils import CommandExecutor
+from auto_coder.worktree_utils import isolated_local_llm_worktree
+from tests import test_codex_exec_cloud_client as cloud
+from tests import test_recovered_synchronous_review_correction as support
+from tests.test_cloud_issue_followup import NativeHistory
+from tests.test_codex_exec_cloud_client import DONE, START, THREAD, THREAD_ID, _message, _result
+from tests.test_issue_job_finalizer import _completed_job, _finalizer, _pr_snapshot
+from tests.test_issue_job_workspace import git
+from tests.test_issue_publication_recovery_ingress import IngressNative, compare_native
+from tests.test_local_pr_repair_job import snapshot
+
+native_target_test_script = support.native_target_test_script
+pytestmark = pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep", "repair_controller_identity")
+
+
+client = cloud.client
+
+
+@pytest.fixture
+def published(tmp_path, monkeypatch, client, request):
+    resumed = getattr(request, "param", False)
+    adapter = None
+    history = NativeHistory(monkeypatch)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+
+    def implement(store, job, workspace, prompt):
+        remote = tmp_path / "publication.git"
+        scratch = tmp_path / "implementation"
+        git(tmp_path, "clone", "--branch", "main", str(remote), str(scratch))
+        (scratch / "value.txt").write_text("implemented\n")
+        git(scratch, "add", "value.txt")
+        staged = git(scratch, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit-tree", git(scratch, "write-tree"), "-p", job.source_commit, "-m", "fixture implementation")
+        git(remote, "fetch", str(scratch), staged)
+
+        def send(argv, **kwargs):
+            if resumed:
+                assert argv[-3:] == ["resume", THREAD_ID, "-"]
+            else:
+                assert "--env" in argv and "resume" not in argv
+            payload = kwargs["stdin_text"]
+            ref = payload.split("Reserved new ref: ")[1].splitlines()[0]
+            git(remote, "update-ref", ref, staged, "0" * 40)
+            reply = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: implemented exact result"
+            if resumed:
+                reply += f" [local checks passed | hosted pending: {job.cloud_hosted_check}]"
+                history("followup", payload, reply, "completed")
+            else:
+                history("first", payload, reply)
+            output = _result(THREAD, START, _message(reply), DONE)
+            kwargs["stdout_observer"](output.stdout.encode())
+            return output
+
+        monkeypatch.setattr("auto_coder.codex_exec_cloud_push._origin", lambda *_: str(remote))
+        with isolated_local_llm_worktree(workspace), bind_muse_job_observation(store, job, job.runner_owner, authorize_entry=adapter.authorize_provider_entry if adapter else None), monkeypatch.context() as transport:
+            transport.setattr(CommandExecutor, "run_command", staticmethod(send))
+            return client._run_llm_cli(prompt)
+
+    if resumed:
+        from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
+        from tests.test_codex_exec_cloud_push import _admit_followup
+
+        root, _ = support.finalizer_support.repository(tmp_path)
+        (root / "baseline.txt").write_text("baseline\n")
+        git(root, "add", "baseline.txt")
+        git(root, "commit", "-m", "fixture baseline")
+        remote = tmp_path / "publication.git"
+        git(tmp_path, "clone", "--bare", str(root), str(remote))
+        git(root, "remote", "set-url", "origin", str(remote))
+        monkeypatch.chdir(root)
+        monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_: 0)
+        monkeypatch.setattr("auto_coder.codex_exec_cloud_push._origin", lambda *_: str(remote))
+        monkeypatch.setattr("auto_coder.cloud_issue_followup._origin", lambda *_: str(remote))
+        previous = LocalJobStore(tmp_path / "jobs.sqlite3")
+        slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
+        claim, old, adapter = _admit_followup(client, previous, slots, root, tmp_path, history, include_ui=resumed == "ui")
+        assert previous.mark_provider_entered(claim)
+
+        def invoke(workspace, prompt):
+            git(workspace, "config", "user.name", "Fixture")
+            git(workspace, "config", "user.email", "test@example.org")
+            return implement(previous, previous.get(claim.record.job_id), workspace, prompt)
+
+        checkpoint = IssueJobWorkspaceProducer(previous, tmp_path / "jobs", slots).execute(claim, IssueJobSource("owner/repo", root, "main", "issue-42"), invoke)
+        assert previous.get(old.job_id) == old
+    else:
+        root, remote, previous, slots, checkpoint = _completed_job(tmp_path, backend_name="hosted", provider=implement)
+    store = LocalJobStore()
+    with previous._connect() as old, store._connect() as new:
+        old.backup(new)
+    current = ImplementationSlotRepository("owner/repo", 1)
+    current.storage_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(slots.storage_path, current.storage_path)
+    created = []
+
+    def create(job, summary):
+        pr = _pr_snapshot(91, job.work_branch, job.target_number)
+        pr["head"]["sha"] = git(remote, "rev-parse", job.work_branch)
+        pr["body"] += "\n<!-- auto-coder:local-llm -->"
+        pr.update(state="open", user={"login": "fixture"}, author="fixture")
+        created.append(pr)
+
+    finalizer = _finalizer(store, current, lambda *_: created[0] if created else None, create)
+    result = finalizer.finalize(checkpoint.job_id)
+    assert result.disposition == "published", result
+    assert len(created) == 1
+    source = store.get(checkpoint.job_id)
+    native = IngressNative(finalizer._github, created[0])
+    native.expected_branch = source.work_branch
+    native.pr["base"]["repo"]["id"] = 1
+    native.workspace = remote
+    native.comparison_error = False
+    native.repos.compare_commits = lambda _o, _r, basehead: compare_native(native, basehead)
+    native.find_pr_by_head_branch_strict = lambda *_: native.pr
+    case = SimpleNamespace(record=source, checkpoint=checkpoint, remote=remote, request=SimpleNamespace(expected_parent=source.source_commit))
+    fixture = SimpleNamespace(case=case, native=native, store=LocalJobStore(), root=root, calls=[])
+    support.configure_ordinary_fixture(fixture, monkeypatch)
+    fixture.history = history
+    return fixture
+
+
+def ci_authority(fixture):
+    pr = fixture.native.pr
+    head = pr["head"]["sha"]
+    observation = snapshot()
+    authority = CIRepairAuthority(True, "failure", head, replace(observation, subject=replace(observation.subject, pr_number=91, head_sha=head)))
+    return authority
+
+
+def offer_ci(fixture, monkeypatch, *, ordinary=False):
+    pr = fixture.native.pr
+    authority = ci_authority(fixture)
+    monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Wrong value in fixture output")
+    monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", lambda *_a, **_k: None)
+    with pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(fixture.store, "execution-91")):
+        if ordinary:
+            monkeypatch.setattr(pr_processor, "current_ci_failure_authority", lambda *_a, **_k: nullcontext(authority))
+            monkeypatch.setattr(pr_processor, "_check_github_actions_status", support.authoritative_ci_status(success=False, ids=[1]))
+            monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", lambda *_a, **_k: SimpleNamespace(failed_checks=[{"name": "fixture"}]))
+            return support.ordinary(fixture, local_repair_context=pr_processor.LocalPRRepairContext(fixture.store, "execution-91"))
+        return pr_processor._offer_selected_local_pr_repair("owner/repo", pr, RepairKind.CI_FAILURE, fixture.native, ci_authority=authority, failed_checks=({"name": "fixture"},))
+
+
+def run_job(fixture, job):
+    store = LocalJobStore()
+    adapters = build_pr_local_job_adapters(fixture.native, fixture.config, store, repository_path=fixture.root)
+    runner = LocalJobRunner(store, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters=adapters, job_ids=frozenset({job.job_id}))
+    try:
+        return runner.poll()
+    finally:
+        runner.close(wait=True)
+
+
+@pytest.mark.parametrize(
+    "published,kind",
+    [(False, kind) for kind in ("review", "ci", "stale_ci", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")] + [(True, kind) for kind in ("ci", "review", "unknown", "busy", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal")] + [("ui", "review")],
+    indirect=["published"],
+)
+def test_original_thread(published, monkeypatch, kind):
+    fixture = published
+    source = fixture.case.record
+    head = fixture.native.pr["head"]["sha"]
+    original = CommandExecutor.run_command
+    calls = fixture.calls
+    answer = "CANNOT_FIX"
+    # A previous correction receipt for this PR cannot become its origin.
+    with fixture.store._connect() as db:
+        db.execute("INSERT INTO codex_cloud_starts VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("prior", "other", "/prior", "prior-repair", "owner/repo", 91, "prior", "other", "", "55555555-5555-5555-5555-555555555555", "observed"))
+    if kind in ("ci", "published_review"):
+        scratch = fixture.root
+        git(scratch, "fetch", "origin", source.work_branch)
+        git(scratch, "read-tree", head)
+        (scratch / "value.txt").write_text("corrected fixture value\n")
+        git(scratch, "add", "value.txt")
+        staged = git(scratch, "commit-tree", git(scratch, "write-tree"), "-p", head, "-m", "fixture delivery")
+        git(fixture.case.remote, "fetch", str(scratch), staged)
+        answer = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: Corrected fixture output"
+
+    history = fixture.history
+    if kind == "wrong_request":
+        with fixture.store._connect() as db:
+            db.execute("UPDATE cloud_issue_sends SET request_sha256=?", ("a" * 64,))
+    if kind == "missing_check":
+        history.rows["followup"].pop(1)
+    if kind == "wrong_answer":
+        history.rows["followup"][-1] = history.rows["followup"][-1].replace(b"implemented exact result", b"implemented wrong result")
+    if kind == "wrong_refusal":
+        history.rows["original"][-1] = history.rows["original"][-1].replace(b"CANNOT_FIX", b"other text")
+    if kind == "busy":
+        history("other", "Unrelated turn", "Other answer")
+    if kind == "unavailable":
+        history.status = 2
+
+    def command(argv, *args, **kwargs):
+        if argv[0] != "fixture-codex":
+            return original(argv, *args, **kwargs)
+        calls.append((argv, kwargs["stdin_text"]))
+        if kind in ("ci", "published_review") and len(calls) == 1:
+            ref = calls[-1][1].split("Reserved new ref: ")[1].splitlines()[0]
+            git(fixture.case.remote, "update-ref", ref, staged, "0" * 40)
+        reply = answer if len(calls) == 1 else "CANNOT_FIX"
+        history("repair" if len(calls) == 1 else "review", kwargs["stdin_text"] if kind != "mismatch" else "different request", reply)
+        output = _result(THREAD, START) if kind == "unknown" else _result(THREAD, START, _message(reply), DONE)
+        kwargs["stdout_observer"](output.stdout.encode())
+        boundary = get_current_local_execution_boundary()
+        boundary.record_direct_process_completion(boundary.binding.invocation_id)
+        boundary.record_violation_observation(boundary.binding.invocation_id)
+        return output
+
+    monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(command))
+    if kind in ("ci", "stale_ci"):
+        with monkeypatch.context() as ci:
+            result = offer_ci(fixture, ci, ordinary=True)
+            assert any("Durably admitted" in action for action in result.actions_taken), result.actions_taken
+            assert any(event.stage_id == "pr.repair-delegation" and (event.facts or {}).get("backend") == "hosted" for event in fixture.events)
+            offer_ci(fixture, ci, ordinary=True)
+        monkeypatch.setattr("auto_coder.ci_repair_authority.current_ci_failure_authority", lambda *_a, **_k: nullcontext(ci_authority(fixture)))
+        monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Wrong value in fixture output")
+    else:
+        result = support.ordinary(fixture)
+        assert any("durable job" in action for action in result.actions_taken), result.actions_taken
+        support.ordinary(fixture)
+    (job,) = LocalJobStore().discover_unsettled()
+    assert job.kind == (LocalJobKind.PR_CI_FAILURE if kind in ("ci", "stale_ci") else LocalJobKind.PR_REVIEW_CORRECTION)
+    if kind == "review":
+        assert any(event.stage_id == "pr.repair-delegation" and (event.facts or {}).get("route_disposition") == "RECOVERED_SYNCHRONOUS" for event in fixture.events)
+    assert json.loads(job.invocation_input)["recovered_origin"] == f"cloud-publication:{THREAD_ID}:{source.job_id}"
+    if kind in ("stale", "stale_ci"):
+        fixture.native.pr["head"]["sha"] = "a" * 40
+    run_job(fixture, job)
+    completed = fixture.store.get(job.job_id)
+    if kind in ("stale", "stale_ci", "busy", "unavailable", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal"):
+        assert calls == []
+        assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+        with fixture.store._connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM codex_cloud_starts WHERE job_id=?", (job.job_id,)).fetchone()[0] == 0
+        return
+    assert len(calls) == 1, completed
+    argv, prompt = calls[0]
+    assert argv == ["fixture-codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]
+    assert head in prompt and source.invocation_input not in prompt
+    assert ("Wrong value in fixture output" if kind == "ci" else "Correct the retained value regression") in prompt
+    assert run_job(fixture, job) == 0
+    assert len(calls) == 1
+    if kind == "published_review":
+        advanced = git(fixture.case.remote, "rev-parse", source.work_branch)
+        assert advanced != head and git(fixture.case.remote, "rev-parse", advanced + "^") == head
+        fixture.native.pr["head"]["sha"] = advanced
+        route = pr_processor._select_review_repair_route("owner/repo", fixture.native.pr, fixture.native)
+        assert route.recovered_origin == json.loads(job.invocation_input)["recovered_origin"], route
+    else:
+        assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+    if kind in ("unknown", "mismatch"):
+        assert pr_processor._select_review_repair_route("owner/repo", fixture.native.pr, fixture.native).disposition == pr_processor.ReviewRepairRouteDisposition.UNAVAILABLE
+        assert not offer_ci(fixture, monkeypatch).receipt
+    if kind == "ci":
+        native = fixture.native
+        read = native.get_pull_request_metadata_strict
+
+        def refresh(*args):
+            native.pr["head"]["sha"] = git(fixture.case.remote, "rev-parse", source.work_branch)
+            return read(*args)
+
+        native.get_pull_request_metadata_strict = refresh
+        publisher = build_pr_repair_finalizer(native, LocalJobStore(), lambda *_: True)
+        publication = publisher.finalize(job.job_id)
+        assert publication.disposition.value == "published", (publication, completed)
+        advanced = native.pr["head"]["sha"]
+        assert advanced != head and git(fixture.case.remote, "rev-parse", advanced + "^") == head
+        result = support.ordinary(fixture)
+        assert any("durable job" in action for action in result.actions_taken), result.actions_taken
+        (review,) = LocalJobStore().discover_unsettled()
+        assert review.kind == LocalJobKind.PR_REVIEW_CORRECTION
+        run_job(fixture, review)
+        assert len(calls) == 2 and calls[1][0] == argv
+        assert advanced in calls[1][1] and "Correct the retained value regression" in calls[1][1]
+    with fixture.store._connect() as db:
+        prefix = ["first"]
+        if source.cloud_predecessor:
+            prior, turn = db.execute("SELECT prior_turns, native_turn FROM cloud_issue_sends WHERE job_id=?", (source.job_id,)).fetchone()
+            assert turn == "followup"
+            prefix = [turn, *json.loads(prior)]
+            assert prefix[-1] == "original"
+        sends = [(row[0], json.loads(row[1]), row[2]) for row in db.execute("SELECT thread_id, prior_turns, native_turn FROM cloud_pr_sends ORDER BY rowid")]
+        expected = [(THREAD_ID, prefix, None if kind in ("unknown", "mismatch") else "repair")]
+        if kind == "ci":
+            expected.append((THREAD_ID, ["repair", *prefix], "review"))
+        assert sends == expected
+
+
+@pytest.mark.parametrize("fault", ["foreign", "missing", "conflict", "stale", "orphan", "unowned", "dispatch", "executor"])
+def test_no_marker_fallback(published, monkeypatch, fault):
+    fixture = published
+    pr = fixture.native.pr
+    pr["body"] += f" https://chatgpt.com/codex/tasks/{THREAD_ID}"
+    with fixture.store._connect() as db:
+        if fault == "orphan":
+            pr_processor.WorkflowPrBindingRepository("owner/repo").path.unlink()
+        elif fault == "unowned":
+            old = pr["head"]["sha"]
+            pr["head"]["sha"] = git(fixture.case.remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit-tree", git(fixture.case.remote, "rev-parse", old + "^{tree}"), "-p", old, "-m", "unowned advance")
+        elif fault == "executor":
+            db.execute("UPDATE codex_cloud_starts SET executor_token='other'")
+        elif fault == "dispatch":
+            db.execute("UPDATE local_job_effects SET evidence='accepted:92' WHERE name='pr_dispatch'")
+        elif fault == "foreign":
+            pr["head"]["repo"]["full_name"] = "other/repo"
+        elif fault == "missing":
+            db.execute("DELETE FROM codex_cloud_starts")
+        elif fault == "conflict":
+            db.execute("UPDATE codex_cloud_starts SET requested_thread=thread_id")
+        else:
+            pr["head"]["sha"] = "a" * 40
+    decision = pr_processor._select_review_repair_route("owner/repo", pr, fixture.native)
+    assert decision.disposition == pr_processor.ReviewRepairRouteDisposition.UNAVAILABLE
+    if fault == "missing":
+        assert decision.defer_correction
+    assert not offer_ci(fixture, monkeypatch).receipt
+    assert fixture.store.discover_unsettled() == ()
+
+
+@pytest.mark.parametrize("published", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["predecessor", "start", "requested", "unconfirmed", "disconnect", "execution", "staging"])
+def test_resumed_publication_requires_complete_lineage(published, monkeypatch, fault):
+    source = published.case.record
+    with published.store._connect() as db:
+        if fault == "predecessor":
+            db.execute("UPDATE local_jobs SET result_reference='' WHERE job_id=?", (source.cloud_predecessor,))
+        elif fault == "start":
+            db.execute("DELETE FROM codex_cloud_starts WHERE job_id=?", (source.cloud_predecessor,))
+        elif fault == "requested":
+            db.execute("UPDATE codex_cloud_starts SET requested_thread='' WHERE job_id=?", (source.job_id,))
+        elif fault == "unconfirmed":
+            db.execute("UPDATE cloud_issue_sends SET native_turn=NULL")
+        elif fault == "disconnect":
+            db.execute("UPDATE cloud_issue_sends SET readback_commit=?", ("a" * 40,))
+        elif fault == "execution":
+            db.execute("UPDATE cloud_issue_sends SET execution_id='other'")
+        else:
+            db.execute("UPDATE cloud_issue_sends SET staging_ref='refs/heads/other'")
+    decision = pr_processor._select_review_repair_route("owner/repo", published.native.pr, published.native)
+    assert decision.disposition == pr_processor.ReviewRepairRouteDisposition.UNAVAILABLE
+    assert decision.defer_correction
+    assert not offer_ci(published, monkeypatch).receipt
+    assert LocalJobStore().discover_unsettled() == ()

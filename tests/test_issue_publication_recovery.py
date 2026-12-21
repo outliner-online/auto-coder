@@ -30,6 +30,7 @@ class NativeRecoveryFixture:
     """Read-only native REST fixture using the production GitHub readers."""
 
     _auth_provider = None
+    expected_branch = "issue-41"
     issue_publication_operator_strict = GitHubClient.issue_publication_operator_strict
     get_issue_publication_pr_strict = GitHubClient.get_issue_publication_pr_strict
     get_pr_details = GitHubClient.get_pr_details
@@ -55,7 +56,7 @@ class NativeRecoveryFixture:
         return getattr(self.admitted, name)
 
     def list_prs(self, owner, repo, **kwargs):
-        assert (owner, repo, kwargs) == ("owner", "repo", {"state": "open", "head": "owner:issue-41", "per_page": 100, "page": 1})
+        assert (owner, repo, kwargs) == ("owner", "repo", {"state": "open", "head": "owner:" + self.expected_branch, "per_page": 100, "page": 1})
         return copy.deepcopy(self.listed)
 
     def get_pr(self, owner, repo, number):

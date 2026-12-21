@@ -63,6 +63,7 @@ def build_pr_local_job_adapters(
     from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
     from .local_ci_repair_job import LocalCIRepairJobPorts, build_local_ci_repair_job_adapter
     from .pr_processor import (
+        ReviewRepairRouteDisposition,
         _has_local_implementation_origin,
         _has_retired_provider_bot_origin,
         _is_codex_or_claude_pr,
@@ -70,6 +71,7 @@ def build_pr_local_job_adapters(
         _is_dependency_bot_login,
         _is_feature_slotless_dependabot_pr,
         _is_local_llm_pr,
+        _select_recovered_review_repair_route,
         build_durable_ci_correction,
     )
     from .pr_repair_guard import check_pr_repair_exhaustion
@@ -87,6 +89,10 @@ def build_pr_local_job_adapters(
 
     def ci_route(job: Any, metadata: dict[str, Any]) -> bool:
         if not assess_pr_automation(github_client, job.repository, job.target_number).allowed:
+            return False
+        publication = _select_recovered_review_repair_route(job.repository, {"number": job.target_number, **metadata}, github_client, None, ci=True)
+        origin = json.loads(job.invocation_input).get("recovered_origin", "")
+        if publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE) or publication.recovered_origin != origin or (origin and publication.backend_name != job.backend_name):
             return False
         if explicit_local_checkout(job):
             return True

@@ -119,7 +119,12 @@ class LocalCIRepairJobAdapter:
             observed_job = self._store.get(job.job_id)
             if observed_job is None or observed_job.execution_incarnation != job.execution_incarnation or observed_job.runner_owner != job.runner_owner:
                 raise RuntimeError("CI repair job changed before execution")
-            with bind_muse_job_observation(self._store, observed_job, job.runner_owner), correction.execution_context():
+
+            def recheck(current: LocalJobRecord) -> bool:
+                live = github.get_pull_request_metadata_strict(current.repository, current.target_number)  # type: ignore[attr-defined]
+                return live == metadata and self._ports.local_route(current, live)
+
+            with bind_muse_job_observation(self._store, observed_job, job.runner_owner, authorize_entry=recheck), correction.execution_context():
                 result = execute_correction_without_publication(
                     correction.request,
                     correction.diagnostics,

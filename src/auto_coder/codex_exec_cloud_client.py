@@ -187,6 +187,13 @@ class CodexExecCloudClient(LLMClientBase):
             selected = scoped.get_backend_config(job.backend_name)
             if not selected or not selected.enabled or selected.environment_repository != job.repository or selected.environment_id != self.environment_id or scoped.resolve_backend_type(job.backend_name) != "codex-exec-cloud":
                 raise ValueError("Managed Cloud push lost its repository-specific environment_id or backend binding")
+        from .cloud_pr_followup import claim_correction, confirm_correction, correction_origin
+
+        correction = correction_origin(managed.job) if managed else ""
+        if correction:
+            if noedit or session_id or transport != "push" or managed is None or managed.job.cloud_predecessor:
+                raise LocalContinuationError("Cloud PR correction requires its admitted push")
+            session_id = correction.split(":", 2)[1]
         origin = None
         if managed and managed.job.cloud_predecessor:
             from .cloud_issue_followup import claim_send, confirm_turn, original_thread, stopped_job
@@ -252,6 +259,9 @@ class CodexExecCloudClient(LLMClientBase):
             delivery.verify()
             payload = render_prompt("codex_exec_cloud.operation", include_header=False, payload=payload, execution=identity.execution_id, pending=managed.job.cloud_hosted_check or "none")
             claim_send(store, identity, payload, delivery.ref, history)
+        if correction:
+            assert delivery
+            history = claim_correction(delivery, identity, payload)
         observer = CloudStartObserver(store, identity, allow_recovery=delivery is None)
         self._progress = store, identity.execution_id
         result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides, stdout_observer=observer)
@@ -307,6 +317,8 @@ class CodexExecCloudClient(LLMClientBase):
         if origin:
             assert managed
             confirm_turn(store, identity, history, payload, turn.message, managed.job.cloud_hosted_check or "none")
+        if correction:
+            confirm_correction(store, identity, history, payload, turn.message)
         answer = turn.message
         accepted_tree = state.tree if state else base
         has_edit_result = state.has_edit_result if state else False

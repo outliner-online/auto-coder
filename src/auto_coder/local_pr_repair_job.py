@@ -45,6 +45,7 @@ class LocalPRRepairOffer:
     implementation_execution_id: str = ""
     explicit_local_checkout: bool = False
     adopted_specification_id: str = ""
+    recovered_origin: str = ""
 
 
 OwnerAdmission = Callable[[LocalPRRepairOffer, dict[str, Any]], bool]
@@ -124,6 +125,8 @@ def offer_local_pr_repair_job(
 
     kind = LocalJobKind.PR_CI_FAILURE if request.kind is RepairKind.CI_FAILURE else LocalJobKind.PR_MERGE_CONFLICT
     captured = asdict(request)
+    if not request.recovered_origin:
+        captured.pop("recovered_origin")
     if not request.adopted_specification_id:
         captured.pop("adopted_specification_id")
     payload = json.dumps(captured, sort_keys=True, separators=(",", ":"), default=lambda value: value.value)

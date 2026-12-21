@@ -439,7 +439,7 @@ def test_issue_producer_supplies_exact_source_to_saved_environment(client, repo,
     _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/" + branch, base, issue=True)
 
 
-def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pending=False):
+def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pending=False, *, include_ui=True):
     from auto_coder.automation_config import AutomationConfig
     from auto_coder.cloud_issue_followup import CloudFollowup, check_history
     from auto_coder.implementation_slots import ImplementationOwner
@@ -492,8 +492,9 @@ def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pen
     assert store.record_result(first, artifact.outcome, artifact.artifact_id)
     assert _finalizer(store, slots, None, None).finalize(first.record.job_id).disposition == "cannot_fix"
     old = store.get(first.record.job_id)
-    history("ui", "Explain the previous result", "Local runner unavailable")
-    assert check_history(store.path, "owner/repo", 42, old.job_id) == (THREAD_ID, ("ui", "original"))
+    if include_ui:
+        history("ui", "Explain the previous result", "Local runner unavailable")
+    assert check_history(store.path, "owner/repo", 42, old.job_id) == (THREAD_ID, ("ui", "original") if include_ui else ("original",))
     request = CloudFollowup(old.job_id, "Deliver the candidate with local checks.", ".github/workflows/product.yml::Hosted platform tests")
     retained = slots.snapshot()
     (row,) = (item for item in retained.owners if item.owner == owner)

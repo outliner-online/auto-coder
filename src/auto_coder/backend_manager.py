@@ -970,6 +970,11 @@ class BackendManager(LLMBackendManagerBase):
                         from .muse_background_observation import current_muse_job_observation
 
                         durable_job = current_muse_job_observation()
+                        if durable_job and not is_noedit and durable_job.job.kind in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION):
+                            from .cloud_pr_followup import correction_origin
+
+                            if correction_origin(durable_job.job) and (backend_name, backend_type.lower()) != (durable_job.job.backend_name, "codex-exec-cloud"):
+                                raise RuntimeError("Cloud PR correction lost its captured backend")
                         persistent_root = (
                             Path(durable_job.job.workspace_path).parent / "provider-workspaces"
                             if durable_job is not None and durable_job.job.kind in {LocalJobKind.ISSUE_IMPLEMENTATION, LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT} and backend_type.lower() == "muse" and not is_noedit
