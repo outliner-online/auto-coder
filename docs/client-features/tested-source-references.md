@@ -119,8 +119,9 @@ disjoint contiguous assignments, a 300-second estimated work budget and at
 most twenty-eight nonempty shards. There is no workflow-level `max-parallel` cap;
 GitHub schedules all planned shards subject to available runner capacity and
 account limits. The planner's partition bound is not a scheduling throttle.
-Main pushes use distinct concurrency groups per run, while deployment/channel
-mutation locks remain unchanged. New and parameterized nodes
+In `Test Source for Runtime`, a new main push requests cancellation of the
+previous active main push. Each retained run must qualify its own SHA.
+Deployment and channel mutation locks remain unchanged. New and parameterized nodes
 receive labeled positive fallback estimates and cannot disappear; even an
 indivisible 820-second case is not killed or skipped. Planning and execution
 retain Python 3.12, locked test dependencies and required browser/fixture

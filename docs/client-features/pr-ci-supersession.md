@@ -7,9 +7,13 @@ the same workflow arrives for the same pull request. Workflow identity and pull
 request number form the cancellation boundary, so runs for different workflows
 or pull requests remain independent.
 
-Push and `workflow_dispatch` invocations use the event name and unique run ID
-instead. They neither share a pull-request group nor cancel or serialize one
-another under this policy. GitHub's concurrency scheduler is arrival-based: a
+Only `Test Source for Runtime` groups pushes to `refs/heads/main` together.
+A new main push requests cancellation of the previous active main push.
+Release pushes, manual dispatches (including on main), and all other non-PR
+events keep separate groups by workflow, event name and run ID with
+cancellation disabled.
+
+GitHub's concurrency scheduler is arrival-based: a
 rerun remains attached to its original event and revision, but can supersede a
 different active invocation in the same group. Cancellation is not successful
 test evidence, and the retained run must execute its existing checks for its own

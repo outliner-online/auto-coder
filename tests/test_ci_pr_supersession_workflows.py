@@ -1,5 +1,7 @@
-"""Regression guards for pull-request-only workflow supersession (Issue #2728)."""
+"""Regression guards for workflow supersession (Issues #2728 and #3406)."""
 
+import ast
+import re
 import shlex
 from pathlib import Path
 
@@ -24,36 +26,77 @@ def _load(name: str) -> dict:
     return yaml.safe_load(WORKFLOWS[name].read_text(encoding="utf-8"))
 
 
-def _effective_group(workflow: str, event: str, *, run_id: int, pr: int | None = None) -> str:
-    """Express the two branches of the production Actions expression for its matrix oracle."""
-    suffix = f"pr-{pr}" if event == "pull_request" else f"{event}-{run_id}"
-    return f"{workflow}-{suffix}"
+def _evaluate(expression: str, context: dict):
+    """Interpret only the Actions operators used by the production concurrency rules."""
+    tree = ast.parse(expression.strip().replace("&&", " and ").replace("||", " or "), mode="eval")
+
+    def resolve(node):
+        match node:
+            case ast.Constant(value=str(value)):
+                return value
+            case ast.Attribute():
+                return context[ast.unparse(node)]
+            case ast.Compare(left=left, ops=[ast.Eq()], comparators=[right]):
+                return resolve(left).casefold() == resolve(right).casefold()
+            case ast.BoolOp(op=op, values=values):
+                for operand in values:
+                    result = resolve(operand)
+                    if bool(result) == isinstance(op, ast.Or):
+                        break
+                return result
+            case ast.Call(func=ast.Name(id="format"), args=[template, *args], keywords=[]):
+                return resolve(template).format(*(resolve(arg) for arg in args))
+            case _:
+                raise AssertionError(ast.dump(node))
+
+    return resolve(tree.body)
 
 
-def test_all_retained_production_workflows_have_pr_only_supersession() -> None:
-    """REQ-001/REQ-002: inspect every production definition, not a copied fixture."""
+def test_production_workflow_concurrency_and_permissions() -> None:
     for expected_name in WORKFLOWS:
         workflow = _load(expected_name)
         assert workflow["name"] == expected_name
-        assert workflow["concurrency"] == {
-            "group": GROUP_EXPRESSION,
-            "cancel-in-progress": CANCEL_EXPRESSION,
-        }
+        if expected_name != "Test Source for Runtime":
+            assert workflow["concurrency"] == {
+                "group": GROUP_EXPRESSION,
+                "cancel-in-progress": CANCEL_EXPRESSION,
+            }
         expected_permissions = {"contents": "read", "actions": "read"} if expected_name in {"Test Source for Runtime", "Supervisor Integration Tests"} else {"contents": "read"}
         assert workflow["permissions"] == expected_permissions
 
 
-def test_group_event_matrix_isolates_workflows_prs_and_non_pr_runs() -> None:
-    """REQ-002/REQ-004: only arrival in an identical workflow/PR group supersedes."""
-    old = _effective_group("Test Source for Runtime", "pull_request", pr=41, run_id=100)
-    newer_revision = _effective_group("Test Source for Runtime", "pull_request", pr=41, run_id=101)
-    other_pr = _effective_group("Test Source for Runtime", "pull_request", pr=42, run_id=102)
-    other_workflow = _effective_group("Browser Tests", "pull_request", pr=41, run_id=103)
-
-    assert old == newer_revision
-    assert len({old, other_pr, other_workflow}) == 3
-    assert _effective_group("Test Source for Runtime", "workflow_dispatch", run_id=201) != _effective_group("Test Source for Runtime", "workflow_dispatch", run_id=202)
-    assert _effective_group("Test Source for Runtime", "push", run_id=301) != _effective_group("Test Source for Runtime", "push", run_id=302)
+@pytest.mark.parametrize(
+    "event,ref,pr,run_id,suffix,cancel",
+    [
+        ("push", "refs/heads/main", None, 100, "push-main", True),
+        ("push", "refs/heads/main", None, 101, "push-main", True),
+        ("pull_request", "refs/pull/41/merge", 41, 102, "pr-41", True),
+        ("pull_request", "refs/pull/41/merge", 41, 103, "pr-41", True),
+        ("pull_request", "refs/pull/42/merge", 42, 104, "pr-42", True),
+        ("push", "refs/heads/release/v1", None, 105, "push-105", False),
+        ("push", "refs/heads/release/v1", None, 106, "push-106", False),
+        ("workflow_dispatch", "refs/heads/main", None, 107, "workflow_dispatch-107", False),
+        ("workflow_dispatch", "refs/heads/main", None, 108, "workflow_dispatch-108", False),
+        ("schedule", "refs/heads/main", None, 109, "schedule-109", False),
+        ("push", "refs/tags/main", None, 110, "push-110", False),
+    ],
+)
+def test_source_concurrency(event, ref, pr, run_id, suffix, cancel):
+    workflow = _load("Test Source for Runtime")
+    policy = workflow["concurrency"]
+    assert set(policy) == {"group", "cancel-in-progress"}
+    context = {
+        "github.workflow": workflow["name"],
+        "github.event_name": event,
+        "github.ref": ref,
+        "github.event.pull_request.number": pr,
+        "github.run_id": str(run_id),
+    }
+    pattern = r"\$\{\{(.*?)\}\}"
+    group = re.sub(pattern, lambda match: _evaluate(match[1], context), policy["group"])
+    assert group == f"Test Source for Runtime-{suffix}"
+    condition = re.fullmatch(pattern, policy["cancel-in-progress"])
+    assert condition and _evaluate(condition[1], context) is cancel
 
 
 def test_existing_trigger_checkout_and_check_identities_are_preserved() -> None:
