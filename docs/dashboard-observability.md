@@ -4297,6 +4297,14 @@ repair. Run `test_ordinary_webhook_races_workspace_entry` and
 `test_ordinary_ci_retirement_restart` in the recovery file below for the
 worker, SQLite checkpoint, slot and restart assertions.
 
+Same-target route supersession (#3386) emits the same deferred
+`pr.repair-delegation` stage with `reason=CI_ORIGIN_UPGRADED`, equal
+`prior_head` and `current_head`, the retired job ID and `provider_started=false`.
+The mounted detail facts show which job was released. A replayed release
+does not emit another supersession. Run
+`bash scripts/test.sh --ci-tests-only 'tests/test_cloud_pr_followup.py::test_original_thread[False-upgrade]' 'tests/test_cloud_pr_followup.py::test_original_thread[False-upgrade_restart]' tests/test_cloud_pr_followup.py::test_upgrade_refusals`
+for the ordinary controller, mounted detail, restart and send boundaries.
+
 An unavailable CI release journal uses the existing pending startup
 reconciliation obligation. It emits no new supersession or publication event.
 `test_startup_retries_unavailable_ci_release_before_slot_reconciliation` in

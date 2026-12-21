@@ -39,7 +39,8 @@ Before ordinary PR admission, the worker compares the retained head and base
 repositories, refs and SHAs with a strict live read of the same open PR. The
 candidate must agree with that read. A webhook worker must still hold the latest
 processing generation. A changed target can retire a pending CI job or a
-RUNNING job preparing its private workspace. Unchanged targets, missing evidence,
+RUNNING job preparing its private workspace. Except for the authenticated route upgrade below,
+unchanged targets, missing evidence,
 ownership conflicts and entered work remain deferred. Diagnostic text and a
 green check alone cannot establish supersession.
 
@@ -59,6 +60,24 @@ interrupted release by its recorded identity. Replaying an already released
 execution leaves a successor untouched. The current PR then follows normal CI
 and review gates. Private checkout permissions remain outside this change (#3235).
 
+## Same-target CI route upgrade (#3386)
+
+An ordinary observation can replace an original CI offer captured without
+`recovered_origin` when the current route authenticates the same backend and
+the original implementation thread. The controller checks the active Issue
+owner, publication receipts, adopted contract, native implementation request
+and answer, and the current failed checks on the same open head and base.
+A missing origin alone grants no authority. Changed targets follow #3246.
+
+The existing owner and provider-entry fences protect retirement. A start for
+the repair, a correction send or intent, conflicting thread history or uncertain
+execution blocks this upgrade. The retirement transaction preserves the old
+record and pins one successor attempt to its job, origin and branches. After
+release acknowledgement, ordinary admission can use that attempt with the
+same evidence identity. A restart can replay an interrupted release. The
+replacement must still pass ordinary routing, CI, delivery and conditional
+publication checks. No operator force or edit of the retained offer is needed.
+
 Retained attachment emits `pr.repair-delegation` with
 `effect=local-pr-repair-admission`, `admission_status=retained`, the original
 backend and job ID, and `execution_restored`. Refused attachment emits `deferred`
@@ -67,7 +86,7 @@ and the mounted dashboard regression are in `tests/test_local_pr_repair_recovery
 
 The production runner reconstructs CI repairs from the complete immutable offer, including the nested failed-check snapshot captured at admission. Terminal `CANNOT_FIX` and stale-target outcomes settle that exact edit claim and retire only its execution; lifetime ownership and normal retry authorization remain intact for a later independent PR evaluation.
 
-A settled envelope for the same head/base/failure evidence is never replayed as a contradictory offer. An ordinary evaluation reports a `deferred` admission naming the settled job, its outcome and diagnostic, and that a new head or `--only <PR> --force` is needed to retry. An explicit `--only <PR> --force` run admits a successor envelope with a deterministic, distinct operation identity (the evidence incarnation is unchanged), and repeated forced runs after further settled attempts receive further distinct identities. Current routing, CI, allowance, and competing-owner gates still apply to the successor. Coverage is in `tests/test_local_pr_repair_job.py`.
+A settled envelope for the same head/base/failure evidence is never replayed as a contradictory offer. Outside the released route upgrade, an ordinary evaluation reports a `deferred` admission naming the settled job, its outcome and diagnostic, and that a new head or `--only <PR> --force` is needed to retry. An explicit `--only <PR> --force` run admits a successor envelope with a deterministic, distinct operation identity (the evidence incarnation is unchanged), and repeated forced runs after further settled attempts receive further distinct identities. Current routing, CI, allowance, and competing-owner gates still apply to the successor. Coverage is in `tests/test_local_pr_repair_job.py`.
 
 Standalone explicit PR processing immediately drives only its accepted job through the production local runner composition. It may wait for that exact job, but it never drains unrelated retained work. Successful H2 publication durably records a repository-scoped PR invalidation before acknowledging the wake, and the handoff remains deferred until fresh PR validation establishes the post-publication outcome.
 
