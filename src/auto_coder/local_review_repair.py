@@ -90,6 +90,10 @@ class LocalReviewRepairRecord:
     publication_send_state: str = "unknown"
     review_correction_basis_json: str = ""
 
+    @property
+    def terminal_refusal(self) -> bool:
+        return self.phase == "terminal_failure" and self.reason == "local backend returned CANNOT_FIX"
+
 
 def is_reviewer_output(value: LocalReviewRepairRequest | LocalReviewRepairRecord) -> bool:
     return any(identity.startswith("review-output:") for identity in value.feedback_identities)
@@ -397,10 +401,15 @@ class LocalReviewRepairStore:
         result_sha: str = "",
         reason: str = "",
         workspace_path: str = "",
+        expected: LocalReviewRepairRecord | None = None,
     ) -> bool:
         if phase in {"superseded", "review_output_retired"}:
             return False
         with self._connect() as connection:
+            if expected is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                if self._get_record(connection, request, claim.attempt_id) != expected:
+                    return False
             cursor = connection.execute(
                 "UPDATE local_review_repair_attempts SET phase=?, result_sha=?, reason=?, workspace_path=?, "
                 "invocation_entered=CASE WHEN ?='not_started' THEN 0 ELSE invocation_entered END, updated_at=?, "
@@ -942,6 +951,11 @@ def execute_local_review_repair(
                 pass
 
 
+def _complete_recovered_refusal(authority: LocalRepairAllowanceAuthority) -> LocalReviewRepairOutcome:
+    authority.mark_completion(code_changed=False, evidence="local backend returned CANNOT_FIX")
+    return LocalReviewRepairOutcome("terminal_failure", "local backend could not correct the finding", executed=True)
+
+
 def recover_confirmed_local_review_repair(
     request: LocalReviewRepairRequest,
     response: str,
@@ -949,8 +963,10 @@ def recover_confirmed_local_review_repair(
     store: LocalReviewRepairStore,
     allowance_authority: LocalRepairAllowanceAuthority,
     publication_authorizer: Optional[Callable[[], bool]] = None,
+    disconnected: LocalReviewRepairRecord | None = None,
+    expected_tree: str = "",
 ) -> LocalReviewRepairOutcome:
-    """Finish an entered correction from its settled Muse result and worktree."""
+    """Finish an entered correction from its verified result and worktree."""
     if publication_authorizer is not None:
         try:
             if not publication_authorizer():
@@ -960,7 +976,13 @@ def recover_confirmed_local_review_repair(
     record = store.get(request)
     if is_reviewer_output(request) or (record is not None and is_reviewer_output(record)):
         return LocalReviewRepairOutcome("not_admitted", "Reviewer workspace changes are disposable")
-    if record is None or record.phase != "executing" or not record.invocation_entered or not record.workspace_path:
+    if disconnected is not None and record != disconnected:
+        return LocalReviewRepairOutcome("indeterminate", "retained correction ownership changed")
+    if disconnected is not None and disconnected.terminal_refusal and response == "CANNOT_FIX":
+        # The authenticated consumer already committed the refusal. Only the
+        # original delivered generation's completion CAS remains.
+        return _complete_recovered_refusal(allowance_authority)
+    if record is None or record.phase != ("indeterminate" if disconnected else "executing") or not record.invocation_entered or not record.workspace_path:
         return LocalReviewRepairOutcome("indeterminate", "retained correction execution is unavailable")
     worktree = Path(record.workspace_path)
     if not worktree.is_dir():
@@ -978,9 +1000,11 @@ def recover_confirmed_local_review_repair(
         return LocalReviewRepairOutcome("indeterminate", "could not inspect retained corrective output")
     claim = LocalReviewRepairClaim(True, record.phase, record.attempt_id, record.incarnation)
     if response.strip() == "CANNOT_FIX":
-        store.transition(request, claim, "terminal_failure", reason="local backend returned CANNOT_FIX")
-        allowance_authority.mark_completion(code_changed=False, evidence="local backend returned CANNOT_FIX")
-        return LocalReviewRepairOutcome("terminal_failure", "local backend could not correct the finding", executed=True)
+        if not store.transition(request, claim, "terminal_failure", reason="local backend returned CANNOT_FIX", expected=disconnected):
+            return LocalReviewRepairOutcome("indeterminate", "retained refusal lost ownership")
+        return _complete_recovered_refusal(allowance_authority)
+    if disconnected and (not expected_tree or not status.stdout.strip()):
+        return LocalReviewRepairOutcome("indeterminate", "missing verified Cloud changes")
     if not status.stdout.strip():
         store.transition(request, claim, "completed_no_change", result_sha=request.head_sha)
         allowance_authority.mark_completion(code_changed=False, evidence="local correction completed with no change")
@@ -992,6 +1016,11 @@ def recover_confirmed_local_review_repair(
     stage = subprocess.run(["git", "add", "-A"], cwd=worktree, capture_output=True, text=True)
     if stage.returncode != 0:
         return LocalReviewRepairOutcome("indeterminate", f"corrective output could not be staged: {stage.stderr}")
+    if expected_tree:
+        from .codex_exec_cloud_push import _git
+
+        if _git(worktree, "write-tree") != expected_tree or _git(worktree, "rev-parse", "HEAD") != request.head_sha:
+            return LocalReviewRepairOutcome("indeterminate", "recovered Cloud changes no longer match staging")
     commit = git_commit_with_retry(f"Fix unresolved review findings for PR #{request.pr_number}", cwd=str(worktree))
     if not commit.success:
         return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after recovery: {commit.stderr}")
@@ -1002,7 +1031,9 @@ def recover_confirmed_local_review_repair(
         text=True,
         check=True,
     ).stdout.strip()
-    if not store.transition(request, claim, "publication_pending", result_sha=result_sha):
+    if expected_tree and _git(worktree, "show", "-s", "--format=%T %P", result_sha) != f"{expected_tree} {request.head_sha}":
+        return LocalReviewRepairOutcome("indeterminate", "recovered commit differs from verified Cloud delivery")
+    if not store.transition(request, claim, "publication_pending", result_sha=result_sha, expected=disconnected):
         return LocalReviewRepairOutcome("publication_pending", "candidate checkpoint lost ownership; no push was started", executed=True)
     pending = store.get(request)
     if pending is None:

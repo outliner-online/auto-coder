@@ -7,7 +7,7 @@ import threading
 from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore
@@ -24,6 +24,9 @@ from .local_review_repair import (
 )
 from .muse_background_observation import bind_muse_job_observation
 from .review_feedback_marker import is_adjudication_feedback
+
+if TYPE_CHECKING:
+    from .cloud_pr_followup import PendingCorrection
 
 ExecutorFactory = Callable[[str, LocalReviewRepairRequest], Callable[[LocalReviewRepairRequest, str], str]]
 _recovered_provider_authority: ContextVar[Callable[[], bool] | None] = ContextVar("recovered_correction_provider_authority", default=None)
@@ -181,7 +184,7 @@ class PRCorrectionJobAdapter:
                 self._executors[job.job_id] = executor
         return authorized
 
-    def _authority_is_current(self, job: LocalJobRecord, *, admitted_recovery: bool = False, prepared_provider: bool = False) -> bool:
+    def _authority_is_current(self, job: LocalJobRecord, *, admitted_recovery: bool = False, prepared_provider: bool = False, disconnected: bool = False) -> bool:
         from .managed_implementation_contract import ManagedImplementationContracts
 
         request = self._request(job)
@@ -245,12 +248,12 @@ class PRCorrectionJobAdapter:
             return False
         repair = LocalReviewRepairStore(local_review_repair_db_path(request.repository)).get(request)
         generation = RepairAllowanceLedger().get_snapshot("https://api.github.com", request.repository, request.pr_number).get_outstanding_generation()
-        invocation_matches = bool(repair and repair.local_job_id == job.job_id and (repair.invocation_entered if admitted_recovery or prepared_provider else not repair.invocation_entered))
+        invocation_matches = bool(repair and repair.local_job_id == job.job_id and (repair.invocation_entered if admitted_recovery or prepared_provider or disconnected else not repair.invocation_entered))
         if prepared_provider:
             current_job = self.job_store.get(job.job_id)
             if repair is None or repair.phase != "executing" or current_job is None or (current_job.state, current_job.execution_incarnation, current_job.runner_owner) != (LocalJobState.RUNNING, job.execution_incarnation, job.runner_owner):
                 return False
-        expected_state = GenerationLifecycleState.CONFIRMED_DELIVERED if prepared_provider else GenerationLifecycleState.RESERVED
+        expected_state = GenerationLifecycleState.CONFIRMED_DELIVERED if prepared_provider or disconnected else GenerationLifecycleState.RESERVED
         return bool(invocation_matches and generation and generation.lifecycle_state is expected_state and generation.generation_id == job.owner_generation and generation.bundle_reference == request.attempt_id)
 
     def authorize_recovery(self, job: LocalJobRecord) -> bool:
@@ -391,3 +394,133 @@ class PRCorrectionJobAdapter:
             return None
         result = InvocationOutcome.FAILED if outcome.phase == "indeterminate" else InvocationOutcome.COMPLETED
         return LocalJobExecutionResult(result, json.dumps(asdict(outcome), sort_keys=True), outcome.reason)
+
+
+def recover_disconnected_review(repository: str, number: int, github, pending: PendingCorrection) -> LocalReviewRepairOutcome | None:
+    """Serialize both first recovery and receipt consumption across restarts."""
+    from .runtime_locks import ensure_lock_directory, file_lock, lock_path
+
+    jobs = LocalJobStore()
+    path = lock_path(repository, jobs.path, "cloud-review", pending.job_id)
+    ensure_lock_directory(path)
+    with file_lock(path, reentrant=False):
+        return _consume_disconnected_review(jobs, repository, number, github, pending)
+
+
+def _consume_disconnected_review(jobs: LocalJobStore, repository: str, number: int, github, pending: PendingCorrection) -> LocalReviewRepairOutcome | None:
+    import hashlib
+
+    from .cloud_pr_followup import PendingCorrection, correction_authorized, recover_correction
+    from .codex_exec_cloud_edits import apply_cloud_edit
+    from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudStartReceipt, cloud_disconnect
+    from .codex_exec_cloud_push import CloudDelivery, _git
+    from .muse_background_observation import MuseJobObservationContext
+    from .worktree_utils import get_current_local_workspace, isolated_local_llm_worktree
+
+    with jobs._operation_connection() as db:
+        rows = db.execute(
+            "SELECT s.job_id,s.execution_id,s.origin,s.thread_id,s.prior_turns,s.request_sha256,s.native_turn FROM cloud_pr_sends s " "JOIN local_jobs j ON j.job_id=s.job_id WHERE j.repository=? AND j.target_number=? AND (s.native_turn IS NULL OR s.job_id=?) LIMIT 2",
+            (repository, number, pending.job_id),
+        ).fetchall()
+        if len(rows) != 1 or PendingCorrection(*rows[0]) != pending:
+            return None
+        start = db.execute("SELECT * FROM codex_cloud_starts WHERE execution_id=?", (pending.execution,)).fetchone()
+    job = jobs.get(pending.job_id)
+    if not start or not job or job.kind != LocalJobKind.PR_REVIEW_CORRECTION or job.cloud_edit_transport != "push" or not job.provider_entered or job.invocation_outcome != InvocationOutcome.FAILED or job.state not in (LocalJobState.DOWNSTREAM_EFFECTS_PENDING, LocalJobState.SETTLED):
+        return None
+    adapter = PRCorrectionJobAdapter(github, build_captured_executor, jobs)
+    request = adapter._request(job)
+    offer = LocalJobOffer(job.kind, repository, number, request.attempt_id, job.backend_name, job.invocation_input, adopted_specification_id=request.adopted_specification_id)
+    if not request.recovered_origin.startswith("cloud-publication:") or (offer.job_id, offer.input_identity, request.repository, request.pr_number, request.head_sha, request.head_ref, request.head_repository) != (
+        job.job_id,
+        job.input_identity,
+        repository,
+        number,
+        job.source_commit,
+        job.source_ref,
+        repository,
+    ):
+        return None
+    artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
+    if not artifact or artifact.outcome != InvocationOutcome.FAILED or artifact.artifact_id != job.result_reference or hashlib.sha256(json.dumps([job.job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":")).encode()).hexdigest() != artifact.artifact_id:
+        return None
+    result = json.loads(artifact.output)
+    repairs = LocalReviewRepairStore(local_review_repair_db_path(repository))
+    record = repairs.get(request)
+    if not record:
+        return None
+    prefix = "codex exec --cloud failed (exit 1): "
+    identity = CloudInvocationIdentity(*start[:9])
+    suffix = "; " + CloudStartReceipt(identity, pending.thread, "observed").conclusion()
+    # The terminal transition clears the workspace and replaces the disconnect
+    # reason. The original failed invocation artifact still proves that reason.
+    terminal = record.terminal_refusal
+    if not isinstance(result, dict) or not isinstance(result.get("reason"), str):
+        return None
+    reason = result["reason"].removeprefix("local backend outcome is indeterminate: ")
+    if (
+        (terminal and (not pending.native_turn or record.workspace_path or record.pre_push_evidence_json))
+        or (not terminal and (record.phase != "indeterminate" or record.reason != reason or record.workspace_path != job.workspace_path))
+        or not record.invocation_entered
+        or record.publication_started
+        or record.result_sha
+        or record.publication_send_state != "not_entered"
+        or (record.local_job_id, record.head_sha, record.head_ref, record.expected_push_url, record.feedback_identities) != (job.job_id, job.source_commit, job.source_ref, request.expected_push_url, request.feedback_identities)
+        or job.owner_incarnation != job.upstream_incarnation
+        or job.upstream_incarnation != f"{record.incarnation}:{job.owner_generation}"
+        or result != asdict(LocalReviewRepairOutcome("indeterminate", f"local backend outcome is indeterminate: {reason}", executed=True))
+        or not reason.startswith(prefix)
+        or not reason.endswith(suffix)
+        or not cloud_disconnect(reason.removeprefix(prefix).removesuffix(suffix))
+    ):
+        return None
+    ledger = RepairAllowanceLedger()
+    snapshot = ledger.get_snapshot("https://api.github.com", repository, number)
+    authority = LocalRepairAllowanceAuthority(ledger, request, job.owner_generation or "", snapshot.epoch)
+
+    def current(_job):
+        return repairs.get(request) == record and jobs.get(job.job_id) == job and jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation) == artifact and adapter._authority_is_current(job, disconnected=True)
+
+    managed = MuseJobObservationContext(jobs, job, job.runner_owner, current)
+    if not correction_authorized(managed, pending):
+        return None
+    if terminal:
+        generation = snapshot.get_outstanding_generation()
+        if not generation or generation.owning_identity != "local-review-repair" or set(generation.covered_blocker_ids) != set(request.feedback_identities):
+            return None
+        if recover_correction(managed, identity, pending) != "CANNOT_FIX":
+            return None
+        return recover_confirmed_local_review_repair(request, "CANNOT_FIX", store=repairs, allowance_authority=authority, publication_authorizer=lambda: adapter._publication_allowed(request), disconnected=record)
+    root = Path(record.workspace_path)
+    if root.is_symlink() or root.parent.is_symlink():
+        return None
+    dirty = bool(_git(root, "status", "--porcelain", "--untracked-files=all"))
+    if dirty and not pending.native_turn:
+        return None
+    with isolated_local_llm_worktree(root):
+        binding = get_current_local_workspace()
+        if not binding:
+            return None
+        delivery = CloudDelivery.for_execution(managed, binding, pending.execution)
+
+        expected_tree = ""
+
+        def prepare(answer: str) -> None:
+            nonlocal expected_tree
+            if answer == "CANNOT_FIX":
+                if dirty:
+                    raise ValueError("Refused correction has unexpected edits")
+                delivery.verify()
+            else:
+                pushed = delivery.fetch(answer)
+                expected_tree = _git(binding.workspace, "rev-parse", pushed[0] + "^{tree}")
+                if dirty:
+                    # Only the exact prior handoff can survive a consumer crash.
+                    _git(binding.workspace, "add", "-A")
+                    if _git(binding.workspace, "write-tree") != expected_tree:
+                        raise ValueError("Retained Cloud workspace differs from the staged edit")
+                else:
+                    apply_cloud_edit(binding.workspace, job.source_commit, answer, pushed=pushed)
+
+        answer = recover_correction(managed, identity, pending, prepare=prepare)
+    return recover_confirmed_local_review_repair(request, answer, store=repairs, allowance_authority=authority, publication_authorizer=lambda: adapter._publication_allowed(request), disconnected=record, expected_tree=expected_tree)

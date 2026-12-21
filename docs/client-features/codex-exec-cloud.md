@@ -110,7 +110,7 @@ The controller checks the exact tip again in the joint fetch of source and
 staging and in the remote readback before materializing the candidate.
 The finalizer rechecks before new commit, push and PR effects. A missing
 or changed tip blocks new effects without clearing prior dispatch receipts.
-Late native history is diagnostic only and cannot authorize publication.
+For Issue pushes, late native history is diagnostic only and cannot authorize publication.
 CI and review corrections still require the exact fetched tip. In all cases the agent verifies detached HEAD against the bound SHA
 before editing. Later commands stay in that scratch checkout.
 Mismatch or denial stops the turn
@@ -178,7 +178,9 @@ apply commands are not used.
 ## Disconnected streams
 
 Read-only and patch submissions include a fresh random marker on stdin.
-Managed push edits keep their original exit and delivery requirements.
+Issue pushes keep their original exit and delivery requirements. Same-thread
+PR corrections use the separate [intent checks](#ordinary-pr-corrections-on-the-implementation-thread)
+below. The following endpoint policy applies to read-only and patch submissions.
 Only the known
 Cloud stream disconnect on exit 1 after local completion and a durable start
 can trigger read-only history recovery. This uses the existing private Codex
@@ -608,6 +610,52 @@ restart. Never retry by creating a thread or rerunning the Issue. A confirmed
 turn must match the request and answer. Normal staged delivery verification,
 existing-branch publication, independent checks, review and merge gates still
 apply. A queue receipt or thread start alone proves no repair.
+
+After a settled stream disconnect, a same-thread correction can recover
+the answer from authenticated history. If the runner already recorded a
+failed review invocation, ordinary unresolved-review processing can recheck
+that indeterminate attempt after restart. It verifies the original job,
+publication, review claim, allowance, feedback, workspace and current PR
+authority again. The controller never sends another instruction to recover
+an answer.
+
+The complete list of at most four completed turns must extend the retained
+prefix by exactly one. The controller reads up to six pages of 50 items
+for that turn, checks the exact request SHA-256 and reserved staging ref,
+and requires a unique final answer and stable turn list. Changed ownership,
+incomplete or conflicting evidence, and access failures leave the send
+unconfirmed. A single transaction fills the empty native turn and records
+the native answer in `cloud_pr_recoveries`. Prior invocation results and
+wake receipts remain intact.
+
+For a late review result the same transaction binds the receipt to its
+request, execution, owner, original head and failed result. If the consumer
+stops before local settlement, the next ordinary review pass reopens the
+indeterminate attempt under a per-job lock. It verifies that binding and
+current authority without another Codex history read or send. A missing
+or changed binding cannot authorize settlement. A clean workspace can
+receive the verified staged edit again. A workspace with changes must
+already reproduce the exact staged tree. The controller checks the tree
+and parent before publication and conditionally advances the original
+repair record. A publication checkpoint ends this receipt consumption path.
+The existing Git send and readback rules still apply.
+
+If a verified `CANNOT_FIX` reaches `terminal_failure` before the allowance
+write completes, the next ordinary pass verifies the retained refusal,
+failed invocation, original HEAD, owner and feedback again. Only the matching
+`CONFIRMED_DELIVERED` generation can advance to `PENDING_REVALIDATION`
+with no code change. This step leaves the terminal record intact and
+requires no workspace, native history read, send or publication. A settled
+completion cannot be applied twice.
+
+CI has a separate runner checkpoint. Its native receipt alone cannot replace
+the focused correction result, execution evidence or workspace manifest.
+Only the CI result and publication paths may advance that job.
+
+`CANNOT_FIX` ends the correction as a terminal failure without publication.
+A pushed answer still requires exact ref, commit and parent verification,
+private workspace handoff and the expected-head lease. A published correction
+awaits independent validation. Recovery grants no approval or merge authority.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py`
 for synthetic Git publications, reopened controller stores and controlled

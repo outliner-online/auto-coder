@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -273,7 +274,7 @@ class CodexExecCloudClient(LLMClientBase):
                     base=base,
                 )
             history = claim_correction(delivery, identity, payload)
-        observer = CloudStartObserver(store, identity, allow_recovery=delivery is None)
+        observer = CloudStartObserver(store, identity, allow_recovery=delivery is None or bool(correction))
         self._progress = store, identity.execution_id
         result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides, stdout_observer=observer)
         try:
@@ -289,6 +290,7 @@ class CodexExecCloudClient(LLMClientBase):
         try:
             thread = thread_uuid(receipt.thread_id)
             message = None
+            recovered_correction = False
             process = result.process_observation
             if (
                 observer.allow_recovery
@@ -309,7 +311,15 @@ class CodexExecCloudClient(LLMClientBase):
                     from .codex_exec_cloud_history import recover
 
                     if store.read(identity.execution_id, owner=identity) == receipt:
-                        recovered = recover(thread, payload, session_id is not None)
+                        if correction:
+                            from .cloud_pr_followup import PendingCorrection, recover_correction
+
+                            assert managed
+                            pending = PendingCorrection(identity.job_id, identity.execution_id, correction.split(":", 2)[2], thread, json.dumps(history), hashlib.sha256(payload.encode()).hexdigest())
+                            recovered: str | None = recover_correction(managed, identity, pending)
+                            recovered_correction = True
+                        else:
+                            recovered = recover(thread, payload, session_id is not None)
                         if recovered and store.read(identity.execution_id, owner=identity) == receipt:
                             message = recovered
                 except Exception:
@@ -329,7 +339,8 @@ class CodexExecCloudClient(LLMClientBase):
             assert managed
             confirm_turn(store, identity, history, payload, turn.message, managed.job.cloud_hosted_check or "none")
         if correction:
-            confirm_correction(store, identity, history, payload, turn.message, ci=ci_correction)
+            if not recovered_correction:
+                confirm_correction(store, identity, history, payload, turn.message, ci=ci_correction)
             if ci_correction and turn.message == "NO_CHANGE":
                 assert delivery
                 delivery.verify()

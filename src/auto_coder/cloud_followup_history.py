@@ -1,9 +1,10 @@
-"""Bounded native evidence for one managed Issue follow-up.
+"""Bounded native evidence for managed Issue and PR follow-ups.
 
 Use #3237's authenticated history types, never its newest-turn recovery policy.
 Only this adapter needs the command fields from rust-v0.175.0 item_wire.rs.
 """
 
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -54,7 +55,7 @@ def _turn_ids(read: Read, thread: str) -> tuple[str, ...]:
     return ids
 
 
-def _turn(read: Read, thread: str, key: str, expected: str | None) -> NativeTurn | None:
+def _turn(read: Read, thread: str, key: str, expected: str | None, request_sha256: str = "") -> NativeTurn | None:
     cursor = ""
     cursors: set[str] = set()
     seen: set[str] = set()
@@ -80,7 +81,7 @@ def _turn(read: Read, thread: str, key: str, expected: str | None) -> NativeTurn
                 if "user" not in item or len(inputs) != 1 or not inputs[0].text.text:
                     raise ValueError("Missing exact native user request")
                 prompt = inputs[0].text.text
-                if expected is not None and prompt != expected:
+                if (expected is not None and prompt != expected) or (request_sha256 and hashlib.sha256(prompt.encode()).hexdigest() != request_sha256):
                     return None
                 identity = item.user.id
             elif "user" in item:
@@ -113,9 +114,9 @@ def _turn(read: Read, thread: str, key: str, expected: str | None) -> NativeTurn
     raise ValueError("Final answer unavailable within bounded native history")
 
 
-def read_history(thread: str, *, before: tuple[str, ...] = (), expected: str | None = None, retained_turn: str = "") -> tuple[tuple[str, ...], str, NativeTurn]:
+def read_history(thread: str, *, before: tuple[str, ...] = (), expected: str | None = None, retained_turn: str = "", request_sha256: str = "") -> tuple[tuple[str, ...], str, NativeTurn]:
     """Pin the original turn, a recorded continuation, or one new matching request."""
-    if not thread_uuid(thread) or bool(before) != bool(expected) or (retained_turn and before):
+    if not thread_uuid(thread) or bool(before) != bool(expected or request_sha256) or (retained_turn and before) or (request_sha256 and expected is not None):
         raise ValueError("Missing native follow-up identity")
     try:
         metadata = history._metadata()
@@ -129,6 +130,8 @@ def read_history(thread: str, *, before: tuple[str, ...] = (), expected: str | N
             ids = _turn_ids(read, thread)
             if not before and len(ids) >= _MAX_TURNS:
                 raise ValueError("No room for fresh evidence within the turn bound")
+            if request_sha256 and ids[1:] != before:
+                raise ValueError("Expected exactly one new correction")
             if before and ids[-len(before) :] != before:
                 raise ValueError("Prior native history changed")
             # A fresh start created the original thread. Ignore historical UI
@@ -138,7 +141,7 @@ def read_history(thread: str, *, before: tuple[str, ...] = (), expected: str | N
                 if retained_turn not in ids:
                     raise ValueError("Recorded continuation is absent")
                 candidates = (retained_turn,)
-            matches = [(key, turn) for key in candidates if (turn := _turn(read, thread, key, expected)) is not None]
+            matches = [(key, turn) for key in candidates if (turn := _turn(read, thread, key, expected, request_sha256)) is not None]
             if len(matches) != 1 or _turn_ids(read, thread) != ids:
                 raise ValueError("Missing or ambiguous matching native turn")
             key, turn = matches[0]

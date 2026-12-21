@@ -6,12 +6,15 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import astuple, dataclass
 
 from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, thread_uuid
 from .codex_exec_cloud_push import CloudDelivery, staging_ref
 from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobStore, default_local_job_db_path
+from .muse_background_observation import MuseJobObservationContext
 
 
 def has_unbound_publication(repository: str, number: int) -> bool:
@@ -52,7 +55,29 @@ def _start(db: sqlite3.Connection, source: LocalJobRecord, requested: str = "") 
     return execution, thread
 
 
-def _chain(db: sqlite3.Connection, source: LocalJobRecord, old: LocalJobRecord | None) -> _ThreadHistory:
+@dataclass(frozen=True)
+class PendingCorrection:
+    job_id: str
+    execution: str
+    origin: str
+    thread: str
+    prior: str
+    digest: str
+    native_turn: str | None = None
+
+
+class UnconfirmedCorrection(ValueError):
+    def __init__(self, intent: PendingCorrection):
+        super().__init__("Unconfirmed or conflicting Cloud correction. Reconcile without resending")
+        self.intent = intent
+
+
+# Only publication revalidation for this exact send may inspect its prefix.
+# Admission and claim_correction always require the entire confirmed chain.
+_revalidating: ContextVar[PendingCorrection | None] = ContextVar("cloud_correction_revalidation", default=None)
+
+
+def _chain(db: sqlite3.Connection, source: LocalJobRecord, old: LocalJobRecord | None, pending: PendingCorrection | None = None) -> _ThreadHistory:
     original = old or source
     execution, thread = _start(db, original)
     original_ref = staging_ref(original, execution)
@@ -75,16 +100,28 @@ def _chain(db: sqlite3.Connection, source: LocalJobRecord, old: LocalJobRecord |
         turns.insert(0, continuation)
     starts = 2 if old else 1
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_pr_sends'").fetchone():
-        for job, run, origin, prior, turn in db.execute("SELECT job_id,execution_id,origin,prior_turns,native_turn FROM cloud_pr_sends WHERE thread_id=? ORDER BY rowid", (thread,)):
-            if origin != source.job_id or not turn or not db.execute("SELECT 1 FROM codex_cloud_starts WHERE job_id=? AND execution_id=? AND requested_thread=? AND thread_id=? AND status='observed'", (job, run, thread, thread)).fetchone():
+        found = False
+        for job, run, origin, prior, turn, digest_sent in db.execute("SELECT job_id,execution_id,origin,prior_turns,native_turn,request_sha256 FROM cloud_pr_sends WHERE thread_id=? ORDER BY rowid", (thread,)):
+            intent = PendingCorrection(job, run, origin, thread, prior, digest_sent, turn)
+            current = pending == intent
+            if found or origin != source.job_id or not db.execute("SELECT 1 FROM codex_cloud_starts WHERE job_id=? AND execution_id=? AND requested_thread=? AND thread_id=? AND status='observed'", (job, run, thread, thread)).fetchone():
                 raise ValueError("Unconfirmed or conflicting Cloud correction. Reconcile without resending")
             previous = json.loads(prior)
             if not turns and len(previous) == 1:
                 turns = previous
             if turns != previous or turn in turns:
                 raise ValueError("Cloud correction history changed")
-            turns.insert(0, turn)
+            if turn is None and pending is None:
+                raise UnconfirmedCorrection(intent)
+            if current:
+                found = True
+            elif turn:
+                turns.insert(0, turn)
+            else:
+                raise ValueError("Missing native correction identity")
             starts += 1
+        if pending and not found:
+            raise ValueError("Cloud correction intent changed")
     count = db.execute("SELECT COUNT(*) FROM codex_cloud_starts WHERE thread_id=? OR requested_thread=?", (thread, thread)).fetchone()[0]
     if count != starts:
         raise ValueError("Cloud implementation thread has conflicting work")
@@ -95,7 +132,7 @@ def publication_origin(store: LocalJobStore, source: LocalJobRecord) -> str:
     old = _predecessor(store, source)
     with store._operation_connection() as db:
         db.execute("BEGIN")
-        thread = _chain(db, source, old).thread
+        thread = _chain(db, source, old, _revalidating.get()).thread
     return f"cloud-publication:{thread}:{source.job_id}"
 
 
@@ -283,6 +320,7 @@ def confirm_correction(store: CloudProgressStore, identity: CloudInvocationIdent
 
 def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: int, published: str, head: str, *, github, ci: bool) -> None:
     """Connect publication to HEAD through the two controller publication journals."""
+    from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
     from .local_job_workspace_cleanup import authenticated_successful_disposition
     from .local_review_repair import LocalReviewRepairStore, local_review_repair_db_path
     from .pr_correction_job import PRCorrectionJobAdapter
@@ -303,6 +341,14 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
         advances[parent] = receipt[1].removeprefix("published:")
     with store._operation_connection() as db:
         reviews = db.execute("SELECT job_id FROM local_jobs WHERE repository=? AND target_number=? AND kind=? AND provider_entered=1 LIMIT 251", (repository, number, LocalJobKind.PR_REVIEW_CORRECTION.value)).fetchall()
+        # A committed late receipt can precede workspace handoff or local
+        # settlement, including the final allowance write after a refusal.
+        retained = {}
+        if not ci and db.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_pr_recoveries'").fetchone():
+            rows = db.execute("SELECT s.job_id,s.execution_id,s.origin,s.thread_id,s.prior_turns,s.request_sha256,s.native_turn " "FROM cloud_pr_sends s JOIN cloud_pr_recoveries r ON r.job_id=s.job_id " "WHERE s.origin=? AND s.native_turn IS NOT NULL LIMIT 5", (source.job_id,)).fetchall()
+            if len(rows) > 4:
+                raise ValueError("Excessive recovered Cloud turns")
+            retained = {row[0]: PendingCorrection(*row) for row in rows}
     if len(reviews) > 250:
         raise ValueError("Excessive review correction history")
     for (job_id,) in reviews:
@@ -311,6 +357,13 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
             raise ValueError("Review correction disappeared")
         request = PRCorrectionJobAdapter._request(job)
         review = LocalReviewRepairStore(local_review_repair_db_path(repository)).get(request)
+        if review and job_id in retained and _revalidating.get() != retained[job_id]:
+            if review.phase == "indeterminate":
+                raise UnconfirmedCorrection(retained[job_id])
+            if review.terminal_refusal:
+                generation = RepairAllowanceLedger().get_snapshot("https://api.github.com", repository, number).get_outstanding_generation()
+                if generation and generation.lifecycle_state is GenerationLifecycleState.CONFIRMED_DELIVERED and generation.generation_id == job.owner_generation and generation.bundle_reference == request.attempt_id:
+                    raise UnconfirmedCorrection(retained[job_id])
         if not review or not review.result_sha or review.result_sha == review.head_sha:
             continue
         if (
@@ -333,3 +386,103 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
             github.require_pr_publication_descendant_strict(repository, source_head, parent)
     elif advances or published != head:
         raise ValueError("Cloud PR head lacks exact controller publication history")
+
+
+def correction_authorized(managed: MuseJobObservationContext, pending: PendingCorrection) -> bool:
+    """Recheck the original route without admitting any additional sends."""
+    token = _revalidating.set(pending)
+    try:
+        return managed.authorize_entry is not None and managed.authorize_entry(managed.job)
+    finally:
+        _revalidating.reset(token)
+
+
+def recover_correction(managed: MuseJobObservationContext, identity: CloudInvocationIdentity, pending: PendingCorrection, *, prepare: Callable[[str], None] | None = None) -> str:
+    """Confirm one disconnected send, never a newest-turn guess or a new send."""
+    from .cloud_followup_history import read_history
+
+    job = managed.job
+    store = managed.store
+    source = store.get(pending.origin)
+    if not source or source.repository != job.repository or source.backend_name != job.backend_name or source.diagnostic != f"pr:{job.target_number}" or correction_origin(job) != f"cloud-publication:{pending.thread}:{source.job_id}":
+        raise ValueError("Cloud correction publication changed")
+    old = _predecessor(store, source)
+
+    def check(db: sqlite3.Connection) -> tuple[str, ...]:
+        for record in (job, source, old):
+            if record is None:
+                continue
+            row = db.execute("SELECT * FROM local_jobs WHERE job_id=?", (record.job_id,)).fetchone()
+            if not row or store._record(row) != record:
+                raise ValueError("Cloud correction owner changed")
+        rows = db.execute("SELECT * FROM codex_cloud_starts WHERE job_id=?", (job.job_id,)).fetchall()
+        if len(rows) != 1 or CloudInvocationIdentity(*rows[0][:9]) != identity or rows[0][9:] != (pending.thread, "observed"):
+            raise ValueError("Cloud correction start changed")
+        if (
+            not all((identity.workspace, identity.invocation_id, pending.execution, job.runner_owner, job.execution_incarnation))
+            or pending.job_id != job.job_id
+            or (identity.job_id, identity.repository, identity.target_number, identity.execution_incarnation, identity.executor_token, identity.requested_thread, identity.execution_id)
+            != (job.job_id, job.repository, job.target_number, job.execution_incarnation, job.runner_owner, pending.thread, pending.execution)
+        ):
+            raise ValueError("Cloud correction invocation changed")
+        chain = _chain(db, source, old, pending)
+        if not chain.turns or chain.thread != pending.thread or json.dumps(chain.turns) != pending.prior:
+            raise ValueError("Cloud correction prefix changed")
+        return chain.turns
+
+    def seal(turn: str, answer: str) -> str:
+        material = [astuple(identity), astuple(pending)[:-1], job.owner_incarnation, job.owner_generation, job.source_commit, job.result_reference, turn, answer]
+        return hashlib.sha256(json.dumps(material, separators=(",", ":")).encode()).hexdigest()
+
+    def retained_answer(db: sqlite3.Connection) -> str | None:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_pr_recoveries'").fetchone():
+            if pending.native_turn is not None:
+                raise ValueError("Missing Cloud recovery table")
+            return None
+        row = db.execute("SELECT execution_id,native_turn,answer FROM cloud_pr_recoveries WHERE job_id=?", (job.job_id,)).fetchone()
+        if pending.native_turn is None and row is None:
+            return None
+        if not pending.native_turn or not row or row[:2] != (pending.execution, pending.native_turn):
+            raise ValueError("Cloud recovery receipt disagrees with intent")
+        binding = db.execute("SELECT digest FROM cloud_pr_review_receipts WHERE job_id=?", (job.job_id,)).fetchone()
+        if not binding or binding[0] != seal(row[1], row[2]):
+            raise ValueError("Cloud recovery binding changed")
+        return str(row[2])
+
+    with store._operation_connection() as db:
+        db.execute("BEGIN")
+        before = check(db)
+        retained = retained_answer(db)
+    if retained is None:
+        _, turn, result = read_history(pending.thread, before=before, request_sha256=pending.digest)
+        answer = result.answer
+        if result.refused or staging_ref(job, pending.execution) not in result.request:
+            raise ValueError("Cloud correction lacks matching staging authority")
+    else:
+        answer = retained
+    if answer != "CANNOT_FIX" and not (job.kind == LocalJobKind.PR_CI_FAILURE and answer == "NO_CHANGE"):
+        CloudDelivery.parse_receipt(answer)
+    if prepare:
+        if store.get(job.job_id) != job:
+            raise ValueError("Cloud correction owner changed")
+        prepare(answer)
+    if not correction_authorized(managed, pending):
+        raise ValueError("Cloud correction authority changed")
+    if follows_pr_head(job):
+        _verify_ci_owner(store, job, source)
+    with store._operation_connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        check(db)
+        if retained_answer(db) != retained:
+            raise ValueError("Cloud recovery changed while verifying delivery")
+        if retained is not None:
+            return retained
+        if db.execute("UPDATE cloud_pr_sends SET native_turn=? WHERE job_id=? AND execution_id=? AND native_turn IS NULL", (turn, job.job_id, pending.execution)).rowcount != 1:
+            raise ValueError("Cloud correction was already recovered")
+        db.execute("""CREATE TABLE IF NOT EXISTS cloud_pr_recoveries(
+            job_id TEXT PRIMARY KEY, execution_id TEXT UNIQUE NOT NULL, native_turn TEXT NOT NULL, answer TEXT NOT NULL)""")
+        db.execute("INSERT INTO cloud_pr_recoveries VALUES (?,?,?,?)", (job.job_id, pending.execution, turn, answer))
+        if prepare is not None:
+            db.execute("CREATE TABLE IF NOT EXISTS cloud_pr_review_receipts(job_id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+            db.execute("INSERT INTO cloud_pr_review_receipts VALUES (?,?)", (job.job_id, seal(turn, answer)))
+    return answer

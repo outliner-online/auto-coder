@@ -13,9 +13,11 @@ from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.implementation_slots import ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
 from auto_coder.local_execution_boundary import get_current_local_execution_boundary
-from auto_coder.local_job_handoff import LocalJobKind, LocalJobStore
+from auto_coder.local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
+from auto_coder.local_review_repair import LocalReviewRepairStore, local_review_repair_db_path
 from auto_coder.muse_background_observation import bind_muse_job_observation
+from auto_coder.pr_correction_job import PRCorrectionJobAdapter
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
 from auto_coder.pr_repair_dispatch import RepairKind
 from auto_coder.utils import CommandExecutor
@@ -224,15 +226,40 @@ def upgraded_observation(fixture):
         return result
 
 
+def stage_correction(fixture, head):
+    source = fixture.case.record
+    remote = fixture.case.remote
+    scratch = fixture.root
+    git(scratch, "fetch", "origin", source.work_branch)
+    if fixture.queued:
+        git(scratch, "fetch", str(remote), head)
+    git(scratch, "read-tree", head)
+    (scratch / "value.txt").write_text("corrected fixture value\n")
+    git(scratch, "add", "value.txt")
+    staged = git(scratch, "commit-tree", git(scratch, "write-tree"), "-p", head, "-m", "fixture delivery")
+    git(fixture.case.remote, "fetch", str(scratch), staged)
+    return staged
+
+
+def disconnect(observer):
+    output = replace(_result(THREAD, START), success=False, returncode=1, stderr="app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.")
+    observer.settled_disconnect = observer.allow_recovery
+    return output
+
+
 @pytest.mark.parametrize(
     "published,kind",
     [(False, kind) for kind in ("upgrade", "upgrade_counters", "upgrade_restart", "review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
     + [(True, kind) for kind in ("ci", "review", "unknown", "busy", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal")]
-    + [("ui", "review"), ("queued", "ci")],
+    + [("ui", "review"), ("queued", "ci"), (False, "disconnected_ci"), (False, "disconnected_ci_lost_owner")],
     indirect=["published"],
 )
 def test_original_thread(published, monkeypatch, kind):
     fixture = published
+    lost_after_send = kind == "disconnected_ci_lost_owner"
+    disconnected = kind == "disconnected_ci" or lost_after_send
+    if disconnected:
+        kind = "ci"
     source = fixture.case.record
     head = fixture.native.pr["head"]["sha"]
     tested = head
@@ -249,15 +276,7 @@ def test_original_thread(published, monkeypatch, kind):
     with fixture.store._connect() as db:
         db.execute("INSERT INTO codex_cloud_starts VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("prior", "other", "/prior", "prior-repair", "owner/repo", 91, "prior", "other", "", "55555555-5555-5555-5555-555555555555", "observed"))
     if stale_publication or kind in ("ci", "published_review"):
-        scratch = fixture.root
-        git(scratch, "fetch", "origin", source.work_branch)
-        if fixture.queued:
-            git(scratch, "fetch", str(remote), head)
-        git(scratch, "read-tree", head)
-        (scratch / "value.txt").write_text("corrected fixture value\n")
-        git(scratch, "add", "value.txt")
-        staged = git(scratch, "commit-tree", git(scratch, "write-tree"), "-p", head, "-m", "fixture delivery")
-        git(fixture.case.remote, "fetch", str(scratch), staged)
+        staged = stage_correction(fixture, head)
         answer = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: Corrected fixture output"
 
     history = fixture.history
@@ -275,6 +294,10 @@ def test_original_thread(published, monkeypatch, kind):
     if kind == "unavailable":
         history.status = 2
 
+    def lose_ci_owner():
+        with fixture.store._connect() as db:
+            assert db.execute("UPDATE local_job_effects SET evidence='accepted:92' WHERE name='pr_dispatch' AND job_id=?", (source.job_id,)).rowcount == 1
+
     def command(argv, *args, **kwargs):
         if argv[0] != "fixture-codex":
             return original(argv, *args, **kwargs)
@@ -285,6 +308,10 @@ def test_original_thread(published, monkeypatch, kind):
         reply = answer if len(calls) == 1 else "CANNOT_FIX"
         history("repair" if len(calls) == 1 else "review", kwargs["stdin_text"] if kind != "mismatch" else "different request", reply)
         output = _result(THREAD, START) if kind == "unknown" else _result(THREAD, START, _message(reply), DONE)
+        if disconnected and len(calls) == 1:
+            output = disconnect(kwargs["stdout_observer"])
+            if lost_after_send:
+                lose_ci_owner()
         kwargs["stdout_observer"](output.stdout.encode())
         boundary = get_current_local_execution_boundary()
         boundary.record_direct_process_completion(boundary.binding.invocation_id)
@@ -413,8 +440,7 @@ def test_original_thread(published, monkeypatch, kind):
             with fixture.store._connect() as db:
                 assert db.execute("UPDATE codex_cloud_starts SET thread_id=? WHERE execution_id='prior'", (THREAD_ID,)).rowcount == 1
         if kind == "ci_lost_owner":
-            with fixture.store._connect() as db:
-                assert db.execute("UPDATE local_job_effects SET evidence='accepted:92' WHERE name='pr_dispatch' AND job_id=?", (source.job_id,)).rowcount == 1
+            lose_ci_owner()
         if kind == "ci_busy":
             history("other", "Unrelated turn", "Other answer")
         if kind == "ci_advance":
@@ -486,6 +512,11 @@ def test_original_thread(published, monkeypatch, kind):
     assert ("Wrong value in fixture output" if cloud_ci else "Correct the retained value regression") in prompt
     assert run_job(fixture, job) == 0
     assert len(calls) == 1
+    if lost_after_send:
+        with fixture.store._connect() as db:
+            assert [row[0] for row in db.execute("SELECT native_turn FROM cloud_pr_sends")] == [None]
+        assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+        return
     if stale_publication:
         fixture.native.pr["head"]["sha"] = "a" * 40
         publisher = build_pr_repair_finalizer(fixture.native, LocalJobStore(), lambda *_: pytest.fail("stale CI wake"))
@@ -695,3 +726,288 @@ def test_upgrade_refusals(published, monkeypatch, fault):
         assert db.execute("SELECT COUNT(*) FROM local_ci_route_upgrades").fetchone()[0] == 0
         if fault in ("intent", "sent"):
             assert db.execute("SELECT native_turn FROM cloud_pr_sends WHERE job_id=?", (old.job_id,)).fetchone()[0] == ("repair" if fault == "sent" else None)
+
+
+@pytest.mark.parametrize(
+    "published,case",
+    [
+        (False, case)
+        for case in (
+            "terminal_gap",
+            "terminal_owner",
+            "terminal_receipt",
+            "terminal_head",
+            "terminal_generation",
+            "terminal_reason",
+            "terminal_context",
+            "crash_late",
+            "crash_staged",
+            "crash_handoff",
+            "crash_owner",
+            "crash_receipt",
+            "crash_dirty",
+            "crash_head",
+            "crash_intent",
+            "immediate",
+            "late",
+            "staged",
+            "lease",
+            "stale",
+            "wrong",
+            "duplicate",
+            "active",
+            "missing",
+            "access",
+            "owner",
+            "prefix",
+            "attempt",
+            "wrong_ref",
+            "thread",
+            "malformed",
+        )
+    ]
+    + [("ui", "late")],
+    indirect=["published"],
+)
+def test_disconnected_review(published, monkeypatch, case):
+    fixture = published
+    original = CommandExecutor.run_command
+    source = fixture.case.record
+    head = fixture.native.pr["head"]["sha"]
+    history = fixture.history
+    answer = "CANNOT_FIX"
+    if case == "malformed":
+        answer = "ACTION_SUMMARY: no receipt"
+    if case in ("staged", "lease", "stale", "wrong_ref", "crash_staged", "crash_handoff", "crash_dirty", "crash_head"):
+        staged = stage_correction(fixture, head)
+        answer = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: Corrected fixture output"
+
+    def command(argv, *args, **kwargs):
+        if argv[0] != "fixture-codex":
+            return original(argv, *args, **kwargs)
+        fixture.calls.append(argv)
+        payload = kwargs["stdin_text"]
+        if answer.startswith("PUSHED_COMMIT:"):
+            ref = payload.split("Reserved new ref: ")[1].splitlines()[0]
+            git(fixture.case.remote, "update-ref", ref, head if case == "wrong_ref" else staged, "0" * 40)
+        if case != "missing":
+            history("repair", payload + "!" if case == "wrong" else payload, answer)
+        if case == "duplicate":
+            history("other", payload, answer)
+        history.status = 1 if case == "immediate" else 2
+        observer = kwargs["stdout_observer"]
+        output = disconnect(observer)
+        observer(output.stdout.encode())
+        boundary = get_current_local_execution_boundary()
+        boundary.record_direct_process_completion(boundary.binding.invocation_id)
+        boundary.record_violation_observation(boundary.binding.invocation_id)
+        return output
+
+    monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(command))
+    support.ordinary(fixture)
+    (job,) = fixture.store.discover_unsettled()
+    run_job(fixture, job)
+    completed = fixture.store.get(job.job_id)
+    artifact = fixture.store.get_execution_result_artifact(job.job_id, completed.execution_incarnation)
+    assert completed.invocation_outcome == (InvocationOutcome.CANNOT_FIX if case == "immediate" else InvocationOutcome.FAILED)
+    claim = LocalJobClaim(completed, True)
+    assert fixture.store.record_effect(claim, "pr-validation-wake", "completed", "fixture wake")
+    assert fixture.store.settle(claim, "PR validation wake scheduled")
+    jobs = LocalJobStore()
+    request = PRCorrectionJobAdapter._request(job)
+    repairs = LocalReviewRepairStore(local_review_repair_db_path(job.repository))
+    before = repairs.get(request)
+    assert before.phase == ("terminal_failure" if case == "immediate" else "indeterminate")
+    with jobs._operation_connection() as db:
+        if case == "thread":
+            db.execute("UPDATE codex_cloud_starts SET thread_id=? WHERE job_id=?", ("55555555-5555-5555-5555-555555555555", job.job_id))
+        if case == "attempt":
+            db.execute("UPDATE codex_cloud_starts SET execution_incarnation='other' WHERE job_id=?", (job.job_id,))
+        if case == "prefix":
+            db.execute("UPDATE cloud_pr_sends SET prior_turns='[\"other\"]'")
+        assert db.execute("SELECT native_turn FROM cloud_pr_sends").fetchone()[0] == ("repair" if case == "immediate" else None)
+    if case == "stale":
+        fixture.native.pr["head"]["sha"] = "a" * 40
+    if case == "lease":
+        remote = fixture.case.remote
+        advanced = git(remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit-tree", git(remote, "rev-parse", head + "^{tree}"), "-p", head, "-m", "concurrent advance")
+        enter = LocalReviewRepairStore.mark_publication_send_entered
+
+        def advance(store, current, expected):
+            git(remote, "update-ref", "refs/heads/" + source.work_branch, advanced, head)
+            return enter(store, current, expected)
+
+        monkeypatch.setattr(LocalReviewRepairStore, "mark_publication_send_entered", advance)
+    if case == "access":
+
+        def denied():
+            raise PermissionError
+
+        monkeypatch.setattr("auto_coder.codex_exec_cloud_history._metadata", denied)
+    if case == "owner":
+        read = history.unary_unary
+
+        def move(path):
+            if path.endswith("/ListItems"):
+                with jobs._operation_connection() as db:
+                    db.execute("UPDATE local_jobs SET runner_owner='other' WHERE job_id=?", (job.job_id,))
+            return read(path)
+
+        monkeypatch.setattr(history, "unary_unary", move)
+    history.status = 2 if case == "active" else 1
+    history.split = case == "wrong"
+    history.calls.clear()
+    if case.startswith("terminal_"):
+        from auto_coder.durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
+
+        def snapshot_allowance():
+            return RepairAllowanceLedger().get_snapshot("https://api.github.com", job.repository, job.target_number)
+
+        interrupted = []
+
+        def fail_completion(authority, *, code_changed, evidence):
+            interrupted.append((repairs.get(request).phase, authority.generation_id, code_changed, evidence))
+            raise RuntimeError("lost allowance settlement after terminal transition")
+
+        with monkeypatch.context() as fault:
+            fault.setattr("auto_coder.local_review_repair.LocalRepairAllowanceAuthority.mark_completion", fail_completion)
+            support.ordinary(fixture)
+        refusal = "local backend returned CANNOT_FIX"
+        assert interrupted == [("terminal_failure", job.owner_generation, False, refusal)]
+        terminal = repairs.get(request)
+        assert (terminal.phase, terminal.reason, terminal.result_sha, terminal.publication_started) == ("terminal_failure", refusal, "", False)
+        assert history.calls == ["list", "repair", "list"]
+        with jobs._operation_connection() as db:
+            assert tuple(db.execute("SELECT s.native_turn,r.answer FROM cloud_pr_sends s JOIN cloud_pr_recoveries r USING(job_id,execution_id,native_turn)").fetchone()) == ("repair", "CANNOT_FIX")
+            if case == "terminal_owner":
+                db.execute("UPDATE local_jobs SET runner_owner='other' WHERE job_id=?", (job.job_id,))
+            if case == "terminal_receipt":
+                db.execute("UPDATE cloud_pr_recoveries SET answer='other'")
+            if case == "terminal_generation":
+                db.execute("UPDATE local_jobs SET owner_generation='other' WHERE job_id=?", (job.job_id,))
+        if case == "terminal_reason":
+            with repairs._connect() as db:
+                db.execute("UPDATE local_review_repair_attempts SET reason='different failure' WHERE attempt_id=?", (request.attempt_id,))
+            terminal = repairs.get(request)
+        if case == "terminal_context":
+            with RepairAllowanceLedger()._connect() as db:
+                db.execute("UPDATE generations SET covered_blocker_ids_json='[]' WHERE generation_id=?", (job.owner_generation,))
+        if case == "terminal_head":
+            fixture.native.pr["head"]["sha"] = "a" * 40
+        delivered = snapshot_allowance()
+        assert delivered.get_outstanding_generation().lifecycle_state == GenerationLifecycleState.CONFIRMED_DELIVERED
+        history.calls.clear()
+        fixture.events.clear()
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("terminal recovery must not prepare another delivery or publish")
+
+        monkeypatch.setattr("auto_coder.codex_exec_cloud_push.CloudDelivery.for_execution", forbidden)
+        monkeypatch.setattr("auto_coder.local_review_repair._send_pending_publication", forbidden)
+        support.ordinary(fixture)
+        settled = snapshot_allowance()
+        if case == "terminal_gap":
+            generation = settled.get_outstanding_generation()
+            assert generation.lifecycle_state == GenerationLifecycleState.PENDING_REVALIDATION
+            assert generation.generation_id == job.owner_generation
+            assert generation.completion_code_changed is False
+            assert settled.epoch == delivered.epoch + 1
+            assert any(event.stage_id == "pr.repair-delegation" and event.outcome == "failed" and event.facts["local_phase"] == "terminal_failure" for event in fixture.events)
+        else:
+            assert settled == delivered
+        support.ordinary(fixture)
+        assert snapshot_allowance() == settled
+        assert repairs.get(request) == terminal
+        assert jobs.get_execution_result_artifact(job.job_id, completed.execution_incarnation) == artifact
+        assert history.calls == []
+        assert fixture.calls == [["fixture-codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]]
+        assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+        return
+    crashed = case.startswith("crash_")
+    if crashed:
+        interrupted = []
+
+        def interrupt(*args, **kwargs):
+            with LocalJobStore()._operation_connection() as db:
+                interrupted.append(tuple(db.execute("SELECT s.native_turn,r.answer FROM cloud_pr_sends s JOIN cloud_pr_recoveries r USING(job_id,execution_id,native_turn)").fetchone()))
+            raise RuntimeError("lost consumer after durable native receipt")
+
+        with monkeypatch.context() as fault:
+            if case == "crash_handoff":
+                from auto_coder import cloud_pr_followup
+
+                recover = cloud_pr_followup.recover_correction
+
+                def before_handoff(*args, **kwargs):
+                    recover(*args, **kwargs)
+                    interrupt()
+
+                fault.setattr(cloud_pr_followup, "recover_correction", before_handoff)
+            else:
+                fault.setattr("auto_coder.pr_correction_job.recover_confirmed_local_review_repair", interrupt)
+            support.ordinary(fixture)
+        assert interrupted == [("repair", answer)]
+        assert repairs.get(request) == before
+        if case == "crash_handoff":
+            assert git(before.workspace_path, "status", "--porcelain") == ""
+        assert history.calls == ["list", "repair", "list"]
+        with jobs._operation_connection() as db:
+            if case == "crash_owner":
+                db.execute("UPDATE local_jobs SET runner_owner='moved' WHERE job_id=?", (job.job_id,))
+            if case == "crash_receipt":
+                db.execute("UPDATE cloud_pr_recoveries SET native_turn='other'")
+            if case == "crash_intent":
+                db.execute("UPDATE cloud_pr_sends SET request_sha256=?", ("a" * 64,))
+        if case == "crash_head":
+            fixture.native.pr["head"]["sha"] = "a" * 40
+        if case == "crash_dirty":
+            from pathlib import Path
+
+            (Path(before.workspace_path) / "value.txt").write_text("unrelated edit")
+        case = {"crash_late": "late", "crash_staged": "staged", "crash_handoff": "staged"}.get(case, case)
+    support.ordinary(fixture)
+    after = repairs.get(request)
+    valid = crashed or case in ("late", "immediate", "staged", "lease")
+    if case == "late":
+        assert (after.phase, after.reason, after.result_sha) == ("terminal_failure", "local backend returned CANNOT_FIX", "")
+        assert any(event.stage_id == "pr.repair-delegation" and event.outcome == "failed" and event.facts["local_phase"] == "terminal_failure" for event in fixture.events)
+    elif case == "lease":
+        assert after.phase == "publication_pending"
+        assert git(remote, "rev-parse", source.work_branch) == advanced != after.result_sha
+    elif case == "staged":
+        assert after.phase == "awaiting_validation"
+        assert any(event.stage_id == "pr.repair-delegation" and event.outcome == "deferred" and event.facts["local_phase"] == "awaiting_validation" for event in fixture.events)
+        assert git(fixture.case.remote, "rev-parse", source.work_branch) == after.result_sha != head
+        assert git(fixture.case.remote, "rev-parse", after.result_sha + "^") == head
+        assert git(fixture.case.remote, "show", after.result_sha + ":value.txt") == "corrected fixture value"
+        fixture.native.pr["head"]["sha"] = after.result_sha
+    else:
+        assert after == before
+    if case not in ("staged", "lease"):
+        assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+    if case == "wrong":
+        assert history.calls == ["list", "repair"]
+    if case in ("active", "duplicate", "missing", "prefix"):
+        assert history.calls == ["list"]
+    if case in ("attempt", "stale", "thread"):
+        assert history.calls == []
+    if case in ("late", "staged", "owner"):
+        assert history.calls == ["list", "repair", "list"]
+    if case == "owner":
+        assert jobs.get(job.job_id).runner_owner == "other"
+    support.ordinary(fixture)
+    if crashed:
+        assert history.calls == ["list", "repair", "list"]
+    assert repairs.get(request) == after
+    assert run_job(fixture, job) == 0
+    assert fixture.calls == [["fixture-codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]]
+    assert jobs.get_execution_result_artifact(job.job_id, completed.execution_incarnation) == artifact
+    assert jobs.get(source.job_id) == source
+    with jobs._operation_connection() as db:
+        assert [row[0] for row in db.execute("SELECT native_turn FROM cloud_pr_sends")] == ["repair" if valid else None]
+        if case == "crash_receipt":
+            assert db.execute("SELECT native_turn FROM cloud_pr_recoveries").fetchone()[0] == "other"
+        elif valid:
+            assert [tuple(row) for row in db.execute("SELECT job_id,native_turn,answer FROM cloud_pr_recoveries")] == [(job.job_id, "repair", answer)]
+        else:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_pr_recoveries'").fetchone()
