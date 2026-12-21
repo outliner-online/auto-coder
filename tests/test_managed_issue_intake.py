@@ -424,7 +424,7 @@ def test_review_reverses_sibling_edge_before_drafting_and_keeps_undeclared_depen
     # A later drift on an accepted plan must not reactivate the writer.
     github.dependencies[17] = ()
     env.engine = AutomationEngine(github, env.config)
-    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "deferred"
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "tracking"
     assert len(env.writes) == 2 and github.dependencies[17] == ()
     assert len(at_draft) == len(env.planning.pulls) == 1
 

@@ -40,8 +40,6 @@ class IssueJobAuthorizationPorts:
     main_branch: str
     author_allowed: Callable[[Any], bool]
     authorize_dispatch: Callable[[str, int, Any], Optional[Any]]
-    parent_number: Callable[[str, int, Any], Optional[int]]
-    decomposition_set: Callable[[str, int], Any]
     implementation_generation: Callable[[str, Any, Any], str]
 
 
@@ -53,8 +51,6 @@ def issue_job_authorization_ports(controller: object) -> IssueJobAuthorizationPo
         main_branch=getattr(config, "MAIN_BRANCH"),
         author_allowed=getattr(controller, "_is_issue_author_allowed"),
         authorize_dispatch=getattr(controller, "_authorize_stale_jules_dispatch"),
-        parent_number=getattr(controller, "_get_authoritative_parent_number"),
-        decomposition_set=getattr(controller, "_fetch_authoritative_decomposition_set"),
         implementation_generation=getattr(controller, "_compute_implementation_generation"),
     )
 
@@ -139,9 +135,7 @@ class IssueLocalJobAdapter:
             authorized = self._ports.authorize_dispatch(job.repository, job.target_number, snapshot)
             if authorized is None:
                 return False
-            parent_number = self._ports.parent_number(job.repository, job.target_number, authorized)
-            family_set = self._ports.decomposition_set(job.repository, parent_number) if parent_number is not None else None
-            current_generation = self._ports.implementation_generation(job.repository, authorized, family_set)
+            current_generation = self._ports.implementation_generation(job.repository, authorized, None)
             if self._slots.implementation_generation(owner) != current_generation:
                 return False
         except Exception:

@@ -138,8 +138,7 @@ or incomplete state/revision/author hint revokes the denial, while matching hint
 cannot renew it. When a native snapshot is already present, its complete identity
 and author scope must match. The ordinary collector and scheduled changed-Issue
 pages still repeat for repository discovery; there is no independent paginated
-scan per denied Issue. Registered accepted work always receives normal family
-verification and supersedes the automatic denial. Throttles retain their existing
+scan per denied Issue. A registered plan supersedes the automatic denial. Throttles retain their existing
 handling. Labels, owner policy, specification pairs and provider policy are unchanged.
 
 `tests/test_native_bot_intake.py` drives the real ordinary collector and worker
@@ -155,7 +154,7 @@ human still reaches planning. Expiry, partial pagination, absence, matching shar
 renewal, source/identity changes and untimed-state migration have separate cases.
 The discovery regression executes its thread offloads inline for deterministic
 scheduling; it tests the real discovery/queue/store methods rather than OS thread
-handoff. Registered work still receives normal family verification. An unrelated
+handoff. An unrelated
 accepted tracking family does not force repeated topology reads of a denied Bot.
 
 `tests/test_native_bot_webhook_handoff.py` enters through
@@ -360,120 +359,43 @@ not create ambiguity; refusal of a later retry cannot erase an earlier possible
 send. Receipt classification performs only local reads over the existing scoped
 journal and supplied native timeline, adding no GitHub requests or worker route.
 
-## Bounded registered-family routing observations
+## Routing registered work after submission
 
-Ordinary registered-Issue routing shares one complete, stable native family
-observation between intake classification and implementation-queue projection.
-The implementation-lane pump shares this evidence across member callbacks in
-one pass; whole-family maintenance continues to evaluate each family together.
-Each invocation creates its own in-memory pass, with a fixed five-second reuse
-interval starting when its first stable verification completes. Repeated callbacks
-do not renew that deadline. There is no durable positive cache and no change to transport caching or the request governor.
+The registered plan identifies the work, including each native Issue ID and
+its required prerequisites. The adopted Git revision supplies the implementation
+and review requirements. Editing a product Issue title, Objective or historical
+Requirements section cannot change that revision. Amend the specification to
+change the contract. Missing, conflicting or unreadable adoption evidence keeps
+affected work pending or blocked. Issue text cannot replace the artifact.
 
-Reuse requires the same client, complete repository-qualified plan (including
-native repository IDs, generation, membership and prerequisites), a still-current
-durable plan, and unchanged native-delivery journal revisions for every member,
-including the tracking root. A fresh invalidation or a changed/incomplete strict
-Issue snapshot revokes the observation. Missing journal evidence falls back to
-fresh verification. Failed or incomplete verification cannot populate the pass.
-The two independent native reads used to establish stability remain mandatory.
-Current adoption, reservation and prerequisite-delivery receipts are classified
-again, so a later valid adoption or delivery can enable independent work.
+For ordinary Issue processing, intake checks the current plan, adoption group,
+reservation, terminal decision and required product delivery receipts locally.
+A waiting child triggers no parent, sibling, sub-Issue or dependency reads.
+Maintenance checks open state and priority for eligible lanes. An individual
+child event refreshes that child without projecting its siblings. Queue entries
+do not authorize execution. A cancellation or replacement during a native read
+prevents that generation from entering the queue.
 
-`managed_family_gate` remains independently fresh and accepts no routing-pass
-argument. Dispatch, specification publication/adoption/merge, dependency writes,
-readiness label writes and tracking-parent completion retain their existing fresh
-authorization. Read-only queue eligibility never authorizes an external effect.
-Legacy roles and main-branch gates are unchanged.
+At dispatch the controller checks the target Issue identity, state, author,
+exact ownership and adoption. When the registered member requires prerequisites,
+it checks that member's native blocked-by links against the registered IDs.
+Loss of a required link or missing delivery prevents dispatch. The separate
+[ownership check](durable-direct-parent-child-implementation-exclusion.md)
+still reads the target's direct relationships under the slot lock to exclude
+simultaneous parent and child execution. A failed read of
+an unrelated child cannot revoke other work. Native submission, specification
+publication and adoption, label writes, explicit publication recovery and
+tracking-parent completion retain their own validation. Native invalidations
+remain available to their normal consumer.
 
-`tests/test_managed_family_routing_observation.py` uses isolated stores and strict
-native adapter fixtures, entering the real registered route, ordinary lane pump,
-whole-family reconciler and final worker. For root 10 and children 11–15, with
-12/13 depending on 11 and 14/15 depending on 11 and 13, all children lack adoption.
-Measurements against verified main `9b9dce266e35f139ceb37c67b1a8cf2fe687db96`:
-
-| Entry point | Before | After |
-| --- | ---: | ---: |
-| One registered-child decision | 96 | 48 |
-| Five independent decisions | 480 | 240 |
-| Ordinary lane pass over five stale waiting rows | 485 | 53 |
-| Whole-family reconciliation | 48 | 48 |
-
-These totals count strict Issue, parent, sub-Issue and blocked-by adapter calls.
-The lane pass additionally reads each of its five individual Issue rows. Five
-callbacks explicitly sharing a bounded pass use 48 adapter calls in total. Every
-child retains the exact waiting reason and produces no provider dispatch or
-native mutation. These are local integration measurements, **not HTTP wire
-counts**; repository/ref checks and production transport behavior are not counted.
-Tests also cover native edge loss, changed membership/generation/repository,
-incomplete/offline evidence, invalidation, nonrenewing expiry, stable-read races,
-failed fences, later adoption/delivery and fresh final-worker rejection/recovery.
-
-A member eligibility receipt failure after successful topology verification does
-not revoke an independent sibling's eligible row. The failed member remains
-deferred for that decision; the pass discards observation reuse and freshly
-verifies the family before independently projecting its siblings. It does not
-retry the failed receipt into readiness in the same decision. A topology failure
-or drift still withdraws the family's rows conservatively. Native cooldown
-classification and durable retry persistence remain unchanged.
-`test_member_receipt_failure_preserves_independent_eligible_sibling` exercises
-these scopes through the real registered route with adopted siblings, checks
-the unrelated row's exact identity and generation, and retains fresh topology
-failure/drift controls. No provider or native mutation occurs.
-
-Family projection first stages every eligible member's scoped native snapshot.
-It publishes lane rows and readiness intents only after those snapshots agree
-with the verified observation. A concrete mismatch revokes that family's whole
-projection: staged rows/intents are discarded and existing family lane rows are
-withdrawn, including members validated earlier in the iteration. Other families'
-observations are not consumed by this scoped comparison. Member-local receipt
-unavailability with a freshly valid graph still preserves independent siblings.
-`test_projection_drift_revokes_all_family_rows_before_publication` covers early
-and late Objective drift through registered routing and the ordinary long-lived
-lane pump, both with and without existing sibling rows; valid later evidence
-still restores the intended rows. No product effects occur during projection.
-
-A family decision retains its exact successful topology snapshot separately from
-the bounded reuse cache. An unavailable member receipt or projection read clears
-reuse for later callbacks, but cannot erase the current decision's comparison
-basis. Missing evidence is never agreement. Projection excludes an unavailable
-member and still publishes independently checked siblings; an observed native
-contradiction instead withdraws the entire affected projection. Neither failure
-results nor this local comparison basis enter final effect authorization. Native
-request errors retain their original exception and cooldown/transport metadata;
-already checked unaffected siblings can be queued before the error propagates.
-
-`test_reconciliation_keeps_decision_evidence_after_member_failure` enters the real
-ordinary whole-family reconciler with empty durable lanes and adopted siblings.
-It checks projection-only unavailability, receipt unavailability followed by
-Objective drift, healthy controls, exact adopted generations, native read counts,
-readiness intents and wakes. Its thread offloads are explicitly executed inline
-for deterministic state-transition evidence; this does not prove OS executor
-handoff. `test_projection_request_failure_keeps_checked_sibling_and_original_error`
-checks unchanged native admission, throttle and transport errors. The earlier
-registered/lane drift and exact sibling-preservation regressions remain required.
-
-Before positive local publication, the decision rechecks the same accepted plan
-and every root/member native-delivery revision captured with its successful
-verification. A relationship-only invalidation can revoke that boundary even
-when all individual Issue snapshots remain unchanged. Known revocation or an
-unreadable boundary discards staged rows/intents and withdraws affected family
-rows; it does not acknowledge or replace the durable changed-Issue obligation.
-The normal invalidation consumer retains reevaluation and any newer follow-up.
-An unchanged boundary adds only local reads, not another native topology scan.
-A member's unavailable read can still invalidate cache reuse without erasing
-this decision's original revision tuple; healthy independently checked siblings
-retain their existing behavior when that boundary remains current.
-
-`test_reconciliation_rechecks_member_revisions_before_positive_publication`
-exercises early/late relationship-only changes on a different family member
-through the real ordinary reconciler and local invalidation store. It asserts
-zero stale rows, intents and wakes, unchanged Issue snapshots, both stability
-reads, a surviving claim across queue reconstruction, retryable native deferral,
-and a real follow-up generation that restores exact adopted eligibility after
-a later valid change. The unchanged control retains two rows/two wakes. Thread
-offloads are explicit deterministic fixtures; no OS handoff or live effects are
-claimed. The existing member-refusal/Objective-drift controls remain required.
+The isolated tests in `tests/test_managed_family_routing_observation.py` count
+strict adapter calls and exercise the GitHub client with an HTTP test transport.
+For the five waiting children, five independent classifications perform zero
+native reads. Refreshing five stale lane rows makes five target reads. In the
+two-prerequisite fixture a missing delivery makes zero HTTP requests at the
+dispatch gate. With both deliveries recorded, that gate makes one Issue request
+and one blocked-by request. These counts exclude separate implementation,
+publication and presentation operations.
 
 ## Closure before publication
 

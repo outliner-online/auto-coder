@@ -171,10 +171,14 @@ class ManagedImplementationContracts:
             self._github = GitHubClient.get_instance()
         return self._github
 
-    def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None) -> None:
+    def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None, recovery: bool = False, dispatch: bool = False) -> None:
+        from .managed_family_admission import registered_issue_gate
         from .recovered_family_validation import recovered_family_gate
 
-        gate = recovered_family_gate(self._github, repository, number, work=self.work)
+        if recovery:
+            gate = recovered_family_gate(self._github, repository, number, work=self.work)
+        else:
+            gate = registered_issue_gate(self._github, repository, number, work=self.work, check_open=dispatch, check_dependencies=dispatch)
         if gate is None:
             raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
         if not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption:
@@ -192,7 +196,7 @@ class ManagedImplementationContracts:
     def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision:
         """Pin a controller-owned slot before nested provider selection or a direct fallback can run."""
         state = self.work.work(repository, issue_number)
-        self._require_family(repository, issue_number, generation=generation, adoption=state.adopted.adoption_id if state.adopted else None)
+        self._require_family(repository, issue_number, generation=generation, adoption=state.adopted.adoption_id if state.adopted else None, dispatch=True)
         if not state.adopted or state.terminal:
             raise ManagedContractUnavailable("The work has no active adopted specification for implementation")
         owner = ImplementationOwner("issue", issue_number)
@@ -247,9 +251,11 @@ class ManagedImplementationContracts:
         return ManagedImplementationContract(adopted, artifact)
 
     @_checked()
-    def resolve_attempt(self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None) -> ManagedImplementationContract:
+    def resolve_attempt(
+        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None, recovery: bool = False
+    ) -> ManagedImplementationContract:
         """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
-        self._require_family(repository, issue_number, adoption=expected_adoption_id)
+        self._require_family(repository, issue_number, adoption=expected_adoption_id, recovery=recovery)
         admitted = _execution_adoption.get()
         if admitted:
             if (admitted.repository.casefold(), admitted.issue_number) != (repository.casefold(), issue_number) or expected_adoption_id not in (None, admitted.adoption_id):
@@ -274,7 +280,7 @@ class ManagedImplementationContracts:
         admitted_phase = authority()
         if admitted_phase is None:
             raise ManagedContractUnavailable("Implementation attempt ownership changed while reading its specification")
-        self._require_family(repository, issue_number, adoption=contract.adoption.adoption_id)
+        self._require_family(repository, issue_number, adoption=contract.adoption.adoption_id, recovery=recovery, dispatch=True)
         self.work.pin_implementation_attempt(contract.adoption, attempt_id, incarnation, require_existing=admitted_phase == "retained")
         return contract
 

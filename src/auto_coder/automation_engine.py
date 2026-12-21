@@ -143,7 +143,7 @@ from .local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobRecord, Loca
 from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
 from .managed_family import FamilyDeferred
-from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
+from .managed_family_admission import FamilyAdmission
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import EffectName, MergeOperation, OperationStatus
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
@@ -1856,9 +1856,9 @@ class AutomationEngine:
 
     def _reconcile_sibling_dependencies(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> DependencySatisfaction:
         """Materialize and gate a complete sibling dependency family from live REST evidence."""
-        from .managed_family_admission import managed_family_gate
+        from .managed_family_admission import registered_issue_gate
 
-        admission = managed_family_gate(self.github, repo_name, issue_number)
+        admission = registered_issue_gate(self.github, repo_name, issue_number, check_open=True, check_dependencies=True)
         if admission is not None:
             if admission.eligible:
                 return DependencySatisfaction.SATISFIED
@@ -2529,9 +2529,9 @@ class AutomationEngine:
         return None
 
     def _authorize_stale_jules_dispatch(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        from .managed_family_admission import managed_family_gate
+        from .managed_family_admission import registered_issue_gate
 
-        gate = managed_family_gate(self.github, repo_name, issue_number)
+        gate = registered_issue_gate(self.github, repo_name, issue_number, check_dependencies=True)
         return self._managed_dispatch_snapshot(repo_name, issue_number, gate) if gate else None
 
     def _wake_pending_work(self) -> None:
@@ -2924,8 +2924,6 @@ class AutomationEngine:
             main_branch=self.config.MAIN_BRANCH,
             author_allowed=self._is_issue_author_allowed,
             authorize_dispatch=self._authorize_stale_jules_dispatch,
-            parent_number=self._get_authoritative_parent_number,
-            decomposition_set=self._fetch_authoritative_decomposition_set,
             implementation_generation=self._compute_implementation_generation,
         )
 
@@ -3651,12 +3649,11 @@ class AutomationEngine:
         except Exception as exc:
             logger.warning("Managed family enumeration for {} remains pending: {}", repo_name, exc)
             return routed_members
-        routing_pass = self._family_routing_pass()
         for plan in plans:
             if self.is_draining:
                 break
             try:
-                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name, routing_pass=routing_pass)
+                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name)
                 if self.is_draining:
                     break
                 routed_members.update(plan.member_numbers)
@@ -4064,10 +4061,10 @@ class AutomationEngine:
         family_set: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]],
     ) -> str:
         """Resolve an implementation generation solely from the admitted family and adoption."""
-        from .managed_family_admission import managed_family_gate
+        from .managed_family_admission import registered_issue_gate
 
         number = snapshot.get("number")
-        gate = managed_family_gate(self.github, repo_name, number) if type(number) is int else None
+        gate = registered_issue_gate(self.github, repo_name, number, check_open=True, check_dependencies=True) if type(number) is int else None
         if gate is None or not gate.eligible or gate.native_id != snapshot.get("id"):
             raise ParentOperationalError(gate.reason if gate else "This Issue has no submitted and adopted specification")
         return gate.generation
@@ -4137,7 +4134,7 @@ class AutomationEngine:
 
         return ManagedIssueIntake().activate(repository)
 
-    def observe_managed_issue(self, repository: str, number: int, observation: Optional[dict[str, Any]] = None, *, fresh_invalidation: bool = False, routing_pass: Optional[FamilyRoutingPass] = None) -> FamilyAdmission:
+    def observe_managed_issue(self, repository: str, number: int, observation: Optional[dict[str, Any]] = None, *, fresh_invalidation: bool = False) -> FamilyAdmission:
         """Route normal Issue-origin work using attributed native intent and adopted specification evidence."""
         from .managed_issue_intake import ManagedIssueIntake
         from .managed_specification_workflow import ManagedSpecificationWorkflow
@@ -4154,7 +4151,7 @@ class AutomationEngine:
                 # replace native admission when its fence cannot be read.
                 invalidation_revision = None
             with repository_dispatch_authority(repository):
-                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed, observation=observation, invalidation_revision=invalidation_revision, fresh_invalidation=fresh_invalidation, routing_pass=routing_pass)
+                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed, observation=observation, invalidation_revision=invalidation_revision, fresh_invalidation=fresh_invalidation)
         if admission.failure is not None:
             native_deferral = _reconciliation_admission_deferral(admission.failure)
             if native_deferral:
@@ -4163,26 +4160,15 @@ class AutomationEngine:
         _record_issue_stage_result(number, "issue.specification-intake", f"issue#{number} specification intake", result, {"admission": admission.status, "reason": admission.reason, "plan_id": admission.plan_id})
         return admission
 
-    def _family_routing_pass(self) -> FamilyRoutingPass:
-        def revision(repository: str, number: int) -> int:
-            names = {repository, repository.casefold()}
-            configured = self.config.repo_name
-            if configured and configured.casefold() == repository.casefold():
-                names.add(configured)
-            return sum(self.invalidations.issue_change_revision(EntityIdentity(name, "issue", number)) for name in names)
-
-        return FamilyRoutingPass(revision)
-
-    def _route_registered_issue(self, repo_name: str, number: int, *, routing_pass: Optional[FamilyRoutingPass] = None) -> FamilyAdmission:
+    def _route_registered_issue(self, repo_name: str, number: int) -> FamilyAdmission:
         from .managed_family import ManagedFamilyStore
         from .managed_specification_workflow import route_managed_family
 
-        routing_pass = routing_pass if routing_pass is not None and routing_pass.current else self._family_routing_pass()
-        outcome = self.observe_managed_issue(repo_name, number, routing_pass=routing_pass)
+        outcome = self.observe_managed_issue(repo_name, number)
         if outcome.plan_id:
             plan = ManagedFamilyStore().for_issue(repo_name, number)
             if plan is not None:
-                route_managed_family(self, plan, repo_name, routing_pass=routing_pass, failure=outcome if outcome.failure is not None else None)
+                route_managed_family(self, plan, repo_name, target=number, admission=outcome)
         return outcome
 
     def _route_standalone_issue(self, repo_name: str, issue: Dict[str, Any]) -> None:
@@ -4212,11 +4198,9 @@ class AutomationEngine:
         if ManagedFamilyStore().for_issue(repo_name, issue_number) is not None:
             self.issue_stage_routing.remove_target(repo_name, issue_number)
 
-    def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any], *, routing_pass: Optional[FamilyRoutingPass] = None) -> None:
+    def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> None:
         with self._issue_routing_lock(repo_name, issue_number):
-            if routing_pass is not None:
-                routing_pass.observe_issue(repo_name, issue_number, snapshot)
-            outcome = self._route_registered_issue(repo_name, issue_number, routing_pass=routing_pass)
+            outcome = self._route_registered_issue(repo_name, issue_number)
             # Closed candidates do not reach the ordinary processing retry path.
             if snapshot.get("state") == "closed" and outcome.plan_id and outcome.retryable and outcome.failure is not None:
                 raise outcome.failure
@@ -4229,23 +4213,19 @@ class AutomationEngine:
         self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot)
         return True
 
-    def _refresh_issue_stage_routing(self, repo_name: str, issue_number: int, *, routing_pass: Optional[FamilyRoutingPass] = None) -> None:
+    def _refresh_issue_stage_routing(self, repo_name: str, issue_number: int) -> None:
         """Reclassify after processing from a new strict GitHub snapshot."""
         with self._issue_routing_lock(repo_name, issue_number):
             try:
                 snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
             except Exception as error:
-                if routing_pass is not None:
-                    routing_pass.invalidate()
                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404:
                     self.issue_stage_routing.remove_target(repo_name, issue_number)
                     return
                 raise
             if not isinstance(snapshot, dict) or snapshot.get("number") != issue_number or "pull_request" in snapshot:
-                if routing_pass is not None:
-                    routing_pass.invalidate()
                 raise ParentOperationalError(f"cannot refresh Issue #{issue_number} routing from ambiguous authority")
-            self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot, routing_pass=routing_pass)
+            self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot)
 
     def _create_and_prepare_closed_issue_candidate(self, repo_name: str, issue_number: int) -> tuple[Optional[Candidate], bool]:
         """Bind a worker's strict closed read to all closure/family effects."""
@@ -4288,10 +4268,9 @@ class AutomationEngine:
         """
         worker = IssueImplementationWorker(self.issue_stage_routing)
         outcomes: list[ImplementationLaneOutcome] = []
-        routing_pass = self._family_routing_pass()
 
         def refresh(item: PendingLaneItem) -> Optional[PendingLaneItem]:
-            self._refresh_issue_stage_routing(repo_name, item.target_number, routing_pass=routing_pass)
+            self._refresh_issue_stage_routing(repo_name, item.target_number)
             return self.issue_stage_routing.get(repo_name, IMPLEMENTATION_STAGE, item.target_number)
 
         def dispatch(item: PendingLaneItem) -> str:
@@ -6926,7 +6905,7 @@ class AutomationEngine:
                         result.outcome = PRProcessingOutcome.DEFERRED
                         result.retry_not_before = time.time() + 60
                 return result
-        from .managed_family_admission import complete_managed_family, managed_family_gate
+        from .managed_family_admission import complete_managed_family, registered_issue_gate
 
         family_admission = self.observe_managed_issue(repo_name, item_number, candidate.data, fresh_invalidation=candidate.invalidation_generation is not None) if candidate.type == "issue" else None
         if family_admission is not None:
@@ -7050,7 +7029,7 @@ class AutomationEngine:
                     claim = self.issue_stage_routing.get(repo_name, IMPLEMENTATION_STAGE, item_number)
                     if claim is None or claim.generation != candidate.implementation_generation or claim.state != "starting":
                         return False
-                fresh = managed_family_gate(self.github, repo_name, item_number)
+                fresh = registered_issue_gate(self.github, repo_name, item_number, check_dependencies=True)
                 if fresh is not None and fresh.retryable and fresh.failure is not None:
                     raise ParentOperationalError(fresh.reason) from fresh.failure
                 if fresh != family_admission:

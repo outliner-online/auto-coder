@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .issue_destination import implementation_branch
-from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _Issue, _link
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _Issue, _link, _links
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
 from .specification_artifact import canonical_specification_path
@@ -56,34 +56,6 @@ def _matches_issue(issues: tuple[_Issue, ...], repository: str, number: int, sna
         return False
 
 
-@dataclass(frozen=True)
-class FamilyRoutingDecision:
-    """Exact successful topology for this decision, independent of reuse eligibility.
-
-    A member's unavailable receipt can revoke cross-decision reuse without
-    erasing the comparison basis for the other members in this projection.
-    Failure gates are local results, never cached authority for later decisions.
-    """
-
-    plan: FamilyPlan
-    observation: _RoutingObservation | None
-    gates: dict[int, FamilyAdmission]
-
-    def matches_issue(self, repository: str, number: int, snapshot: dict[str, Any]) -> bool:
-        return self.observation is not None and repository.casefold() == self.plan.pair.implementation.canonical_name.casefold() and _matches_issue(self.observation.issues, repository, number, snapshot)
-
-    def publication_current(self, github: Any, routing_pass: FamilyRoutingPass) -> bool:
-        """Recheck local plan/member revocations without another native scan."""
-        observation = self.observation
-        if observation is None or observation.client is not github or observation.fence is None:
-            return False
-        try:
-            ManagedFamilyStore().require_current(self.plan)
-            return routing_pass.matches_revision(self.plan, observation.fence)
-        except Exception:
-            return False
-
-
 class FamilyRoutingPass:
     """Bound topology reuse to read-only routing, never final authorization.
 
@@ -113,27 +85,9 @@ class FamilyRoutingPass:
     def _receipts(self, store: ManagedFamilyStore, plan: FamilyPlan) -> _FamilyReceipts:
         return _FamilyReceipts(store.work, plan)
 
-    def observe_issue(self, repository: str, number: int, snapshot: dict[str, Any], *, plan: FamilyPlan | None = None) -> bool:
-        """A newly supplied strict snapshot can revoke, never refresh, evidence."""
-        unchanged = True
-        observed = False
-        for observed_plan, observation in tuple(self._observations.items()):
-            if plan is not None and observed_plan != plan:
-                continue
-            if observed_plan.pair.implementation.canonical_name.casefold() != repository.casefold():
-                continue
-            observed = True
-            if not _matches_issue(observation.issues, repository, number, snapshot):
-                self._observations.pop(observed_plan, None)
-                unchanged = False
-        return unchanged and (plan is None or observed)
-
     def _fence(self, plan: FamilyPlan) -> tuple[int, ...]:
         repository = plan.pair.implementation.canonical_name
         return tuple(self._revision(repository, member.issue) for member in (plan.root, *plan.children))
-
-    def matches_revision(self, plan: FamilyPlan, revision: tuple[int, ...]) -> bool:
-        return self._fence(plan) == revision
 
     def verify(self, github: Any, store: ManagedFamilyStore, plan: FamilyPlan) -> _RoutingObservation:
         store.require_current(plan)
@@ -255,7 +209,7 @@ class _FamilyReceipts:
             return False
         return (target.kind == "no_change" and terminal.result_sha == target.sha) or (target.kind == "pr" and bool(target.binding_id and target.pr_number and terminal.result_sha))
 
-    def gate(self, github: Any, number: int) -> FamilyAdmission:
+    def gate(self, github: Any, number: int, *, check_open: bool = True) -> FamilyAdmission:
         plan = self.plan
         member = plan.member(number)
         if plan.tracking and plan.root.issue == number:
@@ -270,7 +224,7 @@ class _FamilyReceipts:
         missing = [str(n) for n in member.dependencies if not self.delivered(n)]
         if missing:
             return FamilyAdmission("waiting", "Awaiting verified product delivery of " + ", ".join("#" + n for n in missing), plan.plan_id)
-        if not self._native_open(github, number, member.native_id):
+        if check_open and not self._native_open(github, number, member.native_id):
             return FamilyAdmission("waiting", "The submitted implementation Issue is no longer open", plan.plan_id)
         generation = adopted_implementation_generation(plan, number, state.adopted)
         return FamilyAdmission("eligible", "Adopted child contract and prerequisite deliveries are current", plan.plan_id, generation, member.native_id, state.adopted.adoption_id)
@@ -297,37 +251,22 @@ def parent_presentation(work: WorkStateStore, plan: FamilyPlan, gate: FamilyAdmi
     return FamilyAdmission("tracking", gate.reason, plan.plan_id, generation, plan.root.native_id)
 
 
-def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> dict[int, FamilyAdmission]:
-    return family_routing_decision(github, plan, store=store, routing_pass=routing_pass, member_failure=member_failure).gates
-
-
-def family_routing_decision(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> FamilyRoutingDecision:
+def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None) -> dict[int, FamilyAdmission]:
+    """Require complete native evidence for family-wide effects such as readiness labels."""
     numbers = (plan.root.issue, *(child.issue for child in plan.children if child.issue != plan.root.issue))
     try:
         store = store or ManagedFamilyStore()
-        if routing_pass is None:
-            observation = _RoutingObservation(github, None, ManagedFamilyAuthority(github, store=store).verify(plan))
-        else:
-            observation = routing_pass.verify(github, store, plan)
+        ManagedFamilyAuthority(github, store=store).verify(plan)
         receipts = _FamilyReceipts(store.work, plan)
     except Exception as exc:
-        if routing_pass is not None:
-            routing_pass.invalidate()
-        return FamilyRoutingDecision(plan, None, dict.fromkeys(numbers, _failure(exc, plan.plan_id)))
+        return dict.fromkeys(numbers, _failure(exc, plan.plan_id))
     gates = {}
     for number in numbers:
-        if member_failure is not None and member_failure.failure_member == number:
-            # Preserve this decision's failed receipt without retrying it into
-            # readiness. The siblings use the newly verified family above.
-            gates[number] = member_failure
-            continue
         try:
             gates[number] = receipts.gate(github, number)
         except Exception as exc:
-            if routing_pass is not None:
-                routing_pass.invalidate()
             gates[number] = _failure(exc, plan.plan_id, member=number)
-    return FamilyRoutingDecision(plan, observation, gates)
+    return gates
 
 
 def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
@@ -335,9 +274,30 @@ def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkS
     return _family_gate(github, repository, issue, work=work)
 
 
-def routing_family_gate(github: Any, repository: str, issue: int, routing_pass: FamilyRoutingPass, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
-    """Read-only intake classification within one bounded routing pass."""
-    return _family_gate(github, repository, issue, work=work, routing_pass=routing_pass)
+def registered_issue_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None, check_open: bool = False, check_dependencies: bool = False) -> FamilyAdmission | None:
+    """Classify registered work locally. Only a live operation needs native facts."""
+    plan = None
+    try:
+        store = ManagedFamilyStore(work)
+        plan = store.for_dispatch(github, repository, issue)
+        if plan is None:
+            return None
+        if plan.pair.implementation.canonical_name.casefold() != repository.casefold():
+            raise FamilyBlocked("The submitted plan belongs to another repository")
+        if github is None and (check_open or check_dependencies):
+            from .util.gh_cache import GitHubClient
+
+            github = GitHubClient.get_instance()
+        gate = _FamilyReceipts(store.work, plan).gate(github, issue, check_open=check_open)
+        dependencies = plan.member(issue).dependencies
+        if gate.eligible and check_dependencies and dependencies:
+            expected = {n: plan.member(n).native_id for n in dependencies}
+            if _links(repository, github.get_blocked_by_strict(repository, issue, fresh=True)) != expected:
+                raise FamilyDeferred("The required native prerequisite links differ from the registered dependencies")
+        store.require_current(plan)
+        return gate
+    except Exception as exc:
+        return _failure(exc, plan.plan_id if plan else "", member=issue)
 
 
 def _family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None, routing_pass: FamilyRoutingPass | None = None) -> FamilyAdmission | None:

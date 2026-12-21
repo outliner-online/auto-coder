@@ -28,7 +28,7 @@ def implementation_prompt(contract: ManagedImplementationContract, *, publicatio
     )
 
 
-def current_job_contract(github, job: LocalJobRecord) -> ManagedImplementationContract:
+def current_job_contract(github, job: LocalJobRecord, *, recovery: bool = False) -> ManagedImplementationContract:
     """Refuse old or unqualified prompts once an Issue has entered the adopted-specification workflow."""
     from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
@@ -40,6 +40,7 @@ def current_job_contract(github, job: LocalJobRecord) -> ManagedImplementationCo
         job.upstream_attempt,
         incarnation=job.upstream_incarnation,
         expected_adoption_id=job.adopted_specification_id or None,
+        recovery=recovery,
     )
     from .specification_repository import specification_pair_identity
 
