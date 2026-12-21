@@ -458,6 +458,12 @@ a confirmed recovered result advances to the existing downstream state. No new
 dashboard event is synthesized for startup discovery because recovery may run
 without the original execution trace scope.
 
+## Worker startup readiness
+
+`startup_reconciliation.complete` reports successful recovery and open Issue
+and PR identity sync. It does not certify family eligibility, adoption,
+publication, or successful processing by a worker.
+
 ## Managed release startup failures
 
 A release worker that explicitly abandons startup reports

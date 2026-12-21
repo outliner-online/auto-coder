@@ -2962,12 +2962,13 @@ paths, including actual process exit on SIGTERM, and
 and producer failure/startup boundaries. Run both files through
 `bash scripts/test.sh` together with the existing graceful-shutdown suite.
 
-During managed-family startup (#3340), open-entity sync alone cannot set
-`startup_reconciliation.complete`. An interrupted sweep keeps that field false
-and reaches the same graceful `engine_stop` after owned work returns. No Issue
-stage has started, so there is no stage outcome or new dashboard projection.
-Run `bash scripts/test.sh tests/test_startup_family_drain.py` to exercise SIGTERM
-during fresh and retained startup and successful recovery of both families.
+Startup recovery (#3373) sets `startup_reconciliation.complete` after durable
+recovery and open-entity sync while admission remains open. The daemon no
+longer waits for a semantic pass over managed families. Recovery queues
+identities without emitting an Issue-stage outcome. The existing worker-start
+and graceful `engine_stop` diagnostics and dashboard fields are unchanged.
+Run `bash scripts/test.sh tests/test_startup_family_drain.py` for fresh and
+retained startup, missed-event recovery and exact-generation restart.
 
 Issue #2102 adds the production merge-authorization projection for that lifecycle.
 Its trace-facing diagnostics expose the selected phase/backend, audited and current
