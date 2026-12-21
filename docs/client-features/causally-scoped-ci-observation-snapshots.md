@@ -47,3 +47,9 @@ it requires two workflow-run and two check-run wire reads (deployment policy
 and ordinary decision), instead of the former three of each. Changed-head and
 unavailable-evidence controls cannot dispatch, approve, repair, or merge.
 Run `bash scripts/test.sh --ci-tests-only tests/test_pr_ci_diagnostic_reads.py`.
+
+Accepted CI webhooks invalidate reads in the same repository by PR number
+or exact commit, including other PRs sharing that commit. A missing head
+keeps the repository-wide precaution. Duplicate deliveries leave reads intact.
+Registration precedes the native CI request, and durable acceptance remains
+serialized with the first repair effect. See `tests/test_ci_delivery_scope.py`.

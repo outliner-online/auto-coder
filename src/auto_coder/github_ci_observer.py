@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any, Callable, Iterator, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
 from uuid import uuid4
 
 from .ci_advisory_workflows import associated_actions_run_id, is_advisory_ci_run
@@ -31,6 +31,11 @@ from .ci_observation import (
 from .ci_ready import ci_ready_enabled
 from .logger_config import get_logger
 from .util.github_request_outcome import GitHubRequestError
+
+if TYPE_CHECKING:
+    from .entity_invalidation import CIWebhookDelivery
+
+_Key = tuple[str, str, int, str, str]
 
 logger = get_logger(__name__)
 T = TypeVar("T")
@@ -52,7 +57,8 @@ def _conclusion(status: str, conclusion: object) -> CIConclusion:
 class _Phase:
     identity: str = field(default_factory=lambda: str(uuid4()))
     epoch: int = 0
-    cache: dict[tuple[str, str, int, str, str], CIObservationSnapshot] = field(default_factory=dict)
+    epochs: dict[_Key, int] = field(default_factory=dict)
+    cache: dict[_Key, CIObservationSnapshot] = field(default_factory=dict)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
 
@@ -78,9 +84,9 @@ def ci_read_phase(reason: str = "read-only") -> Iterator[None]:
     try:
         yield
     finally:
-        phase.cache.clear()
         _local.phase = previous
         with _active_phases_lock:
+            phase.cache.clear()
             if phase in _active_phases:
                 _active_phases.remove(phase)
         logger.debug(f"CI observation phase={phase.identity} ended")
@@ -101,32 +107,47 @@ def end_ci_read_phase(reason: str) -> None:
     """Fence reuse before mutations, governor waits, or external work."""
     phase = getattr(_local, "phase", None)
     if phase is not None:
-        with phase.lock:
+        with phase.lock, _active_phases_lock:
+            phase.epochs.clear()
             phase.epoch += 1
             phase.cache.clear()
             logger.debug(f"CI observation phase={phase.identity} epoch={phase.epoch} fenced reason={reason}")
 
 
-def fence_active_ci_observations(reason: str) -> None:
-    """Fence reads immediately when durable webhook evidence is accepted."""
+def _affected(key: _Key, delivery: CIWebhookDelivery) -> bool:
+    _, repository, number, head, _ = key
+    if repository and delivery.repository and repository.casefold() != delivery.repository.casefold():
+        return False
+    # Either identity can establish relevance. Without a head we cannot
+    # exclude another PR sharing the same commit.
+    if not number or number in delivery.pull_request_numbers or not delivery.head_sha:
+        return True
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", delivery.head_sha) or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+        return True
+    return head.casefold() == delivery.head_sha.casefold()
+
+
+def fence_active_ci_observations(reason: str, delivery: CIWebhookDelivery | None = None) -> None:
+    """Fence registered reads without waiting for their network requests."""
     with _active_phases_lock:
-        phases = tuple(_active_phases)
-    for phase in phases:
-        # Do not acquire the phase's network-read lock: webhook intake must not
-        # wait for (and thereby depend on) an outbound GitHub request. The GIL
-        # makes this epoch assignment atomic; observe_ci compares its captured
-        # value before making the result available.
-        phase.epoch += 1
-        phase.cache.clear()
-        logger.debug(f"CI observation phase={phase.identity} epoch={phase.epoch} fenced reason={reason}")
+        for phase in _active_phases:
+            keys = [key for key in phase.epochs if delivery is None or _affected(key, delivery)]
+            if phase.epochs and not keys:
+                continue
+            # Unscoped effect guards also check the phase-wide counter.
+            phase.epoch += 1
+            for key in keys:
+                phase.epochs[key] = phase.epoch
+                phase.cache.pop(key, None)
+            logger.debug(f"CI observation phase={phase.identity} epoch={phase.epoch} fenced reason={reason}")
 
 
-def accept_and_fence_ci_delivery(accept: Callable[[], bool], reason: str) -> bool:
+def accept_and_fence_ci_delivery(accept: Callable[[], bool], reason: str, delivery: CIWebhookDelivery | None = None) -> bool:
     """Atomically persist CI knowledge and fence merge-decision authority."""
     with _ci_authority_barrier:
         accepted = accept()
         if accepted:
-            fence_active_ci_observations(reason)
+            fence_active_ci_observations(reason, delivery)
         return accepted
 
 
@@ -155,8 +176,8 @@ def is_current_ci_observation(snapshot: CIObservationSnapshot) -> bool:
     phase = getattr(_local, "phase", None)
     if phase is None:
         return False
-    with phase.lock:
-        return snapshot.invalidation_epoch == phase.epoch and any(cached is snapshot for cached in phase.cache.values())
+    with _active_phases_lock:
+        return any(cached is snapshot and snapshot.invalidation_epoch == phase.epochs[key] for key, cached in phase.cache.items())
 
 
 def _check_retrieval_executions(runs: list[dict[str, object]], checks: list[dict[str, object]], repository: str, head_sha: str) -> dict[int, WorkflowExecutionIdentity]:
@@ -303,8 +324,9 @@ def observe_ci(api: Any, authority_key: str, repository: str, pr_number: int, he
     subject = ObservationSubject(api_origin, repository, pr_number, head_sha)
     request = ObservationRequest("github-actions", f"checks+workflows;head={head_sha};per_page={_PAGE_SIZE};auth={credential}")
     with phase.lock:  # also coalesces overlapping identical reads
-        captured_epoch = phase.epoch
-        cached = phase.cache.get(key)
+        with _active_phases_lock:
+            captured_epoch = phase.epochs.setdefault(key, phase.epoch)
+            cached = phase.cache.get(key)
         if cached is not None:
             logger.debug(f"CI observation cycle={cached.cycle_id} epoch={cached.invalidation_epoch} repo={repository} pr={pr_number} head={head_sha} availability={cached.availability.value} reason=phase-reuse")
             return cached
@@ -322,9 +344,11 @@ def observe_ci(api: Any, authority_key: str, repository: str, pr_number: int, he
             snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, availability, unavailable_reason=f"GitHub CI request failed ({availability.value})")
         except Exception as exc:
             snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, ObservationAvailability.PARTIAL, unavailable_reason=str(exc))
-        if captured_epoch != phase.epoch:
-            snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, ObservationAvailability.SUPERSEDED, unavailable_reason="completion was fenced by newer webhook evidence", diagnostic_facts=snapshot.facts or snapshot.diagnostic_facts)
-        phase.cache[key] = snapshot
+        with _active_phases_lock:
+            if captured_epoch != phase.epochs.get(key):
+                snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, ObservationAvailability.SUPERSEDED, unavailable_reason="completion was fenced by newer webhook evidence", diagnostic_facts=snapshot.facts or snapshot.diagnostic_facts)
+            else:
+                phase.cache[key] = snapshot
         logger.debug(f"CI observation cycle={cycle} epoch={phase.epoch} repo={repository} pr={pr_number} head={head_sha} availability={snapshot.availability.value} reason=network-fetch")
         return snapshot
 

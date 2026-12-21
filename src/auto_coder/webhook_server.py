@@ -286,6 +286,7 @@ async def process_github_payload(
                 accept_and_fence_ci_delivery,
                 lambda: engine.invalidations.accept_ci_delivery(delivery),
                 f"webhook:{event_type}",
+                delivery,
             )
         except Exception as exc:
             logger.error(f"Failed CI intake repository={repo_name} delivery={delivery_id}: {type(exc).__name__}")
