@@ -4,6 +4,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.7.22 /uv /usr/local/bin/uv
 WORKDIR /opt/auto-coder
 COPY pyproject.toml uv.lock README.md LICENSE MANIFEST.in ./
 COPY build_backend ./build_backend
+COPY docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md ./docs/prompts/
 COPY src ./src
 RUN test -n "$AUTO_CODER_BUILD_IDENTITY_B64" && echo "$AUTO_CODER_BUILD_IDENTITY_B64" | base64 -d > .auto-coder-build-identity.json && \
     AUTO_CODER_BUILD_IDENTITY_FILE=/opt/auto-coder/.auto-coder-build-identity.json \

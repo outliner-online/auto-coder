@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal
 
+from .external_read_policy import ControllerPolicyError
 from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore, OperatorAmendment
 from .objective_evidence import ObjectiveAnchorStore, SubmittedIssueText, extract_objective
 from .planning_pr_observer import PlanningPrObservation
@@ -335,7 +336,7 @@ class SpecificationCandidateService:
                 selection=selected.option if selected else None,
                 prompt_runner=self.prompt_runner,
             )
-        except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
+        except (ControllerPolicyError, CandidateInputTooLarge, ProductSourceUnavailable) as exc:
             return CandidateResult("deferred", str(exc))
         try:
             current = self._draft_inputs(numbers, attempt)
@@ -701,7 +702,7 @@ class SpecificationCandidateService:
         else:
             try:
                 result = await asyncio.to_thread(self._evaluate, "review", review, review.invalid_contracts + feedback.blockers + feedback.comments, selected)
-            except (CandidateInputTooLarge, CandidateTransportUnavailable, ProductSourceUnavailable) as exc:
+            except (ControllerPolicyError, CandidateInputTooLarge, CandidateTransportUnavailable, ProductSourceUnavailable) as exc:
                 return CandidateResult("deferred", str(exc), review.binding, ticket)
             except ValueError as exc:
                 if not work.family:
@@ -715,7 +716,7 @@ class SpecificationCandidateService:
             if status == "repair":
                 try:
                     repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
-                except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
+                except (ControllerPolicyError, CandidateInputTooLarge, ProductSourceUnavailable) as exc:
                     return CandidateResult("deferred", str(exc), review.binding, ticket)
                 if repair.status == "blocked":
                     status, findings = "blocked", (*repair.findings, *findings)

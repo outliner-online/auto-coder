@@ -1,7 +1,9 @@
 # Bounded material test-oracle review
 
 Ordinary PR reviewers receive the [shared external-read policy](../prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md#5c-bound-external-reads-by-the-decision)
-through AGENTS.md and `pr.adversarial_validation`: trace native calls/pages,
+inline in `pr.adversarial_validation` from Auto-Coder’s packaged preflight.
+The product checkout cannot supply or override the policy. Apply the PR
+reviewer guidance to material reads. Trace native calls/pages,
 check a decision-specific bound, and exercise short-circuit and stale/unavailable
 or concurrent-change paths, including shared quota and independent work.
 Evidence still needs the classifications below; an absent API-efficiency rule

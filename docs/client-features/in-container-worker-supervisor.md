@@ -145,7 +145,10 @@ existing UNKNOWN effects retain their normal handling.
 
 When Docker sends PID 1 SIGTERM for a manual container stop, the Supervisor
 requests the same cooperative drain and waits for the child to exit; it does not
-force the worker to meet an observation timeout. Host-side container stop
+force the worker to meet an observation timeout. If the child exits between a
+`DRAINING` result and the loop's retirement check, the Supervisor reconciles
+that same stop operation before exiting. Exit alone cannot verify the stop.
+Host-side container stop
 policies still determine the ultimate shutdown deadline, outside this process's
 authority. Supervisor logs go to colored-capable stdout and to rotating
 `/runtime/supervisor/supervisor.log` without logging arbitrary request payloads.

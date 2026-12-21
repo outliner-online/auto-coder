@@ -2,13 +2,16 @@
 
 import json
 from pathlib import Path
+from runpy import run_path
 from string import Template
 
 import yaml
 
 
 def render(context):
-    prompts = yaml.safe_load((Path(__file__).resolve().parents[3] / "src/auto_coder/prompts.yaml").read_text(encoding="utf-8"))
+    package = Path(__file__).resolve().parents[3] / "src/auto_coder"
+    policy = run_path(str(package / "external_read_policy.py"))["external_read_policy"]()
+    prompts = yaml.safe_load((package / "prompts.yaml").read_text(encoding="utf-8"))
     case = context["vars"]
     member = {"issue_number": 42, "objective": case["objective"], "source_identity": "owner-event-42:issue-id=1042:updated-at=2026-08-01T00:00:00Z"}
     document = "\n\n".join(
@@ -69,4 +72,4 @@ def render(context):
                 }
             ],
         }
-    return prompts["header"].rstrip() + "\n\n" + Template(prompts["specification_candidate"]["assess"]).substitute(evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))
+    return prompts["header"].rstrip() + "\n\n" + Template(prompts["specification_candidate"]["assess"]).substitute(controller_external_read_policy=policy, evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))

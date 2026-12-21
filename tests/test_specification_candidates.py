@@ -608,3 +608,53 @@ async def test_saved_repair_cannot_overwrite_an_independently_replaced_planning_
     assert await env.service.ready_for_adoption(env.engine, current.ticket)
     assert env.prompts[-1]["documents"]["17"] == unrelated_edit
     assert env.planning.cas_writes == 0 and git(env.spec_root, "rev-parse", env.spec_ref) == moved
+
+
+@pytest.mark.parametrize("failure", ["missing", "corrupted", "duplicate", "oversized"])
+def test_controller_policy_failure_defers_without_draft_decision(scenario, monkeypatch, tmp_path, failure):
+    from auto_coder import external_read_policy
+
+    scenario.confirm()
+    resource = tmp_path / "policy.md"
+    original = external_read_policy._PREFLIGHT.read_bytes()
+    if failure == "corrupted":
+        resource.write_bytes(original.replace(b"- **Author:**", b"- **Unknown:**"))
+    elif failure == "duplicate":
+        resource.write_bytes(original * 2)
+    elif failure == "oversized":
+        resource.write_bytes(original + bytes(128 * 1024))
+    monkeypatch.setattr(external_read_policy, "_PREFLIGHT", resource)
+    scenario.service.prompt_runner = lambda _: pytest.fail("invalid policy reached model")
+    result = scenario.service.author((17,), ATTEMPT)
+    assert result.status == "deferred"
+    assert result.detail.startswith("Auto-Coder controller policy 5c unavailable:")
+    assert result.options == () and result.request_id == ""
+    assert scenario.planning.creations == scenario.planning.cas_writes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["review", "repair"])
+async def test_policy_loss_during_assessment_cannot_publish_or_offer_a_choice(scenario, monkeypatch, tmp_path, operation):
+    from auto_coder import external_read_policy
+
+    binding = scenario.author().binding
+    head = git(scenario.spec_root, "rev-parse", scenario.spec_ref)
+    missing = tmp_path / "missing.md"
+
+    def review(prompt):
+        assert operation == "repair"
+        monkeypatch.setattr(external_read_policy, "_PREFLIGHT", missing)
+        return scenario.answer(prompt)
+
+    if operation == "review":
+        monkeypatch.setattr(external_read_policy, "_PREFLIGHT", missing)
+    else:
+        scenario.expect("review", "repair", findings=["Restore the original limit."])
+    scenario.service.prompt_runner = review
+    result = await scenario.service.assess(scenario.engine, await scenario.current())
+    assert result.status == "deferred"
+    assert result.detail.startswith("Auto-Coder controller policy 5c unavailable:")
+    assert result.options == () and result.request_id == ""
+    assert not scenario.responses and not scenario.planning.reviewer.history
+    assert scenario.service.state.history(binding.binding_id) == ()
+    assert git(scenario.spec_root, "rev-parse", scenario.spec_ref) == head
