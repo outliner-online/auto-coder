@@ -262,6 +262,10 @@ two concurrently processed Issues never sharing or swapping execution identity,
 and unavailable CI evidence reaching the mounted view as an explicit `unknown`
 outcome rather than a coerced boolean.
 
+After a same-head Git identity retry publishes, the dashboard shows
+`RECOVERED_SYNCHRONOUS` with `awaiting_validation` on the deferred repair
+delegation. The earlier failed job still describes the original invocation.
+
 Local review correction exposes the pending allowance generation through the
 existing repair-delegation stage's `local_phase=awaiting_validation` fact and
 continues to scoped verification of only unsettled covered targets. Its
