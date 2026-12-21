@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal
 
-from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore
+from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore, OperatorAmendment
 from .objective_evidence import ObjectiveAnchorStore, SubmittedIssueText, extract_objective
 from .planning_pr_observer import PlanningPrObservation
 from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, CandidateTransportUnavailable, evaluate_candidate
@@ -26,7 +26,7 @@ from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, 
 
 if TYPE_CHECKING:
     from .automation_engine import AutomationEngine
-    from .specification_work_state import AdoptedRevision, SpecOperation, WorkStateStore
+    from .specification_work_state import SpecOperation, WorkStateStore
 
 
 def _digest(value: object) -> str:
@@ -122,7 +122,7 @@ class SpecificationCandidateService:
         self._amendment_cache: tuple[tuple[object, ...], AmendmentEvidence] | None = None
         self.family_authority = family_authority or ManagedFamilyAuthority(product_client, store=ManagedFamilyStore(work_store), pairs=self.pairs)
 
-    def _work(self, numbers: tuple[int, ...], attempt: str, *, registering: bool = False, before_publication: CandidateFamilyEvidence | None = None, require_open: bool = False) -> _Work:
+    def _work(self, numbers: tuple[int, ...], attempt: str, *, registering: bool = False, amendment: OperatorAmendment | None = None, before_publication: CandidateFamilyEvidence | None = None, require_open: bool = False) -> _Work:
         if not numbers or tuple(sorted(set(numbers))) != numbers or any(type(n) is not int or n <= 0 for n in numbers):
             raise ValueError("Specify sorted, unique positive implementation Issue numbers")
         pair = self.pairs.read(self.repository, numbers[0], attempt)
@@ -130,7 +130,7 @@ class SpecificationCandidateService:
             if attempt.startswith(MANAGED_PUBLICATION_PREFIXES) or self.family_authority.store.for_issue(self.repository, numbers[0]):
                 raise FamilyDeferred("The managed publication has no verifiable implementation/specification pair")
             raise ValueError("The implementation Issue has no recorded repository pair")
-        family = family_evidence(self.family_authority, self.repository, numbers, attempt, pair, self.publisher, self.specification_checkout, registering=registering, before_publication=before_publication, require_open=require_open)
+        family = family_evidence(self.family_authority, self.repository, numbers, attempt, pair, self.publisher, self.specification_checkout, registering=registering, amendment=amendment, before_publication=before_publication, require_open=require_open)
         if family:
             if any(self.pairs.read(self.repository, n, attempt, pair.implementation.repository_id) != pair for n in numbers):
                 raise FamilyBlocked("The recorded specification pair differs among the selected members")
@@ -186,12 +186,13 @@ class SpecificationCandidateService:
         base_sha = self._branch_sha(self.planning, target.canonical_name, target.target_branch)
         return _Draft(work, sha, base_sha, _digest((work.review_inputs(), sha, base_sha)))
 
-    def validate_amendment(self, revision: AdoptedRevision, attempt: str, document: str) -> None:
+    def validate_amendment(self, amendment: OperatorAmendment, document: str) -> None:
         from .specification_artifact import SpecificationArtifactFailure, SpecificationArtifactReference, read_specification_artifact
         from .specification_candidate_assessment import _document_findings
         from .specification_candidate_publication import _checkout_objects
 
-        work = self._work((revision.issue_number,), attempt, registering=True, require_open=True)
+        revision = amendment.revision
+        work = self._work((revision.issue_number,), amendment.attempt, registering=True, require_open=True, amendment=amendment)
         if work.pair != revision.pair or work.changed_objectives:
             raise FamilyBlocked("Recorded pair or Objective changed")
         target = work.pair.specification.canonical_name
@@ -210,13 +211,13 @@ class SpecificationCandidateService:
         if findings:
             raise FamilyBlocked(" ".join(findings))
 
-    def register_formal_change(self, state: WorkStateStore, numbers: tuple[int, ...], attempt: str, expected: dict[int, int]) -> SpecOperation:
+    def register_formal_change(self, state: WorkStateStore, numbers: tuple[int, ...], attempt: str, expected: dict[int, int], *, amendment: OperatorAmendment | None = None) -> SpecOperation:
         """Register an explicit controller/owner change request before publication.
 
         A native PR, label or branch update does not invoke this operation.
         The returned operation is durable even if no S branch exists yet.
         """
-        work = self._work(numbers, attempt, registering=True)
+        work = self._work(numbers, attempt, registering=True, amendment=amendment, require_open=amendment is not None)
         return state.register_intent(
             work.pair,
             numbers,
@@ -224,6 +225,7 @@ class SpecificationCandidateService:
             expected,
             lambda: self.publisher.reserve(work.pair, work.members, attempt, preview=True),
             lambda binding_id: self.publisher.reserve(work.pair, work.members, attempt, binding_id=binding_id),
+            amendment=amendment,
         )
 
     def author_registered(self, state: WorkStateStore, binding_id: str, *, amendment: str | None = None) -> CandidateResult:

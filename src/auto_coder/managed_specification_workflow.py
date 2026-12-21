@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .automation_config import AutomationConfig
-from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, family_inspection_allowed
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, OperatorAmendment, family_inspection_allowed
 from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
@@ -165,28 +165,29 @@ class ManagedSpecificationWorkflow:
             if not revision or revision.commit != commit or revision.issue_number != issue or revision.pair.implementation.canonical_name != repository:
                 raise FamilyBlocked("Expected current adopted specification commit for this Issue")
             plan = self.plans.for_issue(repository, issue)
-            if not plan or plan.pair != revision.pair or (issue,) not in plan.groups or self.plans.closed_revision(plan):
-                raise FamilyBlocked("Amendment requires a current open single-member submission")
+            if not plan or plan.pair != revision.pair or issue not in plan.member_numbers or self.plans.closed_revision(plan):
+                raise FamilyBlocked("Amendment requires a current open submission for this implementation member")
             self.plans.require_current(plan)
             pair = self._configured_pair(repository)
             if pair != revision.pair:
                 raise FamilyBlocked("Configured pair differs from adoption")
             attempt = f"operator-amendment-{key}-{_digest((issue, commit, generation, evidence))}-{_digest(document)}"
+            amendment = OperatorAmendment(plan, revision, generation, attempt)
             op = self.work.amendment_request(repository, key)
             group = (issue,)
             if op:
                 if op.binding.publication_attempt != attempt or op.pair != pair or op.binding.members != group:
                     raise FamilyBlocked("Request ID already registered with different inputs")
-                if member.hold != op.binding.binding_id:
+                if member.hold != op.binding.binding_id or member.generation != generation + 1 or self.plans.by_attempt(repository, attempt) != (plan, group):
                     raise FamilyBlocked("Amendment is no longer active")
                 if op.binding.pr_number:
                     return AmendmentReceipt(repository, issue, commit, pair.specification.canonical_name, op.binding.pr_number, op.binding.binding_id, "submitted")
             elif member.hold or member.generation != generation:
                 raise FamilyBlocked("Stale work generation or conflicting specification hold")
             candidates = specification_candidates_for_pair(self.github, pair)
-            candidates.validate_amendment(revision, attempt, document)
+            candidates.validate_amendment(amendment, document)
             if not op or op.state == "preparing":
-                op = candidates.register_formal_change(self.work, group, attempt, {issue: generation})
+                op = candidates.register_formal_change(self.work, group, attempt, {issue: generation}, amendment=amendment)
             result = candidates.author_registered(self.work, op.binding.binding_id, amendment=document)
             if not result.binding or not result.binding.pr_number:
                 raise FamilyDeferred(result.detail or result.status)

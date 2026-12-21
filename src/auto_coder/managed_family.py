@@ -19,7 +19,7 @@ from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .shutdown_context import new_work_allowed
 from .sibling_dependencies import BlockedByDeclarationStatus, GraphValidity, IssueEvidence, IssueState, IssueType, evaluate_family_graph, parse_blocked_by_declaration
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
-from .specification_work_state import WorkConflict, WorkState, WorkStateStore, _encoded, _pair
+from .specification_work_state import AdoptedRevision, WorkConflict, WorkState, WorkStateStore, _encoded, _pair
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowPrBinding
 
@@ -106,6 +106,14 @@ class FamilyPlan:
         if group not in self.groups:
             raise FamilyBlocked("The requested publication does not match a submitted specification group")
         return MANAGED_FAMILY_ATTEMPT_PREFIX + self.plan_id + ":" + ",".join(map(str, group))
+
+
+@dataclass(frozen=True)
+class OperatorAmendment:
+    plan: FamilyPlan
+    revision: AdoptedRevision
+    generation: int
+    attempt: str
 
 
 def _partition(members: tuple[int, ...], groups: Sequence[Sequence[int]] | None) -> tuple[tuple[int, ...], ...]:
@@ -396,7 +404,7 @@ class ManagedFamilyStore:
             return plan
 
     @classmethod
-    def check_registration(cls, db: sqlite3.Connection, pair: ResolvedSpecificationPair, members: tuple[int, ...], attempt: str, binding: WorkflowPrBinding | None = None) -> None:
+    def check_registration(cls, db: sqlite3.Connection, pair: ResolvedSpecificationPair, members: tuple[int, ...], attempt: str, binding: WorkflowPrBinding | None = None, *, amendment: OperatorAmendment | None = None) -> None:
         """Order the formal publication claim against the same local family revision as its reviewed inputs."""
         managed_attempt = attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX)
         managed_publication = attempt.startswith(MANAGED_PUBLICATION_PREFIXES)
@@ -412,21 +420,42 @@ class ManagedFamilyStore:
             raise FamilyBlocked("This publication combines missing, retired or different submitted family members")
         assert roles[0] is not None
         plan = cls._get(db, roles[0]["plan"])
-        if plan.pair != pair or members not in plan.groups:
+        row = db.execute("SELECT * FROM managed_family_groups WHERE repo=? AND attempt=?", (repo, attempt)).fetchone()
+        operator = attempt.startswith("operator-amendment-")
+        if operator and (len(members) != 1 or members[0] not in plan.member_numbers):
+            raise FamilyBlocked("Operator amendments require one submitted implementation member")
+        if amendment is not None:
+            issue = amendment.revision.issue_number
+            root = cls._role(db, repo, plan.root.issue)
+            current = WorkStateStore._work(db, repo, issue)
+            if not operator or attempt != amendment.attempt or plan != amendment.plan or members != (issue,):
+                raise FamilyBlocked("Amendment does not match the approved family and member")
+            if not root or not root["active"] or root["plan"] != plan.plan_id or WorkStateStore._known_issue_id(db, (repo, issue)) != plan.member(issue).native_id:
+                raise FamilyBlocked("Amendment family or native Issue ownership changed")
+            if current.adopted != amendment.revision or amendment.revision.pair != pair or current.generation != amendment.generation + (1 if current.hold else 0):
+                raise FamilyBlocked("Amendment baseline or generation changed")
+            prior = WorkStateStore._get_spec(db, amendment.revision.adoption_id)
+            source = db.execute("SELECT plan,members FROM managed_family_groups WHERE repo=? AND attempt=?", (repo, prior.binding.publication_attempt)).fetchone()
+            if not source or source["plan"] != plan.plan_id or tuple(json.loads(source["members"])) != prior.binding.members or issue not in prior.binding.members or prior.state != "adopted" or prior.pair != pair or prior.result_sha != amendment.revision.commit:
+                raise FamilyBlocked("Adopted specification does not belong to the current submission")
+        elif operator:
+            # A role or an attempt name alone cannot create a partial-group claim.
+            if not row or not WorkStateStore._prior_intent(db, pair, attempt):
+                raise FamilyBlocked("Missing operator amendment registration")
+        if plan.pair != pair or (not operator and members not in plan.groups):
             raise FamilyBlocked("The product repository pair or specification group differs from the submitted family")
         if binding is not None and (len(members) > 1 or binding.family_issue is not None or binding.member_family_issues):
             if not plan.tracking or binding.family_issue != plan.root.issue or binding.member_family_issues != tuple((n, plan.root.issue) for n in members):
                 raise FamilyBlocked("The registered specification role identifies another tracking parent")
         if binding is None and managed_publication and db.execute("SELECT 1 FROM managed_publication_closures WHERE plan=?", (plan.plan_id,)).fetchone():
             raise FamilyBlocked("The closed submission cannot register new publication work")
-        row = db.execute("SELECT * FROM managed_family_groups WHERE repo=? AND attempt=?", (repo, attempt)).fetchone()
         if row:
             if row["plan"] != plan.plan_id or tuple(json.loads(row["members"])) != members:
                 raise FamilyBlocked("The publication attempt belongs to another family revision or group")
         elif managed_attempt or not all(WorkStateStore._work(db, repo, n).adopted for n in members):
             raise FamilyBlocked("Initial specification publication requires the registered family group attempt")
         else:
-            # An explicitly ordered amendment keeps the same complete adopted group.
+            # Record the ordered selection without changing the original partition.
             db.execute("INSERT INTO managed_family_groups VALUES(?,?,?,?)", (repo, attempt, plan.plan_id, _encoded(members)))
 
 

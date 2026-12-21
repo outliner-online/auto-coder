@@ -10,7 +10,7 @@ from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
 from .issue_destination import implementation_branch
 from .objective_evidence import submitted_native_issue_id
@@ -18,6 +18,9 @@ from .specification_artifact import canonical_specification_path
 from .specification_candidate_state import CandidateIdentity, CandidateTicket
 from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
 from .workflow_pr_binding import WorkflowPrBinding, WorkflowPrPurpose
+
+if TYPE_CHECKING:
+    from .managed_family import OperatorAmendment
 
 
 class WorkConflict(ValueError):
@@ -548,7 +551,7 @@ class WorkStateStore:
         db.execute("INSERT INTO specifications(id,binding_json,pair_json,state,reason) VALUES(?,?,?,?,?)", (binding.binding_id, _encoded(asdict(binding)), pair_json, status, reason))
         return self._get_spec(db, binding.binding_id)
 
-    def register_intent(self, pair: ResolvedSpecificationPair, numbers: tuple[int, ...], attempt: str, expected: dict[int, int], prepare: Callable[[], WorkflowPrBinding], reserve: Callable[[str], WorkflowPrBinding]) -> SpecOperation:
+    def register_intent(self, pair: ResolvedSpecificationPair, numbers: tuple[int, ...], attempt: str, expected: dict[int, int], prepare: Callable[[], WorkflowPrBinding], reserve: Callable[[str], WorkflowPrBinding], *, amendment: OperatorAmendment | None = None) -> SpecOperation:
         """Commit group holds and an exact role identity before creating any local publication claim."""
         self._expected(numbers, expected)
         if not attempt.strip():
@@ -556,7 +559,7 @@ class WorkStateStore:
         from .managed_family import ManagedFamilyStore
 
         with self._transaction(write=True) as db:
-            ManagedFamilyStore.check_registration(db, pair, numbers, attempt)
+            ManagedFamilyStore.check_registration(db, pair, numbers, attempt, amendment=amendment)
             previous = self._prior_intent(db, pair, attempt)
             if previous:
                 if previous.pair != pair or previous.binding.members != numbers:
@@ -568,7 +571,7 @@ class WorkStateStore:
                 self._eligible(db, pair, numbers, expected)
                 binding = prepare()
                 self._check_binding(binding, pair)
-                ManagedFamilyStore.check_registration(db, pair, numbers, attempt, binding)
+                ManagedFamilyStore.check_registration(db, pair, numbers, attempt, binding, amendment=amendment)
                 if binding.publication_attempt != attempt or binding.members != numbers:
                     raise WorkConflict("Publication plan does not match the ordered request")
                 prepared = self._new_registration(db, binding, pair, preparing=True)

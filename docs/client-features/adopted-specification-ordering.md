@@ -65,7 +65,7 @@ The [terminal specification cleanup](terminal-specification-cleanup.md) records 
 ## Submit an operator amendment
 
 An authorized local controller operator can amend one open adopted Issue
-whose registered specification group has one member. Use the controller's
+even if the original specification PR covered several children. Use the controller's
 state directory and configured product and specification repositories.
 The command trusts the operator's attestation. Verify owner authorization
 separately and retain the approval reference and input bytes for retries.
@@ -109,8 +109,13 @@ finalization, inspect the retained state and reconcile the winning operation.
 After uncertain publication repeat every input unchanged, including original
 generation. Active replay returns the same PR. A different payload under
 the same product request ID fails, including after withdrawal. A withdrawn
-request needs fresh authorization, generation and ID. A multi-member group
-cannot be split here. This command does not repair submission plans.
+request needs fresh authorization, generation and ID.
+
+The amendment PR contains only the selected Issue’s file. Review retains
+the original family, groups, dependencies and sibling contracts. Delivered
+siblings keep their results. Only the selected Issue receives a hold at
+registration and a new adoption after verified integration.
+This command does not repair submission plans.
 
 A registered operator amendment requires a current managed submission.
 An existing root closure stops the command locally, even after reopening.
