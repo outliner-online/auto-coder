@@ -159,7 +159,6 @@ class WorkerSupervisor:
                         return False
                 except (FileNotFoundError, ProcessLookupError):
                     pass
-            self.worker_socket.lstat()
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 peer.settimeout(1)
                 peer.connect(str(self.worker_socket))
