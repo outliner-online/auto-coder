@@ -43,3 +43,26 @@ result itself never resolves findings or grants merge approval.
 
 Regression coverage is in `tests/test_pr_correction_job.py` and the production
 route assertions in `tests/test_local_review_repair.py`.
+
+## Retained review correction after a Git identity failure
+
+Durable corrective commits use the [PR repair publication identity](local-pr-repair-publication.md).
+The controller verifies the repository's Controller App and checks both Git
+roles for the individual commit. An invalid override or unavailable required
+identity leaves the staged worktree and diagnostic in place. The controller
+does not change Git defaults or ask an editor to repair a failed commit.
+
+For a same-thread Cloud correction, the next ordinary pass can recover a
+settled failed job on the same head. The original failure artifact must match
+the repair diagnostic and prove an identity failure before publication.
+The controller checks the job incarnation, allowance generation, current
+feedback, route, repository, head and base. It verifies the confirmed native
+turn against the saved request digest and compares the reserved staging
+commit's single parent and tree with the detached worktree and index.
+Unstaged changes, conflicting evidence or a possible prior push block retry.
+
+Recovery reserves the existing attempt before committing and checkpoints
+the candidate before entering the single leased push. An interrupted
+reservation requires reconciliation. The original failure artifact remains
+unchanged. Successful publication leaves the allowance pending independent
+validation. Fresh CI and review still govern the new head.

@@ -13407,6 +13407,20 @@ def _delegate_cloud_review_thread_repair(
                     route_disposition="LOCAL_EXECUTION",
                     local_phase="not_admitted",
                 )
+            if job.result_reference and job.upstream_attempt == request.attempt_id and request.recovered_origin.startswith("cloud-publication:"):
+                from .pr_correction_job import PRCorrectionJobAdapter, build_captured_executor
+
+                try:
+                    adapter = PRCorrectionJobAdapter(github_client, build_captured_executor)
+                    if adapter.recover_interrupted(job, retained_request=request) is not None:
+                        return CloudReviewRepairResult(
+                            [f"Retained correction for PR #{pr_number} awaits independent validation"],
+                            deferred=True,
+                            route_disposition=route.disposition.value,
+                            local_phase="awaiting_validation",
+                        )
+                except Exception as exc:
+                    logger.warning("Retained review publication unavailable for {}: {}", job.job_id, type(exc).__name__)
             return CloudReviewRepairResult(
                 [f"Local review correction for PR #{pr_number} is pending: durable job {job.job_id} was accepted"],
                 deferred=True,

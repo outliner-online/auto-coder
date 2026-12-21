@@ -131,7 +131,7 @@ def ordinary(fixture, *, local_repair_context=None):
 
 @pytest.mark.parametrize("recovery_case", ["codex-exec-cloud", "hosted"], indirect=True)
 @pytest.mark.parametrize("result_kind", ["published", "unknown", "cannot_fix"])
-def test_ordinary_recovery_runs_one_distinct_correction_and_publishes(recovered, monkeypatch, tmp_path, result_kind):
+def test_ordinary_recovery_runs_one_distinct_correction_and_publishes(repair_controller_identity, recovered, monkeypatch, tmp_path, result_kind):
     fixture = recovered
     source = fixture.store.get(fixture.case.record.job_id)
     receipt = fixture.store.get_effect_strict(source.job_id, source.execution_incarnation, "operator_recovery")

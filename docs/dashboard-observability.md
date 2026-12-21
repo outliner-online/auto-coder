@@ -3261,6 +3261,15 @@ the delivery check verifies the original thread and retained continuation.
 
 ## Explicit-local unresolved-review routing observability
 
+For #3384, ordinary processing of a retained same-thread identity failure
+keeps the existing deferred `pr.repair-delegation` event. A confirmed leased
+publication reports `route_disposition=RECOVERED_SYNCHRONOUS` and
+`local_phase=awaiting_validation` in dashboard stage details. The durable
+failure remains available for inspection. Publication grants no CI or review
+approval. Run `tests/test_review_identity_recovery.py`
+for the production emission, exact branch
+and replay assertions.
+
 The separately authenticated recovered synchronous route (issue #3219) uses the
 same production `pr.repair-delegation` stage. Accepted durable correction work
 emits `route_disposition=RECOVERED_SYNCHRONOUS`, `local_phase=pending` and

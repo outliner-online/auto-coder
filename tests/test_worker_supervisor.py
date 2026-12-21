@@ -985,6 +985,9 @@ def _verify_container_stop(process: subprocess.Popen[bytes], root: Path, live: d
     hold.touch()
     pidfd = os.pidfd_open(live["pid"])
     try:
+        # Shared CI shards can allocate a pidfd above select()'s FD_SETSIZE.
+        exits = select.poll()
+        exits.register(pidfd, select.POLLIN)
         # Pin the observed lifetime before signaling. Only the kernel can
         # make this descriptor readable, even if the PID is later reused.
         stat_fields = Path(f"/proc/{live['pid']}/stat").read_text().rsplit(")", 1)[1].split()
@@ -994,7 +997,7 @@ def _verify_container_stop(process: subprocess.Popen[bytes], root: Path, live: d
         def wait_for_marker(name: str) -> None:
             while not (root / name).exists():
                 assert process.poll() is None and time.monotonic() < deadline, name
-                assert not select.select([pidfd], [], [], 0.02)[0], name
+                assert not exits.poll(20), name
 
         process.terminate()
         wait_for_marker("shutdown-returned-draining")
@@ -1016,10 +1019,11 @@ def _verify_container_stop(process: subprocess.Popen[bytes], root: Path, live: d
         assert receipt["process_run_id"] == live["process_run_id"]
         assert receipt["lifecycle_state"] == "stopped"
         assert receipt["is_graceful_ready"] is True and receipt["unsettled_count"] == 0
-        assert not select.select([pidfd], [], [], 0)[0]
+        assert not exits.poll(0)
         assert json.loads(journal.read_text()) == draining
         hold.unlink()
-        assert select.select([pidfd], [], [], max(0, deadline - time.monotonic()))[0] == [pidfd]
+        [(observed, events)] = exits.poll(max(0, deadline - time.monotonic()) * 1000)
+        assert observed == pidfd and events & select.POLLIN
         assert process.poll() is None
         # Resume the original iteration only after independent exit evidence.
         assert process.stdin is not None
