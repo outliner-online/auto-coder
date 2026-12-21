@@ -388,6 +388,20 @@ class ManagedImplementationContracts:
         b = self.product_role(repository, pr_number, require_managed=require_managed)
         if b is None:
             return None
+        return self._resolve_product(repository, pr_number, b)[0]
+
+    @_checked()
+    def cloud_ci_input(self, repository: str, pr_number: int, captured_id: str) -> tuple[ManagedImplementationContract, dict]:
+        """Use the role's native identity read as the correction prompt input."""
+        role = self.product_role(repository, pr_number, require_managed=True)
+        if role is None:
+            raise ManagedContractUnavailable("Cloud CI requires a confirmed implementation PR")
+        contract, pr = self._resolve_product(repository, pr_number, role)
+        if contract.adoption.adoption_id != captured_id:
+            raise ManagedContractUnavailable("Cloud CI adoption changed")
+        return contract, pr
+
+    def _resolve_product(self, repository: str, pr_number: int, b: WorkflowPrBinding) -> tuple[ManagedImplementationContract, dict]:
         ledger = self.ledger_for(repository)
         contract = self.current(repository, b.members[0])
         pair = contract.adoption.pair
@@ -413,4 +427,4 @@ class ManagedImplementationContracts:
         active = self.work.work(repository, b.members[0])
         if again.disposition is not WorkflowBindingDisposition.CONFIRMED or again.binding != b or active.adopted != contract.adoption or active.terminal:
             raise ManagedContractUnavailable("The implementation role or its adoption changed during resolution")
-        return ManagedImplementationContract(contract.adoption, contract.artifact, b)
+        return ManagedImplementationContract(contract.adoption, contract.artifact, b), pr

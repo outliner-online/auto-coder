@@ -69,14 +69,14 @@ class CloudDelivery:
         source = "refs/heads/" + branch
         _git(binding.workspace, "check-ref-format", source)
         delivery = cls(managed, binding, _origin(binding.caller_root, job.repository), source, staging_ref(job, execution_id))
-        delivery.verify()
+        delivery.verify(preparing=True)
         return delivery
 
     @property
     def _local_ref(self) -> str:
         return "refs/auto-coder/" + self.ref.rsplit("/", 1)[1]
 
-    def verify(self, sha: str | None = None) -> None:
+    def verify(self, sha: str | None = None, *, preparing: bool = False) -> None:
         job = self.managed.job
         root = self.binding.caller_root
         parent = root.parent.stat(follow_symlinks=False)
@@ -92,6 +92,15 @@ class CloudDelivery:
             or job.publication_remote != ("origin" if job.kind == LocalJobKind.PR_REVIEW_CORRECTION else self.remote)
         ):
             raise WorkspaceHandoffError("Cloud delivery lost job or workspace authority")
+        if job.kind == LocalJobKind.PR_CI_FAILURE and sha is None:
+            from .cloud_pr_followup import follows_pr_head
+
+            # Reserve only the unique staging ref. The destination may advance
+            # during the turn. Readback and publication still bind the edit base.
+            if follows_pr_head(job):
+                if self.source == self.ref or (not preparing and _git(root, "ls-remote", "--refs", self.remote, self.ref)):
+                    raise WorkspaceHandoffError("Cloud staging ref already exists")
+                return
         refs = [self.source, self.ref]
         if job.kind == LocalJobKind.ISSUE_IMPLEMENTATION:
             refs.append("refs/heads/" + job.work_branch)

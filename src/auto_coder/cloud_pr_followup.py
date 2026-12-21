@@ -133,6 +133,69 @@ def ci_evidence(repository: str, tested: str, failures: tuple[str, ...]) -> dict
     return {"ci_tested_sha": tested, "failed_ci_urls": urls}
 
 
+def _verify_ci_owner(store: LocalJobStore, job: LocalJobRecord, source: LocalJobRecord) -> None:
+    """Check the admitted publication against controller state without reopening PR routing."""
+    from .cloud_manager import CloudManager
+    from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
+    from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotSnapshot
+    from .issue_dispatch import IssueAttemptIdentity
+    from .issue_publication_recovery import validate_publication_receipts
+    from .local_job_handoff import InvocationOutcome, LocalJobState
+    from .managed_implementation_contract import ManagedImplementationContracts
+    from .pr_automation_guard import PRGuardStore
+    from .specification_repository import specification_pair_identity
+
+    repo, number = job.repository, job.target_number
+    contracts = ManagedImplementationContracts()
+    role = contracts.product_role(repo, number, require_managed=True)
+    claim = store.get_pr_repair_claim(job.job_id)
+    if (
+        not role
+        or not claim
+        or role.publication_attempt != source.job_id
+        or role.members != (source.target_number,)
+        or (role.head_repository, role.head_ref, role.target_branch) != (repo, source.work_branch, source.implementation_target_branch)
+        or (claim.head_ref, claim.base_ref) != (role.head_ref, role.target_branch)
+        or (source.kind, source.state, source.invocation_outcome) != (LocalJobKind.ISSUE_IMPLEMENTATION, LocalJobState.SETTLED, InvocationOutcome.COMPLETED)
+        or not source.provider_entered
+        or store.get(source.job_id) != source
+        or store.get_effect_strict(source.job_id, source.execution_incarnation, "operator_recovery") is not None
+    ):
+        raise ValueError("Cloud CI publication identity changed")
+    validate_publication_receipts(store, source, number)
+    for name in ("commit", "push", "pr", "association", "pr_dispatch"):
+        effect = store.get_effect_strict(source.job_id, source.execution_incarnation, name)
+        if not effect or effect.state != "completed" or (name in ("pr", "association") and effect.evidence != str(number)):
+            raise ValueError("Cloud CI publication receipt changed")
+        if name == "pr_dispatch" and effect.evidence not in (f"accepted:{number}", f"reconciled:{number}", "publisher returned after create boundary"):
+            raise ValueError("Cloud CI dispatch is not confirmed")
+    owner = ImplementationOwner("issue", source.target_number)
+    slots = ImplementationSlotRepository(repo, 1)
+    snapshot = slots.snapshot()
+    if not isinstance(snapshot, ImplementationSlotSnapshot) or slots.owner_incarnation(owner) != source.owner_incarnation or slots.implementation_generation(owner) != source.owner_generation or not any(item.owner == owner and number in item.implementation_prs for item in snapshot.owners):
+        raise ValueError("Cloud CI implementation owner changed")
+    state = contracts.work.work(repo, source.target_number)
+    organization, project = repo.split("/")
+    identity = IssueAttemptIdentity(organization, project, source.target_number, source.upstream_attempt)
+    dispatch = contracts.dispatch_guard.inspect(identity, import_legacy=False)
+    if (
+        state.terminal
+        or not state.adopted
+        or state.adopted.adoption_id != job.adopted_specification_id
+        or source.adopted_specification_id != job.adopted_specification_id
+        or specification_pair_identity(state.adopted.pair) != source.specification_pair_identity
+        or contracts.work.implementation_attempt_adoption(repo, source.target_number, source.upstream_attempt, source.upstream_incarnation) != job.adopted_specification_id
+        or not dispatch
+        or (dispatch.provider.casefold(), dispatch.backend_name, dispatch.claim_incarnation) != ("codex-exec-cloud", job.backend_name, source.upstream_incarnation)
+        or dispatch.provider_reference not in ("", source.job_id)
+        or not contracts.dispatch_guard.contract_admission(identity, source.upstream_incarnation)
+        or CloudManager(repo).read_bindings_strict().get(str(number)) is not None
+        or CodexPrAttributionRepository(repo).get(number).disposition is not AttributionDisposition.UNRESOLVED
+        or not PRGuardStore().status(repo, number).allowed
+    ):
+        raise ValueError("Cloud CI implementation authority changed")
+
+
 def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity, payload: str) -> tuple[str, ...]:
     from .cloud_followup_history import read_history
 
@@ -176,6 +239,8 @@ def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity,
     if not managed.authorize_entry or not managed.authorize_entry(job):
         raise ValueError("Cloud PR correction authority changed")
     delivery.verify()
+    if follows_pr_head(job):
+        _verify_ci_owner(managed.store, job, source)
     with store._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         store._fence(db, identity)

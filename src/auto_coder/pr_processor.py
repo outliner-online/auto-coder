@@ -16109,6 +16109,7 @@ def _local_ci_correction_ports(
     github_client: GitHubClient | None = None,
     adopted_specification_id: str | None = None,
     initial_reads: contextlib.ExitStack | None = None,
+    cloud_ci_resolution: IssueOracleResolution | None = None,
     captured_manager: object | None = None,
     workspace_root: Path | None = None,
 ) -> CorrectionPorts:
@@ -16157,7 +16158,7 @@ def _local_ci_correction_ports(
 
     def initial(logs: str, manager: object | None, targets: List[str], started: Callable[[], None]) -> Sequence[str]:
         # End immutable artifact reuse before the editor or focused checks run.
-        resolution = durable_resolution()
+        resolution = cloud_ci_resolution if cloud_ci_resolution is not None else durable_resolution()
         if initial_reads is not None:
             initial_reads.close()
         return _apply_github_actions_fix(repo_name, pr_data, config, logs, github_client=github_client, resolution=resolution, backend_manager=manager, focused_targets=targets, on_invocation_started=started)  # type: ignore[arg-type]
@@ -16221,7 +16222,16 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
         failed_checks = captured["failed_checks"]
         if not isinstance(failed_checks, list) or (not failed_checks and not captured.get("failed_ci_urls")):
             return None
-        pr_data = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
+        from .cloud_pr_followup import follows_pr_head
+        from .local_job_handoff import LocalJobRecord
+        from .managed_implementation_contract import ManagedImplementationContracts
+
+        cloud_ci_resolution = None
+        if isinstance(job, LocalJobRecord) and follows_pr_head(job):
+            contract, pr_data = ManagedImplementationContracts(github_client).cloud_ci_input(job.repository, job.target_number, job.adopted_specification_id)
+            cloud_ci_resolution = IssueOracleResolution(managed_contract=contract)
+        else:
+            pr_data = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
         pr_data = dict(pr_data)
         pr_data["_dependabot_compatibility_repair"] = captured.get("dependabot_compatibility_repair") is True
         if pr_data["_dependabot_compatibility_repair"]:
@@ -16237,6 +16247,10 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
             pr_data["_dependency_update_diff"] = diff.stdout[: config.MAX_PR_DIFF_SIZE]
         with active_repo_context(job.repository):
             backend_config = get_llm_config(repo_name=job.repository)
+            if cloud_ci_resolution is not None:
+                backend = backend_config.get_backend_config(job.backend_name)
+                if job.cloud_edit_transport != "push" or not backend or not backend.enabled or backend_config.resolve_backend_type(job.backend_name) != "codex-exec-cloud":
+                    return None
             manager = build_backend_manager(
                 selected_backends=[job.backend_name],
                 primary_backend=job.backend_name,
@@ -16259,7 +16273,7 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
 
     request = LocalCIRepairRequest(job.repository, job.target_number, prepared.authority.head_sha, prepared.authority.head_ref, True, tuple(failed_checks), config, github_client)
     initial_reads = contextlib.ExitStack()
-    ports = _local_ci_correction_ports(job.repository, pr_data, config, github_client=github_client, adopted_specification_id=job.adopted_specification_id, initial_reads=initial_reads, captured_manager=manager, workspace_root=prepared.workspace)
+    ports = _local_ci_correction_ports(job.repository, pr_data, config, github_client=github_client, adopted_specification_id=job.adopted_specification_id, initial_reads=initial_reads, cloud_ci_resolution=cloud_ci_resolution, captured_manager=manager, workspace_root=prepared.workspace)
     return DurableCICorrection(request, diagnostics, failed_tests, ports, extract_all_failed_tests, execution_context, initial_reads)
 
 

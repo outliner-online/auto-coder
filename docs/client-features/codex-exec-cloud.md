@@ -578,6 +578,26 @@ changed backend stops delivery. Only the original configured Cloud backend
 can run this job. The separate [operator recovery route](recovered-synchronous-review-correction.md)
 and provider-task routes retain their own authority.
 
+After ordinary CI admission, the runner fetches the retained head branch
+and base commit for the private workspace. It reads the product PR once
+for its number, repository and branch coordinates and prompt context.
+It reads the approved specification repository identity, commit, trees
+and blob to authenticate the adopted contract. Actions run, job and log
+lookups supply diagnostics when failed checks are available. None of
+these inputs grants a new routing decision.
+
+At the CI send boundary the runner checks local job and slot ownership,
+publication receipts, adoption, backend, provider conflicts and the recorded
+automation decision. It does not fetch PR status, refresh commit history,
+reroute the job or compare the destination tip. The remote Git check at
+claim verifies that the reserved staging ref is unused. An exact
+`NO_CHANGE` also requires an unused staging ref. For a returned commit,
+the staged fetch and remote readback still verify the sole parent and
+source. The publisher independently reads the target, checks automation
+authority and uses an exact expected-head lease. A stale result cannot
+update the branch or wake CI. Review and local-only repairs retain their
+existing entry checks.
+
 Before sending, the runner checks the original staging request and answer in
 authenticated history and accounts for subsequent turns using confirmed PR
 send records. The existing four-turn history bound applies. Active work,
