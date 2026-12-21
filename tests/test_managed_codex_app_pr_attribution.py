@@ -522,9 +522,8 @@ async def test_second_processor_source_read_retains_durable_pr_wake(managed_app,
     def read_issue(repository, issue, **kwargs):
         assert (repository, issue) == (REPO, 6106)
         if kwargs.get("fresh"):
-            # Family verification reads the same source twice at each of the
-            # two worker fences and the processor's first ingress fence.
-            status = failed_status if len(source_responses) == 6 else 200
+            # Each provider ownership check reads only its source identity.
+            status = failed_status if len(source_responses) == 3 else 200
             source_responses.append(status)
             if status == failed_status:
                 request = httpx.Request("GET", f"https://api.github.com/repos/{repository}/issues/{issue}")
@@ -548,7 +547,7 @@ async def test_second_processor_source_read_retains_durable_pr_wake(managed_app,
     try:
         async with asyncio.timeout(5):
             await engine.queue.join()
-        assert source_responses == [200, 200, 200, 200, 200, 200, failed_status]
+        assert source_responses == [200, 200, 200, failed_status]
         assert empty_checks == [number]
         assert effects == completions == []
         retained = engine.invalidations.get_deferred(identity)
@@ -680,7 +679,7 @@ async def test_native_worker_revalidation_without_retired_history(managed_app, i
                 while engine.invalidations.pending_count(REPO):
                     await asyncio.sleep(0.005)
             assert next_checks == [(REPO, metadata["number"])]
-            assert sends == [status, 200, 200, 200]
+            assert sends == [status, 200]
         else:
             assert retries == []
         assert acknowledgements == [identity]

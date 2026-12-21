@@ -539,7 +539,7 @@ def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pen
     assert claim.record.job_id != old.job_id
     from auto_coder.issue_local_job import IssueJobAuthorizationPorts, IssueLocalJobAdapter
 
-    ports = IssueJobAuthorizationPorts(issue.github, "main", lambda _: True, lambda repo, number, snapshot: snapshot, lambda *_: None, lambda *_: None, lambda *_: "generation")
+    ports = IssueJobAuthorizationPorts(issue.github, "main", lambda _: True, lambda repo, number, snapshot: snapshot, lambda *_: "generation")
     adapter = IssueLocalJobAdapter(ports, "owner/repo", store, slots, repo)
     assert adapter.authorize_provider_entry(claim.record)
     return claim, old, adapter

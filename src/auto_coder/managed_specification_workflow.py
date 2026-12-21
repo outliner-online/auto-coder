@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .automation_config import AutomationConfig
-from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, OperatorAmendment
-from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, OperatorAmendment, _link
+from .managed_family_admission import FamilyAdmission
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
 from .specification_candidate_family import remote_publication_pending
@@ -243,88 +243,85 @@ class ManagedSpecificationWorkflow:
         return FamilySubmission(plan.plan_id, plan.root.issue, tuple(results))
 
 
-def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str, *, routing_pass: FamilyRoutingPass | None = None, failure: FamilyAdmission | None = None) -> bool:
-    """Reconcile child execution rows and identify tracking parents ready for a settlement check."""
+def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str, *, target: int | None = None, admission: FamilyAdmission | None = None) -> bool:
+    """Refresh a single Issue on intake or each registered lane during maintenance."""
     from .automation_engine import _reconciliation_request_error
+    from .entity_invalidation import EntityIdentity
     from .issue_stage_routing import IMPLEMENTATION_STAGE, REVIEW_STAGE, implementation_classification
     from .logger_config import get_logger
-    from .managed_family_admission import family_routing_decision, parent_presentation
+    from .managed_family_admission import parent_presentation, registered_issue_gate
     from .managed_readiness_projection import ManagedReadinessProjection
-    from .util.github_request_outcome import GitHubRequestError
+    from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError
 
     repository = plan.pair.implementation.canonical_name
     if routing_repository.casefold() != repository.casefold():
         raise FamilyBlocked("The implementation lane does not belong to this submitted repository")
-    routing_pass = routing_pass or engine._family_routing_pass()
     routing = engine.issue_stage_routing
+    store = ManagedFamilyStore()
+    store.require_current(plan)
     if plan.tracking:
         routing.remove_target(routing_repository, plan.root.issue)
         routing.remove_departed_family_children(routing_repository, plan.root.issue, plan.member_numbers)
-    if failure is not None and failure.failure_member is None:
-        gates = dict.fromkeys(plan.member_numbers, failure)
-        decision = None
-    else:
-        decision = family_routing_decision(engine.github, plan, routing_pass=routing_pass, member_failure=failure)
-        gates = decision.gates
-    projections = []
-    request_failure: Exception | None = None
-    revoked = False
-    for number in plan.member_numbers:
+    members = plan.member_numbers if target is None else tuple(n for n in plan.member_numbers if n == target)
+    terminal = bool(members)
+    member_error: GitHubRequestError | None = None
+
+    def revision(number: int) -> int:
+        names = {repository, repository.casefold(), routing_repository}
+        return sum(engine.invalidations.issue_change_revision(EntityIdentity(name, "issue", number)) for name in names)
+
+    for number in members:
         routing.remove(routing_repository, REVIEW_STAGE, number)
-        gate = gates[number]
+        gate = admission if target == number else registered_issue_gate(engine.github, repository, number, work=store.work)
+        if gate is None or gate.plan_id != plan.plan_id:
+            raise FamilyDeferred("The registered implementation plan changed during routing")
+        terminal = terminal and gate.status == "terminal"
         if not gate.eligible:
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
         try:
+            before = revision(number)
             snapshot = engine.github.get_issue_dispatch_snapshot_strict(repository, number)
+            if _link(repository, snapshot) != (number, gate.native_id) or snapshot.get("state") != "open":
+                routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
+                continue
+            # A plan, adoption, reservation or prerequisite can change while
+            # the queue reads the target's current priority and open state.
+            if registered_issue_gate(engine.github, repository, number, work=store.work) != gate or revision(number) != before:
+                routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
+                continue
         except Exception as exc:
-            if routing_pass is not None:
-                routing_pass.invalidate()
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
+            # A denied or unavailable member need not prevent later siblings
+            # from being queued. Preserve the failure for the caller. Shared
+            # throttling and admission failures still stop the pass immediately.
+            if isinstance(exc, GitHubRequestError) and exc.outcome.classification in {GitHubApiOutcome.FORBIDDEN, GitHubApiOutcome.REMOTE_ERROR}:
+                member_error = member_error or exc
+                continue
             if isinstance(exc, GitHubRequestError) or _reconciliation_request_error(exc) is not None:
-                # Preserve native cooldown/transport handling without discarding
-                # siblings already positively checked against this decision.
-                request_failure = exc
-                break
+                raise
             get_logger(__name__).warning("Managed family member projection {}#{} remains deferred: {}", repository, number, redact_string(str(exc)))
             continue
-        if decision is None or not decision.matches_issue(repository, number, snapshot):
-            if routing_pass is not None:
-                routing_pass.observe_issue(repository, number, snapshot, plan=plan)
-            revoked = True
-            break
-        if snapshot.get("id") != plan.member(number).native_id or snapshot.get("state") != "open":
-            routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
-            continue
-        projections.append((number, gate, snapshot))
-    if revoked or (decision is not None and any(gate.eligible for gate in gates.values()) and not decision.publication_current(engine.github, routing_pass)):
-        # The exact revision boundary survives member-local cache eviction.
-        # A known change on any member revokes all gates before publication;
-        # the normal durable invalidation claim remains untouched for retry.
-        routing_pass.invalidate(plan)
-        for member in plan.member_numbers:
-            routing.remove(routing_repository, REVIEW_STAGE, member)
-            routing.remove(routing_repository, IMPLEMENTATION_STAGE, member)
-        if request_failure is not None:
-            raise request_failure
-        return False
-    for number, gate, snapshot in projections:
         routing.reconcile(implementation_classification(routing_repository, number, gate.generation, engine._issue_refill_priority(snapshot), True, (), family_parent_number=plan.root.issue if plan.tracking else None))
         try:
-            ManagedReadinessProjection(engine.github).schedule(plan, number, gate)
+            ManagedReadinessProjection(engine.github, store).schedule(plan, number, gate)
             engine._wake_pending_work()
         except Exception as exc:
             get_logger(__name__).warning("Optional readiness intent persistence failed for {}#{}: {}", repository, number, redact_string(str(exc)))
-    submitted_parent = plan.tracking and decision is not None and decision.observation is not None and any(issue.number == plan.root.issue and issue.state == "open" and issue.review_ready for issue in decision.observation.issues)
-    if submitted_parent and not request_failure and all(gates[n].status not in {"blocked", "deferred"} for n in plan.member_numbers):
+    if member_error is not None:
+        raise member_error
+    if plan.tracking and target in (None, plan.root.issue) and not terminal:
         try:
-            projector = ManagedReadinessProjection(engine.github)
-            parent = parent_presentation(projector.plans.work, plan, gates[plan.root.issue])
-            if parent.generation:
-                projector.schedule(plan, plan.root.issue, parent)
-                engine._wake_pending_work()
+            root = plan.root.issue
+            gate = registered_issue_gate(engine.github, repository, root, work=store.work)
+            if gate is not None and gate.plan_id == plan.plan_id:
+                parent = parent_presentation(store.work, plan, gate)
+                if parent.generation:
+                    snapshot = engine.github.get_issue_dispatch_snapshot_strict(repository, root)
+                    labels = snapshot.get("labels")
+                    if _link(repository, snapshot) == (root, parent.native_id) and snapshot.get("state") == "open" and isinstance(labels, list) and any((item.get("name") if isinstance(item, dict) else item) == "review-ready" for item in labels):
+                        ManagedReadinessProjection(engine.github, store).schedule(plan, root, parent)
+                        engine._wake_pending_work()
         except Exception as exc:
             get_logger(__name__).warning("Optional parent presentation deferred for {}#{}: {}", repository, plan.root.issue, redact_string(str(exc)))
-    if request_failure is not None:
-        raise request_failure
-    return plan.tracking and all(gates[n].status == "terminal" for n in plan.member_numbers)
+    return plan.tracking and target is None and terminal

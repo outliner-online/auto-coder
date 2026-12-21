@@ -323,7 +323,7 @@ def test_explicit_management_submission_supersedes_native_denial(scenario):
     assert result.target_reason != NON_HUMAN_DENIAL
     assert "adoption" in result.target_reason
     assert ManagedFamilyStore().for_issue(PRODUCT, 7) == plan
-    assert len(env.github.reads) > reads  # Accepted authority still gets normal verification.
+    assert len(env.github.reads) == reads  # The registered plan waits locally for adoption.
     assert env.github.native_lists == []
     assert env.effects == {"planning": 1, "reservation": 0, "provider": 0}
 

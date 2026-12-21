@@ -748,8 +748,6 @@ def test_issue_adapter_runner_delivers_gate_controlled_muse_background_result(tm
         main_branch="main",
         author_allowed=lambda _snapshot: True,
         authorize_dispatch=lambda _repository, _number, snapshot: snapshot,
-        parent_number=lambda _repository, _number, _snapshot: None,
-        decomposition_set=lambda _repository, _parent: None,
         implementation_generation=lambda _repository, _snapshot, _family: "generation",
     )
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")

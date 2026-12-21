@@ -49,7 +49,7 @@ def _crash_controller(source: Path, root: Path) -> None:
     store = LocalJobStore(root / "jobs.sqlite3")
     slots = ImplementationSlotRepository("owner/repo", 1, root / "slots.json", root / "retired.json")
     admitted = adopt_issue("owner/repo", 41)
-    ports = IssueJobAuthorizationPorts(admitted.github, "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
+    ports = IssueJobAuthorizationPorts(admitted.github, "main", lambda _: True, lambda *_args: {}, lambda *_args: "generation")
     adapter = IssueLocalJobAdapter(ports, "owner/repo", store, slots, source)
     with (
         patch("auto_coder.llm_backend_config.get_llm_config", return_value=config),
@@ -122,7 +122,7 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
         guard,
     )
     assert accepted is not None
-    ports = IssueJobAuthorizationPorts(admitted.github, "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
+    ports = IssueJobAuthorizationPorts(admitted.github, "main", lambda _: True, lambda *_args: {}, lambda *_args: "generation")
 
     def adapter_for(job_store):
         adapter = IssueLocalJobAdapter(ports, "owner/repo", job_store, slots, source)

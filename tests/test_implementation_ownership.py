@@ -328,6 +328,9 @@ def test_failed_production_local_job_is_explained_on_ordinary_reprocessing(tmp_p
         engine.implementation_slots,
         tmp_path,
     ).authorize_provider_entry(accepted)
+    github.get_parent_issue_details_strict.assert_not_called()
+    github.get_direct_sub_issues_strict.assert_not_called()
+    github.get_blocked_by_strict.assert_not_called()
 
     class ControlledFailureAdapter:
         calls = 0
