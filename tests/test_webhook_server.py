@@ -106,9 +106,9 @@ def test_real_ci_webhook_route_waits_for_merge_authority_boundary(mock_init_dash
     response_finished = Event()
     response_holder = []
 
-    def observed_accept_and_fence(accept, reason):
+    def observed_accept_and_fence(accept, reason, scope):
         route_entered_barrier.set()
-        return real_accept_and_fence_ci_delivery(accept, reason)
+        return real_accept_and_fence_ci_delivery(accept, reason, scope)
 
     with TestClient(app) as client, ci_read_phase("merge-boundary"):
         snapshot = observe_ci(api, "credential", "owner/repo", 7, "head")

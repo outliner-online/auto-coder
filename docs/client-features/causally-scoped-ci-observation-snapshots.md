@@ -47,3 +47,19 @@ it requires two workflow-run and two check-run wire reads (deployment policy
 and ordinary decision), instead of the former three of each. Changed-head and
 unavailable-evidence controls cannot dispatch, approve, repair, or merge.
 Run `bash scripts/test.sh --ci-tests-only tests/test_pr_ci_diagnostic_reads.py`.
+
+## CI deliveries during repair admission
+
+The observer registers the repository, PR and exact head before reading GitHub.
+Once the durable inbox accepts a new CI delivery, it revokes reads in that
+repository for every explicitly listed PR and every PR sharing the reported
+head. A SHA alone suffices, even before durable correlation finishes. Missing
+or malformed heads, partial PR lists and conflicting SHA fields conservatively
+fence the repository. A duplicate leaves current observations intact.
+
+Intake and the first repair effect still share the authority barrier. Intake
+can revoke an in-flight read without waiting for its GitHub response. A late
+response cannot restore revoked evidence. Unrelated cached observations in the
+same phase remain usable until their own fence or the end of the phase.
+`tests/test_ci_delivery_scope.py` exercises the HTTP route, SQLite inbox and
+provider admission with controlled concurrent reads.
