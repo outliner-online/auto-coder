@@ -31,6 +31,14 @@ EXTERNAL_MERGE_APPROVAL_WAIT = "Awaiting retained open-PR approval"
 EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS = 300
 _PRODUCT_APPROVAL_RECHECK_REQUESTED = "Fresh evidence during product approval reconciliation"
 
+# Leave the original deadline durable while a PR worker owns the observation.
+# Scheduling, selection and the transaction after a probe must agree, otherwise
+# the controller can spin on a blocked timer or race a newly started claim.
+_SCHEDULABLE_WATCH = """w.active = 1 AND w.operational_block IS NULL
+    AND NOT EXISTS (SELECT 1 FROM entity_invalidations e
+                    WHERE e.repository = w.repository AND e.entity_type = 'pr'
+                      AND e.entity_number = w.pr_number AND e.state = 'processing')"""
+
 
 def issue_stabilization_deadline(created_at: str) -> Optional[float]:
     """Return the shared creation-anchored eligibility deadline for an Issue."""
@@ -881,7 +889,7 @@ class DurableInvalidationQueue:
     def ci_watch_due(self, repository: str) -> bool:
         with self._lock:
             row = self._connection.execute(
-                "SELECT 1 FROM ci_watches WHERE repository = ? AND active = 1 AND operational_block IS NULL AND next_reconcile_at <= ? LIMIT 1",
+                f"SELECT 1 FROM ci_watches w WHERE w.repository = ? AND {_SCHEDULABLE_WATCH} AND next_reconcile_at <= ? LIMIT 1",
                 (repository, time.time()),
             ).fetchone()
             return row is not None
@@ -889,13 +897,13 @@ class DurableInvalidationQueue:
     def promote_due_ci_watches(self, repository: str, now: Optional[float] = None, *, observe: Optional[Callable[[int, str, bool], Optional[str]]] = None, stopping: Optional[Callable[[], bool]] = None) -> int:
         """Probe idle timers outside SQLite. A crash leaves the original deadline due."""
         due_at = time.time() if now is None else now
-        query = """SELECT pr_number, head_sha, workflow_id, observation_epoch, next_reconcile_at,
+        query = f"""SELECT pr_number, head_sha, workflow_id, observation_epoch, next_reconcile_at,
                      CASE WHEN observation_availability GLOB 'ci-wait-v1:*' AND batch_watchdog_at = next_reconcile_at
                        AND publication_state = 'none' AND throttle_attempts = 0 AND batch_first_seen IS NULL
                        AND NOT EXISTS (SELECT 1 FROM ci_pending_prs WHERE repository = w.repository AND pr_number = w.pr_number)
                        AND NOT EXISTS (SELECT 1 FROM entity_invalidations WHERE repository = w.repository AND entity_type = 'pr' AND entity_number = w.pr_number)
                      THEN observation_availability END AS idle_wait
-                   FROM ci_watches w WHERE repository = ? AND active = 1 AND operational_block IS NULL
+                   FROM ci_watches w WHERE w.repository = ? AND {_SCHEDULABLE_WATCH}
                      AND next_reconcile_at <= ?"""
         with self._lock:
             # Queue independent work before starting potentially slow probes.
@@ -949,8 +957,7 @@ class DurableInvalidationQueue:
                 self._connection.execute(
                     """INSERT INTO entity_invalidations(repository, entity_type, entity_number, generation, state)
                        VALUES (?, 'pr', ?, 1, 'dirty')
-                       ON CONFLICT(repository, entity_type, entity_number) DO UPDATE SET
-                         generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END""",
+                       ON CONFLICT(repository, entity_type, entity_number) DO NOTHING""",
                     (repository, number),
                 )
         return promoted
@@ -1212,11 +1219,11 @@ class DurableInvalidationQueue:
     def _ci_delay(self, repository: str, *, include_correlations: bool, include_watches: bool) -> Optional[float]:
         with self._lock:
             row = self._connection.execute(
-                """SELECT MIN(eligible_at) FROM (
+                f"""SELECT MIN(eligible_at) FROM (
                      SELECT eligible_at FROM ci_pending_prs WHERE repository = ?
                      UNION ALL SELECT eligible_at FROM ci_correlations WHERE repository = ? AND state = 'pending' AND ?
-                     UNION ALL SELECT next_reconcile_at FROM ci_watches
-                       WHERE repository = ? AND active = 1 AND operational_block IS NULL AND ?)""",
+                     UNION ALL SELECT next_reconcile_at FROM ci_watches w
+                       WHERE w.repository = ? AND {_SCHEDULABLE_WATCH} AND ?)""",
                 (repository, repository, include_correlations, repository, include_watches),
             ).fetchone()
         return None if not row or row[0] is None else max(0.0, float(row[0]) - time.time())

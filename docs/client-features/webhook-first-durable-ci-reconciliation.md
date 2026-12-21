@@ -19,6 +19,14 @@ PR admission. No per-PR polling thread, run-appearance timeout, or monitor-owned
 merge path remains.  Dispatch claims remain a separate
 suppressing safety record when observations are missing or unavailable.
 
+While a PR claim is processing, periodic watches for that PR keep their
+original deadlines but do not wake the scheduler or advance the claim's
+generation. The controller rechecks processing state in the watch transaction.
+After completion, release or restart recovery, an overdue watch becomes eligible
+again. It uses the normal idle comparison or coalesces with pending work,
+preserving retry and capacity guards. Other PRs and accepted webhook batches
+keep their own deadlines and can still trigger reevaluation.
+
 When a due CI batch schedules an authoritative PR reevaluation, the same SQLite
 transaction services due, healthy, active watches advanced by that still-unserved
 webhook observation. The following watch pass does not promote that observation
