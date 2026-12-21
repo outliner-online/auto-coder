@@ -821,6 +821,11 @@ def test_stop_reconciles_only_matching_terminal_receipt_and_exit(tmp_path: Path)
     assert supervisor.apply(stop)["status"] == "DRAINING"
     receipt = {"schema_version": 1, "repository": "owner/repo", "channel": "beta", "deployment_generation": worker["deployment_generation"], "process_run_id": "real-worker-run", "lifecycle_state": "stopped", "is_graceful_ready": True, "unsettled_count": 0}
     (tmp_path / "last-terminal.json").write_text(json.dumps(receipt))
+    with socket.socket(socket.AF_UNIX) as conflict:
+        conflict.bind(str(supervisor.worker_socket))
+        conflict.listen()
+        assert supervisor.apply(stop)["status"] == "DRAINING"
+        assert supervisor.store.read()["worker"]["pid"] == worker["pid"]
     assert supervisor.apply(stop) == {"status": "STOPPED"}
 
 
@@ -953,6 +958,23 @@ def test_shutdown_during_runtime_probe_blocks_late_start(tmp_path: Path) -> None
 
 
 @pytest.mark.timeout(45)
+def _child_pids(pid: int) -> list[int]:
+    try:
+        return [int(value) for value in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+    except FileNotFoundError:
+        # Some Linux builds omit /proc/PID/task/PID/children.
+        pass
+    result = []
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            parent = path.read_text().rsplit(")", 1)[1].split()[1]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if parent == str(pid):
+            result.append(int(path.parent.name))
+    return result
+
+
 @pytest.mark.parametrize("history", ["fresh", "unknown-stop", "prior-worker", "missing", "socket"])
 def test_empty_supervisor_sigterm(tmp_path: Path, history: str, _use_real_commands: None, _use_real_sleep: None) -> None:
     fixture = Path(__file__).resolve().parent / "fixtures" / "supervisor_bridge_worker.py"
@@ -981,13 +1003,12 @@ WorkerSupervisor(config).run()
     for attempt in range(2):
         process = subprocess.Popen([sys.executable, "-c", entry, str(fixture)], cwd=tmp_path, env=environment, start_new_session=True)
         endpoint = Path(f"/proc/{process.pid}/cwd/supervisor/control.sock")
-        children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
         try:
             observed = request(endpoint, inspect)
-            print("INSPECT", process.pid, observed, children.read_text())
+            print("INSPECT", process.pid, observed, _child_pids(process.pid))
             assert observed["status"] == "UNKNOWN"
             assert observed["worker"] is None and observed["alive"] is False
-            assert children.read_text() == ""
+            assert _child_pids(process.pid) == []
             incarnation = observed["supervisor_incarnation"]
             if not attempt:
                 original = incarnation
@@ -1026,7 +1047,7 @@ WorkerSupervisor(config).run()
             if history != "fresh":
                 assert result == {"status": "NEEDS_ATTENTION"}
                 assert json.loads(journal.read_text()) == persisted
-                assert children.read_text() == ""
+                assert _child_pids(process.pid) == []
                 return
             assert result["status"] == "RUNNING"
             assert persisted == initial == {"schema_version": 1, "operations": {}, "worker": None, "stopped": False}
@@ -1043,7 +1064,7 @@ WorkerSupervisor(config).run()
             proc = Path(f"/proc/{pid}")
             stat_fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
             print("worker", pid, stat_fields[1], stat_fields[19], live["process_run_id"])
-            assert children.read_text().split() == [str(pid)]
+            assert _child_pids(process.pid) == [pid]
             assert stat_fields[1] == str(process.pid)
             assert stat_fields[19] == worker["start_token"] == live["start_token"]
             assert (proc / "cmdline").read_bytes().split(b"\0") == [os.fsencode(sys.executable), os.fsencode(fixture), b""]
@@ -1753,3 +1774,101 @@ def test_reboot_socket_reclamation_never_removes_live_or_unrelated_endpoint(tmp_
     finally:
         listener.close()
         replacement.close()
+
+
+@pytest.mark.parametrize("primitive", ["pidfd_open", "pidfd_send_signal", "after_start"])
+def test_native_supervisor_missing_pidfd(tmp_path, primitive, _use_real_commands, _use_real_sleep):
+    entry = """
+import os, signal, sys
+from auto_coder.worker_supervisor import SupervisorConfig, WorkerSupervisor
+from dataclasses import replace
+if sys.argv[1] == "after_start":
+    signal.signal(signal.SIGUSR1, lambda *_: delattr(os, "pidfd_open"))
+else:
+    delattr(os if sys.argv[1] == "pidfd_open" else signal, sys.argv[1])
+WorkerSupervisor(replace(SupervisorConfig.environment(), child_command=(sys.executable, "-c", "import time; time.sleep(60)"))).run()
+"""
+    environment = {
+        "HOME": str(tmp_path),
+        "PATH": os.defpath,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "AUTO_CODER_SUPERVISOR_INSTANCE_ID": "beta-worker",
+        "AUTO_CODER_CHANNEL": "beta",
+        "AUTO_CODER_REPOSITORY": "owner/repo",
+        "AUTO_CODER_RUNTIME_ROOT": "/proc/self/cwd",
+        "AUTO_CODER_WORKSPACE_ROOT": str(tmp_path),
+        "AUTO_CODER_SUPERVISOR_AUTO_START": "0",
+    }
+    with subprocess.Popen([sys.executable, "-c", entry, primitive], cwd=tmp_path, env=environment) as process:
+        try:
+            endpoint = Path(f"/proc/{process.pid}/cwd/supervisor/control.sock")
+            result = request(endpoint, {"operation_id": "start", "operation": "START"})
+            if primitive == "after_start":
+                from auto_coder.worker_supervisor_store import exclusive_runtime_owner
+
+                pid = result["worker"]["pid"]
+                try:
+                    process.send_signal(signal.SIGUSR1)
+                    request(endpoint, {"operation_id": "sync", "operation": "INSPECT"})
+                    process.terminate()
+                    journal = tmp_path / "supervisor/state.json"
+                    for _ in range(100):
+                        state = json.loads(journal.read_text())
+                        stops = [v["result"] for k, v in state["operations"].items() if k.startswith("container-shutdown-")]
+                        if stops and stops[0]["status"] == "UNKNOWN":
+                            break
+                        time.sleep(0.02)
+                    assert len(stops) == 1 and "pidfd" in stops[0]["reason"]
+                    assert not state["worker"].get("stop_requested")
+                    assert _child_pids(process.pid) == [pid]
+                    assert request(endpoint, {"operation_id": "inspect", "operation": "INSPECT"})["alive"]
+                    with pytest.raises(RuntimeError, match="already owned"), exclusive_runtime_owner(journal.parent):
+                        pytest.fail("runtime owner released")
+                finally:
+                    if pid in _child_pids(process.pid):
+                        os.kill(pid, signal.SIGTERM)
+                return
+            assert result["status"] == "UNAVAILABLE"
+            assert primitive in result["reason"]
+            assert _child_pids(process.pid) == []
+            state = json.loads((tmp_path / "supervisor/state.json").read_text())
+            assert state["worker"] is None and "launch_intent" not in state
+        finally:
+            process.terminate()
+            assert process.wait(timeout=10) == 0
+
+
+@pytest.mark.parametrize("failure", ["missing", "denied", "uncertain"])
+def test_stop_failure_retains_lifetime(tmp_path, monkeypatch, failure):
+    supervisor = WorkerSupervisor(config(tmp_path, (sys.executable, "-c", "import time; time.sleep(60)")))
+    worker = supervisor.apply({"operation_id": "start", "operation": "START"})["worker"]
+    child = supervisor.child
+    assert child is not None
+    calls = []
+
+    def uncertain_send(fd, sig):
+        calls.append(sig)
+        raise OSError("effect unknown")
+
+    def denied_open(pid):
+        raise PermissionError(pid)
+
+    try:
+        if failure == "missing":
+            monkeypatch.delattr(os, "pidfd_open")
+        elif failure == "denied":
+            monkeypatch.setattr(os, "pidfd_open", denied_open)
+        monkeypatch.setattr(signal, "pidfd_send_signal", uncertain_send)
+        stop = {"operation": "REQUEST_GRACEFUL_STOP", "operation_id": "stop", "expected_generation": worker["deployment_generation"]}
+        result = supervisor.apply(stop)
+        assert result["status"] == "UNKNOWN" and "pidfd" in result["reason"]
+        assert supervisor.apply(stop) == result
+        state = supervisor.store.read()
+        assert state["worker"]["pid"] == child.pid and child.poll() is None
+        assert not state["worker"].get("stop_requested")
+        assert bool(state["worker"].get("stop_signal_pending")) == (failure == "uncertain")
+        assert supervisor.apply({"operation": "START", "operation_id": "next"})["status"] == "NEEDS_ATTENTION"
+        assert calls == ([signal.SIGTERM] if failure == "uncertain" else [])
+    finally:
+        child.terminate()
+        child.wait(timeout=5)

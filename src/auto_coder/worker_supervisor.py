@@ -150,6 +150,25 @@ class WorkerSupervisor:
             payload["launch_operation_id"] = request["launch_operation_id"]
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
+    def _retired(self, worker: object) -> bool:
+        """Require affirmative exit evidence and no reachable management listener."""
+        try:
+            if isinstance(worker, dict):
+                try:
+                    if self._start_token(worker["pid"]) == worker["start_token"]:
+                        return False
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+            self.worker_socket.lstat()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.settimeout(1)
+                peer.connect(str(self.worker_socket))
+            return False
+        except (FileNotFoundError, ConnectionRefusedError):
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     def _receipt(self, worker: dict[str, Any]) -> bool:
         if worker.get("mode") == "release_maintenance":
             return False
@@ -175,6 +194,7 @@ class WorkerSupervisor:
             or state.get("legacy_maintenance") is not None
             or not isinstance(worker, dict)
             or worker.get("stop_requested")
+            or worker.get("stop_signal_pending")
             or worker.get("mode") == "release_maintenance"
             or worker.get("binding_status") == "CONFLICT"
             or "process_run_id" not in worker
@@ -323,7 +343,7 @@ class WorkerSupervisor:
             self.store.write(state)
         if not alive and self.child is not None and self.child.pid == worker["pid"]:
             self.child.poll()
-        if not alive and self._receipt(worker):
+        if not alive and self._receipt(worker) and self._retired(worker):
             worker["ended_at"] = time.time()
             state.update(last_worker=worker, worker=None, stopped=True, stop_verified=True)
             self.store.write(state)
@@ -337,6 +357,8 @@ class WorkerSupervisor:
                 return {"status": "NEEDS_ATTENTION", "supervisor_incarnation": self.incarnation, "worker": None, "alive": False}
             self._reconcile_worker(state)
             worker, alive = state.get("worker"), self._is_alive(state.get("worker"))
+            if isinstance(worker, dict) and worker.get("stop_signal_pending"):
+                return {"status": "UNKNOWN", "supervisor_incarnation": self.incarnation, "worker": worker, "alive": alive, "reason": "pidfd signal outcome unknown; reconcile worker"}
             if state.get("legacy_maintenance") is not None:
                 from .release_maintenance import reconcile
 
@@ -694,20 +716,8 @@ class WorkerSupervisor:
             }
             if outcome != expected:
                 return {"status": "NEEDS_ATTENTION"}
-            # Absence or a reused PID proves exit only when /proc is readable.
-            try:
-                if self._start_token(worker["pid"]) == worker["start_token"]:
-                    return {"status": "NEEDS_ATTENTION"}
-            except (FileNotFoundError, ProcessLookupError):
-                pass
-            # A reachable socket, including a different worker, is a conflict.
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-                peer.settimeout(1)
-                try:
-                    peer.connect(str(self.worker_socket))
-                    return {"status": "NEEDS_ATTENTION"}
-                except (FileNotFoundError, ConnectionRefusedError):
-                    pass
+            if not self._retired(worker):
+                return {"status": "NEEDS_ATTENTION"}
         except (OSError, ValueError, KeyError, TypeError):
             return {"status": "NEEDS_ATTENTION"}
         resolved = []
@@ -1200,6 +1210,20 @@ class WorkerSupervisor:
             return {"status": "NEEDS_ATTENTION", "reason": "accepted pending launch record unavailable"}
         if self._verify_runtime(runtime) is None:
             return {"status": "UNAVAILABLE"}
+        if not self._retired(None):
+            return {"status": "CONFLICT", "reason": "worker management listener still present or unavailable"}
+        # Signal zero checks the installed Python, kernel and sandbox without
+        # delivering a signal or starting a disposable worker.
+        try:
+            probe = os.pidfd_open(os.getpid())
+            try:
+                signal.pidfd_send_signal(probe, 0)
+            finally:
+                os.close(probe)
+        except (AttributeError, OSError, NotImplementedError, TypeError) as error:
+            reason = f"Supervisor requires working os.pidfd_open and signal.pidfd_send_signal ({type(error).__name__})"
+            logger.error("{}", reason)
+            return {"status": "UNAVAILABLE", "reason": reason}
         generation = uuid.uuid4().hex
         environment = os.environ.copy()
         # A pinned pre-cutover interpreter must not restart its retired queue.
@@ -1265,21 +1289,30 @@ class WorkerSupervisor:
         if not self._is_alive(worker):
             self._reconcile_worker(state)
             return {"status": "STOPPED"} if state.get("worker") is None else {"status": "UNKNOWN", "worker": worker}
+        if worker.get("stop_signal_pending"):
+            return {"status": "UNKNOWN", "worker": worker, "reason": "pidfd signal outcome unknown; reconcile before further action"}
         if not worker.get("stop_requested"):
-            worker.update(stop_requested=True, stop_requested_at=time.time())
-            self.store.write(state)
-            # Use an fd for the actual process lifetime. Checking /proc and then
-            # calling kill(pid) leaves a PID-reuse window even on a private host.
             try:
+                send = signal.pidfd_send_signal
                 pid_fd = os.pidfd_open(int(worker["pid"]))
                 try:
                     if self._start_token(int(worker["pid"])) != worker["start_token"]:
-                        return {"status": "UNKNOWN", "worker": worker}
-                    signal.pidfd_send_signal(pid_fd, signal.SIGTERM)
+                        return {"status": "UNKNOWN", "worker": worker, "reason": "worker lifetime changed before pidfd signal"}
+                    # Persist intent separately so a lost result never permits
+                    # another signal or claims that a drain was requested.
+                    worker["stop_signal_pending"] = True
+                    self.store.write(state)
+                    send(pid_fd, signal.SIGTERM)
+                    worker.pop("stop_signal_pending")
+                    worker.update(stop_requested=True, stop_requested_at=time.time())
+                    self.store.write(state)
                 finally:
                     os.close(pid_fd)
-            except OSError:
-                return {"status": "UNKNOWN", "worker": worker}
+            except (AttributeError, OSError, NotImplementedError, TypeError, ValueError) as error:
+                outcome = "outcome uncertain" if worker.get("stop_signal_pending") or worker.get("stop_requested") else "not sent"
+                reason = f"pidfd stop {outcome} ({type(error).__name__}); check Supervisor pidfd support and reconcile worker"
+                logger.error("{}", reason)
+                return {"status": "UNKNOWN", "worker": worker, "reason": reason}
         return {"status": "DRAINING", "worker": worker}
 
     def _serve(self, connection: socket.socket) -> None:
@@ -1395,7 +1428,7 @@ class WorkerSupervisor:
                     else:
                         result = self.apply(shutdown_operation)
                     state = self.store.read()
-                    if state.get("worker") is None or not self._is_alive(state.get("worker")):
+                    if self._retired(state.get("worker")):
                         logger.info("Supervisor container shutdown; worker status: {}", result.get("status"))
                         return
                 try:
