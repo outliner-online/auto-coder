@@ -375,3 +375,99 @@ def test_preview_rejects_incomplete_schema_without_repair(failed, ledger):
         assert db.execute("PRAGMA data_version").fetchone() == before
         assert db.execute("SELECT name FROM sqlite_master WHERE name='operation_journal'").fetchall() == []
         assert result.exit_code == 1
+
+
+@pytest.mark.parametrize("case", ["ordinary", "external", "readback", "base", "attempt", "pending", "policy", "ordinary_policy"])
+def test_scoped_writer_final_authority(failed, monkeypatch, case):
+    """Keep the App writer, history reconciliation and both effect checks real."""
+    from auto_coder import github_app_reviewer as app
+
+    f = failed
+    bound = not case.startswith("ordinary")
+    f.data["base"]["sha"] = "b" * 40
+    if bound:
+        applied = command(f.spec, True)
+        assert applied.exit_code == 0, applied.output
+    monkeypatch.setattr(worker, "_get_claimed_review_thread_state", lambda *a, **kw: worker.ClaimedReviewThreadGateState())
+    monkeypatch.setattr(worker, "isolated_pr_head_worktree", lambda *_: nullcontext(f.directory))
+    monkeypatch.setattr(worker, "get_linked_issues_context", lambda *_: "original contract")
+    monkeypatch.setattr("auto_coder.cli_helpers.resolve_adversarial_validation_availability", lambda **kw: SimpleNamespace(backend_manager=MagicMock()))
+    invoke = MagicMock(return_value=json.dumps({"thread_dispositions": [_disposition("target-1", "ADDRESSED")]}))
+    monkeypatch.setattr("auto_coder.local_review_validation.run_llm_prompt", invoke)
+    monkeypatch.setattr(app, "load_reviewer_app_config", lambda **kw: app.ReviewerAppConfig(app_id="7"))
+    monkeypatch.setattr(app.GitHubAppReviewer, "_installation_token", lambda *_: "fixture")
+    monkeypatch.setattr(app.GitHubAppReviewer, "get_identity", lambda _: app.ReviewerAppIdentity("auto-coder-reviewer[bot]", 7))
+    calls = []
+    posts = []
+    pr = "/repos/owner/repo/pulls/42"
+
+    def request(self, method, path, token, json=None):
+        calls.append((method, path))
+        if method == "GET" and path == pr:
+            return SimpleNamespace(json=lambda: f.data)
+        if method == "GET" and path == pr + "/comments?per_page=100&page=1":
+            if case == "base":
+                f.data["base"]["sha"] = "c" * 40
+            return SimpleNamespace(json=lambda: [])
+        if method == "POST" and path == pr + "/reviews":
+            posts.append(json)
+            if case == "readback":
+                raise RuntimeError("response lost after submission")
+            return SimpleNamespace(json=lambda: {"id": 12})
+        pytest.fail(f"Unexpected reviewer request {method} {path}")
+
+    monkeypatch.setattr(app.GitHubAppReviewer, "_request", request)
+    original = f.ci.observation
+    checks = []
+
+    def policy(*args):
+        checks.append(args)
+        if len(checks) == 2:
+            if case in {"attempt", "pending"}:
+                run = original.facts[0]
+                f.ci.observation = replace(original, facts=(replace(run, execution=replace(run.execution, attempt=2)),))
+            if case.endswith("policy"):
+                return "automation paused"
+        return ""
+
+    monkeypatch.setattr(worker, "_pr_automation_new_effect_refusal", policy)
+    store = LocalRepairVerificationStore(f.store.path.with_name("local_review_verifications.sqlite3"))
+    actions = []
+
+    def process():
+        worker._verify_pending_local_correction(f.client, f.repo, f.data, AutomationConfig(), actions, None)
+        return store.get(f.spec.generation, f.head)
+
+    if case == "pending":
+        assert store.claim(f.spec.generation, f.head)
+    with patch.object(worker, "resolve_addressed_review_threads") as closure:
+        checkpoint = process()
+        assert calls[:2] == [("GET", pr), ("GET", pr + "/comments?per_page=100&page=1")], actions
+        assert len(checks) == (1 if case == "base" else 2), actions
+        if case == "pending":
+            assert checkpoint.phase == "executing" and not checkpoint.diagnostic_published
+        else:
+            assert checkpoint.phase == "completed" and checkpoint.publication_started
+        if case == "readback":
+            assert not checkpoint.published and len(posts) == 1
+            assert f.ledger.get_snapshot(*f.ns).epoch == f.authority.epoch
+            f.client.get_pr_reviews_strict.return_value = [{**posts[0], "user": {"login": "auto-coder-reviewer[bot]"}}]
+            assert process() == replace(checkpoint, published=True)
+            assert len(posts) == 1 and len(checks) == 2
+            assert f.ledger.get_snapshot(*f.ns).get_outstanding_generation() is None
+        elif case in {"ordinary", "external"}:
+            assert checkpoint.published and len(posts) == 1, actions
+            assert (posts[0]["event"], posts[0]["commit_id"]) == ("COMMENT", f.head)
+            assert "local-repair-validation" in posts[0]["body"]
+            assert (f.ledger.get_snapshot(*f.ns).get_outstanding_generation() is None) == bound
+        else:
+            assert posts == []
+            assert not checkpoint.published
+            assert f.ledger.get_snapshot(*f.ns).epoch == f.authority.epoch
+            f.data["base"]["sha"] = "b" * 40
+            f.ci.observation = original
+            assert process() == checkpoint
+            assert len(calls) == 2
+            assert f.ledger.get_snapshot(*f.ns).epoch == f.authority.epoch
+        closure.assert_not_called()
+    assert invoke.call_count == int(bound and case != "pending")

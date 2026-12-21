@@ -3992,7 +3992,7 @@ def _verify_pending_local_correction(
             return
         reviewer_identity = resolve_reviewer_app_identity(repo_name)
 
-        def publish(result: AdversarialValidationResult, may_send: bool) -> bool:
+        def publish(result: AdversarialValidationResult, may_send: bool, require_current_binding: Callable[[], None]) -> bool:
             if github_client.get_pull_request_head_sha_strict(repo_name, pr_number) != head_sha:
                 return False
             expected = format_adversarial_review_summary(result, head_sha)
@@ -4002,7 +4002,17 @@ def _verify_pending_local_correction(
                     return True
             if not may_send:
                 return False
-            return publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=lambda: _pr_automation_new_effect_refusal(github_client, repo_name, pr_number)).success
+
+            def new_effect_refusal() -> str:
+                refusal = _pr_automation_new_effect_refusal(github_client, repo_name, pr_number)
+                if refusal:
+                    return refusal
+                # The writer can spend time gathering history and checking the contract.
+                # Recheck external evidence last on every authorization, including pre-POST.
+                require_current_binding()
+                return ""
+
+            return publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=new_effect_refusal).success
 
         observed_targets: dict[str, ClaimedReviewThread] = {}
 

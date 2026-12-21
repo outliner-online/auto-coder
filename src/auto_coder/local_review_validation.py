@@ -148,7 +148,7 @@ def run_pending_local_repair_verification(
     select_threads: Callable[[], Sequence[ClaimedReviewThread]],
     linked_issue_contract: Callable[[], str],
     worktree: Callable[[], object],
-    publish: Callable[[AdversarialValidationResult, bool], bool],
+    publish: Callable[[AdversarialValidationResult, bool, Callable[[], None]], bool],
     head_is_current: Optional[Callable[[], bool]] = None,
     ledger: Optional[RepairAllowanceLedger] = None,
     repair_store: Optional[LocalReviewRepairStore] = None,
@@ -235,7 +235,7 @@ def run_pending_local_repair_verification(
         if not checkpoint.diagnostic_published:
             require_current_binding()
             may_send = verification_store.reserve_publication(generation.generation_id, head_sha, "", diagnostic=True)
-            if not publish(result, may_send):
+            if not publish(result, may_send, require_current_binding):
                 raise RuntimeError("pending verification diagnostic publication is unconfirmed")
             verification_store.mark_published(generation.generation_id, head_sha, "", diagnostic=True)
         return result
@@ -318,7 +318,7 @@ def run_pending_local_repair_verification(
         expected_response = _verification_response(result)
         require_current_binding()
         may_send = verification_store.reserve_publication(generation.generation_id, head_sha, expected_response)
-        if not publish(result, may_send):
+        if not publish(result, may_send, require_current_binding):
             raise RuntimeError("pending local verification report publication is unconfirmed; no new reviewer invocation will be started")
         if not verification_store.mark_published(generation.generation_id, head_sha, expected_response):
             raise RuntimeError("verification report changed before publication confirmation")

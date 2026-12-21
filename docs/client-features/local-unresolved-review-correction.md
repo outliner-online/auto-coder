@@ -212,7 +212,10 @@ before checking the binding. The service checkout need not already contain
 the commit. The worker archives the old missing-commit report when reserving
 a retry. Before publishing a report and again before settlement, it checks
 the binding against fresh CI run and attempt evidence, the current base and
-route, the native finding and its owner, and the pinned source. Stale evidence
+route, the native finding and its owner, and the pinned source. The reviewer
+App writer repeats the evidence check after the ordinary automation guard
+immediately before sending. An exact published report can still be read
+back without another send or reviewer invocation. Stale evidence
 blocks the effect and preserves the verification checkpoint. Other
 attempts retain the normal replay and publication rules. A changed head or
 unavailable evidence blocks verification. An independently published
