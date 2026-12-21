@@ -796,9 +796,13 @@ class WorkerSupervisor:
         self.store.write(state)
         return self._start(state, runtime, operation_id)
 
+    @staticmethod
+    def _is_pid1() -> bool:
+        return os.getpid() == 1
+
     def _pid1_lifetime_token(self) -> str | None:
         """Observe this actual container PID1 lifetime, not an object incarnation."""
-        if os.getpid() != 1:
+        if not self._is_pid1():
             return None
         try:
             return self._start_token(1)
@@ -871,7 +875,7 @@ class WorkerSupervisor:
                 pid1_token = self._pid1_lifetime_token()
                 valid = (
                     self.config.channel == "release"
-                    and os.getpid() == 1
+                    and self._is_pid1()
                     and isinstance(pid1_token, str)
                     and bool(pid1_token)
                     and verified
@@ -910,7 +914,7 @@ class WorkerSupervisor:
         pid1_token = self._pid1_lifetime_token()
         if (
             self.config.channel != "release"
-            or os.getpid() != 1
+            or not self._is_pid1()
             or not isinstance(pid1_token, str)
             or not pid1_token
             or self._shutdown_requested
@@ -1003,7 +1007,7 @@ class WorkerSupervisor:
             eligibility = marker.get("eligibility")
             valid = (
                 self.config.channel == "release"
-                and os.getpid() == 1
+                and self._is_pid1()
                 and marker.get("phase") == "REQUESTED"
                 and isinstance(marker.get("origin_incarnation"), str)
                 and marker["origin_incarnation"] != self.incarnation

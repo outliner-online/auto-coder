@@ -549,7 +549,7 @@ def test_release_pid1_reboot_recovery_consumes_pinned_prior_ready_once(tmp_path:
             return_value={"pid": 12345, "start_token": "failed-token", "process_run_id": "candidate-run", "deployment_generation": "failed-generation", "runtime_id": "preparedNew", "socket_device": 1, "socket_inode": 2, "socket_ctime_ns": 3, "startup_reconciled": False, "daemon_serving": False},
         ),
         patch.object(first, "_pid1_lifetime_token", return_value="pid1-original"),
-        patch("auto_coder.worker_supervisor.os.getpid", return_value=1),
+        patch.object(WorkerSupervisor, "_is_pid1", return_value=True),
         patch("auto_coder.worker_supervisor.subprocess.Popen") as launch,
     ):
         result = first.apply(recovery)
@@ -576,7 +576,7 @@ def test_release_pid1_reboot_recovery_consumes_pinned_prior_ready_once(tmp_path:
 
     resumed = WorkerSupervisor(settings)
     try:
-        with patch.object(resumed, "_is_alive", return_value=False), patch.object(resumed, "_verify_runtime", return_value=prior), patch.object(resumed, "_pid1_lifetime_token", return_value="pid1-restarted"), patch("auto_coder.worker_supervisor.os.getpid", return_value=1):
+        with patch.object(resumed, "_is_alive", return_value=False), patch.object(resumed, "_verify_runtime", return_value=prior), patch.object(resumed, "_pid1_lifetime_token", return_value="pid1-restarted"), patch.object(WorkerSupervisor, "_is_pid1", return_value=True):
             cleanup = resumed._remove_original_reboot_socket
             with patch.object(resumed, "_remove_original_reboot_socket", side_effect=cleanup if socket_available else lambda evidence: False):
                 if socket_available == "storage-unavailable":
@@ -612,7 +612,7 @@ def test_release_pid1_reboot_recovery_consumes_pinned_prior_ready_once(tmp_path:
         assert restored["prior_recovery_generation"] == "failed-generation"
         assert restored["failed_worker"]["runtime_id"] == "preparedNew"
         assert restored["worker"]["deployment_generation"] != "failed-generation"
-        with patch("auto_coder.worker_supervisor.os.getpid", return_value=1), patch("auto_coder.worker_supervisor.subprocess.Popen") as launch:
+        with patch.object(WorkerSupervisor, "_is_pid1", return_value=True), patch("auto_coder.worker_supervisor.subprocess.Popen") as launch:
             WorkerSupervisor(settings)._resume_reboot_recovery()
             launch.assert_not_called()
     finally:
@@ -640,7 +640,7 @@ def test_reboot_recovery_refuses_beta_and_surviving_candidate(tmp_path: Path) ->
             return_value={"pid": 12345, "start_token": "failed-token", "process_run_id": "candidate-run", "deployment_generation": "failed-generation", "runtime_id": "preparedNew", "socket_device": 1, "socket_inode": 2, "socket_ctime_ns": 3, "startup_reconciled": False, "daemon_serving": False},
         ),
         patch.object(supervisor, "_pid1_lifetime_token", return_value="pid1-original"),
-        patch("auto_coder.worker_supervisor.os.getpid", return_value=1),
+        patch.object(WorkerSupervisor, "_is_pid1", return_value=True),
     ):
         assert supervisor.apply(payload)["status"] == "RESTARTING"
         with patch("auto_coder.worker_supervisor.os._exit") as exit_pid1:
@@ -652,7 +652,7 @@ def test_reboot_recovery_refuses_beta_and_surviving_candidate(tmp_path: Path) ->
         patch.object(reconstruction, "_is_alive", return_value=True),
         patch.object(reconstruction, "_verify_runtime", return_value=prior),
         patch.object(reconstruction, "_pid1_lifetime_token", return_value="pid1-restarted"),
-        patch("auto_coder.worker_supervisor.os.getpid", return_value=1),
+        patch.object(WorkerSupervisor, "_is_pid1", return_value=True),
         patch("auto_coder.worker_supervisor.subprocess.Popen") as launch,
     ):
         reconstruction._resume_reboot_recovery()
@@ -664,7 +664,7 @@ def test_reboot_recovery_refuses_beta_and_surviving_candidate(tmp_path: Path) ->
     beta_state = beta.store.read()
     beta_state.update(worker=state["worker"], last_worker=state["last_worker"], selected_runtime_id="preparedNew")
     beta.store.write(beta_state)
-    with patch.object(beta, "_resolve_runtime", return_value=prior), patch.object(beta, "_is_alive", return_value=True), patch.object(beta, "_reconcile_worker"), patch("auto_coder.worker_supervisor.os.getpid", return_value=1):
+    with patch.object(beta, "_resolve_runtime", return_value=prior), patch.object(beta, "_is_alive", return_value=True), patch.object(beta, "_reconcile_worker"), patch.object(WorkerSupervisor, "_is_pid1", return_value=True):
         assert beta.apply(payload)["status"] == "CONFLICT"
     assert beta.store.read().get("reboot_recovery") is None
 
@@ -680,7 +680,7 @@ def test_reboot_recovery_requires_verified_prior_runtime(tmp_path: Path) -> None
         patch.object(supervisor, "_resolve_runtime", return_value={"runtime_id": "preparedOld"}),
         patch.object(supervisor, "_is_alive", return_value=True),
         patch.object(supervisor, "_reconcile_worker"),
-        patch("auto_coder.worker_supervisor.os.getpid", return_value=1),
+        patch.object(WorkerSupervisor, "_is_pid1", return_value=True),
         patch("auto_coder.worker_supervisor.subprocess.Popen") as launch,
     ):
         assert supervisor.apply(request)["status"] == "CONFLICT"
@@ -1578,7 +1578,7 @@ def test_reboot_recovery_requires_positive_new_pid1_lifetime_even_when_candidate
             return_value={"pid": 12345, "start_token": "failed-token", "process_run_id": "candidate-run", "deployment_generation": "failed-generation", "runtime_id": "preparedNew", "socket_device": 1, "socket_inode": 2, "socket_ctime_ns": 3, "startup_reconciled": False, "daemon_serving": False},
         ),
         patch.object(first, "_pid1_lifetime_token", return_value="pid1-original"),
-        patch("auto_coder.worker_supervisor.os.getpid", return_value=1),
+        patch.object(WorkerSupervisor, "_is_pid1", return_value=True),
     ):
         assert first.apply(request)["status"] == "RESTARTING"
         with patch("auto_coder.worker_supervisor.os._exit") as exit_pid1:
@@ -1593,7 +1593,7 @@ def test_reboot_recovery_requires_positive_new_pid1_lifetime_even_when_candidate
         patch.object(reconstructed, "_is_alive", return_value=False),
         patch.object(reconstructed, "_verify_runtime", return_value=None if current_token == "pid1-restarted" else prior),
         patch.object(reconstructed, "_pid1_lifetime_token", return_value=current_token),
-        patch("auto_coder.worker_supervisor.os.getpid", return_value=1),
+        patch.object(WorkerSupervisor, "_is_pid1", return_value=True),
         patch("auto_coder.worker_supervisor.subprocess.Popen") as launch,
     ):
         if persistence_available:
@@ -1619,7 +1619,7 @@ def test_reboot_request_without_pid1_lifetime_never_schedules_exit(tmp_path: Pat
     state = supervisor.store.read()
     state.update(worker={"runtime_id": "preparedNew", "deployment_generation": "failed-generation"}, last_worker={"runtime_id": "preparedOld", "ready": prior["ready"]}, selected_runtime_id="preparedNew")
     supervisor.store.write(state)
-    with patch.object(supervisor, "_pid1_lifetime_token", return_value=token), patch.object(supervisor, "_is_alive", return_value=True), patch.object(supervisor, "_verify_runtime", return_value=prior), patch("auto_coder.worker_supervisor.os.getpid", return_value=1):
+    with patch.object(supervisor, "_pid1_lifetime_token", return_value=token), patch.object(supervisor, "_is_alive", return_value=True), patch.object(supervisor, "_verify_runtime", return_value=prior), patch.object(WorkerSupervisor, "_is_pid1", return_value=True):
         assert supervisor._request_reboot_recovery(state, prior, "restore-prior")["status"] == "CONFLICT"
     assert supervisor.store.read() == state and "reboot_recovery" not in state
     assert supervisor._reboot_recovery_requested_at is None
@@ -1628,9 +1628,9 @@ def test_reboot_request_without_pid1_lifetime_never_schedules_exit(tmp_path: Pat
 @pytest.mark.parametrize("failure", [OSError("unreadable"), ValueError("invalid")])
 def test_pid1_lifetime_probe_fails_closed(tmp_path: Path, failure) -> None:
     supervisor = WorkerSupervisor(config(tmp_path))
-    with patch("auto_coder.worker_supervisor.os.getpid", return_value=1), patch.object(supervisor, "_start_token", side_effect=failure):
+    with patch.object(WorkerSupervisor, "_is_pid1", return_value=True), patch.object(supervisor, "_start_token", side_effect=failure):
         assert supervisor._pid1_lifetime_token() is None
-    with patch("auto_coder.worker_supervisor.os.getpid", return_value=2), patch.object(supervisor, "_start_token") as probe:
+    with patch.object(WorkerSupervisor, "_is_pid1", return_value=False), patch.object(supervisor, "_start_token") as probe:
         assert supervisor._pid1_lifetime_token() is None
         probe.assert_not_called()
 
@@ -1688,7 +1688,7 @@ def test_reboot_exit_rechecks_candidate_and_never_crashes_on_missing_proof(tmp_p
     supervisor._reboot_recovery_requested_at = 1
     fresh = None if damage == "ready-or-unavailable" else {**evidence, "start_token": "changed"} if damage == "changed-lifetime" else evidence
     with (
-        patch("auto_coder.worker_supervisor.os.getpid", return_value=1),
+        patch.object(WorkerSupervisor, "_is_pid1", return_value=True),
         patch.object(supervisor, "_pid1_lifetime_token", return_value="pid1-original"),
         patch.object(supervisor, "_verify_runtime", return_value=record["runtime"]),
         patch.object(supervisor, "_reboot_candidate_evidence", return_value=fresh),
