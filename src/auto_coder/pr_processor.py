@@ -135,7 +135,7 @@ from .label_manager import LabelManager, LabelOperationError, filter_legacy_auto
 from .llm_backend_config import get_pr_review_allowlist_from_config, get_review_adjudicator_allowlist_from_config
 from .local_ci_repair_execution import CorrectionPorts, LocalCIRepairPorts, LocalCIRepairRequest, LocalCIRepairResult, execute_correction, execute_local_ci_repair
 from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore, LocalJobStoreUnavailable
-from .local_review_repair import LocalReviewRepairOutcome
+from .local_review_repair import LocalReviewRepairOutcome, LocalReviewRepairRequest
 from .logger_config import get_gh_logger, get_logger
 from .native_test_preparation import prepare_native_recovery
 from .native_test_recovery import NativeRecoveryIdentity, NativeRecoveryPublication, NativeRecoveryRecord
@@ -3155,6 +3155,8 @@ class ReviewRepairRouteDecision:
     base_sha: str = ""
     source_role: Optional[WorkflowPrBinding] = None
     defer_correction: bool = False
+    # A proven prior publication never makes the current head executable.
+    verification_source_job: str = ""
     pending_correction: Optional["PendingCorrection"] = None
 
     @property
@@ -3992,7 +3994,7 @@ def _verify_pending_local_correction(
             return
         reviewer_identity = resolve_reviewer_app_identity(repo_name)
 
-        def publish(result: AdversarialValidationResult, may_send: bool) -> bool:
+        def publish(result: AdversarialValidationResult, may_send: bool, require_current_binding: Callable[[], None]) -> bool:
             if github_client.get_pull_request_head_sha_strict(repo_name, pr_number) != head_sha:
                 return False
             expected = format_adversarial_review_summary(result, head_sha)
@@ -4002,7 +4004,17 @@ def _verify_pending_local_correction(
                     return True
             if not may_send:
                 return False
-            return publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=lambda: _pr_automation_new_effect_refusal(github_client, repo_name, pr_number)).success
+
+            def new_effect_refusal() -> str:
+                refusal = _pr_automation_new_effect_refusal(github_client, repo_name, pr_number)
+                if refusal:
+                    return refusal
+                # The writer can spend time gathering history and checking the contract.
+                # Recheck external evidence last on every authorization, including pre-POST.
+                require_current_binding()
+                return ""
+
+            return publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=new_effect_refusal).success
 
         observed_targets: dict[str, ClaimedReviewThread] = {}
 
@@ -4015,19 +4027,23 @@ def _verify_pending_local_correction(
             observed_targets.update((thread.thread_id, thread) for thread in selected if thread.thread_id in claimed_ids or (reviewer_identity.matches_login(thread.root_author_login) and any(thread.original_finding.lstrip().startswith(heading) for heading in _ADVERSARIAL_THREAD_HEADINGS)))
             return selected
 
-        result = run_pending_local_repair_verification(
-            repo_name,
-            pr_number,
-            head_sha,
-            select_threads=select_threads,
-            linked_issue_contract=lambda: get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data),
-            worktree=lambda: isolated_pr_head_worktree(repo_name, pr_number, head_sha),
-            publish=publish,
-            head_is_current=lambda: github_client.get_pull_request_head_sha_strict(repo_name, pr_number) == head_sha,
-            retry_failed=retry_failed,
-        )
+        with contextlib.ExitStack() as sources:
+            result = run_pending_local_repair_verification(
+                repo_name,
+                pr_number,
+                head_sha,
+                select_threads=select_threads,
+                linked_issue_contract=lambda: get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data),
+                worktree=lambda: isolated_pr_head_worktree(repo_name, pr_number, head_sha),
+                external_source=lambda: Path(sources.enter_context(isolated_pr_head_worktree(repo_name, pr_number, head_sha))),
+                publish=publish,
+                head_is_current=lambda: github_client.get_pull_request_head_sha_strict(repo_name, pr_number) == head_sha,
+                retry_failed=retry_failed,
+                github_client=github_client,
+            )
         pending_count = len(result.unverified_local_repairs)
-        if any(item.status == "ADDRESSED" and item.thread_id in observed_targets for item in result.thread_dispositions):
+        # External verification settles only the allowance generation. Ordinary review owns finding closure.
+        if not result.external_correction_request_id and any(item.status == "ADDRESSED" and item.thread_id in observed_targets for item in result.thread_dispositions):
             closure = resolve_addressed_review_threads(github_client, repo_name, pr_number, head_sha, tuple(observed_targets.values()), result.thread_dispositions, ledger=CanonicalPRBlockerLedger(), base_sha=str((pr_data.get("base") or {}).get("sha") or ""))
             unfinished = tuple(getattr(closure, "unfinished_outcomes", ()))
             actions.append(f"Scoped local correction thread closure for PR #{pr_number}: {len(closure)} confirmed, {len(unfinished)} unfinished")
@@ -4047,6 +4063,8 @@ def _verify_pending_local_correction(
                 "local_phase": "awaiting_validation" if pending_count else "validation_complete",
                 "effect": "local-validation-scoped",
                 "explicit_retry_requested": retry_failed,
+                "external_correction_request_id": result.external_correction_request_id,
+                "external_correction_source_job": result.external_correction_source_job,
                 "generation_id": result.local_repair_generation_id,
                 "examined_head": head_sha,
                 "unverified_count": pending_count,
@@ -7126,8 +7144,9 @@ def _dispatch_confirmed_effective_correction(
     resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None
     resolved_roots: Tuple[int, ...] = ()
     confirmed_gaps: tuple[TestOracleGap, ...] = ()
+    repair_observations = val_result.requirement_observations
     if application is not None:
-        from .pr_finding_reconciliation import UnrecordedOrdinaryObservationError, ordinary_observation_owners
+        from .pr_finding_reconciliation import UnrecordedOrdinaryObservationError, ordinary_observation_bindings, ordinary_repair_observations
 
         try:
             by_source = {record.source_identity: record for record in application.projection.records}
@@ -7135,12 +7154,17 @@ def _dispatch_confirmed_effective_correction(
             snapshot = CanonicalPRBlockerLedger().get_snapshot("https://api.github.com", repo_name, pr_number, require_retained_state=True)
             context = val_result.correction_reference_context
             try:
-                ordinary_ids = ordinary_observation_owners(snapshot, repo_name, pr_number, head_sha, context.base_sha if context is not None else "", val_result)
+                bindings = ordinary_observation_bindings(snapshot, repo_name, pr_number, head_sha, context.base_sha if context is not None else "", val_result)
+                ordinary_ids = tuple(dict.fromkeys(owner.blocker_id for _, owner in bindings))
             except UnrecordedOrdinaryObservationError:
                 if repair_only_thread_ids is not None:
                     raise
                 ordinary_ids = _legacy_ordinary_observation_owners(github_client, repo_name, pr_number, snapshot, val_result, records)
             else:
+                # Stale rollback intake requires the observation's own canonical
+                # concern. Only ordinary repair may use the published label pair.
+                if repair_only_thread_ids is None:
+                    repair_observations = ordinary_repair_observations(snapshot, val_result, bindings, head_sha)
                 # Only the producing attempt's causal ownership can authorize a
                 # test correction independently of implementation progress.
                 if not application.decision.corrections and application.decision.next_action == EffectiveNextAction.FOCUSED_TEST_REPAIR:
@@ -7219,7 +7243,7 @@ def _dispatch_confirmed_effective_correction(
         canonical_blocker_ids=blocker_ids,
         repair_only_thread_ids=repair_only_thread_ids,
         resolved_root_authority=resolved_root_authority,
-        requirement_observations=val_result.requirement_observations,
+        requirement_observations=repair_observations,
         confirmed_gaps=confirmed_gaps,
         accepted_review=accepted_review,
     )
@@ -7953,12 +7977,20 @@ def _coordinate_pr_review(
     reviewer_login = ""
     claimed_review_threads: Sequence[Any] = ()
 
-    if adv_enabled and any(marker in str(pr_data.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS):
+    if adv_enabled:
         from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
+        from .local_review_repair import external_correction_generations
 
         try:
-            snapshot = RepairAllowanceLedger().initialize_namespace("https://api.github.com", repo_name, pr_number)
-            generation = snapshot.get_outstanding_generation()
+            explicit_local = any(marker in str(pr_data.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS)
+            bound = () if explicit_local else external_correction_generations(repo_name, pr_number)
+            generation = None
+            if explicit_local or bound:
+                ledger = RepairAllowanceLedger()
+                read = ledger.initialize_namespace if explicit_local else ledger.get_snapshot
+                generation = read("https://api.github.com", repo_name, pr_number).get_outstanding_generation()
+                if generation and not explicit_local and generation.generation_id not in bound:
+                    generation = None
         except Exception as exc:
             actions.append(f"Local repair allowance could not be read for PR #{pr_number}: {exc}")
             _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.FAILED, {"route_disposition": "LOCAL_EXECUTION", "effect": "local-validation-scoped", "reason": str(exc)})
@@ -12626,7 +12658,7 @@ def _read_review_repair_routing_metadata(repo_name: str, pr_number: int, pr_data
     return metadata
 
 
-def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_client: Any, evidence: Optional[PullRequestRoutingMetadata], *, ci: bool = False) -> ReviewRepairRouteDecision:
+def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_client: Any, evidence: Optional[PullRequestRoutingMetadata], *, ci: bool = False, verification_request: Optional[LocalReviewRepairRequest] = None) -> ReviewRepairRouteDecision:
     """Authenticate synchronous recovery independently of markers and task history."""
     from .cloud_pr_followup import UnconfirmedCorrection
     from .cloud_run import CloudRunRepository
@@ -12730,7 +12762,28 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             evidence = _read_review_repair_routing_metadata(repo_name, int(pr_data["number"]), pr_data, github_client)
             if ordinary and evidence:
                 pr_data = {**pr_data, "head": {**pr_data["head"], "sha": evidence.head_sha}}
-        origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client, ordinary_cloud=True, ci=ci) if ordinary else resolve_recovered_publication_origin(repo_name, pr_data, github_client)
+        from .cloud_pr_followup import ControllerHistoryBoundary, publication_origin
+
+        boundary = None
+        try:
+            origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client, ordinary_cloud=True, ci=ci) if ordinary else resolve_recovered_publication_origin(repo_name, pr_data, github_client)
+        except ControllerHistoryBoundary as gap:
+            # Only the external verifier can ask for the prior receipt chain.
+            # Keep the ordinary refusal and repeat every remaining owner check.
+            if (
+                not ordinary
+                or ci
+                or verification_request is None
+                or verification_request.recovered_origin
+                or gap.source != record
+                or gap.head != pr_data["head"]["sha"]
+                or not record.adopted_specification_id
+                or (verification_request.repository, verification_request.pr_number, verification_request.head_repository, verification_request.head_ref, verification_request.head_sha, verification_request.adopted_specification_id)
+                != (repo_name, pr_data["number"], repo_name, record.work_branch, gap.tip, record.adopted_specification_id)
+            ):
+                raise
+            boundary = gap
+            origin = publication_origin(store, record)
         if origin is None:
             raise ValueError("identified synchronous publication recovery authority is unavailable")
         if store.get(record.job_id) != record or origin.split(":", 2 if ordinary else 1)[-1] != record.job_id:
@@ -12750,6 +12803,8 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
         base = pr_data["base"]
         if not base.get("ref") or not re.fullmatch(r"[0-9a-f]{40}", str(base.get("sha", ""))):
             raise ValueError("exact recovered base is unavailable")
+        if boundary is not None:
+            return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, str(boundary), evidence, base_ref=base["ref"], base_sha=base["sha"], defer_correction=True, verification_source_job=record.job_id)
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS, "authenticated recovered synchronous correction", evidence, origin, record.backend_name, base["ref"], base["sha"])
     except Exception as exc:
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"recovered synchronous authority is unavailable: {exc}", evidence, defer_correction=ordinary, pending_correction=exc.intent if ordinary and not ci and isinstance(exc, UnconfirmedCorrection) else None)
@@ -12760,6 +12815,8 @@ def _select_review_repair_route(
     pr_data: Dict[str, Any],
     github_client: Optional[Any],
     local_job_store: Optional[LocalJobStore] = None,
+    *,
+    verification_request: Optional[LocalReviewRepairRequest] = None,
 ) -> ReviewRepairRouteDecision:
     """Select a declared local lane or independently authenticated recovery."""
     pr_number = int(pr_data["number"])
@@ -12772,7 +12829,7 @@ def _select_review_repair_route(
     except LocalJobStoreUnavailable as exc:
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, str(exc), evidence)
     explicit_local = evidence is not None and any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS)
-    publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, evidence)
+    publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, evidence, verification_request=verification_request)
     if publication.disposition is not ReviewRepairRouteDisposition.CLOUD or evidence is None or (not explicit_local and not participating):
         return publication
     if evidence.repository != repo_name or evidence.number != pr_number or evidence.state.lower() != "open":
@@ -13363,6 +13420,20 @@ def _delegate_cloud_review_thread_repair(
                     route_disposition="LOCAL_EXECUTION",
                     local_phase="not_admitted",
                 )
+            if job.result_reference and job.upstream_attempt == request.attempt_id and request.recovered_origin.startswith("cloud-publication:"):
+                from .pr_correction_job import PRCorrectionJobAdapter, build_captured_executor
+
+                try:
+                    adapter = PRCorrectionJobAdapter(github_client, build_captured_executor)
+                    if adapter.recover_interrupted(job, retained_request=request) is not None:
+                        return CloudReviewRepairResult(
+                            [f"Retained correction for PR #{pr_number} awaits independent validation"],
+                            deferred=True,
+                            route_disposition=route.disposition.value,
+                            local_phase="awaiting_validation",
+                        )
+                except Exception as exc:
+                    logger.warning("Retained review publication unavailable for {}: {}", job.job_id, type(exc).__name__)
             return CloudReviewRepairResult(
                 [f"Local review correction for PR #{pr_number} is pending: durable job {job.job_id} was accepted"],
                 deferred=True,

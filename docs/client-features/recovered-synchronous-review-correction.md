@@ -92,3 +92,19 @@ Set `AUTO_CODER_TEST_NATIVE_CLOUD_COMMAND=1` for the same positive and unknown
 result cases to run an actual fixture executable through the production process
 supervisor instead of controlled completion facts. This remains network-free and
 requires a runtime that permits the supervisor's native process policies.
+
+### Independent verification of a separate correction
+
+[External evidence binding](local-unresolved-review-correction.md#bind-a-separately-published-correction)
+can enable a pending generation on a recovered PR without a local body marker.
+Only the matching generation enters this lane. The controller repeats publication
+ownership checks, including the exact source job and backend. An original
+operator recovery can become a continuation of the same publication. The
+target branch must remain unchanged. If its tip advanced since correction
+admission, GitHub must prove descent from the recorded base. The binding pins
+the observed base for verification. These checks authorize no new provider entry.
+
+The observed correction job's owner and upstream tokens must both equal the
+decimal repair incarnation, a colon, and the exact generation. The initial
+offer's plain owner value does not prove workspace binding. The audit receipt
+stores the original integer incarnation from the repair record.

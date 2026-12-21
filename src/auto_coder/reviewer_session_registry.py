@@ -50,6 +50,7 @@ class RequirementObservation:
     targeted_verification_detail: str = ""
     targeted_verification_next_step: str = ""
     targeted_verification_dispatched: bool = False
+    source_finding_digest: str = ""  # Controller-only provenance for a finding reference.
 
     @property
     def is_coverage_question(self) -> bool:

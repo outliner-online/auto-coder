@@ -223,7 +223,7 @@ class PRRepairJobFinalizer:
                     raise PRRepairWorkspaceError("CI commit preparation no longer matches")
                 # Attribution can require a remote account lookup. Resolve it
                 # once after local checks and before PR metadata or history.
-                prepared_environment = self._commit_environment(record.repository, workspace)
+                prepared_environment = self.commit_environment(record.repository, workspace)
                 if self._ci_preparation(record, manifest, prepared_environment[1], tree) != commit_effect.evidence:
                     raise PRRepairWorkspaceError("CI commit preparation no longer matches")
         except Exception as exc:
@@ -355,7 +355,7 @@ class PRRepairJobFinalizer:
         return self._result(record.job_id, disposition, candidate, diagnostic)
 
     @staticmethod
-    def _commit_environment(repository: str, workspace: Path) -> tuple[dict[str, str], str]:
+    def commit_environment(repository: str, workspace: Path) -> tuple[dict[str, str], str]:
         metadata = load_pr_repair_git_identity(repository, workspace=workspace)
         identity = resolve_controller_git_identity(repository)
         if not isinstance(identity, ControllerGitIdentity) or identity.repository != repository:
@@ -441,7 +441,7 @@ class PRRepairJobFinalizer:
         prior = self._store.get_effect_strict(record.job_id, record.execution_incarnation, "commit")
         if prior is not None and (not ci or prior.state != "pending" or self._decode(prior.evidence).get("phase") != "prepared"):
             raise PRRepairWorkspaceError("commit intent is ambiguous and cannot be replayed")
-        commit_env, attribution = prepared_environment or self._commit_environment(record.repository, workspace)
+        commit_env, attribution = prepared_environment or self.commit_environment(record.repository, workspace)
         intent_evidence = self._evidence(artifact_id=artifact_id, expected_parents=parents, changed_files=changed, head_ref=manifest.head_ref)
         if not ci and not self._store.claim_effect_intent_if_absent(claim, "commit", intent_evidence).inserted:
             raise PRRepairWorkspaceError("commit intent is ambiguous and cannot be replayed")

@@ -184,7 +184,7 @@ class PRCorrectionJobAdapter:
                 self._executors[job.job_id] = executor
         return authorized
 
-    def _authority_is_current(self, job: LocalJobRecord, *, admitted_recovery: bool = False, prepared_provider: bool = False, disconnected: bool = False) -> bool:
+    def _authority_is_current(self, job: LocalJobRecord, *, admitted_recovery: bool = False, prepared_provider: bool = False, disconnected: bool = False, publication_retry: bool = False) -> bool:
         from .managed_implementation_contract import ManagedImplementationContracts
 
         request = self._request(job)
@@ -253,7 +253,7 @@ class PRCorrectionJobAdapter:
             current_job = self.job_store.get(job.job_id)
             if repair is None or repair.phase != "executing" or current_job is None or (current_job.state, current_job.execution_incarnation, current_job.runner_owner) != (LocalJobState.RUNNING, job.execution_incarnation, job.runner_owner):
                 return False
-        expected_state = GenerationLifecycleState.CONFIRMED_DELIVERED if prepared_provider or disconnected else GenerationLifecycleState.RESERVED
+        expected_state = GenerationLifecycleState.CONFIRMED_DELIVERED if prepared_provider or disconnected or publication_retry else GenerationLifecycleState.RESERVED
         return bool(invocation_matches and generation and generation.lifecycle_state is expected_state and generation.generation_id == job.owner_generation and generation.bundle_reference == request.attempt_id)
 
     def authorize_recovery(self, job: LocalJobRecord) -> bool:
@@ -367,12 +367,14 @@ class PRCorrectionJobAdapter:
             definitely_not_started=outcome.phase == "not_started",
         )
 
-    def recover_interrupted(self, job: LocalJobRecord) -> LocalJobExecutionResult | None:
+    def recover_interrupted(self, job: LocalJobRecord, *, retained_request: LocalReviewRepairRequest | None = None) -> LocalJobExecutionResult | None:
         """Resume a retained controller commit without entering the model again."""
         request = self._request(job)
         store = LocalReviewRepairStore(local_review_repair_db_path(request.repository))
         retained = store.get(request)
-        if retained is None or retained.phase not in {"publication_pending", "awaiting_validation"} or retained.local_job_id != job.job_id:
+        if retained_request is not None and (request != retained_request or retained is None or retained.phase != "indeterminate"):
+            return None
+        if retained is None or retained.phase not in {"indeterminate", "publication_pending", "awaiting_validation"} or retained.local_job_id != job.job_id:
             return None
         ledger = RepairAllowanceLedger()
         snapshot = ledger.get_snapshot("https://api.github.com", request.repository, request.pr_number)
@@ -380,7 +382,14 @@ class PRCorrectionJobAdapter:
         if generation is None or generation.generation_id != job.owner_generation:
             return None
         authority = LocalRepairAllowanceAuthority(ledger, request, generation.generation_id, snapshot.epoch)
-        if retained.phase == "awaiting_validation":
+        if retained.phase == "indeterminate":
+            from .review_identity_recovery import recover_identity_failure
+
+            recovered = recover_identity_failure(self.job_store, job, store, retained, authority, lambda: self._authority_is_current(job, admitted_recovery=True, publication_retry=True))
+            if not recovered or not recovered.published:
+                return None
+            outcome = recovered
+        elif retained.phase == "awaiting_validation":
             authority.mark_completion(code_changed=True, evidence=f"local correction published as {retained.result_sha}")
             outcome = LocalReviewRepairOutcome(
                 "awaiting_validation",

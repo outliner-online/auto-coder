@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -16,6 +17,7 @@ from .local_review_repair import LocalReviewRepairRequest, LocalReviewRepairStor
 from .prompt_loader import render_prompt
 from .review_thread_validation import ClaimedReviewThread, render_claimed_review_threads_section
 from .security_utils import redact_string
+from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor, bind_command_execution_cwd, reset_command_execution_cwd
 
 
@@ -31,6 +33,15 @@ class VerificationCheckpoint:
 
 def _verification_response(result: AdversarialValidationResult) -> str:
     return json.dumps({"summary": result.summary, "dispositions": [asdict(item) for item in result.thread_dispositions], "unverified": [asdict(item) for item in result.unverified_local_repairs]}, sort_keys=True)
+
+
+MISSING_RESULT = "completed correction has no retained result commit"
+
+
+def missing_result_report(response: str, identity: str) -> bool:
+    """Only the exact diagnostic produced before target selection is retryable."""
+    saved = json.loads(response)
+    return saved.get("dispositions") == [] and saved.get("unverified") == [asdict(UnverifiedLocalRepair(identity, reason=MISSING_RESULT))]
 
 
 class LocalRepairVerificationStore:
@@ -137,16 +148,18 @@ def run_pending_local_repair_verification(
     select_threads: Callable[[], Sequence[ClaimedReviewThread]],
     linked_issue_contract: Callable[[], str],
     worktree: Callable[[], object],
-    publish: Callable[[AdversarialValidationResult, bool], bool],
+    publish: Callable[[AdversarialValidationResult, bool, Callable[[], None]], bool],
     head_is_current: Optional[Callable[[], bool]] = None,
     ledger: Optional[RepairAllowanceLedger] = None,
     repair_store: Optional[LocalReviewRepairStore] = None,
     verification_store: Optional[LocalRepairVerificationStore] = None,
     backend_manager: Optional[BackendManager] = None,
     retry_failed: bool = False,
+    github_client: Optional[GitHubClient] = None,
+    external_source: Optional[Callable[[], Path]] = None,
 ) -> AdversarialValidationResult:
     """Check unsettled roots once unless an operator explicitly retries failure."""
-    from contextlib import AbstractContextManager
+    from contextlib import AbstractContextManager, nullcontext
 
     ledger = ledger or RepairAllowanceLedger()
     snapshot = ledger.get_snapshot("https://api.github.com", repository, pr_number)
@@ -161,6 +174,41 @@ def run_pending_local_repair_verification(
     record = repair_store.get(request, generation.bundle_reference)
     result = AdversarialValidationResult(result="INCONCLUSIVE", local_repair_generation_id=generation.generation_id, summary="Independent verification of pending local corrections only.")
     checkpoint = verification_store.get(generation.generation_id, head_sha)
+    external = None
+    source = None
+    result_sha = record.result_sha if record else ""
+    if record and not result_sha:
+        receipt = repair_store.external_evidence(request, record, generation.generation_id)
+        if receipt:
+            from .external_correction import ExternalCorrection, bind_external
+
+            if github_client is None or head_is_current is None or external_source is None:
+                raise RuntimeError("External verification requires live authority")
+            source = external_source()
+            spec = ExternalCorrection(**receipt["request"])
+            status, external = bind_external(github_client, spec, source=source)
+            if status != "already-bound" or receipt != asdict(external):
+                raise RuntimeError("External correction binding changed")
+            result_sha = head_sha
+            result.external_correction_request_id = external.request.request_id
+            result.external_correction_source_job = external.verification_source_job
+            if checkpoint.phase == "completed" and checkpoint.published:
+                if missing_result_report(checkpoint.response, pending[0]):
+                    retry_failed = True
+
+    def require_current_binding() -> None:
+        if external is not None:
+            assert github_client is not None and source is not None
+            status, current = bind_external(github_client, external.request, source=source)
+            if status != "already-bound" or current != external:
+                raise RuntimeError("External correction binding changed")
+
+    def checked_targets() -> Sequence[ClaimedReviewThread]:
+        selected = select_threads()
+        if external and (len(selected) != 1 or selected[0].thread_id != external.thread or _target_identity(repository, pr_number, selected[0]) != pending[0] or hashlib.sha256(selected[0].original_finding.encode()).hexdigest() != external.body_digest):
+            raise RuntimeError("External verification target changed")
+        return selected
+
     retry_claimed = False
     if retry_failed and verification_store.retry_failed(generation.generation_id, head_sha, checkpoint):
         retry_claimed = True
@@ -185,19 +233,20 @@ def run_pending_local_repair_verification(
         result.local_repair_verification_pending = True
         result.unverified_local_repairs = [UnverifiedLocalRepair(identity, reason="Prior verification invocation is still executing or indeterminate; it will not be repeated at the same commit.") for identity in pending]
         if not checkpoint.diagnostic_published:
+            require_current_binding()
             may_send = verification_store.reserve_publication(generation.generation_id, head_sha, "", diagnostic=True)
-            if not publish(result, may_send):
+            if not publish(result, may_send, require_current_binding):
                 raise RuntimeError("pending verification diagnostic publication is unconfirmed")
             verification_store.mark_published(generation.generation_id, head_sha, "", diagnostic=True)
         return result
     else:
         targets: Sequence[ClaimedReviewThread] = ()
         try:
-            if record is None or not record.result_sha:
-                raise RuntimeError("completed correction has no retained result commit")
-            if record.result_sha == record.head_sha and head_sha == record.head_sha:
+            if record is None or not result_sha:
+                raise RuntimeError(MISSING_RESULT)
+            if result_sha == record.head_sha and head_sha == record.head_sha:
                 raise RuntimeError("local correction produced no new commit; repeating verification of the unchanged implementation is suppressed")
-            targets = select_threads()
+            targets = checked_targets()
             if not targets:
                 raise RuntimeError("pending correction roots could not be acquired")
             if backend_manager is None:
@@ -216,11 +265,11 @@ def run_pending_local_repair_verification(
                 pending_threads=render_claimed_review_threads_section(targets, pending_local_correction=True),
                 linked_issue_contract=linked_issue_contract(),
             )
-            context = worktree()
+            context = nullcontext(source) if source is not None else worktree()
             if not isinstance(context, AbstractContextManager):
                 raise RuntimeError("exact-head verification worktree is unavailable")
             with context as directory:
-                ancestry = CommandExecutor.run_command(["git", "merge-base", "--is-ancestor", record.result_sha, head_sha], cwd=str(directory))
+                ancestry = CommandExecutor.run_command(["git", "merge-base", "--is-ancestor", result_sha, head_sha], cwd=str(directory))
                 if not ancestry.success:
                     raise RuntimeError("current head does not contain the completed local correction")
                 for boundary in ("before", "after"):
@@ -228,6 +277,8 @@ def run_pending_local_repair_verification(
                     if not observed.success or observed.stdout.strip() != head_sha:
                         raise RuntimeError(f"verification worktree head mismatch {boundary} reviewer invocation")
                     if boundary == "before":
+                        if external and head_is_current and not head_is_current():
+                            raise RuntimeError("External correction head changed before verification")
                         token = bind_command_execution_cwd(str(directory))
                         try:
                             response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=True)
@@ -258,13 +309,16 @@ def run_pending_local_repair_verification(
                     reason = f"{disposition.rationale}; {disposition.evidence}" if disposition else "Reviewer omitted the required disposition; this target was not verified."
                     result.unverified_local_repairs.append(UnverifiedLocalRepair(identity, target.thread_id, reason))
         result.summary = f"Verification limited to {len(pending)} pending local correction target(s): {len(result.thread_dispositions)} disposition(s) returned, {len(result.unverified_local_repairs)} target(s) NOT verified. No full PR validation was performed."
+        if external:
+            result.summary += f" External correction evidence request {external.request.request_id}, workflow run {external.request.run_id}."
         if checkpoint.attempt:
             result.summary += f" Explicit verification retry: {checkpoint.attempt}. Earlier failed reports are retained."
         verification_store.complete(generation.generation_id, head_sha, result)
     if not checkpoint.published:
         expected_response = _verification_response(result)
+        require_current_binding()
         may_send = verification_store.reserve_publication(generation.generation_id, head_sha, expected_response)
-        if not publish(result, may_send):
+        if not publish(result, may_send, require_current_binding):
             raise RuntimeError("pending local verification report publication is unconfirmed; no new reviewer invocation will be started")
         if not verification_store.mark_published(generation.generation_id, head_sha, expected_response):
             raise RuntimeError("verification report changed before publication confirmation")
@@ -273,10 +327,11 @@ def run_pending_local_repair_verification(
     observations = []
     # Recover identities from the same authoritative roots, preserving covered scope.
     if result.thread_dispositions:
-        for target in select_threads():
+        for target in checked_targets():
             identity = _target_identity(repository, pr_number, target)
             disposition = next((item for item in result.thread_dispositions if item.thread_id == target.thread_id), None)
             if disposition and disposition.status in {"ADDRESSED", "STILL_VALID"}:
                 observations.append(ValidationObservation(identity, disposition.status == "STILL_VALID", validation_seq=time.time_ns(), evidence=f"scoped independent verification at {head_sha}: {disposition.evidence}"))
-    settle_local_review_repair_validation(repository, pr_number, head_sha, tuple(observations), ledger=ledger, store=repair_store, expected_generation_id=generation.generation_id)
+    require_current_binding()
+    settle_local_review_repair_validation(repository, pr_number, head_sha, tuple(observations), ledger=ledger, store=repair_store, expected_generation_id=generation.generation_id, external_request_id=result.external_correction_request_id, external_source=source)
     return result

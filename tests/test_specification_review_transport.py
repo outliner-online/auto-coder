@@ -133,6 +133,8 @@ async def test_registered_family_delivers_complete_evidence_over_real_stdin(tmp_
 
     # Independent oracle: compare decoded evidence to original native inputs
     # and committed artifacts, never to the producer's serialized dictionary.
+    canonical = (Path(__file__).resolve().parents[1] / "docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md").read_text()
+    assert payload.count(canonical[canonical.index("### 5c.") : canonical.index("### 6.")].strip().encode()) == 1
     data = json.loads(payload.decode().split("Exact candidate input:\n", 1)[1])
     assert data["candidate_head"] == head == ready.ticket.identity.head_sha
     assert data["source_revision"] == env.source

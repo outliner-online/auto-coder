@@ -2,6 +2,7 @@
 include README.md
 include LICENSE
 include AGENTS.md
+include docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md
 
 # Include configuration files
 include src/auto_coder/prompts.yaml

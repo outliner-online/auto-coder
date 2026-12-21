@@ -6,6 +6,10 @@ before relinquishing its claim; a failed write leaves the processing claim owned
 and stops that worker. Neither an error-free result nor exit success acknowledges
 capacity-deferred work as completed.
 
+After committing the wait, the worker wakes the invalidation scheduler to
+recheck CI watches hidden during processing. An overdue watch coalesces with
+the parked PR. It cannot grant capacity or shorten a retry deadline.
+
 The existing capacity observer releases these guards whenever normal capacity is
 available, including on startup and after a free-before-retention race. It reads
 local capacity and retained identities, not a broad GitHub PR list. While capacity

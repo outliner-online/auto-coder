@@ -131,6 +131,8 @@ def settle_local_review_repair_validation(
     ledger: Optional[RepairAllowanceLedger] = None,
     store: Optional[LocalReviewRepairStore] = None,
     expected_generation_id: Optional[str] = None,
+    external_request_id: str = "",
+    external_source: Optional[Path] = None,
 ) -> None:
     """Settle only independently adjudicated feedback after the published result."""
     ledger = ledger or RepairAllowanceLedger()
@@ -143,10 +145,19 @@ def settle_local_review_repair_validation(
     store = store or LocalReviewRepairStore(local_review_repair_db_path(repository))
     request = LocalReviewRepairRequest(repository, pr_number, repository, "", head_sha, (), "")
     record = store.get(request, generation.bundle_reference)
-    if record is None or not record.result_sha:
+    if external_request_id:
+        evidence = store.external_evidence(request, record, generation.generation_id) if record and expected_generation_id else None
+        if external_source is None or not evidence or evidence["request"]["request_id"] != external_request_id:
+            raise RuntimeError("External correction evidence changed before settlement")
+        result_sha = head_sha
+    else:
+        result_sha = record.result_sha if record else ""
+    if not result_sha:
         return
-    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", record.result_sha, head_sha], capture_output=True)
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", result_sha, head_sha], cwd=external_source, capture_output=True)
     if ancestry.returncode != 0:
+        if external_request_id:
+            raise RuntimeError("External correction commit unavailable at settlement")
         return
     covered = tuple(observation for observation in observations if observation.blocker_id in generation.covered_blocker_ids)
     if covered:
@@ -236,6 +247,19 @@ def admit_local_repair_allowance(
 
 def local_review_repair_db_path(repository: str) -> Path:
     return Path.home() / ".auto-coder" / repository / "local_review_repairs.sqlite3"
+
+
+def external_correction_generations(repository: str, pr_number: int) -> tuple[str, ...]:
+    """Locate scoped recovery for markerless PRs without initializing any state."""
+    from contextlib import closing
+
+    path = local_review_repair_db_path(repository)
+    if not path.is_file():
+        return ()
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='external_corrections'").fetchone():
+            return ()
+        return tuple(row[0] for row in db.execute("SELECT generation FROM external_corrections WHERE json_extract(payload,'$.request.pr')=? AND json_extract(payload,'$.request.repository')=?", (pr_number, repository)))
 
 
 class LocalReviewRepairStore:
@@ -464,6 +488,25 @@ class LocalReviewRepairStore:
     def get(self, request: LocalReviewRepairRequest, attempt_id: Optional[str] = None) -> Optional[LocalReviewRepairRecord]:
         with self._connect() as connection:
             return self._get_record(connection, request, attempt_id or request.attempt_id)
+
+    def external_evidence(self, request: LocalReviewRepairRequest, record: LocalReviewRepairRecord, generation: str) -> Optional[dict]:
+        """A separate receipt never supplies publication or implementation authority."""
+        with self._connect() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='external_corrections'").fetchone():
+                return None
+            row = db.execute("SELECT request_id,payload FROM external_corrections WHERE generation=?", (generation,)).fetchone()
+        if not row:
+            return None
+        evidence = json.loads(row[1])
+        spec = evidence["request"]
+        if (
+            (spec["repository"], spec["pr"], spec["generation"], spec["expected_head"], spec["request_id"]) != (request.repository, request.pr_number, generation, request.head_sha, row[0])
+            or (evidence["attempt"], evidence["incarnation"], evidence["job_id"], evidence["baseline"], evidence["branch"]) != (record.attempt_id, record.incarnation, record.local_job_id, record.head_sha, record.head_ref)
+            or record.phase != "terminal_failure"
+            or record.result_sha
+        ):
+            raise RuntimeError("External correction evidence does not match current head and correction owner")
+        return evidence
 
     def retire_unsent_review_output(self, request: LocalReviewRepairRequest, record: LocalReviewRepairRecord, *, legacy_root: Optional[Path] = None) -> bool:
         """Fence a settled legacy review attempt that durably never entered a push."""
@@ -794,6 +837,27 @@ def _send_pending_publication(
     )
 
 
+IDENTITY_FAILURE = "PR correction Git identity unavailable before commit. Check Controller App and [pr-repair.git-identity]: "
+
+
+def commit_review_edits(request: LocalReviewRepairRequest, workspace: Path, *, durable: bool, environment: dict[str, str] | None = None) -> str:
+    """Return a diagnostic on failure. Never repair or restage durable output."""
+    message = f"Fix unresolved review findings for PR #{request.pr_number}"
+    if durable:
+        from .controller_git_identity import ControllerGitIdentityError
+        from .pr_repair_finalizer import PRRepairJobFinalizer
+
+        if environment is None:
+            try:
+                environment, _ = PRRepairJobFinalizer.commit_environment(request.repository, workspace)
+            except ControllerGitIdentityError as exc:
+                return IDENTITY_FAILURE + str(exc)
+        commit = git_commit_with_retry(message, cwd=str(workspace), max_retries=0, allow_repair=False, commit_env=environment)
+    else:
+        commit = git_commit_with_retry(message, cwd=str(workspace))
+    return "" if commit.success else commit.stderr or "Git commit failed"
+
+
 def execute_local_review_repair(
     request: LocalReviewRepairRequest,
     *,
@@ -918,11 +982,11 @@ def execute_local_review_repair(
             store.transition(request, claim, "indeterminate", reason=stage.stderr, workspace_path=worktree)
             preserve_worktree = True
             return LocalReviewRepairOutcome("indeterminate", f"corrective output could not be staged: {stage.stderr}", executed=True)
-        commit = git_commit_with_retry(f"Fix unresolved review findings for PR #{request.pr_number}", cwd=worktree)
-        if not commit.success:
-            store.transition(request, claim, "indeterminate", reason=commit.stderr, workspace_path=worktree)
+        failure = commit_review_edits(request, Path(worktree), durable=bool(local_job_id))
+        if failure:
+            store.transition(request, claim, "indeterminate", reason=failure, workspace_path=worktree)
             preserve_worktree = True
-            return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after execution: {commit.stderr}", executed=True)
+            return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after execution: {failure}", executed=True)
         sha_result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True)
         result_sha = sha_result.stdout.strip()
         if not store.transition(request, claim, "publication_pending", result_sha=result_sha):
@@ -1021,9 +1085,10 @@ def recover_confirmed_local_review_repair(
 
         if _git(worktree, "write-tree") != expected_tree or _git(worktree, "rev-parse", "HEAD") != request.head_sha:
             return LocalReviewRepairOutcome("indeterminate", "recovered Cloud changes no longer match staging")
-    commit = git_commit_with_retry(f"Fix unresolved review findings for PR #{request.pr_number}", cwd=str(worktree))
-    if not commit.success:
-        return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after recovery: {commit.stderr}")
+    failure = commit_review_edits(request, worktree, durable=bool(record.local_job_id))
+    if failure:
+        store.transition(request, claim, "indeterminate", reason=failure, workspace_path=str(worktree))
+        return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after recovery: {failure}")
     result_sha = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=str(worktree),
