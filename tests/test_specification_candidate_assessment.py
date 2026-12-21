@@ -98,6 +98,56 @@ def test_shipped_read_only_model_runs_in_private_product_tree_at_named_revision(
     assert git(subject["source_checkout"], "status", "--porcelain") == ""
 
 
+@pytest.mark.parametrize(
+    "operation,status,registered,revised,needs_scope",
+    [
+        ("review", "repair", False, False, False),
+        ("repair", "written", False, False, False),
+        ("review", "repair", True, False, True),
+        ("repair", "written", True, False, True),
+        ("review", "ready", True, True, True),
+        ("review", "ready", True, False, False),
+        ("review", "decision", True, True, False),
+    ],
+)
+def test_rendered_amendment_response_format_matches_parser(subject, operation, status, registered, revised, needs_scope):
+    approved = DOC.replace("Exercise the scheduler", "Check the scheduler")
+    amendment = candidate.AmendmentEvidence("binding", "attempt", 42, "prior", "a" * 40, DOC, "c" * 40, approved) if registered else None
+    changes = {}
+    if status == "written":
+        changes["documents"] = {"42": CONTENT}
+    elif status == "repair":
+        changes["findings"] = ["Clarify the scheduler check."]
+    elif status == "decision":
+        changes.update(findings=["Which tradeoff?"], choices=[{"label": "A", "consequence": "Less cost"}, {"label": "B", "consequence": "Less delay"}])
+
+    def run(prompt):
+        guidance, evidence = prompt.split("Exact candidate input:\n")
+        data = json.loads(evidence)
+        assert "Use only the base and applicable conditional response fields defined below." in guidance
+        assert "Always include the five base fields status, documents, findings, choices and source_evidence." in guidance
+        assert "Add only the applicable conditional fields amendment_scope and family_review. Omit each when its condition is false." in guidance
+        rules = guidance.split("Include amendment_scope exactly when registered_amendment is present and one of these conditions holds:\n")[1].split("\n\n")[0].splitlines()
+        assert 'Copy binding_id and initial_commit from registered_amendment and candidate_head from the input. Set "intent" to "preserved".' in guidance
+        anchor = data.get("registered_amendment")
+        rule = f'- operation "{data["operation"]}" with status "{status}"'
+        revised_rule = rule + " when the current member document differs byte-for-byte from registered_amendment.approved_document"
+        include = anchor is not None and (rule in rules or (revised_rule in rules and data["documents"]["42"] != anchor["approved_document"]))
+        assert include is needs_scope
+        if include:
+            scope = {"binding_id": anchor["binding_id"], "initial_commit": anchor["initial_commit"], "candidate_head": data["candidate_head"], "intent": "preserved"}
+            return response(status, amendment_scope=scope, **changes)
+        return response(status, **changes)
+
+    inputs = dict(subject, operation=operation, candidate_head=HEAD, documents={42: DOC if revised else approved}, amendment=amendment)
+    assert candidate.evaluate_candidate(prompt_runner=run, **inputs).status == status
+    if needs_scope:
+        assert candidate.evaluate_candidate(prompt_runner=lambda _: response(status, **changes), **inputs).status == "blocked"
+    else:
+        with pytest.raises(ValueError, match="Invalid candidate response fields"):
+            candidate.evaluate_candidate(prompt_runner=lambda _: response(status, amendment_scope={}, **changes), **inputs)
+
+
 def test_current_documents_and_previous_findings_reach_model(subject):
     prompts = []
 
