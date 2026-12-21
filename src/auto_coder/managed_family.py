@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
+from .markdown_regions import authored_markdown_lines
 from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, ObjectiveExtraction, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
@@ -488,6 +489,7 @@ class _DependencyChange:
 class _FamilyObservation:
     issues: tuple[_Issue, ...]
     incoming: dict[int, frozenset[int]]
+    missing_parents: tuple[int, ...] = ()
 
     @property
     def changes(self) -> tuple[_DependencyChange, ...]:
@@ -497,6 +499,30 @@ class _FamilyObservation:
                 desired = set(child.dependencies)
                 changes.extend(_DependencyChange(target in desired, child.number, target) for target in self.incoming[child.number] ^ desired)
         return tuple(sorted(changes))
+
+
+def declared_children(body: str) -> tuple[int, ...]:
+    """Only an explicit direct checklist names members outside native links."""
+    if "children" not in body.casefold():
+        return ()
+    children: list[int] = []
+    found = active = False
+    for _, line in authored_markdown_lines(body):
+        line = line.strip()
+        if re.fullmatch(r"##\s+children", line, re.IGNORECASE):
+            if found:
+                raise FamilyBlocked("Multiple Children sections make the submitted family ambiguous")
+            found = active = True
+        elif re.match(r"#{1,2}\s", line):
+            active = False
+        elif active and line:
+            match = re.fullmatch(r"[-*+]\s+(?:\[[ xX]\]\s+)?#([1-9][0-9]*)(?:\s+(?!.*#[0-9]).*)?", line)
+            if not match or int(match[1]) in children:
+                raise FamilyBlocked("Each Children entry must name one unique same-repository Issue")
+            children.append(int(match[1]))
+    if found and not children:
+        raise FamilyBlocked("A Children section needs explicit direct members")
+    return tuple(sorted(children))
 
 
 def _submission_scope(issues: tuple[_Issue, ...]) -> tuple[tuple[int, int, str, tuple[int, ...], BlockedByDeclarationStatus, ObjectiveExtraction], ...]:
@@ -572,7 +598,7 @@ class ManagedFamilyAuthority:
             if ref["ref"] != "refs/heads/" + identity.target_branch:
                 raise FamilyBlocked("The native target branch differs from the admitted repository pair")
 
-    def _read(self, repo: str, root: int, publication: FamilyPlan | None = None) -> _FamilyObservation:
+    def _read(self, repo: str, root: int, publication: FamilyPlan | None = None, *, declared_members: tuple[int, ...] = ()) -> _FamilyObservation:
         root_snapshot = None
         if publication:
             root_snapshot = self.github.get_issue_dispatch_snapshot_strict(repo, root, fresh=True)
@@ -583,6 +609,17 @@ class ManagedFamilyAuthority:
                 raise FamilyBlocked("The submitted root closed before publication")
         require_family_inspection()
         members = _links(repo, self.github.get_direct_sub_issues_strict(repo, root, fresh=True))
+        native_count = len(members)
+        if declared_members and not members.keys() <= set(declared_members):
+            raise FamilyBlocked("Native children outside the submitted Children list")
+        missing = tuple(n for n in declared_members if n not in members)
+        snapshots = {}
+        if root_snapshot is not None:
+            snapshots[root] = root_snapshot
+        for number in missing:
+            require_family_inspection()
+            snapshots[number] = self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
+            _, members[number] = _link(repo, snapshots[number])
         if root in members:
             raise FamilyBlocked("A tracking parent cannot be its own direct child")
         known_ids: dict[int, int] = {}
@@ -591,7 +628,7 @@ class ManagedFamilyAuthority:
         incoming: dict[int, frozenset[int]] = {}
         for number in (root, *sorted(members)):
             require_family_inspection()
-            raw = root_snapshot if number == root and root_snapshot is not None else self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
+            raw = snapshots[number] if number in snapshots else self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
             n, issue_id = _link(repo, raw)
             if n != number or issue_id in known_ids.values() or (number in members and members[number] != issue_id):
                 raise FamilyBlocked("A native member has conflicting Issue numbers or stable IDs")
@@ -607,13 +644,19 @@ class ManagedFamilyAuthority:
             if n == root:
                 if parent is not None or parent_declaration.parent_number is not None:
                     raise FamilyBlocked("Submit the native tracking parent of this child")
+                if declared_members and declared_children(body) != declared_members:
+                    raise FamilyDeferred("The submitted Children list changed")
                 summary = raw.get("sub_issues_summary")
-                if isinstance(summary, Mapping) and _count(summary.get("total")) != len(members):
+                if isinstance(summary, Mapping) and _count(summary.get("total")) != native_count:
                     raise FamilyDeferred("Declared native child count differs from the observed direct list")
             else:
-                if parent is None:
+                if declared_members and parent_declaration.parent_number != root:
+                    raise FamilyBlocked(f"Declared child #{n} must identify Parent-Issue: #{root}")
+                if n in missing and parent is not None:
+                    raise DependencySyncPending(f"Child #{n} already has a parent outside the observed child list")
+                if n not in missing and parent is None:
                     raise FamilyDeferred(f"Direct child #{n} has no reciprocal native parent observation")
-                if _link(repo, parent) != (root, known_ids[root]) or parent_declaration.parent_number not in (None, root):
+                if (parent is not None and _link(repo, parent) != (root, known_ids[root])) or parent_declaration.parent_number not in (None, root):
                     raise FamilyBlocked(f"Child #{n} identifies a different native or declared tracking parent")
                 require_family_inspection()
                 if _links(repo, self.github.get_direct_sub_issues_strict(repo, n, fresh=True)):
@@ -651,12 +694,12 @@ class ManagedFamilyAuthority:
                 raise FamilyBlocked(result.reason or "The submitted prerequisite graph is invalid")
             if result.is_valid_graph is not GraphValidity.VALID or result.desired_dependencies is None:
                 raise FamilyDeferred(result.reason or "The submitted prerequisite graph is unresolved")
-        return _FamilyObservation(tuple(issues), incoming)
+        return _FamilyObservation(tuple(issues), incoming, missing)
 
-    def observe_submission(self, repo: str, root: int, publication: FamilyPlan | None = None) -> _FamilyObservation:
+    def observe_submission(self, repo: str, root: int, publication: FamilyPlan | None = None, *, declared_members: tuple[int, ...] = ()) -> _FamilyObservation:
         """Validate the entire desired graph and require stable native evidence, including the delta."""
-        first = self._read(repo, root, publication)
-        if first != self._read(repo, root, publication):
+        first = self._read(repo, root, publication, declared_members=declared_members)
+        if first != self._read(repo, root, publication, declared_members=declared_members):
             raise DependencySyncPending("The native family or a submitted revision changed during observation")
         return first
 
@@ -681,13 +724,35 @@ class ManagedFamilyAuthority:
         with file_lock(path, reentrant=False):
             self._pair(repo, pair)
             self._pairs(pair, tuple(member.number for member in retained[1:]), request, required=False)
-            current = self.observe_submission(repo, root)
+            declared = declared_children(retained[0].body)
+            current = self.observe_submission(repo, root, declared_members=declared)
             if _submission_scope(current.issues) != _submission_scope(retained):
                 raise FamilyDeferred("The submitted family or dependency declarations changed before synchronization")
             members = {item.number: item for item in current.issues}
             for member in current.issues:
                 self._require_unmanaged(repo, member, root, pair)
             verify_submission(current.issues)
+            if current.missing_parents:
+                for number in current.missing_parents:
+                    require_family_inspection()
+                    child = members[number]
+                    live = self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
+                    if _link(repo, live) != (number, child.native_id) or live.get("updated_at") != child.updated_at or live.get("body") != child.body or live.get("state") != "open":
+                        raise DependencySyncPending(f"Child #{number} changed before linking")
+                    if self.github.get_parent_issue_details_strict(repo, number, fresh=True) is not None or _links(repo, self.github.get_direct_sub_issues_strict(repo, number, fresh=True)):
+                        raise DependencySyncPending(f"Child #{number} is no longer unattached")
+                    self._require_unmanaged(repo, child, root, pair)
+                    self._require_unmanaged(repo, members[root], root, pair)
+                    verify_submission((members[root], child))
+                    self.github.add_sub_issue_strict(repo, root, number, child.native_id)
+                    parent = self.github.get_parent_issue_details_strict(repo, number, fresh=True)
+                    if parent is None or _link(repo, parent) != (root, members[root].native_id):
+                        raise DependencySyncPending(f"The parent of #{number} was not confirmed")
+                current = self.observe_submission(repo, root)
+                if _submission_scope(current.issues) != _submission_scope(retained):
+                    raise DependencySyncPending("The full submitted family was not confirmed after linking")
+                verify_submission(current.issues)
+                members = {item.number: item for item in current.issues}
             expected = {number: set(edges) for number, edges in current.incoming.items()}
             for change in current.changes:
                 # Recheck the two endpoints and owner at the write boundary. The two full

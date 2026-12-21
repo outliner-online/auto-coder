@@ -584,3 +584,60 @@ def test_review_splits_oversized_originals_before_registration_without_losing_si
     env.engine = AutomationEngine(github, env.config)
     assert env.engine.observe_managed_issue(PRODUCT, 7).plan_id == plan.plan_id
     assert len(env.prompts) == len(env.planning.pulls) == 3 and len(env.writes) == 2
+
+
+@pytest.mark.parametrize("case", ["missing", "linked", "partial", "conflict", "cycle", "ambiguous", "revision", "owner", "unconfirmed"])
+def test_declared_tracking_children_precede_dependency_sync(tmp_path, monkeypatch, case):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    children = (17, 19, 23)
+    root = github.issues[7]
+    root["body"] += "\n## Children\n" + "".join(f"- [ ] #{n} Work {n}\n" for n in children) + "\n## Notes\nRelated to #999."
+    github.issues[19]["body"] = "Blocked-By: #17\n" + github.issues[19]["body"]
+    if case != "linked":
+        github.children[7] = ()
+        github.parents.update(dict.fromkeys(children))
+    if case == "conflict":
+        github.parents[23] = 17
+    if case == "cycle":
+        github.issues[17]["body"] = "Blocked-By: #19\n" + github.issues[17]["body"]
+    if case == "ambiguous":
+        root["body"] = root["body"].replace("#23 Work", "#17 Work")
+
+    linked = []
+
+    def add(repo, parent, child, native_id):
+        assert repo == PRODUCT and parent == 7 and native_id == github.issues[child]["id"]
+        assert not env.prompts and not env.writes and github.parents[child] is None
+        linked.append(child)
+        github.children[7] += (child,)
+        if case != "unconfirmed":
+            github.parents[child] = parent
+        env.events.append({"event": "sub_issue_added", "id": child, "created_at": "2026-11-03T09:01:00Z", "sub_issue": {"number": child, "repository": {"full_name": PRODUCT}}})
+        root["updated_at"] = "2026-11-03T09:01:00Z"
+        if child == 17:
+            if case == "partial":
+                raise OSError("lost GitHub response")
+            if case == "revision":
+                github.issues[19]["body"] += "\nChanged text"
+            if case == "owner":
+                label(env, who=99, at="2026-11-03T09:03:00Z", number=44)
+
+    monkeypatch.setattr(github, "add_sub_issue_strict", add, raising=False)
+    result = env.engine.observe_managed_issue(PRODUCT, 7)
+    if case == "partial":
+        assert result.status == "deferred" and linked == [17] and not env.writes and not env.prompts
+        env.engine = AutomationEngine(github, env.config)
+        result = env.engine.observe_managed_issue(PRODUCT, 7)
+    if case in {"missing", "linked", "partial"}:
+        assert result.status == "tracking", result
+        assert linked == ([] if case == "linked" else list(children))
+        assert env.writes == [(PRODUCT, 19, 10017, True)]
+        assert env.workflow.plans.by_root(PRODUCT, 7).member_numbers == children
+        assert len(env.prompts) == 1 and 999 not in github.reads
+    else:
+        assert not env.writes and not env.prompts and not env.workflow.plans.active(PRODUCT)
+        if case in {"conflict", "cycle", "ambiguous"}:
+            assert not linked
+        if case in {"owner", "revision"}:
+            assert linked == [17]
