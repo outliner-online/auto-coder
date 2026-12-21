@@ -118,20 +118,21 @@ class LocalCIRepairJobAdapter:
         with authority_context as authority, correction.entry_reads():
             if authority is not None and (not authority.allowed or authority.failure_identities != retained.failed_check_identities):
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
-            try:
-                ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
-                metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
-                base = metadata.get("base") or {}
-                head = metadata.get("head") or {}
-                base_repo = (base.get("repo") or {}).get("full_name")
-                exact_base = base_repo == retained.base_repository and base.get("ref") == retained.base_ref and (base.get("sha") or base.get("identity")) == retained.base_identity
-                exact_head = (head.get("repo") or {}).get("full_name") == retained.head_repository and head.get("ref") == retained.head_ref and head.get("sha") == retained.head_sha
-                open_pr = metadata.get("state") == "open" and not metadata.get("merged_at") and not metadata.get("merged")
-                routed = exact_head and exact_base and open_pr and self._ports.local_route(job, metadata)
-            except Exception as exc:
-                raise LocalJobProviderEntryRefused(f"fresh PR route read unavailable: {exc}") from exc
-            if not routed:
-                raise LocalJobProviderEntryRefused("PR head, base, open state, or local repair route changed")
+            if not cloud_ci:
+                try:
+                    ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
+                    metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
+                    base = metadata.get("base") or {}
+                    head = metadata.get("head") or {}
+                    base_repo = (base.get("repo") or {}).get("full_name")
+                    exact_base = base_repo == retained.base_repository and base.get("ref") == retained.base_ref and (base.get("sha") or base.get("identity")) == retained.base_identity
+                    exact_head = (head.get("repo") or {}).get("full_name") == retained.head_repository and head.get("ref") == retained.head_ref and head.get("sha") == retained.head_sha
+                    open_pr = metadata.get("state") == "open" and not metadata.get("merged_at") and not metadata.get("merged")
+                    routed = exact_head and exact_base and open_pr and self._ports.local_route(job, metadata)
+                except Exception as exc:
+                    raise LocalJobProviderEntryRefused(f"fresh PR route read unavailable: {exc}") from exc
+                if not routed:
+                    raise LocalJobProviderEntryRefused("PR head, base, open state, or local repair route changed")
             if not checkpoint():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
             observed_job = self._store.get(job.job_id)
@@ -139,6 +140,9 @@ class LocalCIRepairJobAdapter:
                 raise RuntimeError("CI repair job changed before execution")
 
             def recheck(current: LocalJobRecord) -> bool:
+                if cloud_ci:
+                    # The native claim checks local publication ownership and thread history.
+                    return current == observed_job and self._store.get_pr_repair_claim(current.job_id) == retained
                 live = github.get_pull_request_metadata_strict(current.repository, current.target_number)  # type: ignore[attr-defined]
                 return live == metadata and self._ports.local_route(current, live)
 
