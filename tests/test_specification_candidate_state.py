@@ -186,3 +186,12 @@ def test_repair_payload_and_verdict_are_atomic_and_fenced_on_reopen(tmp_path):
     returned = reopened.observe(replace(identity_a, delivery_id="a-again"))
     assert all(store.pending_repair(t) is None for t in (ticket, changed, returned))
     assert not store.record_repair(ticket, findings, docs)
+
+
+def test_initial_amendment_commit_is_immutable_after_restart(tmp_path):
+    path = tmp_path / "state.db"
+    CandidateStore(path).bind_amendment("binding", A)
+    reopened = CandidateStore(path)
+    with pytest.raises(ValueError, match="Initial amendment publication changed"):
+        reopened.bind_amendment("binding", B)
+    reopened.bind_amendment("binding", A)

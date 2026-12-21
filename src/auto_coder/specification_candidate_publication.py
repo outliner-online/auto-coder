@@ -169,9 +169,6 @@ class AmendmentEvidence:
     initial_commit: str
     approved_document: str
 
-    def matches(self, documents: Mapping[int, str]) -> bool:
-        return documents == {self.issue: self.approved_document}
-
 
 def amendment_evidence(binding: WorkflowPrBinding, checkout: Path, base: str, head: str, source: str, adoption_id: str, adopted_commit: str, adopted_digest: str) -> AmendmentEvidence:
     """Recover only the original canonical publication from already acquired snapshot objects."""
@@ -313,6 +310,7 @@ class SpecificationCandidatePublisher:
         expected_head: str,
         *,
         authorize: Callable[[], object] | None = None,
+        pin_initial: Callable[[str, str], None] | None = None,
     ) -> WorkflowPrBinding:
         """Draft at the expected S base or repair at the expected candidate head.
 
@@ -331,9 +329,11 @@ class SpecificationCandidatePublisher:
         lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)
         with file_lock(lock):
-            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions, authorize)
+            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions, authorize, pin_initial)
 
-    def _publish_reserved(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]], authorize: Callable[[], object] | None) -> WorkflowPrBinding:
+    def _publish_reserved(
+        self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]], authorize: Callable[[], object] | None, pin_initial: Callable[[str, str], None] | None
+    ) -> WorkflowPrBinding:
         repository = binding.repository
         owner, repo = repository.split("/")
         api = self.github.api_for(repository, required_permissions={"contents": "write", "pull_requests": "write"}, extra_headers={"Cache-Control": "no-cache"})
@@ -389,6 +389,8 @@ class SpecificationCandidatePublisher:
                 authorize()
             result = self.github.graphql_query(_COMMIT, {"input": commit_input}, repo_name=repository, required_permissions={"contents": "write"})
             current = _sha(result["data"]["createCommitOnBranch"]["commit"]["oid"])
+        if pin_initial:
+            pin_initial(binding.binding_id, current)
         return self._confirm_pr(binding, ledger, current, number if existing is not None else None, authorize)
 
     def _confirm_pr(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, current: str, number: int | None, authorize: Callable[[], object] | None) -> WorkflowPrBinding:
@@ -410,7 +412,9 @@ class SpecificationCandidatePublisher:
             raise RuntimeError(confirmed.diagnostic or "Could not confirm the specification PR")
         return confirmed.binding
 
-    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path, *, allow_create: bool = True, authorize: Callable[[], object] | None = None, expected_documents: Mapping[int, str] | None = None) -> WorkflowPrBinding | None:
+    def reconcile(
+        self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path, *, allow_create: bool = True, authorize: Callable[[], object] | None = None, expected_documents: Mapping[int, str] | None = None, pin_initial: Callable[[str, str], None] | None = None
+    ) -> WorkflowPrBinding | None:
         """Resume an attributable original publication without asking a model to recreate its bytes."""
         _sha(source_sha)
         product, spec = pair.implementation, pair.specification
@@ -473,6 +477,8 @@ class SpecificationCandidatePublisher:
                 return None
             elif head != first:
                 raise RuntimeError("Unpublished specification branch changed after its original commit")
+            if pin_initial:
+                pin_initial(binding.binding_id, first)
             return self._confirm_pr(binding, ledger, head, number, authorize)
 
     def previous_documents(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> dict[int, str]:

@@ -74,6 +74,7 @@ class _Review:
     work: _Work
     binding: WorkflowPrBinding
     observation: PlanningPrObservation
+    base_sha: str
     documents: dict[int, str]
     invalid_contracts: tuple[str, ...]
     feedback: CandidateFeedback
@@ -288,7 +289,9 @@ class SpecificationCandidateService:
                 return CandidateResult("deferred", "A different specification publication already owns this work")
             if authorize_publication is not None:
                 authorize_publication()
-            recovered = self.publisher.reconcile(binding, work.pair, draft.product_sha, self.specification_checkout, authorize=authorize_publication, expected_documents={numbers[0]: amendment} if amendment is not None else None)
+            recovered = self.publisher.reconcile(
+                binding, work.pair, draft.product_sha, self.specification_checkout, authorize=authorize_publication, expected_documents={numbers[0]: amendment} if amendment is not None else None, pin_initial=self.state.bind_amendment if amendment is not None else None
+            )
             if recovered:
                 return CandidateResult("submitted", binding=recovered)
         if active.disposition not in {WorkflowBindingDisposition.NOT_FOUND, WorkflowBindingDisposition.RESERVED}:
@@ -296,7 +299,7 @@ class SpecificationCandidateService:
         if amendment is not None:
             assert authorize_publication is not None
             authorize_publication()
-            bound = self.publisher.publish(work.pair, work.members, attempt, draft.product_sha, {numbers[0]: amendment}, draft.base_sha, authorize=authorize_publication)
+            bound = self.publisher.publish(work.pair, work.members, attempt, draft.product_sha, {numbers[0]: amendment}, draft.base_sha, authorize=authorize_publication, pin_initial=self.state.bind_amendment)
             return CandidateResult("submitted", binding=bound)
         selected = self.state.draft_choice(pair_id, attempt, draft.digest)
         pending = self.state.pending_draft(pair_id, attempt, draft.digest)
@@ -384,6 +387,11 @@ class SpecificationCandidateService:
             raise FamilyDeferred(f"Cannot prove the registered amendment: {exc}") from exc
         if not attempt.endswith("-" + _digest(evidence.approved_document)):
             raise FamilyBlocked("Initial amendment differs from the registered document digest")
+        try:
+            # Recover pre-pin registrations only after the full original publication proof.
+            self.state.bind_amendment(binding.binding_id, evidence.initial_commit)
+        except ValueError as exc:
+            raise FamilyBlocked(str(exc)) from exc
         self._amendment_cache = key, evidence
         return evidence
 
@@ -418,7 +426,8 @@ class SpecificationCandidateService:
         feedback = candidate_feedback(self.planning, replace(observation, reviews=human_reviews))
         digest = _digest((work.review_inputs(), snapshot.base_sha, snapshot.changed_paths, documents, asdict(feedback)))
         if amendment:
-            digest = _digest((digest, asdict(amendment)))
+            # A saved first-draft-only verdict must not settle this review protocol.
+            digest = _digest(("amendment-scope-v2", digest, asdict(amendment)))
         identity = CandidateIdentity(
             binding.binding_id,
             pair_id,
@@ -433,7 +442,7 @@ class SpecificationCandidateService:
             work.family.digest() if work.family else "",
             self._source_digest(work.submitted_issues, (amendment.publication_attempt, amendment.adoption_id, amendment.adopted_commit) if amendment else None),
         )
-        return _Review(work, binding, observation, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity, predecessor=published.review.ticket if published else None), amendment)
+        return _Review(work, binding, observation, snapshot.base_sha, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity, predecessor=published.review.ticket if published else None), amendment)
 
     @staticmethod
     def _source_digest(sources: tuple[SubmittedIssueText, ...], amendment: tuple[str, str, str] | None) -> str:
@@ -485,7 +494,7 @@ class SpecificationCandidateService:
         """Return readiness only with a successful fresh read of the exact reviewed occurrence."""
         try:
             current = await self._refresh(engine, ticket.identity.binding_id, require_open=True)
-            return current.ticket == ticket and (not current.amendment or current.amendment.matches(current.documents)) and self.state.ready(ticket)
+            return current.ticket == ticket and self.state.ready(ticket)
         except (OSError, RuntimeError, ValueError):
             return False
 
@@ -530,8 +539,16 @@ class SpecificationCandidateService:
         if pending is None:
             return CandidateResult("deferred", "The repair publication payload is unavailable")
         detail, documents = pending
-        if current.amendment and not current.amendment.matches(documents):
-            return CandidateResult("blocked", "Saved repair differs from the authorized amendment")
+        if current.amendment and (set(documents) != {current.amendment.issue} or len(documents[current.amendment.issue].encode()) > AMENDMENT_MAX_BYTES):
+            return CandidateResult("blocked", "Invalid amendment repair member or size")
+
+        def authorize_repair() -> None:
+            # Recheck local authority inside the publication lock, including
+            # immediately before the expected-head write.
+            evidence = self._amendment(current.binding, current.work.pair, current.base_sha, current.observation.head_sha, current.ticket.identity.product_sha)
+            if evidence != current.amendment or self.state.pending_repair(current.ticket) != pending:
+                raise FamilyBlocked("Amendment repair was superseded before publication")
+
         bound = await asyncio.to_thread(
             self.publisher.publish,
             current.work.pair,
@@ -540,6 +557,7 @@ class SpecificationCandidateService:
             current.ticket.identity.product_sha,
             documents,
             current.observation.head_sha,
+            authorize=authorize_repair if current.amendment else None,
         )
         return CandidateResult("repaired", detail, bound)
 
@@ -567,8 +585,6 @@ class SpecificationCandidateService:
         if fresh.ticket != prior.ticket and (seen.reviews == original.reviews or remaining != original.reviews):
             raise ValueError("Other reviews changed while publishing the passing review")
         expected = replace(prior.ticket.identity, observation_revision=seen.revision, delivery_id=seen.delivery_id)
-        if fresh.amendment and not fresh.amendment.matches(fresh.documents):
-            raise ValueError("Published review differs from the authorized amendment")
         if fresh.binding != prior.binding or fresh.ticket.identity != expected or seen.checks != original.checks or seen.conversation != original.conversation or fresh.invalid_contracts:
             raise ValueError("Candidate inputs changed during findings publication")
         if seen not in engine.current_planning_pr_observations(self.repository, "specification"):
@@ -640,8 +656,6 @@ class SpecificationCandidateService:
             if work.family:
                 family_receipt = work.family.receipt(asdict(result.family_review) if result.family_review else {})
             status, findings = str(result.status), result.findings
-            if status == "ready" and review.amendment and not review.amendment.matches(review.documents):
-                status, findings = "blocked", ("Restore the exact registered amendment before approval",)
             if status == "ready" and review.invalid_contracts:
                 status, findings = "repair", review.invalid_contracts
             if status == "repair":
@@ -649,8 +663,8 @@ class SpecificationCandidateService:
                     repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
                 except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
                     return CandidateResult("deferred", str(exc), review.binding, ticket)
-                if repair.status == "written" and review.amendment and not review.amendment.matches(repair.documents):
-                    status, findings = "blocked", ("Repair would change the authorized amendment", *findings)
+                if repair.status == "blocked":
+                    status, findings = "blocked", (*repair.findings, *findings)
                 if repair.status == "decision":
                     result = repair
                     status, findings = "decision", result.findings
