@@ -4,7 +4,22 @@ An operator can submit a product Issue or a tracking Issue with its native direc
 children. The submitted plan records each member's fixed Objective, complete
 original title and Markdown body, native Issue ID, and submission revision.
 Configure the product's [dedicated specification repository](dedicated-specification-repository-bindings.md)
-and link each direct child to its tracking parent in GitHub before submission.
+before submission. Link each child directly in GitHub or list all direct
+children in the tracking parent's body before applying `review-ready`.
+
+```markdown
+## Children
+
+- [ ] #17 Save the document
+- [ ] #19 Restore the document
+```
+
+Each listed child must declare the same `Parent-Issue: #12` (for parent 12).
+Use one local Issue number per entry. References elsewhere do not add children.
+The controller validates the whole graph, adds missing native links, and checks
+both sides before synchronizing dependencies. A retry resumes from GitHub's
+current links. A conflict or incomplete list prevents drafting.
+
 A child's `Parent-Issue:` must agree with its native parent. Only direct
 siblings in the same repository can be prerequisites.
 

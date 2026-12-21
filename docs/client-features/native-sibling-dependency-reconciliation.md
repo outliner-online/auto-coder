@@ -11,7 +11,9 @@ stabilization remains the only fixed eligibility delay.
 
 ## Initial owner submission for specification review
 
-The tracking parent and its direct children must already be linked in GitHub.
+For an explicit [Children checklist](managed-family-submission.md), Auto-Coder
+reconciles missing parent links first. Without a checklist the native direct
+links define membership.
 An authorized owner can request review by applying `review-ready` to the
 parent. For each child with a supported `Parent-Issue:`, `Blocked-By: #17, #19`
 specifies the complete set of its direct prerequisites. An empty `Blocked-By:`

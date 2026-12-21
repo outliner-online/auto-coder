@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .github_request_governor import GitHubRequestDeferred
-from .managed_family import DependencySyncPending, FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope
+from .managed_family import DependencySyncPending, FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope, declared_children
 from .managed_family_admission import FamilyAdmission, FamilyRoutingPass, managed_family_gate, routing_family_gate
 from .managed_specification_workflow import ManagedSpecificationWorkflow
 from .objective_evidence import extract_objective
@@ -24,6 +24,11 @@ SUBMISSION_LABELS = frozenset({"implementation-ready", "review-ready"})
 SUBMIT_AGAIN = "Submit the fixed Objective with management submit-work or apply a submission label as the Issue owner"
 NON_HUMAN_DENIAL = "A positively identified non-human Issue author cannot submit native work"
 DENIAL_FRESHNESS = timedelta(minutes=5)
+
+
+def _request_id(repository: str, event: str) -> str:
+    digest = hashlib.sha256(f"{repository.casefold()}:{event}".encode()).hexdigest()
+    return f"native-issue-submission:{digest}"
 
 
 class _NonHumanSubmission(FamilyBlocked):
@@ -270,13 +275,16 @@ class ManagedIssueIntake:
         latest: dict[str, tuple[datetime, int, dict[str, Any]]] = {}
         ambiguous: set[str] = set()
         submission_barrier: datetime | None = None
+        additions = []
         readiness_transition = False
         for event in events:
             kind = event.get("event")
             if not isinstance(kind, str) or not kind:
                 raise FamilyDeferred("The native submission timeline contains an unidentified event")
             # Closing or reopening ends the authority of earlier submissions.
-            if kind in LIFECYCLE_EVENTS or kind in {"sub_issue_added", "sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
+            if kind == "sub_issue_added":
+                additions.append(event)
+            if kind in LIFECYCLE_EVENTS or kind in {"sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
                 change = _time(event.get("created_at"))
                 submission_barrier = max(change, submission_barrier) if submission_barrier else change
             if kind not in {"labeled", "unlabeled"}:
@@ -301,13 +309,26 @@ class ManagedIssueIntake:
             raise FamilyDeferred("The current owner submission timeline is ambiguous")
         from .managed_readiness_projection import is_controller_readiness_event
 
+        def confirmed_event(identity: str, stamp: datetime) -> tuple[str, datetime]:
+            recent = [item for item in additions if _time(item.get("created_at")) >= stamp]
+            if recent:
+                # Only links in this already pinned owner submission can advance
+                # the root timeline without requiring another submission.
+                retained = self._retained(_request_id(repo, identity), stamp)
+                intended = declared_children(retained[0].body) if retained else ()
+                for item in recent:
+                    child = item.get("sub_issue")
+                    if not isinstance(child, dict) or type(child.get("number")) is not int or child["number"] not in intended or not isinstance(child.get("repository"), dict) or str(child["repository"].get("full_name")).casefold() != repo.casefold():
+                        raise _OwnerSubmissionRequired(SUBMIT_AGAIN)
+            return identity, stamp
+
         for stamp, event_id, event in sorted(latest.values(), key=lambda item: item[:2], reverse=True):
             if submission_barrier is not None and submission_barrier >= stamp:
                 continue
             if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor and not is_controller_readiness_event(self.work, repo, number, native_id, event, timeline=events):
-                return f"{native_id}:event:{event_id}:{actor}", stamp
+                return confirmed_event(f"{native_id}:event:{event_id}:{actor}", stamp)
         if since < created and not current_labels and not readiness_transition and submission_barrier is None:
-            return f"{native_id}:opened:{actor}", created
+            return confirmed_event(f"{native_id}:opened:{actor}", created)
         raise _OwnerSubmissionRequired(SUBMIT_AGAIN)
 
     def _pin(self, request: str, graph: tuple[_Issue, ...], snapshot: dict[str, Any], stamp: datetime) -> None:
@@ -441,11 +462,11 @@ class ManagedIssueIntake:
                         # The native denial is complete even without acceleration.
                         self._denials_available = False
                 raise
-            digest = hashlib.sha256(f"{repository.casefold()}:{event}".encode()).hexdigest()
-            request = f"native-issue-submission:{digest}"
+            request = _request_id(repository, event)
             # Preserve the exact accepted intent even if the specification pair
             # is temporarily unavailable and a later observation must retry.
-            family = workflow.authority.observe_submission(repository, issue)
+            declared = declared_children(raw.get("body") or "")
+            family = workflow.authority.observe_submission(repository, issue, declared_members=declared)
             graph = family.issues
             retained = self._retained(request, stamp)
             if retained is None:
@@ -461,16 +482,21 @@ class ManagedIssueIntake:
 
                     get_logger(__name__).debug("Optional readiness admission capture failed: {}", redact_string(str(exc)))
                 retained = graph
-            if _submission_scope(graph) != _submission_scope(retained):
+            if declared != declared_children(retained[0].body) or _submission_scope(graph) != _submission_scope(retained):
                 raise _OwnerSubmissionRequired("The retained owner submission no longer matches the live family or fixed Objective")
             pair = workflow._pair(repository, issue)
 
             def verify_submission(current: tuple[_Issue, ...]) -> None:
                 self._verify_changed_children(workflow, repository, retained, current, stamp)
-                if self._event(workflow, repository, fetch(repository, issue, fresh=True), since, allowed) != (event, stamp):
+                root = fetch(repository, issue, fresh=True)
+                if declared:
+                    originals = {member.number: member for member in retained}
+                    if (root.get("title"), root.get("body")) != (retained[0].title, retained[0].body) or any((item.title, item.body) != (originals[item.number].title, originals[item.number].body) for item in current):
+                        raise _OwnerSubmissionRequired("The declared family text changed after submission")
+                if self._event(workflow, repository, root, since, allowed) != (event, stamp):
                     raise _OwnerSubmissionRequired("The owner submission changed before admission; retry the current event")
 
-            if family.changes:
+            if family.missing_parents or family.changes:
                 workflow.authority.reconcile_submission(repository, retained, pair, request, verify_submission)
             # Choose the partition before registration. Once a grouped publication is
             # reserved it cannot be split on retry without replacing the owner's plan.
