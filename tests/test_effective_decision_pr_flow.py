@@ -2974,3 +2974,65 @@ def test_incomplete_observation_focused_test_handoff(flow_env: Env, monkeypatch:
     assert flow.model_calls == 1 and [review["event"] for review in flow.reviews] == ["REQUEST_CHANGES"]
     flow.merge.assert_not_called()
     assert flow.env.cycle.snapshot(flow.pr).accepted_closure is None
+
+
+@pytest.mark.parametrize("case", ["verified", "unverified", "alone", "incomplete", "stale_head", "wrong_manifest", "wrong_owner", "ambiguous", "unpublished"])
+def test_established_behavior_focused_test_handoff(flow_env: Env, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    from auto_coder.ordinary_closure_evidence import serialize_ordinary_result
+
+    flow = make_flow(flow_env, monkeypatch, 6229, "cloud", saved_status=None, auto_status=True, provider_name="codex-cloud")
+    raw, gap = _unverified_test_gap_review()
+    evidence = "Reopening the durable store restored the accepted finding."
+    if case != "unverified":
+        raw["requirement_coverage"][0].update(status="VERIFIED", evidence=evidence)
+    raw["requirement_observations"] = [dict(requirement_id=gap["requirement_id"], scope="Restart behavior", scope_anchor="restart", outcome="ESTABLISHED", evidence=evidence, evidence_source="src/state.py:40")]
+    if case == "incomplete":
+        gap["why_tests_still_pass"] = ""
+    raw["test_oracle_gaps"] = [] if case == "alone" else [gap]
+    flow.model_responses = [json.dumps(raw)]
+    if case in {"stale_head", "wrong_manifest", "wrong_owner", "ambiguous", "unpublished"}:
+        with patch("auto_coder.pr_processor._dispatch_effective_correction", side_effect=SimulatedCrash), pytest.raises(SimulatedCrash):
+            flow.run(public_origin=True)
+        retained = flow.retained()
+        assert retained is not None and retained.ordinary_correction is not None and flow.handoffs == 0
+        correction = retained.ordinary_correction
+        review = correction.restore()
+        item = review.requirement_observations[0]
+        if case == "stale_head":
+            item.assessment_head_sha = "b" * 40
+        elif case == "wrong_manifest":
+            item.assessment_requirement_manifest_identity = "other-manifest"
+        elif case == "wrong_owner":
+            item.owner_concern_id = "canonical:blk_other"
+        else:
+            from auto_coder.canonical_pr_blocker_ledger import BlockerLedgerSnapshot, BlockerSnapshot
+
+            if case == "ambiguous":
+                original = BlockerLedgerSnapshot.get_blockers_for_alias
+
+                def duplicate(snapshot, kind, value):
+                    matches = original(snapshot, kind, value)
+                    return matches * 2 if kind == "test_oracle_gap" else matches
+
+                monkeypatch.setattr(BlockerLedgerSnapshot, "get_blockers_for_alias", duplicate)
+            else:
+                monkeypatch.setattr(BlockerSnapshot, "get_root_comment_ids", lambda self: ())
+        altered = replace(correction, payload=serialize_ordinary_result(review, include_closure=True))
+        EffectiveDecisionStore(REPO).save(replace(retained, ordinary_correction=altered))
+        flow.env = flow.env.reconstructed()
+        flow.model_responses = []
+
+    actions = flow.run(public_origin=True)
+    if case in {"verified", "unverified"}:
+        retained = flow.retained()
+        assert retained is not None and retained.status == "NEEDS_TESTS" and retained.next_action == "FOCUSED_TEST_REPAIR", actions
+        assert retained.handoff == HANDOFF_DISPATCHED and flow.handoffs == 1, actions
+        assert retained.ordinary_correction.restore().requirement_observations[0].outcome == "ESTABLISHED"
+        assert f"Tests only. {gap['focused_regression_scenario']}" in flow.handoff_text()
+        assert "(IMPLEMENTATION)" not in flow.handoff_text()
+        flow.run(public_origin=True)
+        assert flow.handoffs == 1
+    else:
+        assert flow.handoffs == 0, actions
+    assert flow.model_calls == 1 and all(review["event"] != "APPROVE" for review in flow.reviews)
+    flow.merge.assert_not_called()

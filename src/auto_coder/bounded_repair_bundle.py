@@ -219,12 +219,18 @@ def _confirmed_test_concerns(
             continue
         if gap.requirement_id not in requirement_identities(blocker.qualified_requirements) or snapshot.get_blockers_for_alias("test_oracle_gap", gap.gap_id) != (blocker,):
             continue
-        # Controller-generated coverage questions have no correction owner.
-        # Reviewer observations must point to this exact blocker or gap.
+        # An established implementation need not own the independent gap.
+        # The producing review, unique gap alias and native root supply that
+        # authority. Never reinterpret an explicit, unrelated concern as ours.
         owners = {gap.gap_id, f"{CANONICAL_CORRECTION_PREFIX}{blocker.blocker_id}"}
-        if not any(
-            item.requirement_id == gap.requirement_id and item.outcome in INCOMPLETE_OBSERVATION_OUTCOMES and item.assessment_head_sha == head and item.assessment_requirement_manifest_identity == manifest and (item.owner_concern_id in owners or item.is_coverage_question) for item in observations
-        ):
+        for item in observations:
+            if item.requirement_id != gap.requirement_id or item.assessment_head_sha != head or item.assessment_requirement_manifest_identity != manifest:
+                continue
+            if item.outcome in INCOMPLETE_OBSERVATION_OUTCOMES and (item.owner_concern_id in owners or item.is_coverage_question):
+                break
+            if item.outcome == "ESTABLISHED" and (not item.owner_concern_id or item.owner_concern_id in owners) and len(set(blocker.get_root_comment_ids())) == 1:
+                break
+        else:
             continue
         concerns.append(ConcernHandoff(gap.gap_id, gap.requirement_id, gap.invariant, gap.why_tests_still_pass, f"Tests only. {gap.focused_regression_scenario}"))
     return concerns

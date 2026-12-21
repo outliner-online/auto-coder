@@ -7087,11 +7087,12 @@ def _dispatch_confirmed_effective_correction(
                     raise
                 ordinary_ids = _legacy_ordinary_observation_owners(github_client, repo_name, pr_number, snapshot, val_result, records)
             else:
-                # Only the producing attempt's causal ownership can authorize an
-                # independent test correction alongside incomplete observations.
+                # Only the producing attempt's causal ownership can authorize a
+                # test correction independently of implementation progress.
                 if not application.decision.corrections and application.decision.next_action == EffectiveNextAction.FOCUSED_TEST_REPAIR:
-                    unverified = {entry.requirement_id for entry in val_result.requirement_coverage if entry.status == "UNVERIFIED"}
-                    confirmed_gaps = tuple(gap for gap in application.decision.ordinary_gaps if gap.requirement_id in unverified)
+                    established = {item.requirement_id for item in val_result.requirement_observations if item.outcome == "ESTABLISHED"}
+                    eligible = {entry.requirement_id for entry in val_result.requirement_coverage if entry.status == "UNVERIFIED" or (entry.status == "VERIFIED" and entry.requirement_id in established)}
+                    confirmed_gaps = tuple(gap for gap in application.decision.ordinary_gaps if gap.requirement_id in eligible)
             if repair_only_thread_ids is not None:
                 selected_ids = tuple(dict.fromkeys([record.canonical_blocker_id for record in records] + list(ordinary_ids)))
                 if not selected_ids or any(not identity for identity in selected_ids):

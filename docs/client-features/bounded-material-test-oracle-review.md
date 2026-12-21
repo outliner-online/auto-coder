@@ -25,6 +25,13 @@ match that owner, while a controller-generated coverage question carries no
 repair authority. The same publication and delivery checks apply on resumption.
 Acknowledged requests are not sent again.
 
+An `ESTABLISHED` observation records working behavior. A separate open gap
+for that requirement can still trigger a tests-only request under either
+`VERIFIED` or `UNVERIFIED` coverage. The current review must independently
+establish the gap, its unique canonical blocker and a single confirmed native
+root. A conflicting explicit owner, stale head or mismatched manifest blocks
+delivery. The implementation observation alone grants no repair authority.
+
 The reviewer identifies a gap's Issue requirement only by its stable manifest ID.
 Unknown IDs fail closed, while human-readable requirement text used in review
 comments, prompts, and persisted lifecycle state is populated deterministically
