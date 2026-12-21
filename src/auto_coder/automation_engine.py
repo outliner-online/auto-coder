@@ -4049,7 +4049,14 @@ class AutomationEngine:
     def _managed_dispatch_snapshot(self, repository: str, number: int, admission: FamilyAdmission, *, check_author: bool = True) -> Optional[Dict[str, Any]]:
         if not admission.eligible:
             return None
-        snapshot = self.github.get_issue_dispatch_snapshot_strict(repository, number)
+        try:
+            snapshot = self.github.get_issue_dispatch_snapshot_strict(repository, number)
+        except GitHubRequestError as exc:
+            # Keep transport and quota evidence on the durable retry path even
+            # when the target is the only native read required for dispatch.
+            if _reconciliation_request_error(exc) is None:
+                raise
+            raise ParentOperationalError("Managed Issue dispatch state unavailable") from exc
         if not isinstance(snapshot, dict) or snapshot.get("number") != number or snapshot.get("id") != admission.native_id or "pull_request" in snapshot or not self._is_open_issue(snapshot) or (check_author and not self._is_issue_author_allowed(snapshot)):
             return None
         return snapshot

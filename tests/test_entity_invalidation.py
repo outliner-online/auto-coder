@@ -1693,7 +1693,7 @@ def test_dependency_close_http_delivery_discovers_dependent_through_worker(tmp_p
     ],
 )
 def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp_path: Path, monkeypatch, closed_body: str, parent_unavailable: bool):
-    """REQ-002: strict GitHubClient authority revokes before real reconciliation."""
+    """A closed registered child is revoked without a parent read or a retry."""
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setenv("AUTO_CODER_ISSUE_STAGE_ROUTING_DB", str(tmp_path / "routing.sqlite3"))
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
@@ -1716,7 +1716,11 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     github = GitHubClient("test-token")
     monkeypatch.setattr(github, "api_for", adopted.github.api_for)
 
+    relationships = []
+
     def read_resource(_repo, number, relation="", **_kwargs):
+        if relation:
+            relationships.append((number, relation))
         if relation == "parent":
             if number == 11 and parent_unavailable and child["state"] == "closed":
                 raise httpx.ReadTimeout("parent unavailable")
@@ -1764,7 +1768,8 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     assert engine.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 11) is None
     assert dispatches == [11]
     assert WorkStateStore().work("owner/repo", 11).adopted == adopted.adoption
-    assert engine.invalidations.pending_count("owner/repo") == int(parent_unavailable)
+    assert relationships == []
+    assert engine.invalidations.pending_count("owner/repo") == 0
     github.add_sub_issue_strict.assert_not_called()
     github.remove_labels.assert_not_called()
     github.add_comment_to_issue.assert_not_called()

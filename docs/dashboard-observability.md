@@ -2106,7 +2106,7 @@ operational block rather than fabricated completion or an unsent retry.
 executes the real native-parent reconciliation wrapper, verifies no implementation
 dispatch, and checks matching stage/execution identity and deferred outcomes in the
 mounted detail view. The candidate boundary and durable certainty are covered by
-`tests/test_pending_work_resumption.py::test_native_parent_transport_failure_defers_candidate_without_dispatch`
+`tests/test_pending_work_resumption.py::test_native_target_transport_failure_defers_candidate_without_dispatch`
 and `test_unwrapped_parent_operational_failure_does_not_stop_candidate_worker`.
 
 Classified transmitted parent GET throttles use this same production stage and
@@ -2343,7 +2343,7 @@ reason, API origin, generation, and deadline are operational queue diagnostics, 
 drives the production worker and strict-read adapter and verifies that processing is
 not dispatched.
 
-The `specification-intake` pending-work stage retains native family read failures from ordinary and capacity-refill intake. Its diagnostic records the Issue, API origin, delivery certainty, and retry deadline. `tests/test_pending_work_resumption.py::test_native_family_recheck_retains_admission_deferral` exercises bare and wrapped unsent deferrals during repeated reads of Issue identity, parent, children and dependencies. `test_native_family_transport_throttle_is_retained_across_intake_origins` checks received throttles through both ordinary and refill dispatch.
+The `specification-intake` pending-work stage retains target Issue read failures from ordinary and capacity-refill intake. Its diagnostic records the Issue, API origin, delivery certainty, and retry deadline. `tests/test_pending_work_resumption.py::test_native_target_recheck_retains_admission_deferral` exercises bare and wrapped unsent deferrals when an operation checks the target Issue. `test_native_target_transport_throttle_is_retained_across_intake_origins` checks received throttles through both ordinary and refill dispatch.
 
 The initial strict target snapshot in common Issue dispatch now retains the same
 typed, definitely-not-sent Governor refusals before any implementation effect.

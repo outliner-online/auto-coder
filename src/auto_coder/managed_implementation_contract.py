@@ -171,7 +171,7 @@ class ManagedImplementationContracts:
             self._github = GitHubClient.get_instance()
         return self._github
 
-    def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None, recovery: bool = False, dispatch: bool = False) -> None:
+    def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None, recovery: bool = False, dispatch: bool = False) -> int | None:
         from .managed_family_admission import registered_issue_gate
         from .recovered_family_validation import recovered_family_gate
 
@@ -183,13 +183,23 @@ class ManagedImplementationContracts:
             raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
         if not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption:
             raise ManagedContractUnavailable(f"Submitted family does not authorize this implementation: {gate.reason}") from gate.failure
+        return gate.native_id
 
     @_checked()
-    def admitted_baseline(self, repository: str, number: int) -> AdoptedRevision:
+    def admitted_baseline(self, repository: str, number: int, *, cloud_owner: bool = False) -> AdoptedRevision:
         state = self.work.work(repository, number)
         if not state.adopted or state.terminal:
             raise ManagedContractUnavailable("The Issue has no active adopted specification for implementation")
-        self._require_family(repository, number, adoption=state.adopted.adoption_id)
+        native_id = self._require_family(repository, number, adoption=state.adopted.adoption_id)
+        if cloud_owner:
+            # The provider task is associated with a native Issue. Authenticate
+            # that identity when claiming its publication or sending a reminder.
+            from .managed_family import _link
+
+            snapshot = self.github.get_issue_dispatch_snapshot_strict(repository, number, fresh=True)
+            if _link(repository, snapshot) != (number, native_id) or snapshot.get("state") != "open":
+                raise ManagedContractUnavailable("The cloud task no longer owns an open Issue")
+            self._require_family(repository, number, adoption=state.adopted.adoption_id)
         return state.adopted
 
     @_checked()

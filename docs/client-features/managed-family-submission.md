@@ -388,6 +388,11 @@ publication and adoption, label writes, explicit publication recovery and
 tracking-parent completion retain their own validation. Native invalidations
 remain available to their normal consumer.
 
+For a retained provider task, publication attribution and reminders check the
+open native Issue ID against the registered owner. Each such check needs one
+target read and no parent, sibling or dependency enumeration. Ordinary Codex
+implementation-thread PR corrections use their controller publication receipts.
+
 The isolated tests in `tests/test_managed_family_routing_observation.py` count
 strict adapter calls and exercise the GitHub client with an HTTP test transport.
 For the five waiting children, five independent classifications perform zero
