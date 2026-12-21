@@ -26,7 +26,7 @@ from .util.github_request_outcome import GitHubRequestError
 logger = get_logger(__name__)
 
 if TYPE_CHECKING:
-    from .local_job_handoff import LocalJobRecord
+    from .local_job_handoff import CIRouteUpgrade, LocalJobRecord
 
 
 @dataclass(frozen=True)
@@ -1006,7 +1006,7 @@ class ImplementationSlotRepository:
                 self._increment_activity_revision(record)
         return tuple(removed)
 
-    def release_superseded_ci_execution(self, owner: ImplementationOwner, incarnation: str, number: int, execution_id: str, job_id: str, settle: Optional[Callable[[], bool]] = None) -> bool:
+    def release_superseded_ci_execution(self, owner: ImplementationOwner, incarnation: str, number: int, execution_id: str, job_id: str, settle: Optional[Callable[[], bool]] = None, *, upgrade: Optional["CIRouteUpgrade"] = None) -> bool:
         """Hold the slot stable through SQLite settlement. Replay only the recorded release."""
         with self._state_lock():
             owners = self._read()
@@ -1015,6 +1015,8 @@ class ImplementationSlotRepository:
                 return settle is None
             record = owners.get(owner.key)
             if matches != [owner.key] or record is None or not incarnation or record.get("incarnation") != incarnation:
+                return False
+            if upgrade and record.get("implementation_generation") != upgrade.source.owner_generation:
                 return False
             if owner.kind == "pr":
                 if owner.number != number:

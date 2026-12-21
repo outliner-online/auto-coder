@@ -3038,7 +3038,7 @@ def test_established_behavior_focused_test_handoff(flow_env: Env, monkeypatch: p
     flow.merge.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["current", "sibling", "ambiguous", "collision", "absent", "unverified", "head", "manifest", "unowned", "reused"])
+@pytest.mark.parametrize("case", ["current", "sibling", "ambiguous", "collision", "absent", "unverified", "head", "manifest", "unowned", "reused", "missing-pair"])
 def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     from auto_coder.ordinary_closure_evidence import serialize_ordinary_result
 
@@ -3081,6 +3081,12 @@ def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.M
     blocker = next(b for b in blockers if b.concern_ids == (label,))
     assert all(b.category == "IMPLEMENTATION" and len(b.get_root_comment_ids()) == 1 for b in blockers)
     assert flow.handoffs == 0
+    if case == "missing-pair":
+        from auto_coder.ordinary_correction_references import ORDINARY_LABEL_ALIAS
+
+        with flow.env.ledger._connect() as connection:
+            removed = connection.execute("DELETE FROM blocker_aliases WHERE alias_type = ?", (ORDINARY_LABEL_ALIAS,)).rowcount
+        assert removed == 1
     if case in {"head", "manifest", "unowned", "reused"}:
         item = review.requirement_observations[0]
         if case == "head":

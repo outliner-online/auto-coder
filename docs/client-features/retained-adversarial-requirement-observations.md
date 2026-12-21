@@ -83,8 +83,12 @@ the correction identity when exactly one finding claims it, the requirement
 belongs to that finding and no other concern or test gap claims the label.
 A shared requirement or similar description cannot establish this link.
 
-Only the copy passed to bounded repair uses the canonical owner. The original
-observation ID, evidence and expected outcome determine the requested correction.
+Only the copy passed to ordinary bounded repair uses the canonical owner.
+While stale rollback blocks processing, repair-only intake checks the original
+observation owner directly against the canonical concern. Once rollback clears,
+ordinary processing can apply the published label pair to the same retained review.
+
+The original observation ID, evidence and expected outcome determine the requested correction.
 The accepted result and publication history stay unchanged. Restart uses the
 same checks on retained evidence. Missing or conflicting links cannot authorize
 a repair through this path. Existing direct ownership, current head and manifest
