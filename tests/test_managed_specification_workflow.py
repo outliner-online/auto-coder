@@ -2,7 +2,9 @@
 
 import asyncio
 import base64
+import hashlib
 import json
+import sqlite3
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -1527,7 +1529,50 @@ def test_revised_amendment_requires_current_review_and_integration(tmp_path, mon
     assert store.history(PRODUCT, 7) == (pending.adopted,)
 
 
-@pytest.mark.parametrize("case", ["restore", "policy", "unknown", "scenario", "missing", "stale", "equivalent", "owner", "changed", "resumed", "advisory", "revised", "excluded", "guidance", "paraphrase", "wrong_digest", "wrong_source", "long", "unrelated_handle", "unknown_handle", "stale_map"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "restore",
+        "policy",
+        "unknown",
+        "scenario",
+        "missing",
+        "stale",
+        "equivalent",
+        "owner",
+        "changed",
+        "resumed",
+        "advisory",
+        "revised",
+        "excluded",
+        "guidance",
+        "paraphrase",
+        "wrong_digest",
+        "wrong_source",
+        "long",
+        "unrelated_handle",
+        "unknown_handle",
+        "stale_map",
+        "large_owner",
+        "interrupted_response",
+        "interrupted_message",
+        "interrupted_tree",
+        "interrupted_parent",
+        "interrupted_stale",
+        "interrupted_missing",
+        "interrupted_edit",
+        "interrupted_callback",
+        "edited_owner",
+        "replayed_owner",
+        "draft_owner",
+        "unverified_owner",
+        "altered_source_owner",
+        "decline",
+        "superseded",
+        "stale_owner",
+        "lost_proposal",
+    ],
+)
 def test_amendment_repair_authority(tmp_path, monkeypatch, case):
     from tests.test_specification_candidates import Scenario
 
@@ -1566,6 +1611,29 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
         env.planning.conversation.append({"id": 70, "body": "Approved. " + policy, "user": {"login": "owner"}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"})
     calls = []
     prior_reviews = []
+    proposals = []
+    owner_cases = (
+        "interrupted_message",
+        "interrupted_tree",
+        "interrupted_parent",
+        "interrupted_stale",
+        "interrupted_missing",
+        "interrupted_edit",
+        "interrupted_response",
+        "interrupted_callback",
+        "owner",
+        "changed",
+        "large_owner",
+        "edited_owner",
+        "replayed_owner",
+        "draft_owner",
+        "unverified_owner",
+        "altered_source_owner",
+        "decline",
+        "superseded",
+        "stale_owner",
+        "lost_proposal",
+    )
 
     def dispatch(*args, **kwargs):
         pytest.fail("An amendment repair must never dispatch implementation")
@@ -1577,7 +1645,14 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
 
     def write(query, variables, **kwargs):
         writes.append(variables["input"])
-        return commit(query, variables, **kwargs)
+        if case.startswith("interrupted"):
+            with sqlite3.connect(service.state.path) as db:
+                (marker,) = db.execute("SELECT request_id FROM amendment_decision_intents").fetchone()
+                assert variables["input"]["message"]["body"].endswith("Amendment request: " + marker)
+        response = commit(query, variables, **kwargs)
+        if case.startswith("interrupted") and case != "interrupted_callback":
+            raise OSError("Lost CAS response")
+        return response
 
     monkeypatch.setattr(env.planning, "graphql_query", write)
 
@@ -1598,6 +1673,8 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
             "approved_document": approved,
         }
         if data["operation"] == "scope_review":
+            proposals.append(data["proposed"])
+            assert len(prompt.encode()) <= 96 * 1024
             assert data["parent"] == git(env.s, "show", head + ":changes/7.md") + "\n"
             assert "findings" not in data and "owner_selection" not in data
             if case == "policy":
@@ -1671,11 +1748,9 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
         if data["operation"] == "repair":
             requirements = [{"id": "REQ-001", "text": "Expose OUTCOME_7 with value 70 in outcomes.py."}, {"id": "REQ-002", "text": batch}]
             scenarios = [{"requirement_ids": ["REQ-001"], "text": "Import outcomes and check OUTCOME_7 equals 70."}, {"requirement_ids": ["REQ-002"], "text": example}]
-            if case in ("policy", "owner", "changed", "advisory", "excluded"):
+            if case in ("policy", *owner_cases, "advisory", "excluded"):
                 requirements.append({"id": "REQ-007", "text": policy})
                 scenarios.append({"requirement_ids": ["REQ-007"], "text": "Check the reserved quota."})
-                if case == "changed" and data["owner_selection"]:
-                    requirements[-1]["text"] += " Discard old results."
             if case == "unknown":
                 requirements[0]["text"] += " Archive resolved identifiers nightly."
             if case == "scenario":
@@ -1691,6 +1766,8 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
             content = {**CONTENT, "requirements": requirements, "acceptance_scenarios": scenarios}
             if case in paraphrases:
                 content["implementation_guidance"] = "In jobs.py extend cancellation handling, then inspect the input on retry."
+            if case == "large_owner":
+                content["implementation_guidance"] += " Example " + "\\ " * 20000
             if case == "guidance":
                 content["implementation_guidance"] += " " + policy
             response.update(status="written", findings=[], documents={"7": content})
@@ -1724,17 +1801,138 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
     if case == "stale_map":
         assert result.status == "decision_required" and writes == []
         assert asyncio.run(service.choose(env.engine, result.ticket, result.options[0], "authenticated-owner:keep"))
+        assert asyncio.run(assess()).status == "blocked" and not writes
+        env.planning.conversation.append({"id": 71, "body": "Revisit the scenario.", "user": {"login": "reviewer"}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"})
         result = asyncio.run(assess())
         assert calls == expected_calls * 2
         assert store.work(PRODUCT, 7) == pending and env.sends == initial_sends
-    if case in ("owner", "changed"):
+    if case in owner_cases:
+        from auto_coder.specification_candidate_assessment import CandidateInputTooLarge
+
         assert result.status == "decision_required" and writes == []
-        assert policy in result.options[1]
-        assert asyncio.run(service.choose(env.engine, result.ticket, result.options[1], "authenticated-owner:12"))
+        (document,) = proposals
+        assert policy in document
+        if case == "large_owner":
+            assert 40000 < len(document.encode()) < 96 * 1024
+            legacy = "Approve this exact amendment repair — " + json.dumps(document, ensure_ascii=False)
+            review = asyncio.run(service._refresh(env.engine, binding.binding_id))
+            with pytest.raises(CandidateInputTooLarge, match="repair prompt exceeds"):
+                service._evaluate("repair", review, (batch,), legacy)
+        assert max(len(item.encode()) for item in result.options) < 160
+        assert hashlib.sha256(document.encode()).hexdigest() in result.options[1]
+        assert document not in result.detail
+        assert service.state.repair_proposal(result.ticket) == document
+        assert asyncio.run(assess()).options == result.options
+        assert not asyncio.run(service.choose(env.engine, result.ticket, result.options[1] + "invalid", "owner:invalid"))
+        if case == "lost_proposal":
+            with sqlite3.connect(service.state.path) as db:
+                db.execute("DELETE FROM candidate_repairs WHERE generation = ?", (result.ticket.generation,))
+            assert not asyncio.run(service.choose(env.engine, result.ticket, result.options[1], "authenticated-owner:12"))
+            assert writes == [] and calls == expected_calls
+            return
+        if case == "stale_owner":
+            Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", approved + "\n")
+            assert not asyncio.run(service.choose(env.engine, result.ticket, result.options[1], "authenticated-owner:12"))
+            assert writes == [] and calls == expected_calls
+            return
+        offer = result.ticket
+        assert asyncio.run(service.choose(env.engine, result.ticket, result.options[0 if case == "decline" else 1], "authenticated-owner:12"))
+        if case == "changed":
+            with sqlite3.connect(service.state.path) as db:
+                db.execute("UPDATE candidate_repairs SET documents = ? WHERE generation = ?", (json.dumps({7: document + "Changed"}), result.ticket.generation))
+        if case == "superseded":
+            selected = asyncio.run(service._refresh(env.engine, binding.binding_id))
+            Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", approved + "\n")
+            latest = asyncio.run(service._refresh(env.engine, binding.binding_id))
+            assert latest.ticket != selected.ticket and service.state.pending_repair(selected.ticket) is None
+            stale = asyncio.run(service.assess(env.engine, selected.observation))
+            assert stale.status == "decision_required" and "no longer current" in stale.detail
+            assert writes == [] and calls == expected_calls
+            return
+        if case.startswith("interrupted"):
+
+            def stop(*args):
+                raise OSError("Lost CAS callback")
+
+            with monkeypatch.context() as outage:
+                if case == "interrupted_callback":
+                    outage.setattr(type(service.state), "confirm_decision_publication", stop)
+                with pytest.raises(OSError, match="Lost CAS"):
+                    asyncio.run(assess())
+            (request,) = writes
+            successor = git(env.s, "rev-parse", ref)
+            actual = env.planning.get_commit(*SPEC.split("/"), successor)
+            assert actual["parents"] == [{"sha": request["expectedHeadOid"]}] == [{"sha": head}]
+            assert actual["message"] == request["message"]["headline"] + "\n\n" + request["message"]["body"]
+            assert git(env.s, "diff", "--name-only", head, successor) == "changes/7.md"
+            assert subprocess.check_output(["git", "show", successor + ":changes/7.md"], cwd=env.s) == document.encode() == base64.b64decode(request["fileChanges"]["additions"][0]["contents"])
+            with sqlite3.connect(service.state.path) as db:
+                assert db.execute("SELECT count(*) FROM amendment_decision_publications").fetchone() == (0,)
+                tree, marker = db.execute("SELECT tree_sha, request_id FROM amendment_decision_intents").fetchone()
+                assert tree == actual["tree"]["sha"] and request["message"]["body"].endswith("Amendment request: " + marker)
+                if case == "interrupted_missing":
+                    db.execute("DELETE FROM amendment_decision_intents")
+            assert env.sends == initial_sends and store.work(PRODUCT, 7) == pending
+            if case == "interrupted_response":
+                from dataclasses import replace
+
+                asyncio.run(env.engine._reconcile_registered_planning_prs(PRODUCT))
+                (observed,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+                for field in ("head_repository", "base_repository", "base_branch", "head_ref"):
+                    foreign = replace(observed, **{field: "other/destination"})
+                    observer = SimpleNamespace(current_planning_pr_observations=lambda *_: (foreign,))
+                    refused = asyncio.run(service.assess(observer, foreign))
+                    assert refused.status == "decision_required" and "recorded repository and branch" in refused.detail
+                with sqlite3.connect(service.state.path) as db:
+                    assert db.execute("SELECT count(*) FROM amendment_decision_publications").fetchone() == (0,)
+            if case not in ("interrupted_response", "interrupted_callback"):
+                if case == "interrupted_stale":
+                    service.state.invalidate(binding.binding_id)
+                elif case != "interrupted_missing":
+                    message = actual["message"]
+                    parent = head
+                    if case == "interrupted_message":
+                        message = message.replace(marker, "another-request")
+                    if case == "interrupted_parent":
+                        parent = successor
+                    if case in ("interrupted_tree", "interrupted_edit"):
+                        git(env.s, "read-tree", successor)
+                        mode = "100755" if case == "interrupted_tree" else "100644"
+                        text = document if case == "interrupted_tree" else document.replace("each batch once", "each batch twice")
+                        blob = git(env.s, "hash-object", "-w", "--stdin", data=text)
+                        git(env.s, "update-index", "--add", "--cacheinfo", mode, blob, "changes/7.md")
+                        tree = git(env.s, "write-tree")
+                        assert tree != actual["tree"]["sha"]
+                    replacement = git(env.s, "commit-tree", tree, "-p", parent, data=message)
+                    git(env.s, "update-ref", ref, replacement, successor)
+                checked = []
+
+                def uncertain(prompt):
+                    data = json.loads(prompt.split("Exact candidate input:\n")[1])
+                    assert data["operation"] == "review" and "authenticated_amendment_decision" not in data
+                    checked.append(data["candidate_head"])
+                    return json.dumps(
+                        {"status": "decision", "findings": ["Unverified quota."], "documents": {}, "choices": [{"label": "Remove", "consequence": "Restore batch."}, {"label": "Retain", "consequence": "Require approval."}], "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}]}
+                    )
+
+                env.answer = uncertain
+                denied = asyncio.run(assess())
+                assert denied.status == "decision_required" and checked == [git(env.s, "rev-parse", ref)]
+                with sqlite3.connect(service.state.path) as db:
+                    assert db.execute("SELECT count(*) FROM amendment_decision_publications").fetchone() == (0,)
+                assert len(writes) == 1 and env.sends == initial_sends and store.work(PRODUCT, 7) == pending
+                return
+            verify_decision_successor(env, store, pending, binding, ref, offer, approved, document, case)
+            assert len(writes) == 1
+            return
         result = asyncio.run(assess())
-        assert calls == expected_calls + (["review", "repair"] if case == "owner" else expected_calls)
+        assert calls == expected_calls
         assert store.work(PRODUCT, 7) == pending and env.sends == initial_sends
-    if case in ("restore", "owner", "revised", "equivalent", "paraphrase", "long"):
+        if case in ("changed", "decline"):
+            assert result.status == "blocked" and writes == []
+            return
+        assert subprocess.check_output(["git", "show", ref + ":changes/7.md"], cwd=env.s) == document.encode()
+    if case in ("restore", *owner_cases, "revised", "equivalent", "paraphrase", "long"):
         assert result.status == "repaired", result.detail
         assert len(writes) == 1
         assert writes[0]["branch"] == {"repositoryNameWithOwner": SPEC, "branchName": binding.head_ref}
@@ -1743,13 +1941,112 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
         assert git(env.s, "rev-parse", ref + "^") == head
         published = git(env.s, "show", ref + ":changes/7.md")
         assert all(text in published for text in paraphrases.get(case, ("value 70 in outcomes.py.", batch)))
-        assert (policy in published) == (case == "owner")
+        assert (policy in published) == (case in owner_cases)
+        if case in owner_cases:
+            verify_decision_successor(env, store, pending, binding, ref, offer, approved, document, case)
+            assert len(writes) == 1
     else:
         assert writes == []
         assert result.status == ("deferred" if case == "stale" else "decision_required")
         if case != "stale":
             assert service.state.pending_repair(result.ticket) is None
             assert git(env.s, "rev-parse", ref) == first
+
+
+def verify_decision_successor(env, store, pending, binding, ref, offer, approved, document, case):
+    from dataclasses import replace
+
+    from tests.test_specification_candidates import Scenario
+
+    service = env.candidates(env.github, PAIR)
+    selected = service.state.history(binding.binding_id)[-1]
+    successor = git(env.s, "rev-parse", ref)
+    expected = {
+        "binding_id": binding.binding_id,
+        "issue": 7,
+        "parent_head": offer.identity.head_sha,
+        "candidate_head": successor,
+        "selection_generation": selected.ticket.generation,
+        "source_sha256": hashlib.sha256(b"authenticated-owner:12").hexdigest(),
+        "document_sha256": hashlib.sha256(document.encode()).hexdigest(),
+    }
+    assert selected.status == "repair" and selected.ticket.identity == offer.identity
+    assert service.state.repair_proposal(offer) == document
+    assert not service.state.ready(selected.ticket)
+    sends = list(env.sends)
+    reviews = []
+
+    def independent(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        assert data["operation"] == "review"
+        reviews.append(data["candidate_head"])
+        assert data["owner_selection"] is None and data["findings"] == []
+        assert data["registered_amendment"]["approved_document"] == approved
+        assert data["documents"] == {"7": current}
+        response = {"documents": {}, "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}]}
+        if data["candidate_head"] != successor:
+            assert "authenticated_amendment_decision" not in data
+            return json.dumps(dict(response, status="decision", findings=["Quota lacks current authority."], choices=[{"label": "Remove", "consequence": "Restore batch only."}, {"label": "Retain", "consequence": "Require explicit quota approval."}]))
+        assert data["authenticated_amendment_decision"] == expected
+        assert len(json.dumps(expected)) < 768 and len(prompt.encode()) <= 96 * 1024
+        assert "Preserve its expressly approved changes" in prompt
+        response.update(status="ready", findings=[], choices=[])
+        if case != "unverified_owner":
+            response["amendment_scope"] = {"binding_id": binding.binding_id, "initial_commit": offer.identity.head_sha, "candidate_head": successor, "intent": "preserved"}
+        return json.dumps(response)
+
+    env.answer = independent
+    current = document
+    if case == "draft_owner":
+        env.planning.pulls[62]["draft"] = True
+
+    async def assess():
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        (observation,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+        return await env.candidates(env.github, PAIR).assess(env.engine, observation)
+
+    passed = asyncio.run(assess())
+    assert reviews == [successor]
+    assert store.work(PRODUCT, 7) == pending and env.sends == sends
+    if case == "unverified_owner":
+        assert passed.status == "blocked" and "scope confirmation" in passed.detail
+        return
+    assert passed.status == "ready", passed.detail
+    if case == "owner":
+        reviewed = asyncio.run(service._refresh(env.engine, binding.binding_id))
+        assert reviewed.decision == expected
+        for field, observed_field in (("repository", "base_repository"), ("target_branch", "base_branch"), ("head_ref", "head_ref")):
+            other = service._decision_scope(replace(binding, **{field: "another/destination"}), reviewed.amendment, passed.ticket.identity)
+            assert service.state.published_decision(other, successor, document) is None
+            other_pr = replace(reviewed.observation, **{observed_field: "another/destination"})
+            observer = SimpleNamespace(current_planning_pr_observations=lambda *_: (other_pr,))
+            refused = asyncio.run(service.assess(observer, other_pr))
+            assert refused.status == "decision_required" and "recorded repository and branch" in refused.detail
+        assert reviews == [successor] and env.sends == sends
+    if case == "altered_source_owner":
+        with sqlite3.connect(service.state.path) as db:
+            db.execute("UPDATE occurrences SET source = 'different-source' WHERE generation = ?", (selected.ticket.generation,))
+        assert not asyncio.run(service.ready_for_adoption(env.engine, passed.ticket))
+        refused = asyncio.run(assess())
+        assert refused.status == "decision_required" and "no longer matches" in refused.detail
+        assert reviews == [successor] and env.sends == sends and store.work(PRODUCT, 7) == pending
+        return
+    if case in ("edited_owner", "replayed_owner"):
+        if case == "edited_owner":
+            current = document.replace("each batch once", "each batch twice")
+            assert current != document
+        replacement = Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", current)
+        assert not asyncio.run(service.ready_for_adoption(env.engine, passed.ticket))
+        assert asyncio.run(assess()).status == "decision_required"
+        assert reviews == [successor, replacement]
+    asyncio.run(env.engine._advance_registered_specification_merges(PRODUCT))
+    if case in ("edited_owner", "replayed_owner", "draft_owner"):
+        assert env.sends == sends and store.work(PRODUCT, 7) == pending
+        return
+    assert env.sends == [*sends, successor]
+    adopted = store.work(PRODUCT, 7).adopted
+    assert adopted.adoption_id == binding.binding_id and adopted.commit == env.planning.pulls[62]["merge_commit_sha"]
+    assert subprocess.check_output(["git", "show", adopted.commit + ":changes/7.md"], cwd=env.s) == document.encode()
 
 
 @pytest.mark.parametrize("case", ["remove", "mixed", "renumber", "approved", "adopted", "original", "guidance", "owner", "incomplete", "stale", "unregistered"])

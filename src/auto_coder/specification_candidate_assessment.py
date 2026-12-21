@@ -535,6 +535,7 @@ def evaluate_candidate(
     selection: str | None = None,
     previous_documents: Mapping[int, str] | None = None,
     amendment: AmendmentEvidence | None = None,
+    authenticated_decision: dict[str, str | int] | None = None,
     family: CandidateFamilyEvidence | None = None,
     product_client: GitHubClient | None = None,
     prompt_runner: Callable[[str], str] | None = None,
@@ -576,6 +577,8 @@ def evaluate_candidate(
     }
     if amendment:
         data["registered_amendment"] = asdict(amendment)
+        if authenticated_decision:
+            data["authenticated_amendment_decision"] = authenticated_decision
     if family:
         if family.implementation_repository != implementation_repository or family.specification_repository != specification_repository or set(family.selected) != members:
             raise ValueError("Candidate family input differs from its selected repository and Issue group")

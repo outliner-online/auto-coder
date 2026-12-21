@@ -219,14 +219,40 @@ def upgraded_observation(fixture):
     with _production_scope(engine), patch.object(pr_processor, "LabelManager") as labels:
         labels.return_value.__enter__.return_value = True
         engine._check_and_handle_closed_branch = lambda *_: True
-        result = engine._process_single_candidate_unified("owner/repo", Candidate("pr", dict(fixture.native.pr), 0), fixture.config, origin="worker")
+        candidate = Candidate("pr", dict(fixture.native.pr), 0)
+        if getattr(fixture, "watch", False):
+            import threading
+
+            from auto_coder.entity_invalidation import EntityIdentity
+            from auto_coder.util.gh_cache import GitHubClient
+
+            queue = engine.invalidations
+            identity = EntityIdentity("owner/repo", "pr", 91)
+            if not queue.pending_count("owner/repo"):
+                assert queue.invalidate(identity)
+            claim = queue.claim("owner/repo")
+            assert claim and claim.identity == identity and queue.begin_processing(claim)
+            fixture.native.get_pr_details = GitHubClient.get_pr_details.__get__(fixture.native)
+            candidate = engine._create_candidate_from_single("owner/repo", "pr", 91, propagate_errors=True)
+            assert candidate
+            candidate.invalidation_generation = claim.generation
+            assert queue.ensure_ci_watch("owner/repo", 91, fixture.native.pr["head"]["sha"], now=0)
+            with patch("auto_coder.entity_invalidation.time") as clock:
+                clock.time.return_value = fixture.tick
+                assert engine._promote_ci_watches("owner/repo", threading.Event()) == 0
+                assert queue.claim("owner/repo") is None
+        result = engine._process_single_candidate_unified("owner/repo", candidate, fixture.config, origin="worker")
+        if getattr(fixture, "watch", False):
+            assert not queue.complete(claim)
+            assert queue.promote_due_ci_watches("owner/repo", now=fixture.tick) == 1
+            fixture.tick += 300
         fixture.events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events
         return result
 
 
 @pytest.mark.parametrize(
     "published,kind",
-    [(False, kind) for kind in ("upgrade", "upgrade_counters", "upgrade_restart", "review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
+    [(False, kind) for kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart", "review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
     + [(True, kind) for kind in ("ci", "review", "unknown", "busy", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal")]
     + [("ui", "review"), ("queued", "ci")],
     indirect=["published"],
@@ -236,7 +262,7 @@ def test_original_thread(published, monkeypatch, kind):
     source = fixture.case.record
     head = fixture.native.pr["head"]["sha"]
     tested = head
-    cloud_ci = kind in ("upgrade", "upgrade_counters", "upgrade_restart", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner")
+    cloud_ci = kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner")
     stale_publication = kind in ("stale_ci", "ci_unavailable")
     if fixture.queued or kind == "no_change":
         # Prepare B before moving the branch at the selected handoff boundary.
@@ -299,9 +325,14 @@ def test_original_thread(published, monkeypatch, kind):
             fixture.native.pr["head"]["sha"] = head
 
         fixture.advance = advance
-    if kind in ("upgrade", "upgrade_counters", "upgrade_restart"):
+    if kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart"):
         old, owner = legacy_ci(fixture, monkeypatch)
         fixture.upgraded = True
+        if kind == "upgrade_watch":
+            import time
+
+            fixture.watch = True
+            fixture.tick = time.time() + 300
         observations = []
 
         def current_failure(*args, **kwargs):
@@ -455,7 +486,7 @@ def test_original_thread(published, monkeypatch, kind):
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_pr_sends'").fetchone():
                 assert db.execute("SELECT COUNT(*) FROM cloud_pr_sends WHERE job_id=?", (job.job_id,)).fetchone()[0] == 0
         return
-    if kind in ("upgrade", "upgrade_counters", "upgrade_restart"):
+    if kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart"):
         assert run_job(fixture, job) == 0
         assert LocalJobStore().get(job.job_id) == completed
     assert len(calls) == 1, completed
@@ -604,7 +635,9 @@ def test_resumed_publication_requires_complete_lineage(published, monkeypatch, f
     assert LocalJobStore().discover_unsettled() == ()
 
 
-@pytest.mark.parametrize("fault", ["entered", "entry_race", "intent", "sent", "start", "head", "base", "closed", "merged", "number", "author", "pending", "labels_unavailable", "draft", "unmergeable", "body", "route_changed", "owner", "missing", "conflict", "native", "obsolete", "unavailable"])
+@pytest.mark.parametrize(
+    "fault", ["delivery", "entered", "entry_race", "intent", "sent", "start", "head", "base", "closed", "merged", "number", "author", "pending", "labels_unavailable", "draft", "unmergeable", "body", "route_changed", "owner", "missing", "conflict", "native", "obsolete", "unavailable"]
+)
 def test_upgrade_refusals(published, monkeypatch, fault):
     from auto_coder.automation_engine import AutomationEngine, Candidate
     from auto_coder.cloud_manager import CloudManager
@@ -620,6 +653,14 @@ def test_upgrade_refusals(published, monkeypatch, fault):
     other = slots.start_execution(unrelated)
     assert other
     candidate = Candidate("pr", dict(f.native.pr), 0)
+    if fault == "delivery":
+        from auto_coder.entity_invalidation import CIWebhookDelivery, EntityIdentity
+
+        queue = engine.invalidations
+        assert queue.invalidate(EntityIdentity("owner/repo", "pr", 91))
+        claim = queue.claim("owner/repo")
+        assert claim and queue.begin_processing(claim)
+        candidate.invalidation_generation = claim.generation
     authority = ci_authority(f)
     attempts = []
     original = store.retire_ci_repair
@@ -640,6 +681,9 @@ def test_upgrade_refusals(published, monkeypatch, fault):
         candidate_owner = owner
 
     def check(*args, **kwargs):
+        if fault == "delivery":
+            assert queue.accept_ci_delivery(CIWebhookDelivery("owner/repo", "new", "workflow_run", "completed", (91,), authority.head_sha), now=0)
+            assert queue.promote_due_ci("owner/repo") == 1
         if fault in ("head", "base"):
             f.native.pr[fault]["sha"] = "a" * 40
         if fault == "closed":

@@ -8,7 +8,7 @@ import re
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -62,6 +62,10 @@ class CandidateChoice:
     option: str
     source_identity: str
 
+    @property
+    def is_repair_approval(self) -> bool:
+        return self.option.startswith(_APPROVE_REPAIR)
+
 
 @dataclass(frozen=True)
 class CandidateFamilyReceipt:
@@ -79,6 +83,13 @@ class CandidateReview:
     findings: str
     options: tuple[str, ...]
     choice: Optional[CandidateChoice]
+
+
+_APPROVE_REPAIR = "Approve amendment repair SHA-256 "
+
+
+def repair_option(document: str) -> str:
+    return _APPROVE_REPAIR + hashlib.sha256(document.encode()).hexdigest()
 
 
 class CandidateStore:
@@ -110,6 +121,15 @@ class CandidateStore:
                 );
                 CREATE TABLE IF NOT EXISTS candidate_repairs (
                     generation INTEGER PRIMARY KEY REFERENCES occurrences(generation), documents TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS amendment_decision_intents (
+                    generation INTEGER PRIMARY KEY REFERENCES candidate_repairs(generation),
+                    scope TEXT NOT NULL, tree_sha TEXT NOT NULL, source_digest TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE
+                );
+                CREATE TABLE IF NOT EXISTS amendment_decision_publications (
+                    generation INTEGER PRIMARY KEY REFERENCES candidate_repairs(generation),
+                    scope TEXT NOT NULL, successor TEXT NOT NULL, source_digest TEXT NOT NULL,
+                    UNIQUE(scope, successor)
                 );
                 CREATE TABLE IF NOT EXISTS amendment_repair_reviews (
                     generation INTEGER PRIMARY KEY REFERENCES candidate_repairs(generation), digest TEXT NOT NULL, evidence TEXT NOT NULL
@@ -223,7 +243,30 @@ class CandidateStore:
             ).fetchone()
             return CandidateFamilyReceipt(**json.loads(row["receipt"])) if row else None
 
-    def record(self, ticket: CandidateTicket, status: str, findings: str, *, options: tuple[str, ...] = (), family: CandidateFamilyReceipt | None = None) -> bool:
+    @staticmethod
+    def _proposal(db: sqlite3.Connection, ticket: CandidateTicket) -> Optional[str]:
+        row = db.execute(
+            """SELECT o.options, r.documents FROM occurrences o JOIN candidate_repairs r USING(generation)
+               WHERE o.generation = ? AND o.identity = ? AND o.status = 'choice'""",
+            (ticket.generation, ticket.identity.encode()),
+        ).fetchone()
+        if not row or len(ticket.identity.members) != 1:
+            return None
+        try:
+            docs = json.loads(row["documents"])
+        except (TypeError, ValueError):
+            return None
+        key = str(ticket.identity.members[0][0])
+        if not isinstance(docs, dict) or set(docs) != {key} or not isinstance(docs[key], str):
+            return None
+        return docs[key] if repair_option(docs[key]) in json.loads(row["options"]) else None
+
+    def repair_proposal(self, ticket: CandidateTicket) -> Optional[str]:
+        """Retrieve the exact document offered to authenticated intake for this ticket."""
+        with self._transaction() as db:
+            return self._proposal(db, ticket)
+
+    def record(self, ticket: CandidateTicket, status: str, findings: str, *, options: tuple[str, ...] = (), proposal: str | None = None, family: CandidateFamilyReceipt | None = None) -> bool:
         if status not in {"ready", "choice", "blocked"}:
             raise ValueError("Unsupported specification review outcome")
         if not isinstance(findings, str) or (status != "ready" and not findings.strip()):
@@ -233,6 +276,8 @@ class CandidateStore:
                 raise ValueError("A material decision requires distinct concrete alternatives")
         elif options:
             raise ValueError("Only an explicit decision can offer alternatives")
+        if proposal is not None and (len(ticket.identity.members) != 1 or repair_option(proposal) not in options):
+            raise ValueError("Repair proposal must match a single member and its offered digest")
         encoded = json.dumps(options)
         with self._transaction(write=True) as db:
             row = self._current(db, ticket.identity.binding_id)
@@ -241,11 +286,14 @@ class CandidateStore:
             assert row is not None
             if row["status"] not in (None, "chosen"):
                 return (row["status"], row["findings"], row["options"]) == (status, findings, encoded)
+            if proposal is not None:
+                payload = json.dumps({ticket.identity.members[0][0]: proposal})
+                db.execute("INSERT INTO candidate_repairs VALUES (?, ?)", (ticket.generation, payload))
             self._retain_family(db, ticket, status, family)
             db.execute("UPDATE occurrences SET status = ?, findings = ?, options = ? WHERE generation = ?", (status, findings, encoded, ticket.generation))
             return True
 
-    def record_repair(self, ticket: CandidateTicket, findings: str, docs: dict[int, str], *, scope_review: tuple[str, str] | None = None, decision: CandidateTicket | None = None, family: CandidateFamilyReceipt | None = None) -> bool:
+    def record_repair(self, ticket: CandidateTicket, findings: str, docs: dict[int, str], *, scope_review: tuple[str, str] | None = None, family: CandidateFamilyReceipt | None = None) -> bool:
         """Commit the repair verdict with the exact bytes to be sent for every member."""
         expected = {number for number, _, _ in ticket.identity.members}
         if not findings.strip() or set(docs) != expected or not all(type(number) is int and isinstance(document, str) and document.strip() for number, document in docs.items()):
@@ -261,14 +309,6 @@ class CandidateStore:
                 return bool(payload and payload["documents"] == encoded and row["findings"] == findings)
             if row["status"] not in (None, "chosen"):
                 return False
-            if decision and decision != ticket:
-                # The controller's own finding can advance the delivery after an
-                # authenticated choice. Link only that immediately preceding occurrence.
-                prior = db.execute("SELECT * FROM occurrences WHERE binding = ? AND generation < ? ORDER BY generation DESC LIMIT 1", (ticket.identity.binding_id, ticket.generation)).fetchone()
-                expected_identity = replace(decision.identity, delivery_id=ticket.identity.delivery_id, observation_revision=ticket.identity.observation_revision)
-                if expected_identity != ticket.identity or not self._matches(prior, decision) or prior["status"] != "chosen":
-                    return False
-                db.execute("UPDATE occurrences SET predecessor = ? WHERE generation = ?", (decision.generation, ticket.generation))
             self._retain_family(db, ticket, "repair", family)
             db.execute("UPDATE occurrences SET status = 'repair', findings = ? WHERE generation = ?", (findings, ticket.generation))
             db.execute("INSERT INTO candidate_repairs(generation, documents) VALUES (?, ?)", (ticket.generation, encoded))
@@ -281,15 +321,82 @@ class CandidateStore:
             row = db.execute("SELECT evidence FROM amendment_repair_reviews WHERE generation = ? AND digest = ?", (ticket.generation, digest)).fetchone()
             return bool(row and row["evidence"] and self._matches(self._current(db, ticket.identity.binding_id), ticket))
 
-    def repair_choice(self, ticket: CandidateTicket) -> Optional[CandidateChoice]:
-        """Read only the authenticated decision linked when this repair was recorded."""
+    def _approved(self, db: sqlite3.Connection, row: sqlite3.Row, ticket: CandidateTicket, document: str) -> bool:
+        if row["status"] != "repair" or not row["source"] or not row["predecessor"]:
+            return False
+        if row["selected"] != repair_option(document) or self._proposal(db, CandidateTicket(ticket.identity, row["predecessor"])) != document:
+            return False
+        saved = db.execute("SELECT documents FROM candidate_repairs WHERE generation = ?", (ticket.generation,)).fetchone()
+        return saved is not None and json.loads(saved["documents"]) == {str(ticket.identity.members[0][0]): document}
+
+    def approved_repair(self, ticket: CandidateTicket, document: str) -> bool:
+        """Only the authenticated successor of the exact offer may send the saved bytes."""
         with self._transaction() as db:
             row = self._current(db, ticket.identity.binding_id)
-            if row is None or not self._matches(row, ticket) or row["status"] != "repair":
+            return row is not None and self._matches(row, ticket) and self._approved(db, row, ticket, document)
+
+    def prepare_decision_publication(self, ticket: CandidateTicket, document: str, scope: str, tree: str, sending: bool) -> str:
+        """Persist the exact planned tree and a retry-stable request marker before CAS."""
+        with self._transaction(write=True) as db:
+            row = self._current(db, ticket.identity.binding_id)
+            if row is None or not self._matches(row, ticket) or not self._approved(db, row, ticket, document) or not _COMMIT.fullmatch(tree):
+                raise ValueError("Cannot prepare a superseded or unapproved amendment repair")
+            values = (ticket.generation, scope, tree, hashlib.sha256(row["source"].encode()).hexdigest())
+            if sending:
+                db.execute("INSERT OR IGNORE INTO amendment_decision_intents VALUES (?, ?, ?, ?, ?)", (*values, uuid.uuid4().hex))
+            intent = db.execute("SELECT request_id FROM amendment_decision_intents WHERE generation=? AND scope=? AND tree_sha=? AND source_digest=?", values).fetchone()
+            if not intent:
+                raise ValueError("Missing or conflicting amendment publication intent")
+            return intent["request_id"]
+
+    def pending_decision_publication(self, binding: str, scope: str) -> tuple[CandidateTicket, str, str] | None:
+        """Only an uninterrupted selected occurrence may recover an unacknowledged write."""
+        with self._transaction() as db:
+            row = db.execute(
+                """SELECT o.*, i.tree_sha, i.request_id FROM occurrences o
+                   JOIN amendment_decision_intents i USING(generation)
+                   LEFT JOIN amendment_decision_publications p USING(generation)
+                   WHERE o.generation=(SELECT MAX(generation) FROM occurrences WHERE binding=?)
+                     AND i.scope=? AND p.generation IS NULL""",
+                (binding, scope),
+            ).fetchone()
+            return (self._ticket(row), row["tree_sha"], row["request_id"]) if row else None
+
+    def confirm_decision_publication(self, ticket: CandidateTicket, document: str, scope: str, successor: str) -> None:
+        """Link a confirmed native write to the existing selection without copying its payload."""
+        with self._transaction(write=True) as db:
+            row = self._current(db, ticket.identity.binding_id)
+            if row is None or not self._matches(row, ticket) or not self._approved(db, row, ticket, document) or not _COMMIT.fullmatch(successor) or successor == ticket.identity.head_sha:
+                raise ValueError("Cannot confirm a superseded or unapproved amendment repair")
+            values = (ticket.generation, scope, successor, hashlib.sha256(row["source"].encode()).hexdigest())
+            if not db.execute("SELECT 1 FROM amendment_decision_intents WHERE generation=? AND scope=? AND source_digest=?", (ticket.generation, scope, values[3])).fetchone():
+                raise ValueError("Unverified amendment publication intent")
+            db.execute("INSERT OR IGNORE INTO amendment_decision_publications VALUES (?, ?, ?, ?)", values)
+            if not db.execute("SELECT 1 FROM amendment_decision_publications WHERE generation=? AND scope=? AND successor=? AND source_digest=?", values).fetchone():
+                raise ValueError("Conflicting amendment decision publication")
+
+    def published_decision(self, scope: str, successor: str, document: str) -> dict[str, str | int] | None:
+        """Revalidate the historical offer and authenticated selection for this exact head."""
+        with self._transaction() as db:
+            row = db.execute(
+                """SELECT o.*, p.source_digest FROM amendment_decision_publications p
+                   JOIN occurrences o USING(generation) WHERE p.scope=? AND p.successor=?""",
+                (scope, successor),
+            ).fetchone()
+            if row is None:
                 return None
-            if not row["source"]:
-                row = db.execute("SELECT * FROM occurrences WHERE generation = ? AND binding = ? AND status = 'chosen'", (row["predecessor"], ticket.identity.binding_id)).fetchone()
-            return CandidateChoice(row["selected"], row["source"]) if row and row["source"] else None
+            ticket = self._ticket(row)
+            if not self._approved(db, row, ticket, document) or hashlib.sha256(row["source"].encode()).hexdigest() != row["source_digest"]:
+                raise ValueError("Published amendment decision no longer matches its source or document")
+            return {
+                "binding_id": ticket.identity.binding_id,
+                "issue": ticket.identity.members[0][0],
+                "selection_generation": ticket.generation,
+                "source_sha256": row["source_digest"],
+                "parent_head": ticket.identity.head_sha,
+                "candidate_head": successor,
+                "document_sha256": hashlib.sha256(document.encode()).hexdigest(),
+            }
 
     def pending_repair(self, ticket: CandidateTicket) -> Optional[tuple[str, dict[int, str]]]:
         """Recover the original repair only while its exact reviewed occurrence is current."""
@@ -318,16 +425,29 @@ class CandidateStore:
             if not self._matches(row, ticket):
                 return bool(row is not None and row["predecessor"] == ticket.generation and row["identity"] == ticket.identity.encode() and (row["selected"], row["source"]) == (option, source_identity))
             assert row is not None
-            if row["status"] != "choice" or option not in json.loads(row["options"]):
+            offered = json.loads(row["options"])
+            if row["status"] != "choice" or option not in offered:
                 return False
             if self._used_source(db, source_identity):
                 return False
-            # Separate the post-choice generation from reviews started before
-            # the owner replied, even when both evaluate the same Git commit.
-            db.execute(
-                "INSERT INTO occurrences(binding, identity, delivery, status, selected, source, predecessor) VALUES (?, ?, ?, 'chosen', ?, ?, ?)",
-                (ticket.identity.binding_id, row["identity"], row["delivery"], option, source_identity, ticket.generation),
+            # Promote the offered payload atomically with the authenticated
+            # reply. A selected digest alone cannot manufacture a repair.
+            status, findings = "chosen", ""
+            if any(item.startswith(_APPROVE_REPAIR) for item in offered):
+                proposal = self._proposal(db, ticket)
+                if proposal is None:
+                    return False
+                if option == repair_option(proposal):
+                    status, findings = "repair", row["findings"]
+                else:
+                    status, findings = "blocked", "Owner declined the proposed amendment repair."
+            cursor = db.execute(
+                "INSERT INTO occurrences(binding, identity, delivery, status, findings, selected, source, predecessor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (ticket.identity.binding_id, row["identity"], row["delivery"], status, findings, option, source_identity, ticket.generation),
             )
+            if status == "repair":
+                db.execute("INSERT INTO candidate_repairs SELECT ?, documents FROM candidate_repairs WHERE generation = ?", (cursor.lastrowid, ticket.generation))
+                db.execute("INSERT INTO candidate_family_reviews SELECT ?, 'repair', receipt FROM candidate_family_reviews WHERE generation = ? AND status = 'choice'", (cursor.lastrowid, ticket.generation))
             return True
 
     def status(self, ticket: CandidateTicket) -> Optional[str]:
@@ -345,14 +465,18 @@ class CandidateStore:
                 return None
             return CandidateChoice(row["selected"], row["source"])
 
+    @staticmethod
+    def _ticket(row: sqlite3.Row) -> CandidateTicket:
+        fields = json.loads(row["identity"])
+        fields["members"] = tuple(tuple(member) for member in fields["members"])
+        return CandidateTicket(CandidateIdentity(**fields), row["generation"])
+
     def history(self, binding_id: str) -> tuple[CandidateReview, ...]:
         with self._transaction() as db:
             rows = db.execute("SELECT * FROM occurrences WHERE binding = ? AND status IS NOT NULL ORDER BY generation", (binding_id,))
             reviews = []
             for row in rows:
-                fields = json.loads(row["identity"])
-                fields["members"] = tuple(tuple(member) for member in fields["members"])
-                ticket = CandidateTicket(CandidateIdentity(**fields), row["generation"])
+                ticket = self._ticket(row)
                 choice = CandidateChoice(row["selected"], row["source"]) if row["source"] else None
                 reviews.append(CandidateReview(ticket, row["status"], row["findings"], tuple(json.loads(row["options"])), choice))
             return tuple(reviews)

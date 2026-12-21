@@ -960,3 +960,88 @@ def test_paired_runtime_loss_preserves_receipt_and_wire_budget(controller, fallb
     assert len(wire.observed) == (3 if during else 0)
     assert store.accepted_run_id(identity) == 12
     assert not store.try_acquire_claim(identity).acquired
+
+
+@pytest.mark.parametrize("change", ["same", "rerun", "unavailable"])
+def test_processing_watch_resume(controller, wire, tmp_path, monkeypatch, change):
+    queue = controller.invalidations
+    identity = EntityIdentity(REPO, "pr", 93)
+    assert queue.invalidate(identity)
+    claim = queue.claim(REPO)
+    assert claim and queue.begin_processing(claim)
+    establish(controller, wire)
+    monkeypatch.setattr(time, "time", lambda: 1001)
+    assert not queue.ci_watch_due(REPO)
+    assert queue.seconds_until_next_ci(REPO) is None
+    assert controller._promote_ci_watches(REPO, threading.Event()) == 0
+    assert not wire.sent and queue.claim(REPO) is None
+    assert not queue.complete(claim)
+    queue._connection.close()
+    queue = controller.invalidations = DurableInvalidationQueue(tmp_path / "queue.db")
+    assert queue.ci_watch_due(REPO) and queue.seconds_until_next_ci(REPO) == 0
+    wire.replies.append((200, PR, {}))
+    replies(wire, attempt={"same": 1, "rerun": 2, "unavailable": None}[change])
+    assert controller._promote_ci_watches(REPO, threading.Event()) == int(change != "same")
+    assert [r.url.path for r in wire.sent] == (PATHS[:2] if change == "unavailable" else PATHS)
+    assert all(r.method == "GET" for r in wire.sent)
+    assert queue.seconds_until_next_ci(REPO) == 300
+    assert controller._promote_ci_watches(REPO, threading.Event()) == 0
+    followup = queue.claim(REPO)
+    assert (followup.identity if followup else None) == (None if change == "same" else identity)
+
+
+@pytest.mark.parametrize("exit_kind", ["release", "crash", "defer"])
+def test_processing_watch_retry(tmp_path, monkeypatch, exit_kind):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    identity = EntityIdentity(REPO, "pr", 93)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    assert queue.invalidate(identity)
+    claim = queue.claim(REPO)
+    assert claim and queue.begin_processing(claim)
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    assert queue.promote_due_ci_watches(REPO) == 0
+    if exit_kind == "release":
+        queue.release(claim)
+    elif exit_kind == "defer":
+        queue.defer(claim, "governor", 1140)
+    queue._connection.close()
+    queue = DurableInvalidationQueue(path)
+    assert queue.recover(REPO) == ([identity] if exit_kind == "crash" else [])
+    assert queue.promote_due_ci_watches(REPO) == 1
+    assert queue.seconds_until_next_ci(REPO) == 300
+    if exit_kind == "defer":
+        assert queue.claim(REPO) is None and queue.seconds_until_next_ready(REPO) == 140
+        monkeypatch.setattr(time, "time", lambda: 1140)
+    assert queue.claim(REPO) == claim
+
+
+def test_watch_selection_races_processing(tmp_path, monkeypatch):
+    path = tmp_path / "queue.db"
+    timer = DurableInvalidationQueue(path)
+    worker = DurableInvalidationQueue(path)
+    assert timer.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    assert worker.invalidate(EntityIdentity(REPO, "pr", 93))
+    claim = worker.claim(REPO)
+    assert claim
+
+    # Start after the timer selected the row but before its write transaction.
+    started = False
+
+    def start():
+        nonlocal started
+        if not started:
+            assert worker.begin_processing(claim)
+            started = True
+        return False
+
+    assert timer.promote_due_ci_watches(REPO, now=1000, stopping=start) == 0
+    with worker.latest_processing_claim(claim) as current:
+        assert current
+    assert timer.ensure_ci_watch(REPO, 94, HEAD, now=1010)
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    assert timer.seconds_until_next_ci(REPO) == 10
+    assert timer.promote_due_ci_watches(REPO, now=1010) == 1
+    assert timer.claim(REPO).identity.number == 94
+    assert not worker.complete(claim)
+    assert timer.promote_due_ci_watches(REPO, now=1010) == 1

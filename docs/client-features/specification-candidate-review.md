@@ -287,12 +287,39 @@ The controller stores the evidence atomically with the repair and checks its
 digest on publication and recovery. Recovery reuses that review only for
 the same occurrence and bytes. A scope assessment confers no merge authority.
 
-An unclassified change goes to the existing owner choice intake. The proposal
-contains the exact rendered document. Only an authenticated choice of that
-proposal can authorize those bytes on that occurrence. Changing the proposal
-requires a new decision. The controller retains the link to the choice across
-its own pinned finding. A saved repair without sufficient evidence stays
-blocked. An owner choice permits publication for fresh review only.
+An unclassified change goes to the existing owner choice intake. The
+controller stores the proposed document atomically with the choice. Retrieve
+the exact text with `CandidateStore.repair_proposal(ticket)` and compare
+its UTF-8 SHA-256 digest with the bounded approval option. The ticket binds
+the proposal to the occurrence, source, head and registered member.
+A digest alone grants no authority.
+
+An authenticated affirmative choice promotes the saved bytes to a pending
+repair in the same transaction. The ordinary publisher checks the original
+offer, selected digest and current inputs again before writing. It never
+asks a model to recreate the approved document. Declining blocks the repair
+for that occurrence. A superseded choice cannot authorize a later occurrence.
+A missing or altered proposal cannot publish. Approval permits publication
+for fresh review only.
+
+Before the expected-head write, the controller saves the planned Git tree
+and a unique request marker against the authenticated selection and registered
+destination. If the response or confirmation is lost, ordinary review checks
+the native snapshot before advancing the selected occurrence. Only the exact
+single parent, tree and complete commit message including the marker can
+recover that pending publication. Recovery reads one local commit object
+bounded to 96 KiB and never resends the branch update. A marker alone grants
+no authority. Missing proof or a superseded selection cannot transfer approval.
+
+After the native PR confirms publication, the controller links the selected
+occurrence to the exact successor commit and registered destination. On that
+head it checks the original offer, authenticated source and saved bytes again.
+The independent reviewer receives a bounded `authenticated_amendment_decision`
+alongside the unchanged `registered_amendment`. It identifies the parent,
+successor, member, selection and source and document digests. The proposal
+appears once in the current documents. Findings cannot grant this authority.
+A replacement commit, even with identical text, cannot inherit it. A fresh
+review must still confirm amendment scope and pass the usual adoption gates.
 
 A repair can resume from the exact saved payload for the current ticket.
 Publication uses the reviewed parent as the expected head. Every new head
