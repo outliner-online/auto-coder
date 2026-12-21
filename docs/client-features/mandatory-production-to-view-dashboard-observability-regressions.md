@@ -2,7 +2,8 @@
 
 A [recovered Cloud PR correction](codex-exec-cloud.md#ordinary-pr-corrections-on-the-implementation-thread)
 uses the existing review delegation stage and generic detail fields.
-A native refusal shows `local_phase=terminal_failure` and a failed outcome.
+After a review disconnect, ordinary processing reports the result even when
+the native turn completed before the runner exited. A refusal shows `local_phase=terminal_failure` and a failed outcome.
 A published edit shows `awaiting_validation` and remains deferred.
 The same phases apply when an interrupted consumer resumes from its
 verified receipt. Completing a missing refusal allowance write still shows

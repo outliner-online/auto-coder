@@ -294,6 +294,9 @@ class CodexExecCloudClient(LLMClientBase):
             process = result.process_observation
             if (
                 observer.allow_recovery
+                # Review recovery seals the answer against the failed invocation
+                # artifact. Only the ordinary pass has that durable evidence.
+                and (not correction or ci_correction)
                 and not result.success
                 and result.returncode == 1
                 and (result.direct_process_complete is True or (result.direct_process_complete is None and result.writer_settled is True))

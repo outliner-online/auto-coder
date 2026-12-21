@@ -4,7 +4,8 @@ Ordinary same-thread Cloud correction recovery uses the existing
 `pr.repair-delegation` producer and stage-detail projection. Run
 `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py::test_disconnected_review`
 for authenticated history fixtures, including the failed `terminal_failure`
-trace for a late refusal, deferred publication and the expected-head lease.
+trace for both immediately available and late refusals, deferred publication
+and the expected-head lease.
 The original failed invocation remains in the job history. The same test
 injects interruption before workspace handoff, before local settlement and
 after terminal refusal but before allowance completion. The last case

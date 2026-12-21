@@ -612,9 +612,10 @@ existing-branch publication, independent checks, review and merge gates still
 apply. A queue receipt or thread start alone proves no repair.
 
 After a settled stream disconnect, a same-thread correction can recover
-the answer from authenticated history. If the runner already recorded a
-failed review invocation, ordinary unresolved-review processing can recheck
-that indeterminate attempt after restart. It verifies the original job,
+the answer from authenticated history. For review corrections the runner
+first records the failed invocation and leaves the native turn unconfirmed,
+even when history already contains the completed answer. Ordinary
+unresolved-review processing then verifies the original job,
 publication, review claim, allowance, feedback, workspace and current PR
 authority again. The controller never sends another instruction to recover
 an answer.
@@ -628,7 +629,7 @@ unconfirmed. A single transaction fills the empty native turn and records
 the native answer in `cloud_pr_recoveries`. Prior invocation results and
 wake receipts remain intact.
 
-For a late review result the same transaction binds the receipt to its
+For a disconnected review the same transaction binds the receipt to its
 request, execution, owner, original head and failed result. If the consumer
 stops before local settlement, the next ordinary review pass reopens the
 indeterminate attempt under a per-job lock. It verifies that binding and

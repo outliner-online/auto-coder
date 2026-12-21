@@ -749,6 +749,13 @@ def test_upgrade_refusals(published, monkeypatch, fault):
             "crash_head",
             "crash_intent",
             "immediate",
+            "immediate_terminal_gap",
+            "immediate_terminal_owner",
+            "immediate_terminal_head",
+            "immediate_terminal_receipt",
+            "immediate_terminal_unsealed",
+            "immediate_staged",
+            "immediate_wrong_ref",
             "late",
             "staged",
             "lease",
@@ -770,6 +777,8 @@ def test_upgrade_refusals(published, monkeypatch, fault):
     indirect=["published"],
 )
 def test_disconnected_review(published, monkeypatch, case):
+    immediately_available = case.startswith("immediate")
+    case = "late" if case == "immediate" else case.removeprefix("immediate_")
     fixture = published
     original = CommandExecutor.run_command
     source = fixture.case.record
@@ -794,7 +803,9 @@ def test_disconnected_review(published, monkeypatch, case):
             history("repair", payload + "!" if case == "wrong" else payload, answer)
         if case == "duplicate":
             history("other", payload, answer)
-        history.status = 1 if case == "immediate" else 2
+        history.status = 1 if immediately_available else 2
+        # Exclude implementation history checked before the correction send.
+        history.calls.clear()
         observer = kwargs["stdout_observer"]
         output = disconnect(observer)
         observer(output.stdout.encode())
@@ -809,7 +820,8 @@ def test_disconnected_review(published, monkeypatch, case):
     run_job(fixture, job)
     completed = fixture.store.get(job.job_id)
     artifact = fixture.store.get_execution_result_artifact(job.job_id, completed.execution_incarnation)
-    assert completed.invocation_outcome == (InvocationOutcome.CANNOT_FIX if case == "immediate" else InvocationOutcome.FAILED)
+    assert completed.invocation_outcome == InvocationOutcome.FAILED
+    assert history.calls == []
     claim = LocalJobClaim(completed, True)
     assert fixture.store.record_effect(claim, "pr-validation-wake", "completed", "fixture wake")
     assert fixture.store.settle(claim, "PR validation wake scheduled")
@@ -817,7 +829,7 @@ def test_disconnected_review(published, monkeypatch, case):
     request = PRCorrectionJobAdapter._request(job)
     repairs = LocalReviewRepairStore(local_review_repair_db_path(job.repository))
     before = repairs.get(request)
-    assert before.phase == ("terminal_failure" if case == "immediate" else "indeterminate")
+    assert before.phase == "indeterminate"
     with jobs._operation_connection() as db:
         if case == "thread":
             db.execute("UPDATE codex_cloud_starts SET thread_id=? WHERE job_id=?", ("55555555-5555-5555-5555-555555555555", job.job_id))
@@ -825,7 +837,7 @@ def test_disconnected_review(published, monkeypatch, case):
             db.execute("UPDATE codex_cloud_starts SET execution_incarnation='other' WHERE job_id=?", (job.job_id,))
         if case == "prefix":
             db.execute("UPDATE cloud_pr_sends SET prior_turns='[\"other\"]'")
-        assert db.execute("SELECT native_turn FROM cloud_pr_sends").fetchone()[0] == ("repair" if case == "immediate" else None)
+        assert db.execute("SELECT native_turn FROM cloud_pr_sends").fetchone()[0] is None
     if case == "stale":
         fixture.native.pr["head"]["sha"] = "a" * 40
     if case == "lease":
@@ -879,6 +891,10 @@ def test_disconnected_review(published, monkeypatch, case):
         assert history.calls == ["list", "repair", "list"]
         with jobs._operation_connection() as db:
             assert tuple(db.execute("SELECT s.native_turn,r.answer FROM cloud_pr_sends s JOIN cloud_pr_recoveries r USING(job_id,execution_id,native_turn)").fetchone()) == ("repair", "CANNOT_FIX")
+            binding = db.execute("SELECT digest FROM cloud_pr_review_receipts WHERE job_id=?", (job.job_id,)).fetchone()[0]
+            assert binding
+            if case == "terminal_unsealed":
+                db.execute("DELETE FROM cloud_pr_review_receipts WHERE job_id=?", (job.job_id,))
             if case == "terminal_owner":
                 db.execute("UPDATE local_jobs SET runner_owner='other' WHERE job_id=?", (job.job_id,))
             if case == "terminal_receipt":
@@ -912,11 +928,15 @@ def test_disconnected_review(published, monkeypatch, case):
             assert generation.generation_id == job.owner_generation
             assert generation.completion_code_changed is False
             assert settled.epoch == delivered.epoch + 1
-            assert any(event.stage_id == "pr.repair-delegation" and event.outcome == "failed" and event.facts["local_phase"] == "terminal_failure" for event in fixture.events)
+            assert [(event.outcome, event.facts["local_phase"]) for event in fixture.events if event.stage_id == "pr.repair-delegation"] == [("failed", "terminal_failure")]
         else:
             assert settled == delivered
         support.ordinary(fixture)
         assert snapshot_allowance() == settled
+        with jobs._operation_connection() as db:
+            assert [tuple(row) for row in db.execute("SELECT s.native_turn,r.answer FROM cloud_pr_sends s JOIN cloud_pr_recoveries r USING(job_id,execution_id,native_turn)")] == [("repair", "other" if case == "terminal_receipt" else "CANNOT_FIX")]
+            if case != "terminal_unsealed":
+                assert db.execute("SELECT digest FROM cloud_pr_review_receipts WHERE job_id=?", (job.job_id,)).fetchone()[0] == binding
         assert repairs.get(request) == terminal
         assert jobs.get_execution_result_artifact(job.job_id, completed.execution_incarnation) == artifact
         assert history.calls == []
@@ -967,7 +987,7 @@ def test_disconnected_review(published, monkeypatch, case):
         case = {"crash_late": "late", "crash_staged": "staged", "crash_handoff": "staged"}.get(case, case)
     support.ordinary(fixture)
     after = repairs.get(request)
-    valid = crashed or case in ("late", "immediate", "staged", "lease")
+    valid = crashed or case in ("late", "staged", "lease")
     if case == "late":
         assert (after.phase, after.reason, after.result_sha) == ("terminal_failure", "local backend returned CANNOT_FIX", "")
         assert any(event.stage_id == "pr.repair-delegation" and event.outcome == "failed" and event.facts["local_phase"] == "terminal_failure" for event in fixture.events)
