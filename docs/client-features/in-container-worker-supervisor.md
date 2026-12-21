@@ -100,6 +100,18 @@ invents a staged lock/READY identity (`binding_status=UNAVAILABLE`).
 
 ## Graceful stop, replay, and recovery
 
+Before launch the Supervisor opens a pidfd for itself and sends signal zero
+to check the running Python build and kernel. If either `os.pidfd_open` or
+`signal.pidfd_send_signal` is unavailable, START returns `UNAVAILABLE`
+without creating a child. Check both primitives in the Supervisor interpreter.
+
+An error before signaling leaves the worker identity intact and records
+`UNKNOWN`. A pending send is journaled separately from `stop_requested`,
+which is set only after the kernel accepts SIGTERM. An uncertain result
+blocks repeat delivery and successor admission pending reconciliation.
+The Supervisor retains ownership while the worker or management listener
+is present. A live listener also prevents verification of a completed stop.
+
 Stopping sends at most one SIGTERM via a Linux pidfd to the specific recorded
 process after checking its lifetime and all supplied identity fences. The
 worker's genuine `last-terminal.json` must match repository, channel,
