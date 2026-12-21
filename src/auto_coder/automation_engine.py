@@ -2647,24 +2647,10 @@ class AutomationEngine:
 
         logger.info(f"Starting automation for repository: {repo_name} with {concurrency} Issue workers and {concurrency} PR workers")
 
-        def recover_startup_stores() -> None:
-            from .managed_family import ManagedFamilyStore
-            from .managed_family_admission import adopted_implementation_generation
-
-            plans = ManagedFamilyStore()
-            for plan in plans.active(repo_name):
-                for member in plan.member_numbers:
-                    state = plans.work.work(repo_name, member)
-                    if state.adopted and not state.terminal:
-                        generation = adopted_implementation_generation(plan, member, state.adopted)
-                        self.issue_stage_routing.recover_implementation(repo_name, member, generation)
-            recovered_identities = self.invalidations.recover(repo_name)
-            self._record_recovered_dependency_work(repo_name, recovered_identities)
-
         # Both recoveries acquire SQLite write locks.  The private bridge is
         # already serving at this point, so never make its event loop wait for
         # a contended database transaction.
-        await asyncio.to_thread(recover_startup_stores)
+        await asyncio.to_thread(self._recover_startup_stores, repo_name)
         await self._enqueue_pending_invalidations(repo_name)
 
         # Record resource usage and unhandled asyncio errors for the whole run
@@ -3079,6 +3065,27 @@ class AutomationEngine:
                     pending_wait.cancel()
             await asyncio.gather(wait_ready, wait_shutdown, return_exceptions=True)
 
+    def _recover_startup_stores(self, repo_name: str) -> None:
+        """Restore interrupted arrivals by exact generation, without walking families."""
+        from .managed_family import FamilyBlocked, ManagedFamilyStore
+        from .managed_family_admission import adopted_implementation_generation
+
+        plans = ManagedFamilyStore()
+        for member in self.issue_stage_routing.interrupted_implementations(repo_name):
+            try:
+                plan = plans.for_issue(repo_name, member)
+            except FamilyBlocked:
+                # Removed members have no active submission to recover.
+                continue
+            if plan is None or member not in plan.member_numbers:
+                continue
+            state = plans.work.work(repo_name, member)
+            if state.adopted and not state.terminal:
+                generation = adopted_implementation_generation(plan, member, state.adopted)
+                self.issue_stage_routing.recover_implementation(repo_name, member, generation)
+        recovered_identities = self.invalidations.recover(repo_name)
+        self._record_recovered_dependency_work(repo_name, recovered_identities)
+
     async def _attempt_startup_reconciliation(self, repo_name: str) -> None:
         """One full attempt at startup recovery: PR ownership, then Issue/PR enumeration.
 
@@ -3126,9 +3133,8 @@ class AutomationEngine:
         # observation before retiring anything.
         await asyncio.to_thread(recover_obligations_at_startup, slots)
         await self._reconcile_open_github_entities(repo_name)
-        # Specification review and drafting resume in their own supervised
-        # loop. Slow model work must not hold the implementation startup barrier.
-        await self._reconcile_managed_families(repo_name, startup=True)
+        # Rediscovery queues identities. Family routing belongs to the
+        # existing producer cycle and is not a prerequisite for workers.
         with self._lifecycle_lock:
             if self._lifecycle is EngineLifecycle.RUNNING and self.startup_failure is None:
                 self.startup_reconciled = True
@@ -3621,17 +3627,11 @@ class AutomationEngine:
             except Exception as exc:
                 logger.warning("Managed specification {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
 
-    async def _reconcile_managed_families(self, repo_name: str, *, startup: bool = False) -> set[int]:
+    async def _reconcile_managed_families(self, repo_name: str) -> set[int]:
         """Reevaluate product lanes from durable family/adoption evidence without drafting."""
-        from .managed_family import ManagedFamilyStore, startup_family_inspection
+        from .managed_family import ManagedFamilyStore
         from .managed_family_admission import complete_managed_family
         from .managed_specification_workflow import route_managed_family
-
-        async def run(operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            if not startup:
-                return await asyncio.to_thread(operation, *args, **kwargs)
-            with startup_family_inspection(), cancel_github_reads_when(lambda _: self.is_draining, interrupt_in_flight=True):
-                return await self._run_local_critical("startup managed family reconciliation", partial(operation, *args, **kwargs), skip_unentered_on_drain=True)
 
         routed_members: set[int] = set()
         if self.is_draining:
@@ -3646,12 +3646,12 @@ class AutomationEngine:
             if self.is_draining:
                 break
             try:
-                terminal_family = await run(route_managed_family, self, plan, repo_name, routing_pass=routing_pass)
+                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name, routing_pass=routing_pass)
                 if self.is_draining:
                     break
                 routed_members.update(plan.member_numbers)
                 if terminal_family:
-                    await run(complete_managed_family, self.github, repo_name, plan.root.issue)
+                    await asyncio.to_thread(complete_managed_family, self.github, repo_name, plan.root.issue)
             except Exception as exc:
                 logger.warning("Managed family {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
         return routed_members

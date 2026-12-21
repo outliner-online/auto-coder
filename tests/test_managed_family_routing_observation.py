@@ -802,17 +802,9 @@ def test_reconciliation_rechecks_member_revisions_before_positive_publication(tm
 
 
 @pytest.mark.asyncio
-async def test_startup_drain_between_native_observations(family, monkeypatch):
+async def test_draining_prevents_new_producer_family_observations(family):
     engine, native, plan = family
-    children = native.get_direct_sub_issues_strict
-
-    def drain_after_membership(*args, **kwargs):
-        result = children(*args, **kwargs)
-        engine.request_graceful_shutdown("SIGTERM")
-        return result
-
-    monkeypatch.setattr(native, "get_direct_sub_issues_strict", drain_after_membership)
-    assert await engine._reconcile_managed_families(PRODUCT, startup=True) == set()
-    assert native.calls == Counter(children=1)
-    assert not engine._critical_operations
+    engine.request_graceful_shutdown("SIGTERM")
+    assert await engine._reconcile_managed_families(PRODUCT) == set()
+    assert native.calls == Counter()
     assert ManagedFamilyStore().active(PRODUCT) == (plan,)
