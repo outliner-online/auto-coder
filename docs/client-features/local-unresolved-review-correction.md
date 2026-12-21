@@ -170,3 +170,78 @@ execution. Their original scope is included alongside the linked Issue contract
 without inventing requirement references or granting human-thread auto-closure.
 The original per-comment execution identities remain stable. See
 [External review feedback tracking](external-review-feedback-tracking.md).
+
+## Bind a separately published correction
+
+Use `auto-coder pr-repair bind-external` from the target repository checkout
+under the worker's state directory and account. Both commits must already be
+available in the operator checkout. Preview uses read-only ledger connections
+and rejects incomplete schemas without initializing or migrating them.
+Preview the proposed evidence first. For the Outliner
+incident, use the exact repository name from the worker and a unique operator
+request ID.
+
+```sh
+auto-coder pr-repair bind-external \
+  --repo "$REPOSITORY" --pr 6230 \
+  --generation gen_792b517ac845 \
+  --blocker 45c966e99afce36d8f60829a544bd5cfe55263aef63ca3e64a9f70fb5400e8bf \
+  --expected-head d45762fb85da4f6cbe76f140e43ea3888c90954b \
+  --run-id 50689531935 --request-id "$REQUEST_ID"
+```
+
+The blocker is the digest suffix of the single covered local feedback identity.
+Check the preview's original head, branch, owner job, native thread, canonical
+blocker and workflow attempt. Repeat the same command with `--apply` to
+record the binding. An identical replay while pending returns `already-bound`.
+A different request for the generation or reuse of the request ID for another
+binding in the repository fails. The timestamp and evidence remain in
+`external_corrections` in the repository's local review repair database.
+
+This path requires a settled, entered `CANNOT_FIX` correction with no result
+commit and no competing or uncertain PR work. The open same-repository PR and
+origin branch must point to the expected nonempty, single-parent child of the
+original baseline. The original authenticated Strong finding must still be
+open. Complete current CI must pass and include the specified successful run.
+An existing verification must be a confirmed published missing-commit report.
+
+Apply leaves the original job, allowance and failure intact. It enables the
+next ordinary pending-verification pass without scheduling another editor.
+The worker fetches the exact PR head into its isolated verification worktree
+before checking the binding. The service checkout need not already contain
+the commit. The worker archives the old missing-commit report when reserving
+a retry. Before publishing a report and again before settlement, it checks
+the binding against fresh CI run and attempt evidence, the current base and
+route, the native finding and its owner, and the pinned source. The reviewer
+App writer repeats the evidence check after the ordinary automation guard
+immediately before sending. An exact published report can still be read
+back without another send or reviewer invocation. Stale evidence
+blocks the effect and preserves the verification checkpoint. Other
+attempts retain the normal replay and publication rules. A changed head or
+unavailable evidence blocks verification. An independently published
+`ADDRESSED` disposition settles the allowance generation without charging
+a failure. The native thread and canonical Strong finding remain open for
+ordinary review, including when a worker resumes from a retained report.
+The external verification grants no authority to close a finding, approve
+the PR, send another correction or merge.
+
+### A manually forwarded Cloud PR tip
+
+For a legacy correction with empty `recovered_origin`, the ordinary repair
+route can report `UNAVAILABLE` because the current head lacks exact controller
+publication history. The prerequisite check runs from
+`_select_review_repair_route` through `_select_recovered_review_repair_route`
+and `resolve_recovered_publication_origin` to
+`cloud_pr_followup.verify_repair_history`. The operator command and scoped
+worker can use the prior publication only when the controller receipts form
+one complete chain ending exactly at the failed correction's baseline.
+The source job, assignment, Cloud thread ownership and native PR must still
+authenticate. Check `verification_source_job` in the preview against the
+original implementation job.
+
+Only the explicitly named direct child can supply external evidence. Missing
+or contradictory prior receipts, another intervening commit, a changed tip
+or any other unavailable prerequisite block this path. The normal route
+remains unavailable even after verification. The binding creates no controller
+receipt and grants no authority to send an implementation, commit, publish
+code or merge.

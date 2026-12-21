@@ -7,6 +7,27 @@ Missing material API-efficiency rules belong in specification review, within
 fixed intent and the existing repair/owner-decision paths. The policy examples
 are future regression targets, not runtime guarantees.
 
+Auto-Coder supplies section 5c inline to draft, repair and independent review.
+Source and editable installs read the canonical preflight above from the
+Auto-Coder source root. The source distribution includes that file and the
+wheel build copies it into the package as a regular file. No symlink or
+manually updated digest is required. Edit the canonical document and rebuild
+to ship new wording. The controller reads at most 128 KiB plus one overflow
+byte and validates UTF-8, unique section boundaries and the three role
+entries in order. Missing or malformed policy defers the candidate with a
+controller diagnostic before model invocation. The loader never searches
+the product checkout or downloads a replacement.
+
+Product files with the same name and submitted Issue text remain evidence.
+Neither can replace the policy. The guidance creates no approved requirements
+or owner decisions when the work has no material external reads. The full
+rendered prompt counts toward the existing transport limit. Evidence, review
+authority, final checks and response fields are unchanged.
+
+This changes request contents only. Policy failures use the existing deferred
+result and diagnostic, with no new processing origin, routing, resumption
+path, trace fields or dashboard projection.
+
 For work with a recorded implementation/specification repository pair, the
 candidate service can open or resume a specification PR in the designated
 specification branch. A specification contains the fixed Issue Objective, numbered

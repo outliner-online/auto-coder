@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from .external_read_policy import external_read_policy
 from .label_manager import remove_legacy_auto_coder_label
 from .logger_config import get_logger, log_calls
 
@@ -495,6 +496,8 @@ def render_prompt(
     if parent_issue_body is not None:
         params["parent_issue_body"] = parent_issue_body
     params.update(kwargs)
+    if key in {"specification_candidate.assess", "pr.adversarial_validation"}:
+        params["controller_external_read_policy"] = external_read_policy()
 
     safe_params = {name: "" if value is None else str(value) for name, value in params.items()}
     try:

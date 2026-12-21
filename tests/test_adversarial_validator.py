@@ -4406,6 +4406,10 @@ def test_ordinary_reviewer_receives_exact_id_authority_without_closure(requireme
     assert result.result == "PASS"
     assert [entry.requirement_id for entry in result.requirement_coverage] == [requirement.requirement_id for requirement in requirements]
     prompt = manager.continue_session.call_args.args[1] if resumed else invoke.call_args.args[0]
+    canonical = (Path(__file__).resolve().parents[1] / "docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md").read_text()
+    assert prompt.count(canonical[canonical.index("### 5c.") : canonical.index("### 6.")].strip()) == 1
+    assert "#5c-bound-external-reads-by-the-decision" not in prompt
+    assert "Apply only the PR reviewer guidance" in prompt
     assert "never add requirements or narrow compliant choices" in prompt
     assert "Keep optional suggestions outside findings and specification gaps" in prompt
     assert "explicitly present a separate specification-change proposal" in prompt

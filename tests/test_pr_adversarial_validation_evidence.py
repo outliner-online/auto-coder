@@ -1418,3 +1418,28 @@ def test_policy_refusal_is_not_execution_or_a_defect_in_production_views(tmp_pat
     assert any("probe_disposition: unrecovered" in row["facts"] and "probe_execution_consumed: false" in row["facts"] for row in rows)
     assert any("probe_classification: DENY" in row["facts"] and "probe_release_attempted: false" in row["facts"] and "probe_limit_denied: unknown" in row["facts"] for row in rows)
     assert all("temporary-program-output-marker" not in json.dumps(data) for data in (payload, record.native_report, rows))
+
+
+@pytest.mark.parametrize("case", ["crossed-owner", "unverified", "overridden", "duplicate", "missing-source"])
+def test_finding_reference_requires_one_demonstrated_source(tmp_path, monkeypatch, audit_store, case):
+    response = _state_loss_review()
+    source = response["findings"][0]
+    ref = dict(finding_ref="lost-write", owner_concern_id="persist-before-ack", requirement_id="REQ-001", outcome="VIOLATED")
+    response["requirement_observations"] = [ref]
+    if case == "crossed-owner":
+        response["findings"].append(dict(source, finding_identity="stale-read", correction_identity="refresh-state", counterexample="Restart reads a stale cache."))
+        ref["owner_concern_id"] = "refresh-state"
+    elif case == "unverified":
+        source["evidence_classification"] = "UNVERIFIED"
+    elif case == "overridden":
+        ref["expected_correction_outcome"] = "Refresh the unrelated cache."
+    elif case == "duplicate":
+        response["requirement_observations"].append(dict(ref))
+    else:
+        ref["finding_ref"] = "unpublished"
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(_STATE_BODY), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "ERROR"
+    assert len(scenario.reviewer.prompts) == 1
+    assert EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER) is None

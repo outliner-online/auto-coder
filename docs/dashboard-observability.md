@@ -678,6 +678,13 @@ reads, refill-enumeration timed deferrals, unreadable pending-work enumeration,
 and pending-handler suppression before strict refresh. These use the same status
 schema and existing pending-work trace behavior; no new dashboard event is added.
 
+For a separately published correction, the worker includes
+`external_correction_request_id` in the scoped `pr.repair-delegation` facts.
+The generic detail table displays the operator request alongside the generation
+and examined head. Binding alone emits no verification success.
+Run `bash scripts/test.sh tests/test_external_correction.py::test_cli_and_pending_worker`
+to exercise the operator command, published diagnostic retry, worker and mounted view.
+
 Explicit retries of completed failed local verification keep the existing
 `pr.repair-delegation` / `effect=local-validation-scoped` stage, generation and
 examined head. The `explicit_retry_requested` fact distinguishes the operator
@@ -3253,6 +3260,15 @@ follow-up. The existing PR stages keep the publishing job as the owner while
 the delivery check verifies the original thread and retained continuation.
 
 ## Explicit-local unresolved-review routing observability
+
+For #3384, ordinary processing of a retained same-thread identity failure
+keeps the existing deferred `pr.repair-delegation` event. A confirmed leased
+publication reports `route_disposition=RECOVERED_SYNCHRONOUS` and
+`local_phase=awaiting_validation` in dashboard stage details. The durable
+failure remains available for inspection. Publication grants no CI or review
+approval. Run `tests/test_review_identity_recovery.py`
+for the production emission, exact branch
+and replay assertions.
 
 The separately authenticated recovered synchronous route (issue #3219) uses the
 same production `pr.repair-delegation` stage. Accepted durable correction work
@@ -6291,6 +6307,18 @@ one-use wake consumption, duplicate and ordinary-hint controls without execution
 or settlement. Independent future retry metadata and other pending outcomes
 retain their existing deadlines.
 
+## Replacement specification ownership
+
+In ordinary Issue processing, `issue.specification-successor` identifies the
+owned request, attempt, generation and owner after a settled predecessor.
+The generic stage-result detail displays the acquisition separately from
+`issue.manual-retry` and the subsequent provider handoff. A duplicate wake
+uses `issue.implementation-duplicate-suppression`. Neither event establishes
+publication or CI and review success.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_ordinary_amendment tests/test_ordinary_cloud_read_deferral.py::test_amendment_refuses_unresolved_ownership tests/test_ordinary_cloud_read_deferral.py::test_overlapping_amendment_after_restart`
+to check the worker trace and durable ownership.
+
 ### Registered Issue processing (#3375)
 
 `AutomationEngine.observe_managed_issue` reports the registered plan and local
@@ -6335,14 +6363,22 @@ event or dashboard schema is introduced. Run
 to verify the production `llm.local-execution` start and result for the same
 invocation, including completed patch import and stale-input failure.
 
-## Replacement specification ownership
+For recovered PRs without local markers, the same scoped stage records the
+request ID when the bound generation reaches verification. A regression runs
+the production correction adapter with an offline response, the operator CLI
+and public PR processing through a confirmed scoped retry. Run
+`bash scripts/test.sh --ci-tests-only tests/test_recovered_synchronous_review_correction.py::test_external_recovered_verification`.
 
-In ordinary Issue processing, `issue.specification-successor` identifies the
-owned request, attempt, generation and owner after a settled predecessor.
-The generic stage-result detail displays the acquisition separately from
-`issue.manual-retry` and the subsequent provider handoff. A duplicate wake
-uses `issue.implementation-duplicate-suppression`. Neither event establishes
-publication or CI and review success.
+For a manually forwarded Cloud tip, the scoped `pr.repair-delegation`
+event pairs `external_correction_request_id` with
+`external_correction_source_job`, the controller job whose receipt history
+ends at the retained baseline. The ordinary correction prerequisite still
+returns `UNAVAILABLE`. Run
+`bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py::test_manual_child_verification`
+to exercise the CLI, worker trace, refusal and stale evidence cases.
 
-Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_ordinary_amendment tests/test_ordinary_cloud_read_deferral.py::test_amendment_refuses_unresolved_ownership tests/test_ordinary_cloud_read_deferral.py::test_overlapping_amendment_after_restart`
-to check the worker trace and durable ownership.
+An externally bound `ADDRESSED` report completes scoped verification without
+a `pr.review-thread-closure` event. The manual child test above checks the
+initial result and restart after publication. Run
+`bash scripts/test.sh --ci-tests-only tests/test_local_review_validation.py::test_scoped_thread_resolution_requires_eligible_ordinary_claim`
+to check that ordinary eligible claims still reach the closure stage.
