@@ -3230,6 +3230,23 @@ regressions verify durable attribution, missing/deleted/conflicting coordinates
 and exactly one PR read. Run
 `bash scripts/test.sh --ci-tests-only tests/test_managed_codex_app_pr_attribution.py tests/test_github_client.py tests/test_github_author_allowlist.py::TestGitHubClientAuthorIdExtraction tests/test_retired_jules_pr_noninterference.py tests/test_retired_competition_fence_regression.py`.
 
+## Ordinary synchronous Cloud corrections
+
+For [same-thread PR corrections](client-features/codex-exec-cloud.md#ordinary-pr-corrections-on-the-implementation-thread)
+(#3367), `pr.repair-delegation` reports CI admission as
+`effect=local-pr-repair-admission` with the captured backend alias, job ID and
+admission status. The local job runs the synchronous Cloud CLI. Review uses
+`route_disposition=RECOVERED_SYNCHRONOUS` and `local_phase=pending`.
+Both admissions are deferred pending execution. Lost CI ownership emits a
+deferred reason before dispatch. The generic detail view preserves these facts
+without treating admission as delivery or exposing a thread link.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py`
+to check both production stage records and subsequent controlled resume calls.
+The same assertions cover publication after a confirmed stopped-Issue
+follow-up. The existing PR stages keep the publishing job as the owner while
+the delivery check verifies the original thread and retained continuation.
+
 ## Explicit-local unresolved-review routing observability
 
 The separately authenticated recovered synchronous route (issue #3219) uses the

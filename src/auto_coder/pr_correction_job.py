@@ -336,7 +336,7 @@ class PRCorrectionJobAdapter:
                 raise RuntimeError("PR correction local job disappeared before provider entry")
             token = _recovered_provider_authority.set((lambda: self._authority_is_current(job, prepared_provider=True)) if request.recovered_origin else None)
             try:
-                with bind_muse_job_observation(self.job_store, observed_job, observed_job.runner_owner):
+                with bind_muse_job_observation(self.job_store, observed_job, observed_job.runner_owner, authorize_entry=lambda _: self._authority_is_current(job, prepared_provider=True)):
                     return executor(current_request, worktree)
             finally:
                 _recovered_provider_authority.reset(token)

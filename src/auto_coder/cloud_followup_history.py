@@ -113,9 +113,9 @@ def _turn(read: Read, thread: str, key: str, expected: str | None) -> NativeTurn
     raise ValueError("Final answer unavailable within bounded native history")
 
 
-def read_history(thread: str, *, before: tuple[str, ...] = (), expected: str | None = None) -> tuple[tuple[str, ...], str, NativeTurn]:
-    """Pin the original fresh turn or exactly one new matching user request."""
-    if not thread_uuid(thread) or bool(before) != bool(expected):
+def read_history(thread: str, *, before: tuple[str, ...] = (), expected: str | None = None, retained_turn: str = "") -> tuple[tuple[str, ...], str, NativeTurn]:
+    """Pin the original turn, a recorded continuation, or one new matching request."""
+    if not thread_uuid(thread) or bool(before) != bool(expected) or (retained_turn and before):
         raise ValueError("Missing native follow-up identity")
     try:
         metadata = history._metadata()
@@ -134,6 +134,10 @@ def read_history(thread: str, *, before: tuple[str, ...] = (), expected: str | N
             # A fresh start created the original thread. Ignore historical UI
             # items entirely. After dispatch examine only new request heads.
             candidates = ids[: -len(before)] if before else ids[-1:]
+            if retained_turn:
+                if retained_turn not in ids:
+                    raise ValueError("Recorded continuation is absent")
+                candidates = (retained_turn,)
             matches = [(key, turn) for key in candidates if (turn := _turn(read, thread, key, expected)) is not None]
             if len(matches) != 1 or _turn_ids(read, thread) != ids:
                 raise ValueError("Missing or ambiguous matching native turn")

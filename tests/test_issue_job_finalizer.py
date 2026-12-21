@@ -89,6 +89,7 @@ def _completed_job(
     specification_pair: bool = True,
     backend_name: str = "codex",
     destination: str = "main",
+    provider=None,
 ):
     source, head = repository(tmp_path)
     if tracked_ignored:
@@ -121,6 +122,7 @@ def _completed_job(
         specification_branch="planning" if specification_pair else "",
         admitted_issue=admitted,
         backend_name=backend_name,
+        runner_owner="fixture-runner" if provider else "",
         destination=destination,
     )
     if specification_pair:
@@ -139,6 +141,8 @@ def _completed_job(
     def edit(workspace: Path, _prompt: str) -> str:
         git(workspace, "config", "user.email", "test@example.com")
         git(workspace, "config", "user.name", "Test")
+        if provider:
+            return provider(store, store.get(acquired.record.job_id), workspace, _prompt)
         if change:
             (workspace / "value.txt").write_text("implemented\n", encoding="utf-8")
         if tracked_ignored:

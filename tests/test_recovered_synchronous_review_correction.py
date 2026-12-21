@@ -119,12 +119,12 @@ def configure_ordinary_fixture(fixture, monkeypatch):
     return fixture
 
 
-def ordinary(fixture):
+def ordinary(fixture, *, local_repair_context=None):
     collector = get_trace_collector()
     collector.clear()
     with collector.start_execution(repository="owner/repo", item_type="pr", item_number=91, origin="explicit-single-target"), patch.object(pr_processor, "LabelManager") as labels:
         labels.return_value.__enter__.return_value = True
-        result = pr_processor.process_pull_request(fixture.native, fixture.config, "owner/repo", copy.deepcopy(fixture.native.pr))
+        result = pr_processor.process_pull_request(fixture.native, fixture.config, "owner/repo", copy.deepcopy(fixture.native.pr), local_repair_context=local_repair_context)
     fixture.events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events
     return result
 

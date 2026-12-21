@@ -166,8 +166,8 @@ def is_local_job_publication_key(attempt: str) -> bool:
     return re.fullmatch(r"[0-9a-f]{64}", attempt) is not None
 
 
-def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, object], github) -> str | None:
-    """Corroborate a settled local recovery at ordinary PR ingress.
+def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, object], github, *, ordinary_cloud: bool = False) -> str | None:
+    """Corroborate operator recovery or an explicitly requested controller publication.
 
     A role only locates evidence. Neither caller markers nor an accepted cloud
     task supply this authority. Continuation heads retain the original receipt
@@ -196,7 +196,7 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
     if record is None:
         return None
     receipt = store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery")
-    if receipt is None:
+    if (receipt is None) != ordinary_cloud:
         return None
     if (record.repository, record.kind, record.state, record.invocation_outcome, record.provider_entered, record.diagnostic, role.members) != (
         repository,
@@ -206,16 +206,24 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
         True,
         f"pr:{number}",
         (record.target_number,),
-    ) or receipt.state != "completed":
+    ) or (receipt is not None and receipt.state != "completed"):
         raise ValueError("Manual publication lacks a settled local result and completed operator receipt")
     effects = {name: store.get_effect_strict(record.job_id, record.execution_incarnation, name) for name in ("commit", "pr", "association")}
     if any(effect is None or effect.state != "completed" for effect in effects.values()):
         raise ValueError("Manual publication lacks corroborating completed local receipts")
     commit = effects["commit"]
     assert commit is not None
-    request, _ = retained_recovery(record, commit.evidence, receipt.evidence)
-    if request.pr_number != number:
-        raise ValueError("Manual publication receipt names another native PR")
+    if receipt is None:
+        push = store.get_effect_strict(record.job_id, record.execution_incarnation, "push")
+        dispatch = store.get_effect_strict(record.job_id, record.execution_incarnation, "pr_dispatch")
+        if not push or push.state != "completed" or not re.fullmatch(r"[0-9a-f]{40}", commit.evidence) or not dispatch or dispatch.state != "completed" or dispatch.evidence not in {f"accepted:{number}", f"reconciled:{number}", "publisher returned after create boundary"}:
+            raise ValueError("Missing ordinary controller publication receipts")
+        expected_head = commit.evidence
+    else:
+        request, _ = retained_recovery(record, commit.evidence, receipt.evidence)
+        if request.pr_number != number:
+            raise ValueError("Manual publication receipt names another native PR")
+        expected_head = request.expected_head
     validate_publication_receipts(store, record, number)
     artifact = store.get_execution_result_artifact(record.job_id, record.execution_incarnation)
     if artifact is None or (artifact.artifact_id, artifact.job_id, artifact.execution_incarnation, artifact.outcome) != (record.result_reference, record.job_id, record.execution_incarnation, InvocationOutcome.COMPLETED):
@@ -281,8 +289,8 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
         if supplied_base.get("sha") != observed[1]:
             raise ValueError("Manual publication ingress base observation is stale")
         origin = "operator-recovery"
-        if observed[0] != request.expected_head:
-            github.require_pr_publication_descendant_strict(repository, request.expected_head, observed[0])
+        if observed[0] != expected_head:
+            github.require_pr_publication_descendant_strict(repository, expected_head, observed[0])
             origin = "operator-recovery-continuation"
         if current_job_contract(github, record) != contract or contracts.resolve_pr(repository, number, require_managed=True) != current:
             raise ValueError("Manual publication managed assignment changed during validation")
@@ -314,4 +322,11 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
         validate_publication_receipts(store, record, number)
         if ledger.get_by_pr(number).binding != role or store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") != receipt or store.get_execution_result_artifact(record.job_id, record.execution_incarnation) != artifact:
             raise ValueError("Manual publication identity changed during provenance validation")
+    if ordinary_cloud:
+        from .cloud_pr_followup import publication_origin, verify_repair_history
+
+        if admission.provider.casefold() != "codex-exec-cloud" or any(effect is None or store.get_effect_strict(record.job_id, record.execution_incarnation, effect.name) != effect for effect in (push, dispatch, *effects.values())):
+            raise ValueError("Cloud publication authority changed")
+        verify_repair_history(store, record, number, expected_head, observed[0])
+        return publication_origin(store, record)
     return f"{origin}:{record.job_id}"

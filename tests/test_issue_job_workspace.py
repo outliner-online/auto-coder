@@ -49,6 +49,7 @@ def claim(
     admitted_issue=None,
     backend_name: str = "codex",
     destination: str = "main",
+    runner_owner: str = "",
 ):
     attempt = attempt or f"attempt-{target}"
     pair_identity = ""
@@ -84,7 +85,7 @@ def claim(
         ManagedImplementationContracts(admitted_issue.github, dispatch_guard=guard).resolve_attempt("owner/repo", target, attempt, incarnation=dispatch.claim_incarnation)
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted is not None
-    acquired = store.claim(offer.job_id)
+    acquired = store.claim(offer.job_id, runner_owner)
     assert acquired is not None and acquired.acquired
     return acquired
 

@@ -20,6 +20,7 @@ from .managed_implementation_handoff import current_job_contract
 from .prompt_loader import render_prompt
 
 if TYPE_CHECKING:
+    from .cloud_followup_history import NativeTurn
     from .issue_local_job import IssueJobGitHubPort
 
 
@@ -217,12 +218,17 @@ def _marked_check(command: str, execution: str) -> bool:
     return False
 
 
+def check_delivery(turn: NativeTurn, execution: str, pending: str) -> tuple[bool, str]:
+    """Use the same native command and hosted obligation checks on later readback."""
+    passed = not turn.refused and any(_marked_check(command, execution) for command in turn.passed_commands)
+    return passed, f" [local checks passed | hosted pending: {pending}]"
+
+
 def confirm_turn(store: CloudProgressStore, identity: CloudInvocationIdentity, before: tuple[str, ...], payload: str, answer: str | None, pending: str) -> None:
     from .cloud_followup_history import read_history
 
     _, key, turn = read_history(identity.requested_thread, before=before, expected=payload)
-    passed = not turn.refused and any(_marked_check(command, identity.execution_id) for command in turn.passed_commands)
-    suffix = f" [local checks passed | hosted pending: {pending}]"
+    passed, suffix = check_delivery(turn, identity.execution_id, pending)
     readback_commit = None
     if answer is None:
         # Audit only. A lost stream cannot authorize a fetch or publication.
