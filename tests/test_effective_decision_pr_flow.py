@@ -3036,3 +3036,82 @@ def test_established_behavior_focused_test_handoff(flow_env: Env, monkeypatch: p
         assert flow.handoffs == 0, actions
     assert flow.model_calls == 1 and all(review["event"] != "APPROVE" for review in flow.reviews)
     flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["current", "sibling", "ambiguous", "collision", "absent", "unverified", "head", "manifest", "unowned", "reused"])
+def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    from auto_coder.ordinary_closure_evidence import serialize_ordinary_result
+
+    flow = make_flow(flow_env, monkeypatch, 6248, "cloud", saved_status=None, auto_status=True, provider_name="codex-cloud")
+    label = "stale-menu-launcher-after-breakpoint-remount"
+    correction = "escape-focus-resolves-live-launcher-after-remount"
+    outcome = "Escape restores focus to the live launcher."
+    raw = json.loads(observation_progress_response("", correction, (("focus", "VIOLATED", "Focus went to the detached launcher.", outcome),)))
+    raw["thread_dispositions"] = []
+    raw["requirement_coverage"][0]["status"] = "VIOLATED"
+    raw["findings"][0].update(finding_identity=label, required_behavior=outcome, actual_behavior="Focus went to the detached launcher.")
+    raw["summary"] = raw["requirement_coverage"][0]["evidence"] = "Focus went to the detached launcher."
+    observation = raw["requirement_observations"][0]
+    if case in {"sibling", "ambiguous", "collision"}:
+        raw["findings"].append(
+            dict(
+                raw["findings"][0],
+                finding_identity=correction if case == "collision" else "lost-state",
+                correction_identity=correction if case == "ambiguous" else "preserve-state",
+                required_behavior="Save the new state.",
+                actual_behavior="Update deletes the saved record.",
+                counterexample="After update the saved record disappears.",
+                evidence="Update executes a delete.",
+            )
+        )
+    elif case == "absent":
+        observation["owner_concern_id"] = ""
+    elif case == "unverified":
+        observation.update(outcome="UNDECIDED", remaining_question="Was the launcher remounted?")
+    flow.model_responses = [json.dumps(raw)]
+    with patch("auto_coder.pr_processor._dispatch_effective_correction", side_effect=SimulatedCrash), pytest.raises(SimulatedCrash):
+        flow.run(public_origin=True)
+    retained = flow.retained()
+    assert retained.publication == "CONFIRMED" and retained.ordinary_correction is not None
+    review = retained.ordinary_correction.restore()
+    assert review.findings[0].correction_identity == correction
+    assert review.requirement_observations[0].owner_concern_id == observation["owner_concern_id"]
+    blockers = flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr).get_open_blockers()
+    assert len(blockers) == len(raw["findings"])
+    blocker = next(b for b in blockers if b.concern_ids == (label,))
+    assert all(b.category == "IMPLEMENTATION" and len(b.get_root_comment_ids()) == 1 for b in blockers)
+    assert flow.handoffs == 0
+    if case in {"head", "manifest", "unowned", "reused"}:
+        item = review.requirement_observations[0]
+        if case == "head":
+            item.assessment_head_sha = "f" * 40
+        elif case == "unowned":
+            item.owner_concern_id = "another-unpublished-owner"
+        elif case == "reused":
+            item.reuses_prior_evidence = True
+        else:
+            item.assessment_requirement_manifest_identity = "different"
+        altered = replace(retained.ordinary_correction, payload=serialize_ordinary_result(review, include_closure=True))
+        retained = replace(retained, ordinary_correction=altered)
+        EffectiveDecisionStore(REPO).save(retained)
+    flow.env = flow.env.reconstructed()
+    actions = flow.run(public_origin=True)
+    expected = int(case in {"current", "sibling"})
+    assert flow.handoffs == expected, actions
+    if expected:
+        requested = flow.handoff_text().split("**CURRENT OUTSTANDING CORRECTIONS:**")[1].split("\n\n**")[0]
+        assert outcome in requested and review.requirement_observations[0].observation_id in requested
+        assert blocker.blocker_id in flow.handoff_text()
+        assert "Save the new state." not in requested
+    flow.run(public_origin=True)
+    assert flow.handoffs == expected
+    bundles = flow.env.ledger.get_repair_bundles_for_pr("https://api.github.com", REPO, flow.pr)
+    assert len(bundles) == expected
+    if expected:
+        (target,) = bundles[0].blockers
+        assert target.blocker_id == blocker.blocker_id
+        (concern,) = target.outstanding_concerns
+        assert concern.concern_id == review.requirement_observations[0].observation_id
+        assert concern.expected_outcome == outcome and concern.evidence == observation["evidence"]
+    assert flow.model_calls == len(flow.reviews) == 1
+    assert flow.retained().ordinary_correction.payload == retained.ordinary_correction.payload

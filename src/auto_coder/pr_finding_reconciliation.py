@@ -12,7 +12,7 @@ import json
 import re
 import string
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Optional, Sequence
 
 if TYPE_CHECKING:
@@ -37,6 +37,7 @@ from .canonical_pr_blocker_ledger import (
 from .execution_trace import EventKind, Outcome, get_trace_collector
 from .logger_config import get_logger
 from .ordinary_correction_references import (
+    CANONICAL_CORRECTION_PREFIX,
     ORDINARY_LABEL_ALIAS,
     ORDINARY_OBSERVATION_ALIAS,
     correction_scope_fingerprint,
@@ -45,6 +46,7 @@ from .ordinary_correction_references import (
     requirement_identities,
     validate_correction_reference,
 )
+from .reviewer_session_registry import RequirementObservation
 
 logger = get_logger(__name__)
 
@@ -670,6 +672,21 @@ def ordinary_observation_owners(
     *,
     include_closed: bool = False,
 ) -> tuple[str, ...]:
+    """Return unique causal owners in publication order."""
+    bindings = ordinary_observation_bindings(snapshot, repo_name, pr_number, head_sha, base_sha, result, include_closed=include_closed)
+    return tuple(dict.fromkeys(owner.blocker_id for _, owner in bindings))
+
+
+def ordinary_observation_bindings(
+    snapshot: BlockerLedgerSnapshot,
+    repo_name: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    result: AdversarialValidationResult,
+    *,
+    include_closed: bool = False,
+) -> tuple[tuple[ObservationCandidate, BlockerSnapshot], ...]:
     """Read accepted ordinary ownership without reconciliation or ledger writes.
 
     The head, base and result attempt must be those used by the publisher. Missing
@@ -681,7 +698,7 @@ def ordinary_observation_owners(
     """
     if snapshot.repository != repo_name or snapshot.pr_number != pr_number:
         raise AssociationAmbiguityError("Ordinary observation ownership belongs to another PR namespace")
-    owners: list[str] = []
+    bindings = []
     missing = False
     open_ids = {blocker.blocker_id for blocker in snapshot.get_open_blockers()}
     for candidate in _ordinary_observation_candidates(result):
@@ -700,10 +717,68 @@ def ordinary_observation_owners(
             raise AssociationAmbiguityError("Ordinary observation owner is no longer open")
         if canonical_owner is not None and canonical_owner != owner:
             raise AssociationAmbiguityError("Ordinary observation contradicts its retained canonical owner")
-        owners.append(owner)
+        bindings.append((candidate, matches[0]))
     if missing:
         raise UnrecordedOrdinaryObservationError("Ordinary observation has no accepted causal ownership mapping")
-    return tuple(dict.fromkeys(owners))
+    return tuple(bindings)
+
+
+def ordinary_repair_observations(
+    snapshot: BlockerLedgerSnapshot,
+    result: AdversarialValidationResult,
+    bindings: Sequence[tuple[ObservationCandidate, BlockerSnapshot]],
+    head_sha: str,
+) -> list[RequirementObservation]:
+    """Project accepted correction labels only through their exact publication bindings."""
+    if not result.needs_fix or not result.attempt_id or not result.requirement_observations:
+        return result.requirement_observations
+
+    direct_owners: dict[str, set[str]] = {}
+    for blocker in snapshot.get_open_blockers():
+        for concern in blocker.concern_ids:
+            direct_owners.setdefault(concern, set()).add(blocker.blocker_id)
+
+    claims: dict[str, list[tuple[ObservationCandidate, BlockerSnapshot]]] = {}
+    for candidate, owner in bindings:
+        source = candidate.finding_ref or candidate.gap_ref
+        if source is not None:
+            for label in {candidate.observation_identity, source.correction_identity} - {""}:
+                claims.setdefault(label, []).append((candidate, owner))
+
+    projected = []
+    for item in result.requirement_observations:
+        label = item.owner_concern_id
+        matches = claims.get(label, [])
+        if not matches or label.startswith(CANONICAL_CORRECTION_PREFIX):
+            projected.append(item)
+            continue
+        # Keep ambiguous progress visible to suppress whole-blocker fallback,
+        # even when one sibling also uses the label as its canonical concern.
+        direct = direct_owners.get(label, set())
+        candidate, owner = matches[0]
+        finding = candidate.finding_ref
+        if len(matches) != 1 or direct - {owner.blocker_id}:
+            projected.append(replace(item, owner_concern_id=""))
+        elif (
+            not direct
+            and finding is not None
+            and finding.correction_identity == label
+            and finding.finding_identity in owner.concern_ids
+            and finding.evidence_classification == "DEMONSTRATED"
+            and finding.counterexample.strip()
+            and owner.category == "IMPLEMENTATION"
+            and owner.get_root_comment_ids()
+            and snapshot.get_blockers_for_alias(ORDINARY_LABEL_ALIAS, _label_alias(candidate).alias_value) == (owner,)
+            and item.requirement_id in candidate.requirement_ids
+            and item.outcome == item.evidence_outcome == "VIOLATED"
+            and not item.reuses_prior_evidence
+            and item.observed_head_sha == item.assessment_head_sha == head_sha
+            and item.requirement_manifest_identity == item.assessment_requirement_manifest_identity
+        ):
+            projected.append(replace(item, owner_concern_id=f"{CANONICAL_CORRECTION_PREFIX}{owner.blocker_id}"))
+        else:
+            projected.append(item)
+    return projected
 
 
 # ---------------------------------------------------------------------------

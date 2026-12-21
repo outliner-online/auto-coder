@@ -7110,8 +7110,9 @@ def _dispatch_confirmed_effective_correction(
     resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None
     resolved_roots: Tuple[int, ...] = ()
     confirmed_gaps: tuple[TestOracleGap, ...] = ()
+    repair_observations = val_result.requirement_observations
     if application is not None:
-        from .pr_finding_reconciliation import UnrecordedOrdinaryObservationError, ordinary_observation_owners
+        from .pr_finding_reconciliation import UnrecordedOrdinaryObservationError, ordinary_observation_bindings, ordinary_repair_observations
 
         try:
             by_source = {record.source_identity: record for record in application.projection.records}
@@ -7119,7 +7120,9 @@ def _dispatch_confirmed_effective_correction(
             snapshot = CanonicalPRBlockerLedger().get_snapshot("https://api.github.com", repo_name, pr_number, require_retained_state=True)
             context = val_result.correction_reference_context
             try:
-                ordinary_ids = ordinary_observation_owners(snapshot, repo_name, pr_number, head_sha, context.base_sha if context is not None else "", val_result)
+                bindings = ordinary_observation_bindings(snapshot, repo_name, pr_number, head_sha, context.base_sha if context is not None else "", val_result)
+                ordinary_ids = tuple(dict.fromkeys(owner.blocker_id for _, owner in bindings))
+                repair_observations = ordinary_repair_observations(snapshot, val_result, bindings, head_sha)
             except UnrecordedOrdinaryObservationError:
                 if repair_only_thread_ids is not None:
                     raise
@@ -7203,7 +7206,7 @@ def _dispatch_confirmed_effective_correction(
         canonical_blocker_ids=blocker_ids,
         repair_only_thread_ids=repair_only_thread_ids,
         resolved_root_authority=resolved_root_authority,
-        requirement_observations=val_result.requirement_observations,
+        requirement_observations=repair_observations,
         confirmed_gaps=confirmed_gaps,
         accepted_review=accepted_review,
     )
