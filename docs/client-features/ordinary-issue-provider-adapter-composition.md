@@ -160,7 +160,12 @@ The worker serializes admission for the Issue and uses a durable retry request
 keyed by the adopted implementation generation. Slot acquisition compares
 the idle reservation incarnation, generation and activity revision, then
 rechecks the adoption. A restart after a confirmed pre-dispatch refusal can
-use the existing non-start receipt. Duplicate wakes for an owned generation
+use the non-start receipt bound to the exact owned execution. A new
+attempt keeps the previous ownership record. If capacity prevented
+acquisition and the adoption changes, the worker invalidates only a
+confirmed unused automatic request after checking for active work.
+A confirmed PR for the current job and its retained binding count as
+an already admitted implementation. Conflicting roles still defer. Duplicate wakes for an owned generation
 do not create another retry. An explicit retry still needs its own authorized
 request. Cloud thread follow-up cannot cross adoptions.
 

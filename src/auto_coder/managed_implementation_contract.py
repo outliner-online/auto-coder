@@ -229,7 +229,7 @@ class ManagedImplementationContracts:
         if not evidence or len(evidence) != len(receipts):
             raise ManagedContractUnavailable("Unresolved provider handoff or missing local result")
         retries = routing.retry_requests(repository, issue)
-        owned = {(prior.attempt_id, prior.generation, prior.ownership_reference) for prior in retries if prior.status == "owned" and prior.generation != generation}
+        owned = {(prior.attempt_id, prior.generation, prior.ownership_reference) for prior in retries if prior.status == "owned" and not prior.confirmed_unstarted and prior.generation != generation}
         transferred = {(entry.job.upstream_attempt, entry.job.owner_generation, entry.job.implementation_execution_id) for entry in evidence if not entry.job.upstream_attempt.isdigit() and entry.job.adopted_specification_id != adoption}
         if owned != transferred:
             raise ManagedContractUnavailable("Prior retry ownership and settled job evidence disagree")
@@ -242,7 +242,7 @@ class ManagedImplementationContracts:
             if not receipt or receipt.identity.full_repository_name != repository or receipt.claim_incarnation != job.upstream_incarnation or receipt.backend_name != job.backend_name:
                 raise ManagedContractUnavailable("The local job does not own the retained handoff")
             if job.adopted_specification_id == adoption:
-                if not any(r.status == "owned" and r.generation == generation and r.attempt_id == job.upstream_attempt and r.ownership_reference == job.implementation_execution_id for r in retries):
+                if not any(r.status == "owned" and not r.confirmed_unstarted and r.generation == generation and r.attempt_id == job.upstream_attempt and r.ownership_reference == job.implementation_execution_id for r in retries):
                     raise ManagedContractUnavailable("The current handoff lacks its owned retry")
                 if self.work.implementation_attempt_adoption(repository, issue, job.upstream_attempt, job.upstream_incarnation) != adoption or self.work.implementation_attempt_adoption(repository, issue, "slot-execution", job.implementation_execution_id) != adoption:
                     raise ManagedContractUnavailable("The current handoff lacks its original pins")
@@ -267,7 +267,22 @@ class ManagedImplementationContracts:
             if job.implementation_target_branch != branch or job.source_ref != f"refs/remotes/origin/{branch}" or not job.publication_remote or not re.fullmatch("[a-f0-9]{40}", job.source_commit) or hashlib.sha256(job.invocation_input.encode()).hexdigest() != job.input_identity:
                 raise ManagedContractUnavailable("The predecessor source is not attributable")
         role = self.ledger_for(repository).get_active(issue, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repository)
-        if role.disposition != WorkflowBindingDisposition.NOT_FOUND or self.work.retained_product_prs(repository, issue):
+        retained = self.work.retained_product_prs(repository, issue)
+        if role.disposition != WorkflowBindingDisposition.NOT_FOUND or retained:
+            binding = role.binding
+            if (
+                not manual_retry
+                and role.disposition is WorkflowBindingDisposition.CONFIRMED
+                and binding
+                and binding.pr_number
+                and binding.members == (issue,)
+                and binding.publication_attempt == evidence[-1].job.job_id
+                and evidence[-1].job.adopted_specification_id == adoption
+                and retained == (binding.pr_number,)
+                and self.work.retained_implementation_binding(repository, binding.pr_number) == binding.binding_id
+            ):
+                # This is the current handoff's own publication. Only suppress a duplicate.
+                return predecessor
             raise ManagedContractUnavailable("Implementation publication requires reconciliation")
         if CloudManager(repository).read_bindings_strict().get(str(issue)) or CloudRunRepository(repository).list_for_issue(issue):
             raise ManagedContractUnavailable("Provider ownership requires reconciliation")

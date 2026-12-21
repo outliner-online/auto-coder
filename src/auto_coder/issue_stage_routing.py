@@ -122,6 +122,10 @@ class ImplementationRetryRequest:
     predecessor_task_id: Optional[str] = None
     predecessor_backend_name: Optional[str] = None
 
+    @property
+    def confirmed_unstarted(self) -> bool:
+        return bool(self.status == "owned" and self.ownership_reference and self.refusal == f"not-started:{self.ownership_reference}")
+
 
 class RetryRequestConflict(ValueError):
     """Raised when a request identity is reused with different inputs."""
@@ -693,13 +697,24 @@ class IssueStageRoutingStore:
                 (repository, target_number, generation),
             )
 
-    def record_implementation_not_started(self, repository: str, target_number: int, generation: str, reason: str) -> None:
+    def record_implementation_not_started(self, repository: str, target_number: int, generation: str, reason: str, *, successor: ImplementationRetryRequest | None = None) -> None:
         """Allow continuation only after a conclusive no-submission disposition.
 
         Historical ownership remains monotonic. Admission consumes this receipt;
         crashes after admission therefore remain fail closed.
         """
         with self._lock, self._connection:
+            if successor is not None:
+                # Keep the ownership tombstone and bind the non-start to this exact acquisition.
+                if (
+                    not successor.ownership_reference
+                    or self._connection.execute(
+                        "UPDATE implementation_retry_requests SET refusal=? WHERE request_id=? AND repository=? AND target_number=? AND generation=? AND attempt_id=? AND status='owned' AND ownership_reference=? AND refusal IS NULL",
+                        (f"not-started:{successor.ownership_reference}", successor.request_id, repository, target_number, generation, successor.attempt_id, successor.ownership_reference),
+                    ).rowcount
+                    != 1
+                ):
+                    raise RetryRequestConflict("The non-start receipt no longer identifies the owned successor")
             self._connection.execute(
                 "INSERT OR REPLACE INTO implementation_unstarted_retries VALUES(?,?,?,?)",
                 (repository, target_number, generation, reason),
