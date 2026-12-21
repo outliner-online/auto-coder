@@ -1432,6 +1432,10 @@ class WorkerSupervisor:
                         result = self.apply(shutdown_operation)
                     state = self.store.read()
                     if self._retired(state.get("worker")):
+                        # The child can exit after apply observed it alive. Reconcile
+                        # the accepted stop against that exit before leaving PID 1.
+                        if state.get("legacy_maintenance") is None and result.get("status") == "DRAINING":
+                            result = self.apply(shutdown_operation)
                         logger.info("Supervisor container shutdown; worker status: {}", result.get("status"))
                         return
                 try:
