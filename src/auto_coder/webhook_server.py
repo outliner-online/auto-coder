@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -17,7 +18,7 @@ from .dashboard_adjudication import init_dashboard_adjudication
 from .decomposition_validation_lifecycle import DECOMPOSITION_FINDINGS_MARKER
 from .entity_invalidation import ISSUE_STABILIZATION_SECONDS, CIWebhookDelivery, issue_stabilization_deadline
 from .execution_trace import EventKind, Outcome, get_trace_collector
-from .github_ci_observer import accept_and_fence_ci_delivery
+from .github_ci_observer import CIDeliveryScope, accept_and_fence_ci_delivery
 from .label_manager import LEGACY_AUTO_CODER_LABEL
 from .logger_config import get_logger
 from .objective_evidence import ObjectiveEvidenceConflict, ObjectiveScopeReceipt
@@ -210,6 +211,31 @@ def _apply_objective_scope_command(engine: AutomationEngine, repository: str, is
         return receipt
 
 
+def _ci_delivery_scope(repository: str, container: Mapping[str, Any]) -> CIDeliveryScope:
+    """Keep usable inbox targets, but flag conflicting or incomplete routing evidence."""
+    sha = container.get("head_sha") or container.get("sha")
+    head_sha = sha.strip() if isinstance(sha, str) and sha.strip() else None
+    ambiguous = not head_sha or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha)
+    if "head_sha" in container and "sha" in container and container["head_sha"] != container["sha"]:
+        ambiguous = True
+
+    numbers: set[int] = set()
+    pull_requests = container.get("pull_requests", [])
+    if not isinstance(pull_requests, list):
+        ambiguous = True
+    else:
+        for item in pull_requests:
+            if not isinstance(item, Mapping) or type(item.get("number")) is not int or item["number"] <= 0:
+                ambiguous = True
+                continue
+            numbers.add(item["number"])
+            if "head" in item:
+                head = item["head"]
+                if not isinstance(head, Mapping) or head.get("sha") != head_sha:
+                    ambiguous = True
+    return CIDeliveryScope(repository, tuple(sorted(numbers)), head_sha, ambiguous)
+
+
 async def process_github_payload(
     event_type: Optional[str],
     payload: Dict[str, Any],
@@ -250,10 +276,9 @@ async def process_github_payload(
         container_name = event_type if event_type in _CI_ACTIONS else None
         container = payload.get(container_name) if container_name else payload
         container = container if isinstance(container, Mapping) else {}
-        pull_requests = container.get("pull_requests", [])
-        numbers = tuple(sorted({item["number"] for item in pull_requests if isinstance(item, Mapping) and isinstance(item.get("number"), int) and not isinstance(item.get("number"), bool) and item["number"] > 0})) if isinstance(pull_requests, list) else ()
-        sha = container.get("head_sha") or container.get("sha")
-        head_sha = sha.strip() if isinstance(sha, str) and sha.strip() else None
+        scope = _ci_delivery_scope(repo_name, container)
+        numbers = scope.numbers
+        head_sha = scope.head_sha
         if not numbers and head_sha is None:
             raise HTTPException(status_code=422, detail="Supported CI delivery requires a PR number or head SHA")
         workflow_id = container.get("workflow_id")
@@ -286,6 +311,7 @@ async def process_github_payload(
                 accept_and_fence_ci_delivery,
                 lambda: engine.invalidations.accept_ci_delivery(delivery),
                 f"webhook:{event_type}",
+                scope,
             )
         except Exception as exc:
             logger.error(f"Failed CI intake repository={repo_name} delivery={delivery_id}: {type(exc).__name__}")
@@ -293,8 +319,8 @@ async def process_github_payload(
         if accepted:
             if head_sha:
                 await asyncio.to_thread(evict_github_ci_cache, head_sha, repo_name)
-            for number in numbers:
-                await asyncio.to_thread(evict_github_entity_cache, repo_name, "pr", number)
+            for target_number in numbers:
+                await asyncio.to_thread(evict_github_entity_cache, repo_name, "pr", target_number)
             wake_event = getattr(engine, "_invalidation_wake_event", None)
             if wake_event is not None:
                 wake_event.set()
