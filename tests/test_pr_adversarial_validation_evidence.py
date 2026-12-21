@@ -886,6 +886,36 @@ def _verification_trace(scenario, fact_key="verification_started"):
     return actions, events, evidence_rows(events)
 
 
+def _probe_status(receipt):
+    """Expose only known states on failure, never arbitrary receipt values."""
+    probe = receipt.get("probe")
+    probe = probe if isinstance(probe, dict) else {}
+    stages = "protocol configuration qualification inputs_unavailable binding_mismatch classification cancelled runtime_unavailable network_unavailable ownership_unavailable limits_unavailable start_unknown not_started execution resource_limit source_after"
+
+    def status(value, allowed):
+        if value is None:
+            return "absent"
+        return value if type(value) is str and value in allowed.split() else "other"
+
+    def flag(value):
+        return value if type(value) is bool else None
+
+    fields = {
+        "probe_present": isinstance(receipt.get("probe"), dict),
+        "verification_phase": status(receipt.get("verification_phase"), "request admission execution evidence_verification adjudication"),
+        "execution_outcome": status(receipt.get("execution_outcome"), "not_started unknown completed timed_out interrupted"),
+        "error_stage": status(receipt.get("error_stage"), stages),
+        "adjudication_status": status(receipt.get("adjudication_status"), "not_requested pending deferred completed failed"),
+        "classification": status(probe.get("classification"), "ALLOW DENY UNCERTAIN ERROR"),
+        "classification_reason": status(probe.get("classification_reason"), "permit policy insufficient uncertain refusal transport protocol configuration"),
+        "non_execution_reason": status(probe.get("non_execution_reason"), stages),
+        **{key: flag(receipt.get(key)) for key in ("started", "completed")},
+        **{key: flag(probe.get(key)) for key in ("preparation_started", "release_attempted", "generated_started", "settled")},
+    }
+    # Pytest abbreviates dictionary assertion messages, hiding later fields.
+    return " ".join(f"{key}={value}" for key, value in fields.items())
+
+
 @pytest.mark.parametrize("kind", ["test", "probe"])
 @pytest.mark.parametrize("failure", ["transport", "malformed"])
 def test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard(tmp_path, monkeypatch, audit_store, kind, failure, request):
@@ -896,7 +926,7 @@ def test_completed_verification_failed_adjudication_reaches_audit_report_and_das
     record, payload = scenario.evidence()
     receipt = record.native_report["verification_execution"]
     assert record.native_verdict in {"ERROR", "BLOCKED"}
-    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
+    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0, _probe_status(receipt) if kind == "probe" and failure == "malformed" else ""
     assert receipt["execution_outcome"] == "completed"
     assert receipt["verification_phase"] == "adjudication" and receipt["adjudication_status"] == "failed"
     assert payload["verification_execution"]["completed"] is True and payload["verification_execution"]["returncode"] == 0
@@ -920,7 +950,7 @@ def test_nonzero_verification_keeps_semantic_decision_separate_in_production_vie
     _actions, events, rows = _verification_trace(scenario)
     record, payload = scenario.evidence()
     receipt = record.native_report["verification_execution"]
-    assert record.native_verdict == "PASS" and record.native_report["findings"] == []
+    assert record.native_verdict == "PASS" and record.native_report["findings"] == [], _probe_status(receipt) if kind == "probe" else ""
     if kind == "probe":
         assert receipt["probe"]["classification"] == "ALLOW"
         assert receipt["probe"]["release_attempted"] is True and receipt["probe"]["settled"] is True
