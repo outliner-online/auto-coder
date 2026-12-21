@@ -17,6 +17,10 @@ from .pr_processing_evidence import record_editing_invocation
 from .pr_repair_dispatch import PRRepairResult, RepairDisposition, RepairFactState
 
 
+class NoCICorrectionRequired(Exception):
+    """The original Cloud thread confirmed that the defect is already fixed."""
+
+
 class ActionResult(Protocol):
     """Narrow view of the existing action/result carrier used by base update."""
 
@@ -78,6 +82,7 @@ class LocalCIRepairResult:
     failure_reason: str = ""
     close_for_quality: bool = False
     repair_result: PRRepairResult | None = None
+    no_change: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,6 +324,9 @@ def execute_correction(
             synchronized=submission.synchronized,
             failure_reason="local CI repair was not synchronized" if submission.synchronized is False else "",
         )
+    except NoCICorrectionRequired:
+        actions.append("NO_CHANGE: the original implementation thread found no correction necessary")
+        return LocalCIRepairResult(tuple(actions), attempt_started=attempt_started, no_change=True)
     except AutoCoderRetryableBackendError:
         raise
     except Exception as exc:

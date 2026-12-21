@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -109,6 +110,29 @@ def correction_origin(job: LocalJobRecord) -> str:
     return origin if origin.startswith("cloud-publication:") else ""
 
 
+def follows_pr_head(job: LocalJobRecord) -> bool:
+    """Only a recorded implementation-thread CI instruction can follow the branch."""
+    return job.kind is LocalJobKind.PR_CI_FAILURE and bool(correction_origin(job))
+
+
+def ci_evidence(repository: str, tested: str, failures: tuple[str, ...]) -> dict[str, object]:
+    """Derive links only from the selected native failure identities."""
+    if not re.fullmatch(r"[0-9a-f]{40}", tested) or not failures:
+        raise ValueError("Missing CI revision or failure")
+    urls = []
+    for failure in failures:
+        run = re.fullmatch(r"workflow:[0-9]+:run:([0-9]+):attempt:([0-9]+|None)", failure)
+        check = re.fullmatch(r"check:[0-9]+:([0-9]+)", failure)
+        if run:
+            attempt = "" if run[2] == "None" else f"/attempts/{run[2]}"
+            urls.append(f"https://github.com/{repository}/actions/runs/{run[1]}{attempt}")
+        elif check:
+            urls.append(f"https://github.com/{repository}/runs/{check[1]}")
+        else:
+            raise ValueError("Invalid native CI failure identity")
+    return {"ci_tested_sha": tested, "failed_ci_urls": urls}
+
+
 def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity, payload: str) -> tuple[str, ...]:
     from .cloud_followup_history import read_history
 
@@ -165,13 +189,13 @@ def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity,
     return ids
 
 
-def confirm_correction(store: CloudProgressStore, identity: CloudInvocationIdentity, before: tuple[str, ...], payload: str, answer: str) -> None:
+def confirm_correction(store: CloudProgressStore, identity: CloudInvocationIdentity, before: tuple[str, ...], payload: str, answer: str, *, ci: bool = False) -> None:
     from .cloud_followup_history import read_history
 
     ids, turn, result = read_history(identity.requested_thread, before=before, expected=payload)
     if ids != (turn, *before) or result.answer != answer or result.refused:
         raise ValueError("Uncertain Cloud PR correction. Do not resend")
-    if answer != "CANNOT_FIX":
+    if answer != "CANNOT_FIX" and not (ci and answer == "NO_CHANGE"):
         CloudDelivery.parse_receipt(answer)
     with store._connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -186,13 +210,14 @@ def confirm_correction(store: CloudProgressStore, identity: CloudInvocationIdent
             raise ValueError("Cloud correction intent changed")
 
 
-def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: int, published: str, head: str) -> None:
+def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: int, published: str, head: str, *, github, ci: bool) -> None:
     """Connect publication to HEAD through the two controller publication journals."""
     from .local_job_workspace_cleanup import authenticated_successful_disposition
     from .local_review_repair import LocalReviewRepairStore, local_review_repair_db_path
     from .pr_correction_job import PRCorrectionJobAdapter
 
     repository = source.repository
+    source_head = published
     advances: dict[str, str] = {}
     for parent, repair in store.repair_push_attempts(repository, number, 250).items():
         claim = store.get_pr_repair_claim(repair.job_id)
@@ -226,5 +251,14 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
         advances[review.head_sha] = review.result_sha
     while published != head and published in advances:
         published = advances.pop(published)
-    if advances or published != head:
+    if published != head and (ci or head in advances.values()):
+        # The PR may have advanced independently since CI ran. Native ancestry
+        # from the initial publication was checked by the caller. Require any
+        # subsequent controller publications to remain on this same history.
+        for tip in (published, *advances.values()):
+            if tip != head and tip != source_head:
+                github.require_pr_publication_descendant_strict(repository, tip, head)
+        for parent in advances:
+            github.require_pr_publication_descendant_strict(repository, source_head, parent)
+    elif advances or published != head:
         raise ValueError("Cloud PR head lacks exact controller publication history")

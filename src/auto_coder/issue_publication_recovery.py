@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Mapping
@@ -166,7 +167,7 @@ def is_local_job_publication_key(attempt: str) -> bool:
     return re.fullmatch(r"[0-9a-f]{64}", attempt) is not None
 
 
-def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, object], github, *, ordinary_cloud: bool = False) -> str | None:
+def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, object], github, *, ordinary_cloud: bool = False, ci: bool = False) -> str | None:
     """Corroborate operator recovery or an explicitly requested controller publication.
 
     A role only locates evidence. Neither caller markers nor an accepted cloud
@@ -248,9 +249,21 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
         raise ValueError("Manual publication has no matching local implementation admission")
     from .managed_implementation_contract import reuse_verified_implementation_artifacts
     from .recovered_family_validation import recovered_publication_family_phase
+    from .specification_repository import specification_pair_identity
 
-    with recovered_publication_family_phase(github, repository, record.target_number) as phase, reuse_verified_implementation_artifacts():
-        contract = current_job_contract(github, record)
+    def published_contract():
+        if not ordinary_cloud:
+            return current_job_contract(github, record)
+        # A settled publication already has an attempt pin. Never re-admit
+        # the source Issue or reconstruct its family to route a PR.
+        contract = contracts.current(repository, record.target_number, expected_adoption_id=record.adopted_specification_id)
+        if specification_pair_identity(contract.adoption.pair) != record.specification_pair_identity or not contracts.dispatch_guard.contract_admission(IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt), record.upstream_incarnation):
+            raise ValueError("Published Cloud implementation attempt changed")
+        return contract
+
+    proof = nullcontext() if ordinary_cloud else recovered_publication_family_phase(github, repository, record.target_number)
+    with proof as phase, reuse_verified_implementation_artifacts():
+        contract = published_contract()
         current = contracts.resolve_pr(repository, number, require_managed=True)
         if current is None or current.adoption != contract.adoption or current.binding != role:
             raise ValueError("Manual publication no longer owns the current managed assignment")
@@ -292,7 +305,7 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
         if observed[0] != expected_head:
             github.require_pr_publication_descendant_strict(repository, expected_head, observed[0])
             origin = "operator-recovery-continuation"
-        if current_job_contract(github, record) != contract or contracts.resolve_pr(repository, number, require_managed=True) != current:
+        if published_contract() != contract or contracts.resolve_pr(repository, number, require_managed=True) != current:
             raise ValueError("Manual publication managed assignment changed during validation")
         if phase is not None:
             phase.confirm()
@@ -327,6 +340,6 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
 
         if admission.provider.casefold() != "codex-exec-cloud" or any(effect is None or store.get_effect_strict(record.job_id, record.execution_incarnation, effect.name) != effect for effect in (push, dispatch, *effects.values())):
             raise ValueError("Cloud publication authority changed")
-        verify_repair_history(store, record, number, expected_head, observed[0])
+        verify_repair_history(store, record, number, expected_head, observed[0], github=github, ci=ci)
         return publication_origin(store, record)
     return f"{origin}:{record.job_id}"

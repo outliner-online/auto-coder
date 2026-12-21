@@ -3295,6 +3295,11 @@ class AutomationEngine:
             return False
         if current == previous or current != identity(candidate.data) or current[0] != repository or current[3] != repository or previous[0] != repository or previous[3] != repository:
             return False
+
+        from .cloud_pr_followup import follows_pr_head
+
+        if current[:2] == previous[:2] and current[3:] == previous[3:] and follows_pr_head(job):
+            return False
         if slots.resolve_owner("pr", metadata, self.github) != owner:
             return False
 
@@ -3360,6 +3365,11 @@ class AutomationEngine:
             current = ((head.get("repo") or {}).get("full_name"), head.get("ref"), head.get("sha"), (base.get("repo") or {}).get("full_name"), base.get("ref"), base.get("sha") or base.get("identity"))
             retained = (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity)
             if not all(current) or not all(retained) or current == retained:
+                return False
+
+            from .cloud_pr_followup import follows_pr_head
+
+            if current[:2] == retained[:2] and current[3:] == retained[3:] and follows_pr_head(job):
                 return False
         except Exception:
             return False

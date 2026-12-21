@@ -3240,6 +3240,10 @@ admission status. The local job runs the synchronous Cloud CLI. Review uses
 Both admissions are deferred pending execution. Lost CI ownership emits a
 deferred reason before dispatch. The generic detail view preserves these facts
 without treating admission as delivery or exposing a thread link.
+For #3374 the same deferred stage covers a CI observation followed by a
+branch advance. The immutable job records the tested SHA and failed CI
+links. The result records the edit base or a `NO_CHANGE` action. Neither
+admission nor that action supplies a passing CI or review event.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py`
 to check both production stage records and subsequent controlled resume calls.

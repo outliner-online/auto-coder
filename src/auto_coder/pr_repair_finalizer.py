@@ -141,6 +141,8 @@ class PRRepairJobFinalizer:
                 if current is None or current.kind not in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT} or current.execution_incarnation != record.execution_incarnation:
                     return self._result(job_id, PRRepairPublicationDisposition.REFUSED, diagnostic="job authority changed before finalization")
                 record = current
+                if record.invocation_outcome is InvocationOutcome.NO_CHANGE and record.kind is LocalJobKind.PR_CI_FAILURE:
+                    return self._finish_terminal(record, PRRepairPublicationDisposition.NO_CHANGE, "original implementation thread reported no change")
                 # A settled replay is deliberately receipt-only: cleanup may
                 # already have removed every Git object in the workspace.
                 if record.state is LocalJobState.SETTLED:
