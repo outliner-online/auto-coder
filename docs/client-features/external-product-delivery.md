@@ -16,6 +16,11 @@ activity or inconclusive evidence requires investigation. The terminal
 receipt uses an `external-delivery:` evidence reference in the existing
 verification ID field. It has no associated controller send or test verdict.
 
+Concurrent recoveries in one worker serialize the first opening of the merge
+operation database. Each recovery still checks the current operation under
+its own SQLite transaction before recording delivery. A dry run does not
+create a missing database.
+
 ## Recover one previously parked work item
 
 Use the reviewed, deployed CLI under the worker's account and state directory.

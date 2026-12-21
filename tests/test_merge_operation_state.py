@@ -808,3 +808,24 @@ def test_same_head_refresh_serializes_read_with_concurrent_reservation(tmp_path,
     assert durable.effect(EffectName.MERGE).state is EffectState.RUNNING
     assert durable.effect(EffectName.MERGE).sender_binding == _binding()
     assert durable.effect(EffectName.MERGE).attempt_id == reserved.attempt_id
+
+
+def test_simultaneous_external_settlements_initialize_one_fresh_store(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "recovery.sqlite3"
+    workers = 8
+    ready = Barrier(workers)
+
+    def inspect(_):
+        store = MergeOperationStore(path)
+        ready.wait(timeout=10)
+        with store.inspect_external(_identity(), fence=True) as operation:
+            return operation
+
+    with ThreadPoolExecutor(workers) as pool:
+        assert list(pool.map(inspect, range(workers))) == [None] * workers
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert connection.execute("SELECT COUNT(*) FROM merge_operations").fetchone() == (0,)

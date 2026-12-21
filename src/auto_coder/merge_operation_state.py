@@ -490,10 +490,20 @@ class MergeOperationStore:
     @contextmanager
     def inspect_external(self, identity: MergeOperationIdentity, *, fence: bool = False):
         """Exclude a concurrent sender during the short local settlement only."""
-        if not fence and not self._db_path.exists():
+        # Two first-time WAL upgrades can collide before SQLite's busy
+        # timeout applies. Share the store's initialization lock, releasing
+        # it before yielding to the separate work-state transaction.
+        with _LOCK:
+            if fence:
+                connection = self._connect()
+            elif self._db_path.exists():
+                connection = sqlite3.connect(self._db_path.absolute().as_uri() + "?mode=ro", uri=True)
+            else:
+                connection = None
+        if connection is None:
             yield None
             return
-        with closing(self._connect() if fence else sqlite3.connect(self._db_path.absolute().as_uri() + "?mode=ro", uri=True)) as connection:
+        with closing(connection):
             connection.execute("BEGIN IMMEDIATE" if fence else "BEGIN")
             yield self._load_operation(connection, identity)
 
