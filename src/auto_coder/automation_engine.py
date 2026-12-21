@@ -5305,6 +5305,10 @@ class AutomationEngine:
                             self._record_pr_capacity_wait(invalidation_claim.identity, Outcome.FAILED, "capacity_wait_persistence_failed")
                             raise
                         deferral_committed = True
+                        # Parking the claim makes overdue CI watches visible again.
+                        # Recompute deadlines without releasing the capacity guard.
+                        if self._invalidation_wake_event is not None:
+                            self._invalidation_wake_event.set()
                         self._record_pr_capacity_wait(invalidation_claim.identity, Outcome.DEFERRED, "implementation_capacity_unavailable")
 
                     if invalidation_claim is not None and not deferral_committed and candidate.type == "pr" and result.outcome is PRProcessingOutcome.DEFERRED and result.retry_not_before is not None:

@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,7 +84,10 @@ def test_failed_transaction_keeps_processing_claim(tmp_path):
 def test_wake_never_shortens_a_result_retry_bound(tmp_path, monkeypatch):
     monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda: 100.0)
     queue = DurableInvalidationQueue(tmp_path / "queue.db")
+    assert queue.ensure_ci_watch(REPO, PR.number, "head", now=100)
     queue.retain_pr_capacity_wait(active(queue), retry_not_before=600)
+    assert queue.promote_due_ci_watches(REPO) == 1
+    assert queue.claim(REPO) is None
     queue.wake_pr_capacity_waiters(REPO)
     assert queue.claim(REPO) is None
     assert queue.seconds_until_next_ready(REPO) == 500
@@ -229,7 +233,9 @@ def test_worker_persistence_failure_keeps_claim_and_reports_no_success(tmp_path,
 
     async def scenario():
         await engine.invalidate_entity(REPO, "pr", 100)
+        engine._invalidation_wake_event = asyncio.Event()
         await asyncio.wait_for(engine._worker_loop(REPO, 0), timeout=2)
+        assert not engine._invalidation_wake_event.is_set()
 
     asyncio.run(scenario())
     assert engine.invalidations.pending_count(REPO) == 1
@@ -281,11 +287,11 @@ def test_woken_worker_rechecks_closed_pr_instead_of_processing_old_snapshot(tmp_
 
 
 @pytest.mark.parametrize(
-    ("current_ci_passes", "current_review_passes"),
-    [(True, True), (False, True), (True, False)],
-    ids=["both-current-head-gates-pass", "current-head-ci-blocks", "current-head-review-blocks"],
+    ("current_ci_passes", "current_review_passes", "missed_rerun"),
+    [(True, True, False), (False, True, False), (True, False, False), (False, True, True)],
+    ids=["both-current-head-gates-pass", "current-head-ci-blocks", "current-head-review-blocks", "missed-same-head-failure"],
 )
-def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_path, monkeypatch, current_ci_passes, current_review_passes):
+def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_path, monkeypatch, current_ci_passes, current_review_passes, missed_rerun):
     """The ordinary merge handoff must use both gates from the head woken from SQLite."""
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "queue.db"))
     monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(tmp_path / "runtime"))
@@ -302,7 +308,10 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
     monkeypatch.setattr(engine, "_refill_normal_implementation_slots", AsyncMock(return_value=True))
 
     old_head, new_head = "a" * 40, "b" * 40
+    if missed_rerun:
+        new_head = old_head
     current_head = [old_head]
+    rerun_failed = False
 
     def metadata(*_args, **_kwargs):
         return {
@@ -342,7 +351,7 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
 
     def list_checks(_owner, _repo, *, ref, **_kwargs):
         ci_heads.append(ref)
-        passes = ref == old_head or current_ci_passes
+        passes = (ref == old_head or current_ci_passes) and not rerun_failed
         return {"check_runs": [{"id": 1 if passes else 2, "name": "PR Tests", "status": "completed", "conclusion": "success" if passes else "failure", "head_sha": ref, "app": {"id": 1}}]}
 
     ci_api = SimpleNamespace(
@@ -371,8 +380,35 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
         raise AssertionError(f"unexpected reviewer request: {method} {path}")
 
     async def scenario():
+        nonlocal rerun_failed
+        queue = engine.invalidations
+        retaining = threading.Event()
+        parked = threading.Event()
+        if missed_rerun:
+            # Let the real scheduler compute its indefinite wait while processing
+            # still hides the sole watch. No webhook or capacity change wakes it.
+            retain = queue.retain_pr_capacity_wait
+            deadline = queue.seconds_until_next_ci
+
+            def hold(claim, retry):
+                assert queue.ensure_ci_watch(REPO, PR.number, old_head, now=0)
+                retaining.set()
+                assert parked.wait(5)
+                return retain(claim, retry)
+
+            def observe_deadline(*args, **kwargs):
+                delay = deadline(*args, **kwargs)
+                if delay is None and queue.seconds_until_next_ready(REPO) is None:
+                    parked.set()
+                return delay
+
+            monkeypatch.setattr(queue, "retain_pr_capacity_wait", hold)
+            monkeypatch.setattr(queue, "seconds_until_next_ci", observe_deadline)
+
         await engine.invalidate_entity(REPO, "pr", PR.number)
         worker = asyncio.create_task(engine._worker_loop(REPO, 0))
+        if missed_rerun:
+            assert await asyncio.to_thread(retaining.wait, 5)
         scheduler = asyncio.create_task(engine._invalidation_loop(REPO))
         observer = asyncio.create_task(engine._capacity_refill_loop(REPO))
         try:
@@ -383,6 +419,20 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
                 await asyncio.sleep(0.005)
             assert row == (1,)
             assert engine.invalidations.claim(REPO) is None
+
+            if missed_rerun:
+                assert parked.is_set()
+                rerun_failed = True
+                for _ in range(400):
+                    watch = queue._connection.execute("SELECT last_attempt_at, next_reconcile_at FROM ci_watches WHERE repository=? AND pr_number=? AND head_sha=?", (REPO, PR.number, old_head)).fetchone()
+                    if watch[0] is not None:
+                        break
+                    await asyncio.sleep(0.005)
+                assert watch[0] is not None and watch[1] == watch[0] + 300
+                assert slots.available_normal_slots() == 0
+                assert queue.claim(REPO) is None and engine.queue.empty()
+                assert queue._connection.execute("SELECT state, capacity_waiting, generation FROM entity_invalidations").fetchall() == [("dirty", 1, 1)]
+                assert not ci_heads and not review_publications and not merge_handoffs
 
             current_head[0] = new_head
             slots.release(occupying)
@@ -425,7 +475,8 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
         asyncio.run(scenario())
 
     assert new_head in ci_heads
-    assert old_head not in ci_heads
+    if not missed_rerun:
+        assert old_head not in ci_heads
     if current_ci_passes:
         run_review.assert_called_once()
         assert review_publications == [(new_head, "APPROVE" if current_review_passes else "COMMENT")]
