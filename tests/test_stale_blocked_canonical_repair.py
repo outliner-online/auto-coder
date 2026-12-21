@@ -60,10 +60,13 @@ def canonical_repair(flow_env, refusal_recovery, raw_review_reader, monkeypatch,
     if hasattr(request, "param"):
         from tests.test_effective_decision_pr_flow import observation_progress_response
 
-        owner = "test-correction" if request.param == "wrong-owner" else "state-update-discard"
+        owner = "test-correction" if request.param in {"wrong-owner", "scoped"} else "state-update-discard"
         outcome = "recovery B" if request.param == "boundary" else "Run the state recovery regression through CI."
         response = observation_progress_response(flow.thread_id, owner, (("B", "VIOLATED", "CI omits the recovery regression.", outcome),))
         _raw["requirement_observations"] = json.loads(response)["requirement_observations"]
+        if request.param == "scoped":
+            finding = _raw["findings"][0]
+            _raw["requirement_observations"] = [dict(finding_ref=finding["finding_identity"], requirement_id=finding["requirement_id"], owner_concern_id=owner, outcome="VIOLATED")]
         flow.model_responses = [json.dumps(_raw)]
     scenario.transport.head = flow.head
     flow.provider = BoundedProvider()
@@ -351,3 +354,30 @@ def test_managed_stale_observation(canonical_repair, case):
     else:
         assert "accepted_handoff" not in events
         assert not flow.provider.delivered_identities
+
+
+@pytest.mark.parametrize("canonical_repair", ["scoped"], indirect=True)
+def test_published_correction_label_is_scoped_to_ordinary_repair(canonical_repair):
+    flow, _, _, invoke = canonical_repair
+    evidence = flow.retained().ordinary_correction
+    review = evidence.restore()
+    (finding,) = review.findings
+    (observation,) = review.requirement_observations
+    assert finding.finding_identity == "state-update-discard"
+    assert finding.correction_identity == observation.owner_concern_id == "test-correction"
+
+    invoke()
+    assert flow.provider.followups == []
+    assert flow.env.ledger.get_repair_bundles_for_pr("https://api.github.com", REPO, flow.pr) == ()
+    _reconstruct_flow_stores(flow)
+    actions = invoke(stale=False, settled=True)
+    assert flow.handoffs == 1, actions
+    (bundle,) = flow.env.ledger.get_repair_bundles_for_pr("https://api.github.com", REPO, flow.pr)
+    (target,) = bundle.blockers
+    (concern,) = target.outstanding_concerns
+    assert concern.concern_id == observation.observation_id
+    assert concern.expected_outcome == observation.expected_correction_outcome
+    _reconstruct_flow_stores(flow)
+    invoke(stale=False)
+    assert flow.handoffs == flow.model_calls == len(flow.reviews) == 1
+    assert flow.retained().ordinary_correction.payload == evidence.payload

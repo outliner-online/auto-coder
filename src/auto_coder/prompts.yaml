@@ -1098,6 +1098,15 @@ pr:
     or close a finding, thread, repair owner, aggregate coverage entry, or PR
     verdict. Legacy requirement-wide prose supplies no observation completion.
 
+    When one fresh DEMONSTRATED finding establishes the whole observation
+    and has a distinct correction_identity, use this compact entry in
+    requirement_observations instead of the full observation object:
+    {"finding_ref":"<finding_identity>","owner_concern_id":"<correction_identity>","requirement_id":"<one implicated requirement ID>","outcome":"VIOLATED"}
+    Supply the evidence and observable correction only in the finding.
+    The controller derives the observation from that finding. Use the full
+    form for independent subconditions, retained evidence and other outcomes.
+    Never reference an unverified suspicion or a different finding's owner.
+
     COUNTEREXAMPLE STANDARD:
     Every blocking finding MUST include a concrete behavioral counterexample in this form:
     Given state S,
