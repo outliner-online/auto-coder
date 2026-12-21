@@ -84,6 +84,18 @@ newer attempt superseded it. Callers may also pass `expected_version` (from
 `current_version`) to any mutating call for optimistic-concurrency fencing;
 a mismatch raises `StaleTransitionError` before any write occurs.
 
+## Pending Strong response
+
+If the final GitHub target read fails after a complete Strong response,
+the producer releases its claim and saves the verdict, provenance and findings
+in the same atomic write. This candidate has no publication, correction or
+merge authority. The next eligible producer can reclaim the original round
+only for the same repository, PR opening, head, base, contract, policy and
+unchanged review state. Repeating the identical ordinary convergence assertion
+preserves the candidate. A competing claim or changed review state invalidates
+it. The producer repeats the strict target check before normal acceptance.
+A failed read can defer the response again without another model invocation.
+
 ## Restart and reopen
 
 All state is written atomically (temp file + `os.replace`) to

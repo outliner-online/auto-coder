@@ -165,7 +165,7 @@ from .pr_repair_guard import (
 )
 from .pr_review_cycle import PHASE_ORDINARY_CLOSURE, PHASE_STRONG_PENDING, VERDICT_FINDINGS, VERDICT_PASS, ClaimContendedError, ContractSnapshot, Finding
 from .pr_review_cycle import FindingDisposition as DurableFindingDisposition
-from .pr_review_cycle import NotApplicableError, RoundProvenance, StaleTransitionError, StrongAuditRound, StrongPolicyIdentity
+from .pr_review_cycle import NotApplicableError, PendingStrongResult, RoundProvenance, StaleTransitionError, StrongAuditRound, StrongPolicyIdentity
 from .pr_review_effects import CONFIRMED, REJECTED, UNCERTAIN, AcceptedReviewPayload, EffectAttempt, EffectOperation, ReviewEffectExecutor, ReviewEffectRepository
 from .pr_review_execution import ReviewExecutionInput, ReviewMode, execute_review
 from .pr_review_resumption import (
@@ -504,6 +504,7 @@ def _execute_pending_strong_audit(
             expected_version=expected_version,
             allow_retry_override=allow_retry_override,
             expected_opening_token=expected_lifecycle_token,
+            resume_candidate=current_target is not None and repo_name == inputs.gate.state.repo_name,
         )
     except ClaimContendedError:
         return False, "another controller owns the live strong-audit claim"
@@ -514,7 +515,29 @@ def _execute_pending_strong_audit(
     except Exception as exc:
         return False, f"strong-audit admission persistence failed: {exc}"
 
+    def finish(candidate: PendingStrongResult, reusable: bool, diagnostic: str = "") -> Tuple[bool, str]:
+        try:
+            current = observe_current_target()
+        except PRAutomationRefused:
+            raise
+        except Exception as exc:
+            if not reusable or not expected_lifecycle_token:
+                raise
+            inputs.gate.state.defer_strong_result(pr_number, claim, expected_lifecycle_token, candidate)
+            return False, f"strong-audit final target check pending: {exc}"
+        if not current:
+            inputs.gate.state.reject_stale_claim(pr_number, claim.claim_id)
+            return False, "strong-audit target changed before result acceptance"
+        if diagnostic or candidate.verdict not in {VERDICT_PASS, VERDICT_FINDINGS}:
+            reason = diagnostic or f"strong reviewer returned {candidate.verdict}"
+            inputs.gate.state.abandon_claim(pr_number, claim.claim_id, reason)
+            return False, reason
+        inputs.gate.state.record_strong_result(pr_number, claim.claim_id, candidate.verdict, candidate.reviewer_provenance, list(candidate.findings))
+        return True, f"accepted {candidate.verdict} from {candidate.reviewer_provenance}; publication remains pending"
+
     try:
+        if claim.candidate is not None:
+            return finish(claim.candidate, True)
         with isolated_pr_head_worktree(repo_name, pr_number, inputs.head_sha) as worktree:
             from .cli_helpers import resolve_adversarial_validation_availability
 
@@ -586,22 +609,16 @@ def _execute_pending_strong_audit(
                     inputs.gate.state.abandon_claim(pr_number, claim.claim_id, reason)
                     return False, reason
                 result = changes.strong_findings
-        # The audit can outlive its admitted target while the reviewer experiments.
-        if not observe_current_target():
-            inputs.gate.state.reject_stale_claim(pr_number, claim.claim_id)
-            return False, "strong-audit target changed before result acceptance"
-        if not result.is_complete or result.verdict not in {VERDICT_PASS, VERDICT_FINDINGS}:
-            reason = result.diagnostic or f"strong reviewer returned {result.verdict}"
-            inputs.gate.state.abandon_claim(pr_number, claim.claim_id, reason)
-            return False, reason
-        inputs.gate.state.record_strong_result(
-            pr_number,
-            claim.claim_id,
-            result.verdict,
-            result.reviewer_provenance,
-            list(result.findings),
+        reusable = (
+            result.is_complete
+            and result.mode == ReviewMode.STRONG_AUDIT
+            and result.round_id == claim.claim_id
+            and result.attempt_id == review_input.attempt_id
+            and result.repository == repo_name == inputs.gate.state.repo_name
+            and result.pr_number == pr_number
+            and (result.head_sha, result.base_sha, result.contract_identity, result.policy_identity) == expected_identity[:4]
         )
-        return True, f"accepted {result.verdict} from {result.reviewer_provenance}; publication remains pending"
+        return finish(PendingStrongResult(result.verdict, result.reviewer_provenance, result.findings), reusable, result.diagnostic)
     except PRAutomationRefused:
         inputs.gate.state.reject_stale_claim(pr_number, claim.claim_id)
         raise

@@ -920,3 +920,89 @@ def test_strong_input_builder_retains_only_explicit_contract_and_all_linked_ids(
 def test_strong_input_builder_refuses_malformed_explicit_contract(build_strong_inputs, requirements):
     with pytest.raises(RuntimeError, match="Requirements section"):
         build_strong_inputs(f"## Requirements\n{requirements}\n")
+
+
+@pytest.mark.parametrize("case", ["resume", "findings", "changed", "changed_head", "changed_policy", "superseded", "corrupt", "incomplete", "retry"])
+def test_final_target_failure_reopens_only_current_strong_result(tmp_path, monkeypatch, case):
+    repository, base, head = _repository(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    inputs = _inputs(tmp_path, base, head)
+    inputs.gate.ordinary_pass(12, head, base, inputs.contract, opening_token="opening")
+    produced = []
+
+    def review(request, *_args):
+        from auto_coder.pr_review_cycle import Finding
+
+        produced.append(request.round_id)
+        findings = ()
+        if case == "findings":
+            findings = (Finding("missing-audit", request.round_id, ("REQ-001",), ("Run the audit.",), "An edited PR passes without review.", "Audit the new head.", "Old result reused.", "contract.txt:1", "review admission", focused_regression_scenario="Change the head and verify a second audit."),)
+        return ReviewExecutionResult(
+            mode=request.mode,
+            round_id=request.round_id,
+            attempt_id=request.attempt_id,
+            head_sha=head,
+            base_sha=base,
+            contract_identity=inputs.contract.identity,
+            policy_identity=inputs.policy.identity,
+            finding_set_revision=0,
+            reviewer_provenance="strong/test",
+            repository=request.repository,
+            pr_number=request.pr_number,
+            verdict="FINDINGS" if findings else "PASS",
+            findings=findings,
+            diagnostic="incomplete" if case == "incomplete" and len(produced) == 1 else "",
+        )
+
+    @contextlib.contextmanager
+    def worktree(*_args, **_kwargs):
+        yield str(repository)
+
+    with (
+        patch("auto_coder.pr_processor.isolated_pr_head_worktree", worktree),
+        patch("auto_coder.cli_helpers.resolve_adversarial_validation_availability", return_value=AdversarialValidationAvailability(backend_manager=MagicMock())),
+        patch("auto_coder.pr_processor.execute_review", side_effect=review),
+    ):
+        observe = MagicMock(side_effect=[(inputs, "opening"), (inputs, "opening"), RuntimeError("GitHub HTTP 503")])
+        accepted, reason = _execute_pending_strong_audit("owner/repo", 12, inputs, current_target=observe, expected_lifecycle_token="opening")
+        assert not accepted and "503" in reason and observe.call_count == 3
+        assert len(produced) == 1
+        reopened = _inputs(tmp_path, base, head)
+        state = reopened.gate.state
+        before = state.snapshot(12)
+        assert not before.strong_rounds and not before.completion and not before.pending_effect and not before.active_claim
+        assert not before.open_findings
+        if case == "corrupt":
+            import json
+
+            data = json.loads(state.storage_path.read_text())
+            data["prs"]["12"]["pending_strong_result"]["verdict"] = "FINDINGS"
+            state.storage_path.write_text(json.dumps(data))
+        if case == "superseded":
+            rival = _inputs(tmp_path, base, head)
+            claimed = rival.gate.state.claim_strong_audit(12, RoundProvenance(head, base), rival.contract, rival.policy)
+            assert claimed.claim_id != produced[0]
+            rival.gate.state.abandon_claim(12, claimed.claim_id)
+        reopened.gate.ordinary_pass(12, head, base, reopened.contract, opening_token="opening")
+        current = MagicMock(return_value=(reopened, "opening"))
+        if case == "retry":
+            failure = MagicMock(side_effect=[(reopened, "opening"), RuntimeError("GitHub HTTP 503")])
+            assert not _execute_pending_strong_audit("owner/repo", 12, reopened, current_target=failure, expected_lifecycle_token="opening")[0]
+            assert not state.snapshot(12).strong_rounds
+            reopened = _inputs(tmp_path, base, head)
+        if case.startswith("changed"):
+            from dataclasses import replace
+
+            changed = replace(reopened, head_sha="b" * 40) if case == "changed_head" else replace(reopened, policy=replace(reopened.policy, protocol_version="v2")) if case == "changed_policy" else reopened
+            current.side_effect = [(reopened, "opening"), (changed, "reopened" if case == "changed" else "opening")]
+        accepted, reason = _execute_pending_strong_audit("owner/repo", 12, reopened, current_target=current, expected_lifecycle_token="opening", expected_version=state.current_version(12))
+        final = _inputs(tmp_path, base, head).gate.state.snapshot(12)
+        if case.startswith("changed"):
+            assert not accepted and not final.strong_rounds and not final.pending_effect and len(produced) == 1
+            return
+        assert accepted and len(final.strong_rounds) == 1 and final.pending_effect, reason
+        assert final.accepted_strong_round.claim_id == produced[-1]
+        assert len(produced) == (1 if case in {"resume", "findings", "retry"} else 2)
+        if case == "findings":
+            assert [item.finding_id for item in final.open_findings] == ["missing-audit"]
+            assert final.completion is None

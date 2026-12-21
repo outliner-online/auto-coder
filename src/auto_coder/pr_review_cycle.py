@@ -25,7 +25,7 @@ import os
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
@@ -205,6 +205,15 @@ class CompletionRecord:
 
 
 @dataclass(frozen=True)
+class PendingStrongResult:
+    """A complete producer response without acceptance or publication authority."""
+
+    verdict: str
+    reviewer_provenance: str
+    findings: Tuple[Finding, ...]
+
+
+@dataclass(frozen=True)
 class ActiveClaim:
     """A fenced, in-progress phase claim (currently only the strong audit)."""
 
@@ -218,6 +227,7 @@ class ActiveClaim:
     owner_id: str
     open_epoch: int
     claimed_at: float = 0.0
+    candidate: Optional[PendingStrongResult] = None
 
 
 @dataclass(frozen=True)
@@ -632,6 +642,7 @@ class PrReviewCycleRepository:
             raise StaleTransitionError(f"Expected transition version {expected_version}, current is {current}")
 
     def _bump(self, pr_state: dict) -> None:
+        pr_state.pop("pending_strong_result", None)
         pr_state["transition_version"] = int(pr_state.get("transition_version", 0)) + 1
 
     @staticmethod
@@ -692,6 +703,9 @@ class PrReviewCycleRepository:
             if pr_state.get("closed"):
                 raise NotApplicableError("Cannot record an ordinary PASS for a closed PR")
             previous = pr_state.get("ordinary_pass")
+            # Reentry reasserts the same ordinary convergence before admission.
+            if pr_state.get("pending_strong_result") and isinstance(previous, dict) and (previous.get("head_sha"), previous.get("base_sha"), previous.get("contract_identity"), previous.get("opening_token")) == (provenance.head_sha, provenance.base_sha, contract.identity, opening_token):
+                return self._snapshot_from_raw(pr_state)
             changed = not isinstance(previous, dict) or (previous.get("head_sha"), previous.get("base_sha"), previous.get("contract_identity")) != (provenance.head_sha, provenance.base_sha, contract.identity)
             if changed:
                 pr_state["completion"] = None
@@ -729,6 +743,26 @@ class PrReviewCycleRepository:
             self._write(state)
             return self._snapshot_from_raw(pr_state)
 
+    def _candidate_digest(self, pr_number: int, pr_state: dict, payload: dict) -> str:
+        authority = {key: value for key, value in pr_state.items() if key != "pending_strong_result"}
+        return _stable_identity(self.repo_name, str(pr_number), json.dumps([authority, payload], sort_keys=True))
+
+    def _resume_candidate(self, pr_number: int, pr_state: dict, target: ActiveClaim, opening: str) -> Optional[ActiveClaim]:
+        raw = pr_state.get("pending_strong_result")
+        if not isinstance(raw, dict) or not opening or raw.get("opening") != opening:
+            return None
+        payload = dict(raw)
+        if payload.pop("digest", None) != self._candidate_digest(pr_number, pr_state, payload):
+            return None
+        try:
+            prior = self._active_claim_from_raw(payload["claim"])
+            if prior is None or (prior.head_sha, prior.base_sha, prior.contract_identity, prior.policy_identity, prior.open_epoch) != (target.head_sha, target.base_sha, target.contract_identity, target.policy_identity, target.open_epoch):
+                return None
+            candidate = PendingStrongResult(payload["verdict"], payload["reviewer_provenance"], tuple(self._finding_from_raw(item) for item in payload["findings"]))
+            return replace(prior, owner_id=self.controller_id, candidate=candidate)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+
     def claim_strong_audit(
         self,
         pr_number: int,
@@ -738,6 +772,7 @@ class PrReviewCycleRepository:
         expected_version: Optional[int] = None,
         allow_retry_override: bool = False,
         expected_opening_token: str = "",
+        resume_candidate: bool = False,
     ) -> ActiveClaim:
         """Atomically claim the strong-audit phase for exactly one H/B/M/P.
 
@@ -825,6 +860,8 @@ class PrReviewCycleRepository:
                 open_epoch=int(pr_state.get("open_epoch", 0)),
                 claimed_at=time.time(),
             )
+            if resume_candidate and existing_raw is None:
+                claim = self._resume_candidate(pr_number, pr_state, claim, expected_opening_token) or claim
             pr_state["active_claim"] = {
                 "claim_id": claim.claim_id,
                 "phase": claim.phase,
@@ -842,12 +879,43 @@ class PrReviewCycleRepository:
                 "open_epoch": claim.open_epoch,
                 "claimed_at": claim.claimed_at,
             }
+            if claim.candidate is not None:
+                pr_state["active_claim"]["resumed_version"] = int(pr_state["transition_version"]) + 1
             pr_state["completion"] = None
             pr_state["retry_not_before"] = 0.0
             pr_state["attempt_error_reason"] = ""
             self._bump(pr_state)
             self._write(state)
             return claim
+
+    def defer_strong_result(self, pr_number: int, claim: ActiveClaim, opening: str, candidate: PendingStrongResult) -> None:
+        """Relinquish execution and checkpoint only the unaccepted response."""
+        if not opening or not candidate.reviewer_provenance.strip() or candidate.verdict not in (VERDICT_PASS, VERDICT_FINDINGS) or bool(candidate.findings) != (candidate.verdict == VERDICT_FINDINGS):
+            raise ValueError("Incomplete Strong response")
+        if len({item.finding_id for item in candidate.findings}) != len(candidate.findings):
+            raise ValueError("Duplicate Strong finding")
+        for item in candidate.findings:
+            self._validate_finding(item)
+            if item.origin_round_id != claim.claim_id:
+                raise ValueError("Wrong Strong finding origin")
+        with self.serialized_transition(), self._locked():
+            state = self._read()
+            pr_state = state["prs"][self._pr_key(pr_number)]
+            active = pr_state.get("active_claim")
+            if (
+                not isinstance(active, dict)
+                or self._active_claim_from_raw(active) != replace(claim, candidate=None)
+                or claim.owner_id != self.controller_id
+                or active.get("resumed_version", claim.based_on_version + 1) != pr_state["transition_version"]
+                or pr_state["ordinary_pass"]["opening_token"] != opening
+            ):
+                raise UnknownClaimError("Strong producer no longer owns this target")
+            pr_state["active_claim"] = None
+            self._bump(pr_state)
+            payload = dict(asdict(candidate), claim=active, opening=opening)
+            payload["digest"] = self._candidate_digest(pr_number, pr_state, payload)
+            pr_state["pending_strong_result"] = payload
+            self._write(state)
 
     def abandon_claim(
         self,
@@ -865,7 +933,7 @@ class PrReviewCycleRepository:
             if not isinstance(pr_state, dict):
                 return
             active_claim = pr_state.get("active_claim")
-            if isinstance(active_claim, dict) and active_claim.get("claim_id") == claim_id:
+            if isinstance(active_claim, dict) and active_claim.get("claim_id") == claim_id and ("resumed_version" not in active_claim or active_claim.get("owner_id") == self.controller_id):
                 self._record_superseding_observation(pr_state, reason)
                 pr_state["active_claim"] = None
                 pr_state["attempt_error_reason"] = reason
@@ -889,7 +957,7 @@ class PrReviewCycleRepository:
             if not isinstance(pr_state, dict):
                 return
             active_claim = pr_state.get("active_claim")
-            if not isinstance(active_claim, dict) or active_claim.get("claim_id") != claim_id:
+            if not isinstance(active_claim, dict) or active_claim.get("claim_id") != claim_id or ("resumed_version" in active_claim and active_claim.get("owner_id") != self.controller_id):
                 return
             history = pr_state.get("wait_history", [])
             if isinstance(history, list) and history and isinstance(history[-1], dict) and not history[-1].get("superseding_observation"):
@@ -933,6 +1001,8 @@ class PrReviewCycleRepository:
             active_claim = pr_state.get("active_claim")
             if not isinstance(active_claim, dict) or active_claim.get("claim_id") != claim_id or active_claim.get("phase") != CLAIM_STRONG_AUDIT:
                 raise UnknownClaimError("Claim is not the currently active strong-audit claim")
+            if active_claim.get("resumed_version", pr_state["transition_version"]) != pr_state["transition_version"]:
+                raise UnknownClaimError("Resumed Strong authority changed")
             if active_claim.get("owner_id") != self.controller_id:
                 raise UnknownClaimError("This controller does not own the active execution claim")
             if int(active_claim.get("open_epoch", -1)) != int(pr_state.get("open_epoch", 0)):
