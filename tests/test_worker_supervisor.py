@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import select
 import signal
 import socket
 import struct
@@ -975,14 +976,87 @@ def _child_pids(pid: int) -> list[int]:
     return result
 
 
+def _verify_container_stop(process: subprocess.Popen[bytes], root: Path, live: dict, incarnation: str, start_result: dict) -> None:
+    terminal = root / "last-terminal.json"
+    journal = root / "supervisor" / "state.json"
+    shutdown_id = "container-shutdown-" + incarnation
+    identity = {key: live[key] for key in ("pid", "start_token", "deployment_generation", "process_run_id")}
+    hold = root / "fixture-hold-terminal-exit"
+    hold.touch()
+    pidfd = os.pidfd_open(live["pid"])
+    try:
+        # Pin the observed lifetime before signaling. Only the kernel can
+        # make this descriptor readable, even if the PID is later reused.
+        stat_fields = Path(f"/proc/{live['pid']}/stat").read_text().rsplit(")", 1)[1].split()
+        assert stat_fields[1] == str(process.pid) and stat_fields[19] == live["start_token"]
+        deadline = time.monotonic() + 10
+
+        def wait_for_marker(name: str) -> None:
+            while not (root / name).exists():
+                assert process.poll() is None and time.monotonic() < deadline, name
+                assert not select.select([pidfd], [], [], 0.02)[0], name
+
+        process.terminate()
+        wait_for_marker("shutdown-returned-draining")
+        wait_for_marker("fixture-draining")
+        draining = json.loads(journal.read_text())
+        operation = draining["operations"][shutdown_id]
+        assert operation["request"] == {"operation_id": shutdown_id, "operation": "REQUEST_GRACEFUL_STOP"}
+        assert operation["result"] == {"status": "DRAINING", "worker": draining["worker"]}
+        assert draining["worker"]["stop_requested"] is True and "stop_signal_pending" not in draining["worker"]
+        assert identity.items() <= draining["worker"].items()
+        assert draining["stop_verified"] is False and not terminal.exists()
+
+        (root / "fixture-release").touch()
+        wait_for_marker("fixture-terminal-exit-held")
+        receipt = json.loads(terminal.read_text())
+        assert receipt["schema_version"] == 1 and receipt["terminal_reason"] == "supervisor SIGTERM"
+        assert receipt["repository"] == "owner/repo" and receipt["channel"] == "beta"
+        assert receipt["deployment_generation"] == live["deployment_generation"]
+        assert receipt["process_run_id"] == live["process_run_id"]
+        assert receipt["lifecycle_state"] == "stopped"
+        assert receipt["is_graceful_ready"] is True and receipt["unsettled_count"] == 0
+        assert not select.select([pidfd], [], [], 0)[0]
+        assert json.loads(journal.read_text()) == draining
+        hold.unlink()
+        assert select.select([pidfd], [], [], max(0, deadline - time.monotonic()))[0] == [pidfd]
+        assert process.poll() is None
+        # Resume the original iteration only after independent exit evidence.
+        assert process.stdin is not None
+        process.stdin.close()
+        assert process.wait(timeout=max(0, deadline - time.monotonic())) == 0
+    finally:
+        os.close(pidfd)
+
+    assert json.loads(terminal.read_text()) == receipt
+    final = json.loads(journal.read_text())
+    assert final["stop_verified"] is True and final["stopped"] is True
+    assert final["worker"] is None and identity.items() <= final["last_worker"].items()
+    assert set(final["operations"]) == {"explicit", shutdown_id}
+    assert final["operations"]["explicit"]["result"] == start_result
+    assert final["operations"][shutdown_id] == {**operation, "result": {"status": "STOPPED"}}
+
+
 @pytest.mark.parametrize("history", ["fresh", "unknown-stop", "prior-worker", "missing", "socket"])
 def test_empty_supervisor_sigterm(tmp_path: Path, history: str, _use_real_commands: None, _use_real_sleep: None) -> None:
     fixture = Path(__file__).resolve().parent / "fixtures" / "supervisor_bridge_worker.py"
     entry = """
 import sys
 from dataclasses import replace
+from pathlib import Path
 from auto_coder.worker_supervisor import SupervisorConfig, WorkerSupervisor
 
+# Suspend scheduling at the real apply return, before the loop's independent
+# retirement check. Never supply a result or change Supervisor state.
+def pause_after_drain(frame, event, result):
+    if event == "return" and frame.f_code is WorkerSupervisor.apply.__code__ and result and result.get("status") == "DRAINING":
+        sys.setprofile(None)
+        Path("shutdown-returned-draining").touch()
+        if sys.stdin.buffer.read(1):
+            raise AssertionError("expected EOF at shutdown barrier")
+
+if sys.argv[2] == "hold":
+    sys.setprofile(pause_after_drain)
 config = replace(SupervisorConfig.environment(), child_command=(sys.executable, sys.argv[1]))
 WorkerSupervisor(config).run()
 """
@@ -1001,7 +1075,8 @@ WorkerSupervisor(config).run()
     journal = tmp_path / "supervisor" / "state.json"
     inspect = {"operation_id": "inspect", "operation": "INSPECT"}
     for attempt in range(2):
-        process = subprocess.Popen([sys.executable, "-c", entry, str(fixture)], cwd=tmp_path, env=environment, start_new_session=True)
+        barrier = attempt == 1 and history == "fresh"
+        process = subprocess.Popen([sys.executable, "-c", entry, str(fixture), "hold" if barrier else "normal"], cwd=tmp_path, env=environment, stdin=subprocess.PIPE if barrier else None, start_new_session=True)
         endpoint = Path(f"/proc/{process.pid}/cwd/supervisor/control.sock")
         try:
             observed = request(endpoint, inspect)
@@ -1073,15 +1148,14 @@ WorkerSupervisor(config).run()
             assert state["operations"]["explicit"]["result"] == result
             assert state["worker"]["pid"] == live["pid"] == pid
             assert state["worker"]["deployment_generation"] == live["deployment_generation"] == worker["deployment_generation"]
-            (tmp_path / "fixture-release").touch()
-            process.terminate()
-            assert process.wait(timeout=10) == 0
-            assert json.loads((tmp_path / "last-terminal.json").read_text())["process_run_id"] == live["process_run_id"]
-            assert json.loads(journal.read_text())["stop_verified"] is True
+            assert state["worker"]["process_run_id"] == live["process_run_id"]
+            _verify_container_stop(process, tmp_path, live, incarnation, result)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
+            if process.stdin is not None:
+                process.stdin.close()
 
 
 def test_pid1_start_on_boot_and_sigterm_drains_child(tmp_path: Path, _use_real_commands: None, _use_real_sleep: None) -> None:
