@@ -127,6 +127,7 @@ def settle_local_review_repair_validation(
     ledger: Optional[RepairAllowanceLedger] = None,
     store: Optional[LocalReviewRepairStore] = None,
     expected_generation_id: Optional[str] = None,
+    external_request_id: str = "",
 ) -> None:
     """Settle only independently adjudicated feedback after the published result."""
     ledger = ledger or RepairAllowanceLedger()
@@ -139,10 +140,19 @@ def settle_local_review_repair_validation(
     store = store or LocalReviewRepairStore(local_review_repair_db_path(repository))
     request = LocalReviewRepairRequest(repository, pr_number, repository, "", head_sha, (), "")
     record = store.get(request, generation.bundle_reference)
-    if record is None or not record.result_sha:
+    if external_request_id:
+        evidence = store.external_evidence(request, record, generation.generation_id) if record and expected_generation_id else None
+        if not evidence or evidence["request"]["request_id"] != external_request_id:
+            raise RuntimeError("External correction evidence changed before settlement")
+        result_sha = head_sha
+    else:
+        result_sha = record.result_sha if record else ""
+    if not result_sha:
         return
-    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", record.result_sha, head_sha], capture_output=True)
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", result_sha, head_sha], capture_output=True)
     if ancestry.returncode != 0:
+        if external_request_id:
+            raise RuntimeError("External correction commit unavailable at settlement")
         return
     covered = tuple(observation for observation in observations if observation.blocker_id in generation.covered_blocker_ids)
     if covered:
@@ -232,6 +242,19 @@ def admit_local_repair_allowance(
 
 def local_review_repair_db_path(repository: str) -> Path:
     return Path.home() / ".auto-coder" / repository / "local_review_repairs.sqlite3"
+
+
+def external_correction_generations(repository: str, pr_number: int) -> tuple[str, ...]:
+    """Locate scoped recovery for markerless PRs without initializing any state."""
+    from contextlib import closing
+
+    path = local_review_repair_db_path(repository)
+    if not path.is_file():
+        return ()
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='external_corrections'").fetchone():
+            return ()
+        return tuple(row[0] for row in db.execute("SELECT generation FROM external_corrections WHERE json_extract(payload,'$.request.pr')=? AND json_extract(payload,'$.request.repository')=?", (pr_number, repository)))
 
 
 class LocalReviewRepairStore:
@@ -455,6 +478,25 @@ class LocalReviewRepairStore:
     def get(self, request: LocalReviewRepairRequest, attempt_id: Optional[str] = None) -> Optional[LocalReviewRepairRecord]:
         with self._connect() as connection:
             return self._get_record(connection, request, attempt_id or request.attempt_id)
+
+    def external_evidence(self, request: LocalReviewRepairRequest, record: LocalReviewRepairRecord, generation: str) -> Optional[dict]:
+        """A separate receipt never supplies publication or implementation authority."""
+        with self._connect() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='external_corrections'").fetchone():
+                return None
+            row = db.execute("SELECT request_id,payload FROM external_corrections WHERE generation=?", (generation,)).fetchone()
+        if not row:
+            return None
+        evidence = json.loads(row[1])
+        spec = evidence["request"]
+        if (
+            (spec["repository"], spec["pr"], spec["generation"], spec["expected_head"], spec["request_id"]) != (request.repository, request.pr_number, generation, request.head_sha, row[0])
+            or (evidence["attempt"], evidence["incarnation"], evidence["job_id"], evidence["baseline"], evidence["branch"]) != (record.attempt_id, record.incarnation, record.local_job_id, record.head_sha, record.head_ref)
+            or record.phase != "terminal_failure"
+            or record.result_sha
+        ):
+            raise RuntimeError("External correction evidence does not match current head and correction owner")
+        return evidence
 
     def retire_unsent_review_output(self, request: LocalReviewRepairRequest, record: LocalReviewRepairRecord, *, legacy_root: Optional[Path] = None) -> bool:
         """Fence a settled legacy review attempt that durably never entered a push."""

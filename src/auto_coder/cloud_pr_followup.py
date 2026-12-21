@@ -275,6 +275,16 @@ def confirm_correction(store: CloudProgressStore, identity: CloudInvocationIdent
             raise ValueError("Cloud correction intent changed")
 
 
+class ControllerHistoryBoundary(ValueError):
+    """All receipts form one chain, but its tip is not the native PR head."""
+
+    def __init__(self, source: LocalJobRecord, tip: str, head: str) -> None:
+        super().__init__("Cloud PR head lacks exact controller publication history")
+        self.source = source
+        self.tip = tip
+        self.head = head
+
+
 def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: int, published: str, head: str, *, github, ci: bool) -> None:
     """Connect publication to HEAD through the two controller publication journals."""
     from .local_job_workspace_cleanup import authenticated_successful_disposition
@@ -325,5 +335,7 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
                 github.require_pr_publication_descendant_strict(repository, tip, head)
         for parent in advances:
             github.require_pr_publication_descendant_strict(repository, source_head, parent)
-    elif advances or published != head:
+    elif advances:
         raise ValueError("Cloud PR head lacks exact controller publication history")
+    elif published != head:
+        raise ControllerHistoryBoundary(source, published, head)

@@ -24,6 +24,7 @@ from .llm_backend_config import get_pr_repair_max_failed_corrections
 from .logger_config import get_logger
 from .pr_repair_guard import check_pr_repair_exhaustion
 from .trace_logger import get_trace_logger
+from .util.gh_cache import GitHubClient
 from .util.github_request_outcome import normalize_api_origin
 
 logger = get_logger(__name__)
@@ -315,3 +316,26 @@ def pr_repair_reconcile_codex_followups(repo: str, pr: int, apply_changes: bool,
         return
     for entry in all_entries:
         click.echo(f"  - {entry.operation_id} (task={entry.task_id}, members={entry.member_count}): " f"proven_not_delivered={entry.proven_not_delivered} applied={entry.applied} " f"evidence={entry.evidence_id or '-'} reason={entry.reason}")
+
+
+@pr_repair_group.command("bind-external")
+@click.option("--repo", required=True)
+@click.option("--pr", type=click.IntRange(min=1), required=True)
+@click.option("--generation", required=True)
+@click.option("--blocker", required=True, help="SHA-256 suffix of the covered local feedback identity.")
+@click.option("--expected-head", required=True)
+@click.option("--request-id", required=True)
+@click.option("--run-id", type=click.IntRange(min=1), required=True)
+@click.option("--apply", is_flag=True, help="Persist evidence for the next scoped verification pass.")
+@click.option("--github-token", envvar="GITHUB_TOKEN", hidden=True)
+def bind_external_command(repo: str, pr: int, generation: str, blocker: str, expected_head: str, request_id: str, run_id: int, apply: bool, github_token: Optional[str]) -> None:
+    """Preview a separately published correction from the target checkout."""
+    from .cli_commands_utils import get_github_token_or_fail
+    from .external_correction import ExternalCorrection, bind_external
+
+    try:
+        client = GitHubClient(token=get_github_token_or_fail(github_token))
+        status, binding = bind_external(client, ExternalCorrection(repo, pr, generation, blocker, expected_head, request_id, run_id), apply)
+        click.echo(json.dumps({"status": status, "evidence": json.loads(binding.payload())}, sort_keys=True))
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc

@@ -1224,6 +1224,8 @@ class AdversarialValidationResult:
     closure_assessment: Optional[ReviewExecutionResult] = None
     closure_assessment_diagnostic: str = ""
     local_repair_generation_id: str = ""
+    external_correction_request_id: str = ""
+    external_correction_source_job: str = ""
     local_repair_verification_pending: bool = False
     unverified_local_repairs: List[UnverifiedLocalRepair] = field(default_factory=list)
     # Diagnostic-only link to the attempt-local response this result was parsed

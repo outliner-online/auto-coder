@@ -264,6 +264,9 @@ continues to scoped verification of only unsettled covered targets. Its
 unverified count, and each unverified target's identity and reason. Incomplete
 verification is `BLOCKED`; publication or settlement failure is `FAILED`, with
 the local route, retained phase and reason visible in the generic detail table.
+For externally bound corrections, the scoped verification detail also shows
+`external_correction_request_id` so operators can match the result to the
+retained binding. The operator command itself has no review outcome.
 The local repair generation revalidation inventory in
 `docs/dashboard-observability.md` records the regression commands; the trace
 schema and renderer remain unchanged.
@@ -436,3 +439,8 @@ or Codex Cloud loses the target before launch. The same tests count actual
 CLI and HTTP entries, verify ordinary submissions and reopen durable retry
 state. See [dashboard observability](../dashboard-observability.md) for the
 runnable command and production events.
+
+On scoped verification of a manually forwarded Cloud head, correlate
+`external_correction_source_job` in the repair delegation facts with
+`verification_source_job` in the operator preview. This identifies the
+prior controller publication. The manual child has no publication receipt.
