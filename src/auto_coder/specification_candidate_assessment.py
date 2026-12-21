@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -156,6 +157,168 @@ def _author_document(intent: CandidateIntent, content: object) -> str:
     return document
 
 
+def _obligations(document: str, issue: int) -> dict[str, str]:
+    manifest = build_normative_issue_manifest(issue, "", _artifact_contract_body(document) or "")
+    return {item.requirement_id: item.text for item in manifest.requirements}
+
+
+def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIssueText, parent: str, proposed: str, head: str, digest: str, runner: Callable[[str], str] | None, owner_constraints: tuple[str, ...]) -> str | None:
+    """Check unpublished bytes in a fresh read-only review, isolated from the repair conversation."""
+    issue = amendment.issue
+    approved = amendment.approved_document
+    baseline = _obligations(approved, issue)
+    revised = _obligations(proposed, issue)
+    previous = _obligations(amendment.adopted_document, issue)
+    if submitted.issue_number != issue or not baseline or not previous or not baseline.keys() <= revised.keys():
+        return None
+    try:
+        source = _sections(submitted.body)
+        parent_sections = _sections(parent)
+        before = _sections(approved)
+        after = _sections(proposed)
+    except ValueError:
+        return None
+    if before.get("objective") != after.get("objective"):
+        return None
+    # The branch identifies the edit, never its authority. Check inherited drift
+    # against the registered baseline too, even when the author left it intact.
+    original = _obligations(submitted.body, issue)
+    current = _obligations(parent, issue)
+    removed = current.keys() - revised.keys()
+    # A current branch can contain unapproved drift. Only a separate audit
+    # may classify it, and never over a known ID or explicit source passage.
+    if not current or removed.intersection(previous) or removed.intersection(original):
+        return None
+    # A prior owner choice can constrain prose or scenarios without naming
+    # IDs. Do not let the reviewer declare such a deletion unauthorized.
+    if removed and owner_constraints:
+        return None
+    changed_ids = sorted(key for key in current.keys() | revised.keys() if current.get(key) != revised.get(key))
+    # No semantic call for a direct restoration of complete typed entries
+    # and their linked scenarios. A partial match always needs review.
+    additions = revised.keys() - baseline.keys()
+    intact = not removed and not owner_constraints and baseline.items() <= revised.items()
+    if intact and additions and not additions.intersection(previous) and all(original.get(key) == revised[key] and revised[key] not in previous.values() for key in additions):
+        scenarios = source.get("acceptance scenarios", "").splitlines()
+        if all(re.fullmatch(r"REQ-[0-9]{3}: .+", line) for line in scenarios):
+            expected = before.get("acceptance scenarios", "").splitlines() + [line for line in scenarios if line.partition(":")[0] in additions]
+            other = (before.keys() | after.keys()) - {"requirements", "acceptance scenarios"}
+            if sorted(after.get("acceptance scenarios", "").splitlines()) == sorted(expected) and all(before.get(key) == after.get(key) for key in other):
+                return "Restored submitted requirements and scenarios: " + ", ".join(sorted(additions))
+    changes: dict[str, str] = {}
+    citations: dict[str, set[str]] = {}
+    # Keep provenance distinct even when two passages have identical text.
+    sources = {f"approved:{key}": text for key, text in baseline.items()}
+    sources.update({f"submitted:{key}": text for key, text in original.items()})
+    instructions: set[str] = set()
+    for section in ("objective", "guidance", "implementation guidance", "initial implementation prompt"):
+        tokens = MarkdownIt("commonmark").parse(source.get(section, ""))
+        ordinal = 0
+        for index, token in enumerate(tokens):
+            if token.type == "inline" and tokens[index - 1].type == "paragraph_open" and not any(child.type == "html_inline" for child in token.children or []):
+                for line in token.content.splitlines():
+                    if line.strip() and line in source[section]:
+                        ordinal += 1
+                        handle = f"submitted:{section.replace(' ', '-')}:{ordinal}"
+                        sources[handle] = line
+                        instructions.add(handle)
+    if removed:
+        boundary = set(sources)
+        protected = set(sources.values()) | set(previous.values())
+        for key in sorted(removed):
+            if current[key] in protected or any(sources[handle] in current[key] for handle in instructions):
+                return None
+            changes[key] = "remove_unsupported"
+            citations[key] = boundary
+    for key, text in revised.items():
+        if baseline.get(key) == text and not (owner_constraints and current.get(key) != text):
+            continue
+        if key in baseline:
+            changes[key] = "equivalent"
+            citations[key] = {f"approved:{key}"}
+        else:
+            if key in previous or text in previous.values():
+                return None
+            changes[key] = "restore"
+            citations[key] = {f"submitted:{key}"} if key in original else instructions
+    for section_index, section in enumerate(sorted((before.keys() | after.keys()) - {"requirements", "objective", "acceptance scenarios"}), 1):
+        if before.get(section) != after.get(section) or (owner_constraints and parent_sections.get(section) != after.get(section)):
+            changes[section] = "preserve"
+            passages = {f"approved:section:{section_index}:{n}": line for n, line in enumerate(before.get(section, "").splitlines(), 1) if line.strip()}
+            sources.update(passages)
+            citations[section] = set(passages)
+
+    # Group acceptance edits by their actual associations. An unrelated
+    # obligation cannot be cited to justify an extra scenario constraint.
+    def scenarios_by_id(sections: dict[str, str]) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = {}
+        for line in sections.get("acceptance scenarios", "").splitlines():
+            for key in re.findall(r"REQ-[0-9]{3}", line.partition(":")[0]):
+                result.setdefault(key, set()).add(line)
+        return result
+
+    old_cases = scenarios_by_id(before)
+    parent_cases = scenarios_by_id(parent_sections)
+    new_cases = scenarios_by_id(after)
+    case_sources = {f"approved:scenario:{n}": line for n, line in enumerate(before.get("acceptance scenarios", "").splitlines(), 1) if line.strip()}
+    sources.update(case_sources)
+    for key in revised:
+        if old_cases.get(key) != new_cases.get(key) or (parent_cases.get(key) and parent_cases[key] != new_cases.get(key)):
+            label = "acceptance " + key
+            changes[label] = "verify"
+            linked = {handle for handle, line in case_sources.items() if line in old_cases.get(key, set())}
+            citations[label] = linked | citations.get(key, {f"approved:{key}"})
+    if not all(citations.values()):
+        return None
+    if not changes:
+        return "Registered obligations restored"
+
+    # Reuse the protected review backend. This call has no repair findings,
+    # advisory comments, model assertions, product tools or writable checkout.
+    data = {
+        "operation": "scope_review",
+        "candidate_head": head,
+        "repair_digest": digest,
+        "registered_amendment": asdict(amendment),
+        "original_submitted_issues": [asdict(submitted)],
+        "parent": parent,
+        "changed_requirement_ids": changed_ids,
+        "owner_constraints": owner_constraints,
+        "proposed": proposed,
+        "changes": changes,
+        "sources": sources,
+        "allowed_sources": {key: sorted(handles) for key, handles in citations.items()},
+    }
+    # The response binds both the repair occurrence and this exact source map.
+    review_digest = hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    data["digest"] = review_digest
+    prompt = render_prompt("specification_candidate.amendment_delta", evidence=json.dumps(data, ensure_ascii=False, sort_keys=True).replace("@", r"\u0040"))
+    if runner and len(prompt.encode()) > _CANDIDATE_PROMPT_MAX_BYTES:
+        return None
+    try:
+        with TemporaryDirectory(prefix="auto-coder-amendment-review-") as directory:
+            token = bind_command_execution_cwd(directory)
+            try:
+                response = runner(prompt) if runner else _model_response(prompt, prompt_argv_max_bytes=_CANDIDATE_PROMPT_MAX_BYTES)
+            finally:
+                reset_command_execution_cwd(token)
+        raw = json.loads(response, object_pairs_hook=_object)
+    except (ValueError, OSError, RuntimeError):
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"digest", "evidence"} or raw["digest"] != review_digest:
+        return None
+    evidence = raw["evidence"]
+    if not isinstance(evidence, dict) or evidence.keys() != changes.keys():
+        return None
+    for key, kind in changes.items():
+        item = evidence[key]
+        if not isinstance(item, dict) or set(item) != {"kind", "citation", "reason"} or item["kind"] != kind:
+            return None
+        if not isinstance(item["citation"], str) or item["citation"] not in sources or item["citation"] not in citations[key] or not isinstance(item["reason"], str) or not item["reason"].strip():
+            return None
+    return response
+
+
 def _document_findings(intent: CandidateIntent, document: str, previous: str | None) -> list[str]:
     issues = []
     try:
@@ -288,7 +451,7 @@ def _parse_assessment(
         needs_scope = operation == "review" and (raw.get("status") == "repair" or (raw.get("status") == "ready" and revised))
         if needs_scope or (operation == "repair" and raw.get("status") == "written"):
             # A generic pass or author response cannot establish preserved intent.
-            # The repair declaration permits publication only. The resulting head
+            # Publication also requires independent scope evidence. The resulting head
             # must independently qualify in a separate review occurrence.
             expected = {"binding_id": amendment.binding_id, "initial_commit": amendment.initial_commit, "candidate_head": candidate_head, "intent": "preserved"}
             if raw.get("amendment_scope") != expected:

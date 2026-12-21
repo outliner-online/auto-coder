@@ -1322,16 +1322,32 @@ async def test_operator_amends_one_adopted_group_member(tmp_path, monkeypatch):
     assert store.work(PRODUCT, 17) == current and unaffected() == original
 
 
-def registered_amendment(tmp_path, monkeypatch, *, documentation=False):
+def registered_amendment(tmp_path, monkeypatch, *, documentation=False, submission="", extra=""):
     env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    env.github.issues[7]["body"] += submission
     if documentation:
         env.github.issues[7]["body"] += "\nDocument the outcome in README.md.\n"
+    if extra == "adopted":
+        answer = env.answer
+
+        def with_ordering(prompt):
+            response = json.loads(answer(prompt))
+            if response["documents"]:
+                response["documents"]["7"]["requirements"].append({"id": "REQ-008", "text": "Retain the original order of results."})
+                response["documents"]["7"]["acceptance_scenarios"].append({"requirement_ids": ["REQ-008"], "text": "Check result order."})
+            return json.dumps(response)
+
+        env.answer = with_ordering
     adopt_standalone(env)
     store = WorkStateStore()
     before = store.work(PRODUCT, 7)
     old = before.adopted
     original = subprocess.check_output(["git", "show", old.commit + ":changes/7.md"], cwd=env.s).decode()
     approved = original.replace("value 7", "value 70").replace("equals 7", "equals 70")
+    if extra == "approved":
+        approved = approved.replace("\n\n## Acceptance Scenarios", "\nREQ-008: Retain the original order of results.\n\n## Acceptance Scenarios").replace("\n\n## Non-goals", "\nREQ-008: Check result order.\n\n## Non-goals")
+    elif extra == "adopted":
+        approved = approved.replace("REQ-008: Retain the original order of results.\n", "").replace("REQ-008: Check result order.\n", "")
     receipt = env.workflow.amend(PRODUCT, 7, "revision", old.commit, before.generation, "owner approval", approved)
     binding = store.specification(receipt.binding_id).binding
     ref = "refs/heads/" + binding.head_ref
@@ -1354,6 +1370,19 @@ def test_revised_amendment(tmp_path, monkeypatch):
         calls.append((data["operation"], head))
         assert data["registered_amendment"]["initial_commit"] == first
         assert data["registered_amendment"]["approved_document"] == approved
+        if data["operation"] == "scope_review":
+            assert data["changes"] == {"REQ-002": "restore", "acceptance REQ-002": "verify"}
+            citation = "submitted:objective:2"
+            assert data["sources"][citation] == "Document the outcome in README.md."
+            return json.dumps(
+                {
+                    "digest": data["digest"],
+                    "evidence": {
+                        "REQ-002": {"kind": "restore", "citation": citation, "reason": "The submitted Objective explicitly requires documenting the outcome in this file."},
+                        "acceptance REQ-002": {"kind": "verify", "citation": citation, "reason": "The check names the approved outcome and the submitted destination only."},
+                    },
+                }
+            )
         response = {"status": "repair", "documents": {}, "findings": ["Restore the submitted documentation obligation"], "choices": [], "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}]}
         if data["operation"] == "repair":
             response.update(
@@ -1419,7 +1448,7 @@ def test_revised_amendment(tmp_path, monkeypatch):
     restarted = AutomationEngine(env.github, env.config)
     asyncio.run(restarted._reconcile_registered_planning_prs(PRODUCT))
     asyncio.run(restarted._advance_registered_specification_merges(PRODUCT))
-    assert calls == [("review", first), ("repair", first), ("review", repaired), ("review", latest)]
+    assert calls == [("review", first), ("repair", first), ("scope_review", first), ("review", repaired), ("review", latest)]
     assert len(env.sends) == 2 and env.sends[-1] == latest and env.planning.creations == 2
     current = WorkStateStore().work(PRODUCT, 7)
     assert current.adopted.commit == env.planning.pulls[62]["merge_commit_sha"] != tip
@@ -1496,3 +1525,355 @@ def test_revised_amendment_requires_current_review_and_integration(tmp_path, mon
         assert adoption.reconcile(binding.binding_id).status == "pending"
     assert store.work(PRODUCT, 7) == pending
     assert store.history(PRODUCT, 7) == (pending.adopted,)
+
+
+@pytest.mark.parametrize("case", ["restore", "policy", "unknown", "scenario", "missing", "stale", "equivalent", "owner", "changed", "resumed", "advisory", "revised", "excluded", "guidance", "paraphrase", "wrong_digest", "wrong_source", "long", "unrelated_handle", "unknown_handle", "stale_map"])
+def test_amendment_repair_authority(tmp_path, monkeypatch, case):
+    from tests.test_specification_candidates import Scenario
+
+    batch = "The system must resolve eligible IDs in a batch."
+    example = "Verify two eligible IDs resolve in one batch."
+    policy = "Attempt each batch once, enforce a configured page limit and reserve shared quota for other producers."
+    submission = f"\n## Requirements\nREQ-002: {batch}\n\n## Acceptance Scenarios\nREQ-002: {example}\n"
+    paraphrases = {
+        "equivalent": ("In outcomes.py, export the number 70 as OUTCOME_7.", "Group eligible identifiers for resolution in one batch."),
+        "paraphrase": ("OUTCOME_7 must be available from outcomes.py and equal 70.", "Resolve all qualifying IDs together as a batch."),
+    }
+    instruction = "Resolve eligible identifiers together in a single batch."
+    handle_cases = ("long", "unrelated_handle", "unknown_handle", "stale_map")
+    if case in handle_cases:
+        instruction = (
+            "When the input to the resolver contains multiple identifiers that are eligible for resolution, "
+            "resolve those identifiers together in a single batch. This grouping applies to all qualifying "
+            "identifiers supplied in the input and means that the resolver processes the eligible identifiers "
+            "collectively instead of resolving each identifier separately."
+        )
+        paraphrases[case] = ("The outcomes.py module exposes OUTCOME_7 as 70.", "Resolve qualifying input IDs together in one batch.")
+    if case in paraphrases or case in ("wrong_digest", "wrong_source"):
+        submission = f"\n## Implementation Guidance\n{instruction}\n"
+    if case == "excluded":
+        submission += f"\n## Non-goals\nREQ-007: {policy}\n"
+    if case == "missing":
+        submission = ""
+    env, store, pending, binding, ref, first, approved = registered_amendment(tmp_path, monkeypatch, submission=submission)
+    old = pending.adopted
+    adopted = subprocess.check_output(["git", "show", old.commit + ":changes/7.md"], cwd=env.s).decode()
+    head = first
+    if case == "revised":
+        head = Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", approved.replace("value 70", "value 700"))
+    initial_sends = list(env.sends)
+    if case == "advisory":
+        env.planning.conversation.append({"id": 70, "body": "Approved. " + policy, "user": {"login": "owner"}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"})
+    calls = []
+    prior_reviews = []
+
+    def dispatch(*args, **kwargs):
+        pytest.fail("An amendment repair must never dispatch implementation")
+
+    monkeypatch.setattr(IssueImplementationService, "execute", dispatch)
+
+    writes = []
+    commit = env.planning.graphql_query
+
+    def write(query, variables, **kwargs):
+        writes.append(variables["input"])
+        return commit(query, variables, **kwargs)
+
+    monkeypatch.setattr(env.planning, "graphql_query", write)
+
+    def answer(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        calls.append(data["operation"])
+        assert data["candidate_head"] == head
+        assert data["original_submitted_issues"] == env.prompts[0]["original_submitted_issues"]
+        assert data["original_submitted_issues"][0]["body"] == "\n## Objective\nDeliver outcome 7.\n" + submission
+        assert data["registered_amendment"] == {
+            "binding_id": binding.binding_id,
+            "publication_attempt": binding.publication_attempt,
+            "issue": 7,
+            "adoption_id": old.adoption_id,
+            "adopted_commit": old.commit,
+            "adopted_document": adopted,
+            "initial_commit": first,
+            "approved_document": approved,
+        }
+        if data["operation"] == "scope_review":
+            assert data["parent"] == git(env.s, "show", head + ":changes/7.md") + "\n"
+            assert "findings" not in data and "owner_selection" not in data
+            if case == "policy":
+                # A complete-looking review misuses the batch obligation for a different ID.
+                assert data["changed_requirement_ids"] == ["REQ-002", "REQ-007"]
+                assert policy in data["proposed"]
+                assert data["sources"]["submitted:REQ-002"] == batch
+                assert "submitted:REQ-002" not in data["allowed_sources"]["REQ-007"]
+                return json.dumps(
+                    {
+                        "digest": data["digest"],
+                        "evidence": {
+                            "REQ-002": {"kind": "restore", "citation": "submitted:REQ-002", "reason": "Restore the original batch resolution."},
+                            "REQ-007": {"kind": "restore", "citation": "submitted:REQ-002", "reason": "Use limits to make batches efficient."},
+                            "acceptance REQ-007": {"kind": "verify", "citation": "submitted:objective:1", "reason": "Check the proposed limits."},
+                            "acceptance REQ-002": {"kind": "verify", "citation": "submitted:REQ-002", "reason": "Exercise the grouped work."},
+                        },
+                    }
+                )
+            if case not in (*paraphrases, "wrong_digest", "wrong_source"):
+                # A generic verdict from a separate invocation is insufficient.
+                return json.dumps({"digest": data["digest"], "intent": "preserved"})
+            handle = "submitted:implementation-guidance:1"
+            assert data["sources"][handle] == instruction
+            assert handle in data["allowed_sources"]["REQ-002"]
+            citation = handle
+            if case == "wrong_source":
+                citation = policy
+            if case == "unrelated_handle":
+                citation = "approved:REQ-001"
+                assert citation in data["sources"] and citation in data["allowed_sources"]["REQ-001"]
+                assert citation not in data["allowed_sources"]["REQ-002"]
+            if case == "unknown_handle":
+                citation = "submitted:implementation-guidance:999"
+                assert citation not in data["sources"]
+            evidence = {
+                "REQ-002": {"kind": "restore", "citation": citation, "reason": "The submitted instruction requires resolving the eligible set together without imposing a scheduling limit."},
+                "acceptance REQ-002": {"kind": "verify", "citation": "submitted:implementation-guidance:1", "reason": "The two IDs witness the submitted grouping and the import checks the same exported value."},
+            }
+            if case in paraphrases:
+                assert all(text in data["proposed"] for text in paraphrases[case])
+                assert data["sources"]["approved:section:1:1"] == CONTENT["implementation_guidance"]
+                assert data["sources"]["approved:scenario:1"] == "REQ-001: Import outcomes and check OUTCOME_7 equals 70."
+                evidence["acceptance REQ-001"] = {"kind": "verify", "citation": "approved:scenario:1", "reason": "Import and compare the same constant."}
+                evidence["REQ-001"] = {"kind": "equivalent", "citation": "approved:REQ-001", "reason": "Both require precisely the same module, public name and numeric value."}
+                evidence["initial implementation prompt"] = {"kind": "preserve", "citation": "approved:section:1:1", "reason": "The same cancellation path and retry input are inspected."}
+            assert set(data["changes"]) == set(evidence)
+            digest = "0" * 64 if case == "wrong_digest" else data["digest"]
+            if case == "stale_map":
+                assert digest != data["repair_digest"]
+                if not prior_reviews:
+                    prior_reviews.append(data)
+                    return json.dumps({"digest": digest, "evidence": {}})
+                prior = prior_reviews[0]
+                assert data["proposed"] != prior["proposed"] and data["sources"] == prior["sources"]
+                assert data["allowed_sources"] == prior["allowed_sources"] and digest != prior["digest"]
+                digest = prior["digest"]
+            response_text = json.dumps({"digest": digest, "evidence": evidence})
+            if case in handle_cases:
+                assert len(instruction) > 300 and instruction not in response_text
+                assert all(len(item["citation"]) < 40 for item in evidence.values())
+            return response_text
+        response = {
+            "status": "repair",
+            "documents": {},
+            "findings": [batch, policy] if case == "policy" else [batch],
+            "choices": [],
+            "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}],
+            "amendment_scope": {"binding_id": binding.binding_id, "initial_commit": first, "candidate_head": head, "intent": "preserved"},
+        }
+        if data["operation"] == "repair":
+            requirements = [{"id": "REQ-001", "text": "Expose OUTCOME_7 with value 70 in outcomes.py."}, {"id": "REQ-002", "text": batch}]
+            scenarios = [{"requirement_ids": ["REQ-001"], "text": "Import outcomes and check OUTCOME_7 equals 70."}, {"requirement_ids": ["REQ-002"], "text": example}]
+            if case in ("policy", "owner", "changed", "advisory", "excluded"):
+                requirements.append({"id": "REQ-007", "text": policy})
+                scenarios.append({"requirement_ids": ["REQ-007"], "text": "Check the reserved quota."})
+                if case == "changed" and data["owner_selection"]:
+                    requirements[-1]["text"] += " Discard old results."
+            if case == "unknown":
+                requirements[0]["text"] += " Archive resolved identifiers nightly."
+            if case == "scenario":
+                scenarios[1]["text"] += " " + policy
+            if case in paraphrases:
+                requirements[0]["text"], requirements[1]["text"] = paraphrases[case]
+                scenarios[0]["text"] = "Import OUTCOME_7 from outcomes and compare it with 70."
+                scenarios[1]["text"] = "Given two qualifying identifiers, observe both resolved together."
+                if case == "stale_map" and prior_reviews:
+                    scenarios[1]["text"] = "Resolve two eligible identifiers and observe a single batch."
+            if case == "stale":
+                Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", approved + "\n")
+            content = {**CONTENT, "requirements": requirements, "acceptance_scenarios": scenarios}
+            if case in paraphrases:
+                content["implementation_guidance"] = "In jobs.py extend cancellation handling, then inspect the input on retry."
+            if case == "guidance":
+                content["implementation_guidance"] += " " + policy
+            response.update(status="written", findings=[], documents={"7": content})
+        return json.dumps(response)
+
+    env.answer = answer
+
+    async def assess():
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        observation = next(row for row in env.engine.current_planning_pr_observations(PRODUCT, "specification") if row.binding_id == binding.binding_id)
+        return await env.candidates(env.github, PAIR).assess(env.engine, observation)
+
+    service = env.candidates(env.github, PAIR)
+    if case == "resumed":
+        review = asyncio.run(service._refresh(env.engine, binding.binding_id))
+        unsupported = approved.replace("in outcomes.py.", "in outcomes.py. " + policy)
+        assert service.state.record_repair(review.ticket, "Legacy repair", {7: unsupported}, family=review.work.family.receipt({}))
+        assert asyncio.run(assess()).status == "blocked"
+        assert calls == [] and writes == [] and env.sends == initial_sends
+        assert store.work(PRODUCT, 7) == pending and git(env.s, "rev-parse", ref) == first
+        return
+
+    result = asyncio.run(assess())
+    expected_calls = ["review", "repair"]
+    if case not in ("restore", "revised", "stale"):
+        expected_calls.append("scope_review")
+    assert calls == expected_calls
+    assert store.work(PRODUCT, 7) == pending and env.sends == initial_sends
+    assert env.planning.creations == 2 and binding.pr_number == 62
+    assert not env.engine.issue_stage_routing.pending(PRODUCT, "implementation")
+    if case == "stale_map":
+        assert result.status == "decision_required" and writes == []
+        assert asyncio.run(service.choose(env.engine, result.ticket, result.options[0], "authenticated-owner:keep"))
+        result = asyncio.run(assess())
+        assert calls == expected_calls * 2
+        assert store.work(PRODUCT, 7) == pending and env.sends == initial_sends
+    if case in ("owner", "changed"):
+        assert result.status == "decision_required" and writes == []
+        assert policy in result.options[1]
+        assert asyncio.run(service.choose(env.engine, result.ticket, result.options[1], "authenticated-owner:12"))
+        result = asyncio.run(assess())
+        assert calls == expected_calls + (["review", "repair"] if case == "owner" else expected_calls)
+        assert store.work(PRODUCT, 7) == pending and env.sends == initial_sends
+    if case in ("restore", "owner", "revised", "equivalent", "paraphrase", "long"):
+        assert result.status == "repaired", result.detail
+        assert len(writes) == 1
+        assert writes[0]["branch"] == {"repositoryNameWithOwner": SPEC, "branchName": binding.head_ref}
+        assert writes[0]["expectedHeadOid"] == head
+        assert [item["path"] for item in writes[0]["fileChanges"]["additions"]] == ["changes/7.md"]
+        assert git(env.s, "rev-parse", ref + "^") == head
+        published = git(env.s, "show", ref + ":changes/7.md")
+        assert all(text in published for text in paraphrases.get(case, ("value 70 in outcomes.py.", batch)))
+        assert (policy in published) == (case == "owner")
+    else:
+        assert writes == []
+        assert result.status == ("deferred" if case == "stale" else "decision_required")
+        if case != "stale":
+            assert service.state.pending_repair(result.ticket) is None
+            assert git(env.s, "rev-parse", ref) == first
+
+
+@pytest.mark.parametrize("case", ["remove", "mixed", "renumber", "approved", "adopted", "original", "guidance", "owner", "incomplete", "stale", "unregistered"])
+def test_amendment_drift_recovery(tmp_path, monkeypatch, case):
+    from tests.test_specification_candidates import Scenario
+
+    instruction = "Resolve eligible identifiers together in a single batch."
+    batch = "Group qualifying IDs for resolution in one batch."
+    submission = f"\n## Implementation Guidance\n{instruction}\n"
+    extra = "Retain the original order of results."
+    if case == "original":
+        submission = f"\n## Requirements\nREQ-008: {extra}\n" + submission
+    if case == "guidance":
+        submission += extra + "\n"
+    env, store, pending, binding, ref, first, approved = registered_amendment(tmp_path, monkeypatch, submission=submission, extra=case if case in ("approved", "adopted") else "")
+    old = pending.adopted
+    adopted = subprocess.check_output(["git", "show", old.commit + ":changes/7.md"], cwd=env.s).decode()
+    batch_id = "REQ-007" if case == "mixed" else "REQ-002"
+    drift = {
+        "REQ-007": (instruction + " " if case in ("mixed", "renumber") else "") + "Attempt each batch once and enforce a page limit.",
+        "REQ-009": "Limit calls per decision and reserve shared quota for other producers.",
+        "REQ-010": "Add automated tests for the quota reservation.",
+    }
+    if case in ("original", "guidance", "adopted", "owner"):
+        drift["REQ-008"] = extra if case == "guidance" else "Return results in input order."
+    parent = approved.replace("\n\n## Acceptance Scenarios", "".join(f"\n{k}: {v}" for k, v in drift.items()) + "\n\n## Acceptance Scenarios")
+    parent = parent.replace("\n\n## Non-goals", "".join(f"\n{k}: Check {v}" for k, v in drift.items()) + "\n\n## Non-goals")
+    if case == "unregistered":
+        git(env.s, "update-ref", ref, old.commit, first)
+    head = Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", parent)
+    assert git(env.s, "rev-parse", head + "^") == (old.commit if case == "unregistered" else first)
+    writes = []
+    calls = []
+    sends = list(env.sends)
+    commit = env.planning.graphql_query
+
+    def write(query, variables, **kwargs):
+        writes.append(variables["input"])
+        return commit(query, variables, **kwargs)
+
+    monkeypatch.setattr(env.planning, "graphql_query", write)
+    monkeypatch.setattr(IssueImplementationService, "execute", lambda *args, **kwargs: pytest.fail("Unexpected implementation dispatch"))
+
+    def answer(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        assert data["candidate_head"] == head and data["original_submitted_issues"] == env.prompts[0]["original_submitted_issues"]
+        assert data["registered_amendment"] == {"binding_id": binding.binding_id, "publication_attempt": binding.publication_attempt, "issue": 7, "adoption_id": old.adoption_id, "adopted_commit": old.commit, "adopted_document": adopted, "initial_commit": first, "approved_document": approved}
+        calls.append(data["operation"])
+        if data["operation"] == "scope_review":
+            assert data["parent"] == parent
+            assert batch in data["proposed"]
+            assert data["changed_requirement_ids"] == sorted(set(drift) | {batch_id})
+            evidence = {
+                batch_id: {"kind": "restore", "citation": "submitted:implementation-guidance:1", "reason": "Resolve all eligible IDs together without imposing producer policies."},
+                "acceptance " + batch_id: {"kind": "verify", "citation": "submitted:implementation-guidance:1", "reason": "Two input IDs demonstrate the original grouping."},
+            }
+            for key in drift.keys() - {batch_id}:
+                evidence[key] = {"kind": "remove_unsupported", "citation": "submitted:implementation-guidance:1", "reason": f"The submitted grouping does not require {drift[key]} Its check only enforces that extra policy."}
+            assert data["changes"] == {key: item["kind"] for key, item in evidence.items()}
+            if case == "incomplete":
+                evidence.pop("REQ-010")
+            if case == "stale":
+                Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", parent + "\n")
+            return json.dumps({"digest": data["digest"], "evidence": evidence})
+        response = {
+            "status": "repair",
+            "findings": ["Restore grouping and remove unsupported additions."],
+            "documents": {},
+            "choices": [],
+            "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}],
+            "amendment_scope": {"binding_id": binding.binding_id, "initial_commit": first, "candidate_head": head, "intent": "preserved"},
+        }
+        if data["operation"] == "repair":
+            response.update(
+                status="written",
+                findings=[],
+                documents={
+                    "7": {
+                        **CONTENT,
+                        "requirements": [{"id": "REQ-001", "text": "Expose OUTCOME_7 with value 70 in outcomes.py."}, {"id": batch_id, "text": batch}],
+                        "acceptance_scenarios": [{"requirement_ids": ["REQ-001"], "text": "Import outcomes and check OUTCOME_7 equals 70."}, {"requirement_ids": [batch_id], "text": "Resolve two eligible IDs together."}],
+                    }
+                },
+            )
+        return json.dumps(response)
+
+    env.answer = answer
+
+    async def assess():
+        service = env.candidates(env.github, PAIR)
+        if case == "owner":
+            review = await service._refresh(env.engine, binding.binding_id)
+            option = "Retain ordering — " + extra
+            assert service.state.record(review.ticket, "choice", "Choose ordering", options=(option, "Permit arbitrary order"), family=review.work.family.receipt({}))
+            assert await service.choose(env.engine, review.ticket, option, "authenticated-owner:ordering")
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        observation = next(row for row in env.engine.current_planning_pr_observations(PRODUCT, "specification") if row.binding_id == binding.binding_id)
+        return await service.assess(env.engine, observation)
+
+    result = asyncio.run(assess())
+    assert env.planning.creations == 2 and binding.pr_number == 62
+    assert env.sends == sends and store.work(PRODUCT, 7) == pending
+    assert not env.engine.issue_stage_routing.pending(PRODUCT, "implementation")
+    if case == "unregistered":
+        assert calls == [] and writes == []
+        assert result.status == "deferred" and "publication evidence" in result.detail
+        assert git(env.s, "rev-parse", ref) == head
+        return
+    assert calls == (["review", "repair", "scope_review"] if case in ("remove", "mixed", "incomplete", "stale") else ["review", "repair"])
+    if case in ("remove", "mixed"):
+        assert result.status == "repaired", result.detail
+        assert len(writes) == 1
+        assert writes[0]["branch"] == {"repositoryNameWithOwner": SPEC, "branchName": binding.head_ref}
+        assert writes[0]["expectedHeadOid"] == head and git(env.s, "rev-parse", ref + "^") == head
+        assert [entry["path"] for entry in writes[0]["fileChanges"]["additions"]] == ["changes/7.md"]
+        published = git(env.s, "show", ref + ":changes/7.md")
+        assert f"{batch_id}: {batch}" in published and f"{batch_id}: Resolve two eligible IDs together." in published
+        assert all(key not in published for key in drift.keys() - {batch_id})
+        assert "page limit" not in published and "quota" not in published
+    else:
+        assert writes == []
+        assert result.status == ("deferred" if case == "stale" else "decision_required")
+        if case != "stale":
+            service = env.candidates(env.github, PAIR)
+            assert service.state.pending_repair(result.ticket) is None
+            assert not asyncio.run(service.choose(env.engine, result.ticket, "Approve everything", "unoffered"))
+            assert git(env.s, "rev-parse", ref) == head

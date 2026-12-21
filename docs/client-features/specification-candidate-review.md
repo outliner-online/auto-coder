@@ -249,6 +249,51 @@ judgment belongs to independent review. If the evidence leaves material
 alternatives or a change requires additional authorization, request an owner
 decision. A generic pass cannot approve a changed document.
 
+For a registered amendment the controller compares the proposed obligations
+by stable ID against the reviewed parent and immutable approved document.
+It checks prior adoption for retired IDs. Direct restoration of approved
+content or intact submitted requirements with their associated scenarios
+needs no additional assessment.
+
+An unadopted parent can contain drift. A repair may remove unsupported
+requirements and their checks on that PR. Each removal requires independent
+review against the immutable sources, including a citation establishing the
+scope boundary and an explanation covering the removed scenarios. An ID
+missing from the approved amendment alone proves nothing. Adopted, approved
+and original IDs remain protected. A prior owner choice that may constrain
+a deletion requires an explicit decision. For a mixed entry, keep its ID,
+authorized behavior and linked coverage while removing unsupported clauses.
+
+For changes needing semantic judgment, one read-only review examines the proposed
+bytes before publication. It receives the original submission, prior adoption,
+approved amendment, parent and proposed text in isolation from findings,
+comments and author assertions. It must explain each changed requirement
+and affected section and cite a short controller-issued source handle.
+The reviewer sees the immutable passages and the allowed handles for each
+change. Numbered obligations use their source and stable ID. Other entries
+use numbered passages within their source. The reviewer explains the
+comparison without transcribing those passages. The controller checks that
+each handle exists and belongs to that specific change. The review digest
+binds the source map, permitted handles and exact repair inputs. A handle
+alone cannot establish semantic equivalence. Equivalent
+wording can change substantially. A missing obligation may come from an
+explicit instruction in submitted guidance. A reviewer preference cannot
+supply that instruction. The controller checks coverage, citation provenance
+and the digest binding the exact inputs and proposed document. Semantic
+judgment belongs to the independent reviewer. A malformed or inconclusive
+review cannot authorize publication.
+
+The controller stores the evidence atomically with the repair and checks its
+digest on publication and recovery. Recovery reuses that review only for
+the same occurrence and bytes. A scope assessment confers no merge authority.
+
+An unclassified change goes to the existing owner choice intake. The proposal
+contains the exact rendered document. Only an authenticated choice of that
+proposal can authorize those bytes on that occurrence. Changing the proposal
+requires a new decision. The controller retains the link to the choice across
+its own pinned finding. A saved repair without sufficient evidence stays
+blocked. An owner choice permits publication for fresh review only.
+
 A repair can resume from the exact saved payload for the current ticket.
 Publication uses the reviewed parent as the expected head. Every new head
 requires fresh review, including after an earlier pass. Only the current

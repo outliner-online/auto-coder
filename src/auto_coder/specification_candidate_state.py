@@ -8,7 +8,7 @@ import re
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -110,6 +110,9 @@ class CandidateStore:
                 );
                 CREATE TABLE IF NOT EXISTS candidate_repairs (
                     generation INTEGER PRIMARY KEY REFERENCES occurrences(generation), documents TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS amendment_repair_reviews (
+                    generation INTEGER PRIMARY KEY REFERENCES candidate_repairs(generation), digest TEXT NOT NULL, evidence TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS draft_choices (
                     generation INTEGER PRIMARY KEY, pair TEXT NOT NULL, attempt TEXT NOT NULL, context TEXT NOT NULL,
@@ -242,7 +245,7 @@ class CandidateStore:
             db.execute("UPDATE occurrences SET status = ?, findings = ?, options = ? WHERE generation = ?", (status, findings, encoded, ticket.generation))
             return True
 
-    def record_repair(self, ticket: CandidateTicket, findings: str, docs: dict[int, str], *, family: CandidateFamilyReceipt | None = None) -> bool:
+    def record_repair(self, ticket: CandidateTicket, findings: str, docs: dict[int, str], *, scope_review: tuple[str, str] | None = None, decision: CandidateTicket | None = None, family: CandidateFamilyReceipt | None = None) -> bool:
         """Commit the repair verdict with the exact bytes to be sent for every member."""
         expected = {number for number, _, _ in ticket.identity.members}
         if not findings.strip() or set(docs) != expected or not all(type(number) is int and isinstance(document, str) and document.strip() for number, document in docs.items()):
@@ -258,10 +261,35 @@ class CandidateStore:
                 return bool(payload and payload["documents"] == encoded and row["findings"] == findings)
             if row["status"] not in (None, "chosen"):
                 return False
+            if decision and decision != ticket:
+                # The controller's own finding can advance the delivery after an
+                # authenticated choice. Link only that immediately preceding occurrence.
+                prior = db.execute("SELECT * FROM occurrences WHERE binding = ? AND generation < ? ORDER BY generation DESC LIMIT 1", (ticket.identity.binding_id, ticket.generation)).fetchone()
+                expected_identity = replace(decision.identity, delivery_id=ticket.identity.delivery_id, observation_revision=ticket.identity.observation_revision)
+                if expected_identity != ticket.identity or not self._matches(prior, decision) or prior["status"] != "chosen":
+                    return False
+                db.execute("UPDATE occurrences SET predecessor = ? WHERE generation = ?", (decision.generation, ticket.generation))
             self._retain_family(db, ticket, "repair", family)
             db.execute("UPDATE occurrences SET status = 'repair', findings = ? WHERE generation = ?", (findings, ticket.generation))
             db.execute("INSERT INTO candidate_repairs(generation, documents) VALUES (?, ?)", (ticket.generation, encoded))
+            if scope_review:
+                db.execute("INSERT INTO amendment_repair_reviews VALUES (?,?,?)", (ticket.generation, *scope_review))
             return True
+
+    def reviewed_repair(self, ticket: CandidateTicket, digest: str) -> bool:
+        with self._transaction() as db:
+            row = db.execute("SELECT evidence FROM amendment_repair_reviews WHERE generation = ? AND digest = ?", (ticket.generation, digest)).fetchone()
+            return bool(row and row["evidence"] and self._matches(self._current(db, ticket.identity.binding_id), ticket))
+
+    def repair_choice(self, ticket: CandidateTicket) -> Optional[CandidateChoice]:
+        """Read only the authenticated decision linked when this repair was recorded."""
+        with self._transaction() as db:
+            row = self._current(db, ticket.identity.binding_id)
+            if row is None or not self._matches(row, ticket) or row["status"] != "repair":
+                return None
+            if not row["source"]:
+                row = db.execute("SELECT * FROM occurrences WHERE generation = ? AND binding = ? AND status = 'chosen'", (row["predecessor"], ticket.identity.binding_id)).fetchone()
+            return CandidateChoice(row["selected"], row["source"]) if row and row["source"] else None
 
     def pending_repair(self, ticket: CandidateTicket) -> Optional[tuple[str, dict[int, str]]]:
         """Recover the original repair only while its exact reviewed occurrence is current."""
