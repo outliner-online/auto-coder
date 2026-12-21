@@ -97,6 +97,9 @@ class CandidateStore:
                     pair TEXT NOT NULL, attempt TEXT NOT NULL, members TEXT NOT NULL, product_sha TEXT NOT NULL,
                     PRIMARY KEY (pair, attempt)
                 );
+                CREATE TABLE IF NOT EXISTS amendment_publications (
+                    binding TEXT PRIMARY KEY, initial_commit TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS occurrences (
                     generation INTEGER PRIMARY KEY, binding TEXT NOT NULL, identity TEXT, delivery TEXT,
                     status TEXT, findings TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '[]',
@@ -124,6 +127,16 @@ class CandidateStore:
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
+
+    def bind_amendment(self, binding_id: str, initial_commit: str) -> None:
+        """Retain the initial revision across repairs, concurrent readers and restarts."""
+        if not binding_id or not _COMMIT.fullmatch(initial_commit):
+            raise ValueError("Incomplete amendment publication identity")
+        with self._transaction(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO amendment_publications VALUES (?, ?)", (binding_id, initial_commit))
+            row = db.execute("SELECT initial_commit FROM amendment_publications WHERE binding = ?", (binding_id,)).fetchone()
+            if row["initial_commit"] != initial_commit:
+                raise ValueError("Initial amendment publication changed")
 
     def bind_source(self, pair_identity: str, attempt: str, members: tuple[int, ...], product_sha: str) -> None:
         """Pin the implementation source before the first external publication effect."""

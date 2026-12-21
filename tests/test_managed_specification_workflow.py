@@ -151,6 +151,7 @@ class FamilyScenario:
         self.github = FamilyProduct(self.p, self.planning, root=root, children=children, dependencies=dependencies)
         self.prompts = []
         self.sends = []
+        self.merge_tree = None
         self.config = AutomationConfig(repo_name=PRODUCT)
         object.__setattr__(self.config, "SPECIFICATION_REPOSITORY", SPEC)
         self.workflow = ManagedSpecificationWorkflow(self.github, self.config)
@@ -206,7 +207,7 @@ class FamilyScenario:
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         assert json.loads(request.content) == {"sha": head, "merge_method": "squash"}
         self.sends.append(head)
-        result = git(self.s, "commit-tree", git(self.s, "rev-parse", head + "^{tree}"), "-p", base, data="Integrate reviewed family")
+        result = git(self.s, "commit-tree", self.merge_tree or git(self.s, "rev-parse", head + "^{tree}"), "-p", base, data="Integrate reviewed family")
         git(self.s, "update-ref", "refs/heads/planned", result, base)
         self.planning.pulls[number].update(merged=True, state="closed", merge_commit_sha=result)
         return httpx.Response(200, json={"merged": True, "sha": result}, request=request)
@@ -1134,6 +1135,8 @@ def test_operator_amendment_review_and_repair(tmp_path, monkeypatch):
             response.update(status="written", findings=[], documents={"7": CONTENT})
         elif len(inputs) > 2:
             response.update(status="ready", findings=[])
+        else:
+            response["amendment_scope"] = {"binding_id": binding.binding_id, "initial_commit": first, "candidate_head": first, "intent": "preserved"}
         return json.dumps(response)
 
     async def assess():
@@ -1144,14 +1147,14 @@ def test_operator_amendment_review_and_repair(tmp_path, monkeypatch):
         return await service.assess(env.engine, observation)
 
     denied = asyncio.run(assess())
-    assert denied.status == "blocked" and "Repair would change" in denied.detail
+    assert denied.status == "blocked" and "amendment scope confirmation" in denied.detail
     assert asyncio.run(assess()).status == "blocked"
     assert len(inputs) == 2
     assert git(env.s, "rev-parse", ref) == first
     editor = SimpleNamespace(spec_root=env.s, spec_ref=ref)
     changed = Scenario.edit_spec(editor, "changes/7.md", approved.replace("16px", "60px"))
     denied = asyncio.run(assess())
-    assert denied.status == "blocked" and "Restore the exact" in denied.detail
+    assert denied.status == "blocked" and "amendment scope confirmation" in denied.detail
     assert [data["operation"] for data in inputs] == ["review", "repair", "review"]
     assert [data["candidate_head"] for data in inputs] == [first, first, changed]
     for data in inputs:
@@ -1317,3 +1320,179 @@ async def test_operator_amends_one_adopted_group_member(tmp_path, monkeypatch):
     adoption = SpecificationAdoptionService(env.candidates(env.github, PAIR), store)
     assert adoption.reconcile(forged.binding_id).status == "pending"
     assert store.work(PRODUCT, 17) == current and unaffected() == original
+
+
+def registered_amendment(tmp_path, monkeypatch, *, documentation=False):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    if documentation:
+        env.github.issues[7]["body"] += "\nDocument the outcome in README.md.\n"
+    adopt_standalone(env)
+    store = WorkStateStore()
+    before = store.work(PRODUCT, 7)
+    old = before.adopted
+    original = subprocess.check_output(["git", "show", old.commit + ":changes/7.md"], cwd=env.s).decode()
+    approved = original.replace("value 7", "value 70").replace("equals 7", "equals 70")
+    receipt = env.workflow.amend(PRODUCT, 7, "revision", old.commit, before.generation, "owner approval", approved)
+    binding = store.specification(receipt.binding_id).binding
+    ref = "refs/heads/" + binding.head_ref
+    first = git(env.s, "rev-parse", ref)
+    pending = store.work(PRODUCT, 7)
+    assert pending.hold == binding.binding_id and pending.adopted == old
+    return env, store, pending, binding, ref, first, approved
+
+
+def test_revised_amendment(tmp_path, monkeypatch):
+    from auto_coder.specification_adoption import SpecificationAdoptionService
+    from tests.test_specification_candidates import Scenario
+
+    env, store, pending, binding, ref, first, approved = registered_amendment(tmp_path, monkeypatch, documentation=True)
+    calls = []
+
+    def answer(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        head = data["candidate_head"]
+        calls.append((data["operation"], head))
+        assert data["registered_amendment"]["initial_commit"] == first
+        assert data["registered_amendment"]["approved_document"] == approved
+        response = {"status": "repair", "documents": {}, "findings": ["Restore the submitted documentation obligation"], "choices": [], "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}]}
+        if data["operation"] == "repair":
+            response.update(
+                status="written",
+                findings=[],
+                documents={
+                    "7": {
+                        **CONTENT,
+                        "requirements": [{"id": "REQ-001", "text": "Expose OUTCOME_7 with value 70 in outcomes.py."}, {"id": "REQ-002", "text": "Document the outcome in README.md."}],
+                        "acceptance_scenarios": [{"requirement_ids": ["REQ-001"], "text": "Import outcomes and check OUTCOME_7 equals 70."}, {"requirement_ids": ["REQ-002"], "text": "Verify README.md describes OUTCOME_7."}],
+                    }
+                },
+            )
+        elif head != first:
+            response.update(status="ready", findings=[])
+        response["amendment_scope"] = {"binding_id": binding.binding_id, "initial_commit": first, "candidate_head": head, "intent": "preserved"}
+        return json.dumps(response)
+
+    env.answer = answer
+
+    async def assess():
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        observation = next(row for row in env.engine.current_planning_pr_observations(PRODUCT, "specification") if row.binding_id == binding.binding_id)
+        return await env.candidates(env.github, PAIR).assess(env.engine, observation)
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("Repair transport unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(env.planning, "graphql_query", unavailable)
+        with pytest.raises(TimeoutError, match="Repair transport unavailable"):
+            asyncio.run(assess())
+    assert git(env.s, "rev-parse", ref) == first
+    assert store.work(PRODUCT, 7) == pending
+    result = asyncio.run(assess())
+    assert result.status == "repaired", result.detail
+    repaired = git(env.s, "rev-parse", ref)
+    assert git(env.s, "rev-parse", repaired + "^") == first
+    assert store.work(PRODUCT, 7) == pending
+    passed = asyncio.run(assess())
+    assert passed.status == "ready"
+    adoption = SpecificationAdoptionService(env.candidates(env.github, PAIR), WorkStateStore())
+    assert asyncio.run(adoption.authorize(env.engine, passed.ticket)).status == "authorized"
+    revised = subprocess.check_output(["git", "show", repaired + ":changes/7.md"], cwd=env.s).decode()
+    assert "REQ-002" in revised
+    final = revised.replace("Verify README.md", "Check that README.md")
+    latest = Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref=ref), "changes/7.md", final)
+    assert not asyncio.run(env.candidates(env.github, PAIR).ready_for_adoption(env.engine, passed.ticket))
+    assert store.work(PRODUCT, 7) == pending
+    read = env.planning.get_pull_request_metadata_strict
+
+    def until_merge(repo, number):
+        if env.planning.pulls[number]["merged"]:
+            raise OSError("Native readback unavailable")
+        return read(repo, number)
+
+    with monkeypatch.context() as outage:
+        outage.setattr(env.planning, "get_pull_request_metadata_strict", until_merge)
+        asyncio.run(env.engine._advance_registered_specification_merges(PRODUCT))
+    assert store.work(PRODUCT, 7) == pending
+    assert store.possible_spec_merge(binding.binding_id).head_sha == latest
+    tip = Scenario.edit_spec(SimpleNamespace(spec_root=env.s, spec_ref="refs/heads/planned"), "changes/7.md", final + "\n")
+    restarted = AutomationEngine(env.github, env.config)
+    asyncio.run(restarted._reconcile_registered_planning_prs(PRODUCT))
+    asyncio.run(restarted._advance_registered_specification_merges(PRODUCT))
+    assert calls == [("review", first), ("repair", first), ("review", repaired), ("review", latest)]
+    assert len(env.sends) == 2 and env.sends[-1] == latest and env.planning.creations == 2
+    current = WorkStateStore().work(PRODUCT, 7)
+    assert current.adopted.commit == env.planning.pulls[62]["merge_commit_sha"] != tip
+    assert current.adopted.adoption_id == binding.binding_id and current.hold is None
+    assert subprocess.check_output(["git", "show", current.adopted.commit + ":changes/7.md"], cwd=env.s) == final.encode()
+    assert store.specification(binding.binding_id).ticket.identity.head_sha == latest
+    assert adoption.reconcile(binding.binding_id).status == "adopted"
+    assert store.history(PRODUCT, 7) == (pending.adopted, current.adopted)
+
+
+@pytest.mark.parametrize("change", ["wrong-member", "stale-scope", "draft", "race", "different-blob", "missing-attempt"])
+def test_revised_amendment_requires_current_review_and_integration(tmp_path, monkeypatch, change):
+    from auto_coder.specification_adoption import SpecificationAdoptionService
+    from tests.test_specification_candidates import Scenario
+
+    env, store, pending, binding, ref, first, approved = registered_amendment(tmp_path, monkeypatch)
+    editor = SimpleNamespace(spec_root=env.s, spec_ref=ref)
+    path = "changes/8.md" if change == "wrong-member" else "changes/7.md"
+    revised = approved.replace("Import outcomes", "Import the outcomes module")
+    head = Scenario.edit_spec(editor, path, revised)
+    pr = env.planning.pulls[62]
+    reviews = []
+
+    def review(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        reviews.append(data["candidate_head"])
+        assert data["operation"] == "review" and data["documents"] == {"7": revised}
+        return json.dumps(
+            {
+                "status": "ready",
+                "documents": {},
+                "findings": [],
+                "choices": [],
+                "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}],
+                "amendment_scope": {"binding_id": binding.binding_id, "initial_commit": first, "candidate_head": first if change == "stale-scope" else head, "intent": "preserved"},
+            }
+        )
+
+    env.answer = review
+    if change == "draft":
+        pr["draft"] = True
+    if change == "race":
+        routes = env.planning.get_pr_merge_routes_strict
+
+        def advance_head(repo, number):
+            result = routes(repo, number)
+            Scenario.edit_spec(editor, path, revised + "\n")
+            return result
+
+        monkeypatch.setattr(env.planning, "get_pr_merge_routes_strict", advance_head)
+    if change == "different-blob":
+        env.merge_tree = git(env.s, "rev-parse", first + "^{tree}")
+
+    asyncio.run(env.engine._reconcile_registered_planning_prs(PRODUCT))
+    adoption = SpecificationAdoptionService(env.candidates(env.github, PAIR), WorkStateStore())
+    if change == "missing-attempt":
+        (observation,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+        passed = asyncio.run(adoption.candidates.assess(env.engine, observation))
+        assert passed.status == "ready"
+        assert asyncio.run(adoption.authorize(env.engine, passed.ticket)).status == "authorized"
+        assert adoption.reconcile(binding.binding_id).status == "pending"
+        # A native report alone cannot replace the controller's attempt receipt.
+        pr.update(merged=True, state="closed", merge_commit_sha=head)
+    else:
+        asyncio.run(env.engine._advance_registered_specification_merges(PRODUCT))
+    assert reviews == ([] if change == "wrong-member" else [head])
+    if change == "race":
+        assert git(env.s, "rev-parse", ref) != head
+    if change == "different-blob":
+        assert len(env.sends) == 2 and env.sends[-1] == head
+        assert "differ from the exact approved" in adoption.reconcile(binding.binding_id).reason
+    else:
+        assert len(env.sends) == 1
+        assert adoption.reconcile(binding.binding_id).status == "pending"
+    assert store.work(PRODUCT, 7) == pending
+    assert store.history(PRODUCT, 7) == (pending.adopted,)

@@ -274,13 +274,26 @@ def _family_review(raw: object, family: CandidateFamilyEvidence, head: str | Non
     return verdict
 
 
-def _parse_assessment(response: str, operation: str, intents: tuple[CandidateIntent, ...], documents: Mapping[int, str], previous: Mapping[int, str], checkout: Path, source_revision: str, family: CandidateFamilyEvidence | None, candidate_head: str | None) -> CandidateAssessment:
+def _parse_assessment(
+    response: str, operation: str, intents: tuple[CandidateIntent, ...], documents: Mapping[int, str], previous: Mapping[int, str], checkout: Path, source_revision: str, family: CandidateFamilyEvidence | None, candidate_head: str | None, amendment: AmendmentEvidence | None
+) -> CandidateAssessment:
     raw = json.loads(response, object_pairs_hook=_object)
     fields = {"status", "documents", "findings", "choices", "source_evidence"}
     family_review = None
     if family and family.children and operation == "review":
         fields.add("family_review")
         family_review = _family_review(raw.get("family_review") if isinstance(raw, dict) else None, family, candidate_head)
+    if amendment and isinstance(raw, dict):
+        revised = documents != {amendment.issue: amendment.approved_document}
+        needs_scope = operation == "review" and (raw.get("status") == "repair" or (raw.get("status") == "ready" and revised))
+        if needs_scope or (operation == "repair" and raw.get("status") == "written"):
+            # A generic pass or author response cannot establish preserved intent.
+            # The repair declaration permits publication only. The resulting head
+            # must independently qualify in a separate review occurrence.
+            expected = {"binding_id": amendment.binding_id, "initial_commit": amendment.initial_commit, "candidate_head": candidate_head, "intent": "preserved"}
+            if raw.get("amendment_scope") != expected:
+                return CandidateAssessment("blocked", findings=("Missing or conflicting amendment scope confirmation",), family_review=family_review)
+            fields.add("amendment_scope")
     if not isinstance(raw, dict) or set(raw) != fields:
         raise ValueError("Invalid candidate response fields")
     _source_citations(raw["source_evidence"], checkout, source_revision)
@@ -441,4 +454,4 @@ def evaluate_candidate(
                 response = (prompt_runner or _model_response)(prompt)
         finally:
             reset_command_execution_cwd(token)
-        return _parse_assessment(response, operation, intents, documents, previous_documents or {}, checkout, source_revision, family, candidate_head)
+        return _parse_assessment(response, operation, intents, documents, previous_documents or {}, checkout, source_revision, family, candidate_head, amendment)

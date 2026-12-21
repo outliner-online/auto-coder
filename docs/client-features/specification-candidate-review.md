@@ -226,11 +226,42 @@ GitHub history or comment listing is required. Restart reconstructs the proof.
 Missing evidence defers or blocks review. Earlier tickets without amendment
 evidence cannot authorize integration.
 
-For safety the controller requires exact approved bytes for readiness and
-for publishing any repair, including a saved repair. Even an editorial
-difference requires restoration or fresh authorization. A passing independent
-review of the current head and verified integration are still required.
-The previous adoption governs product work until then.
+### Revising an amendment on the registered PR
+
+Keep discussion, authorized author edits and determined repairs on that PR.
+The initial digest proves the operator's submission. The controller pins the
+initial commit per binding in the candidate store. For an older registration
+without a pin it first reconstructs and verifies the original publication
+using the same bounded history and retained evidence. A conflicting commit
+cannot replace a pin. The review input identity includes the amendment
+protocol version so a saved rejection under the old byte-equality rule
+does not prevent reassessment.
+
+The independent reviewer compares the candidate with the original submission,
+prior adoption and authorized differences. For example, a repair can restore
+a documentation obligation from the submitted Issue while retaining the
+operator's approved behavior. The review requesting a repair, the written
+repair and a passing review of revised contents must each return
+`amendment_scope` with the exact binding ID, initial commit, candidate head
+and a preserved-intent verdict. This is part of the controller's structured
+assessment. Branch text and PR comments supply no such authority. Scope
+judgment belongs to independent review. If the evidence leaves material
+alternatives or a change requires additional authorization, request an owner
+decision. A generic pass cannot approve a changed document.
+
+A repair can resume from the exact saved payload for the current ticket.
+Publication uses the reviewed parent as the expected head. Every new head
+requires fresh review, including after an earlier pass. Only the current
+passing ticket and its exact member digests can authorize the merge. Adoption
+requires the controller's native attempt, matching merge receipt and verified
+document at the registered PR's merge commit. Until then the prior adoption,
+hold and unrelated siblings remain unchanged.
+
+The controlled Git and restart cases in
+`tests/test_managed_specification_workflow.py` exercise this path. Review,
+repair and adoption retain their existing outcomes and dashboard events.
+The added evidence is internal to candidate validation and does not change
+the worker route, trace schema, resumption mechanism or dashboard projection.
 
 ### Investigating a rewritten amendment
 
@@ -246,9 +277,9 @@ owner approval and the subsequent diff at
 exception covers only Linux Chrome right-edge release/dwell. Keep containment,
 non-overlap, initial mapping, vertical, Firefox and Windows constraints.
 
-If still open, held and proven, restore the exact approved file through an
-authorized forward correction on that PR and obtain fresh ordinary review.
-Do not reset history or merge a rewritten candidate. If uncertain, preserve
+If still open, held and proven, correct any drift through an authorized
+forward correction on that PR and obtain fresh ordinary review.
+Do not reset history or merge unreviewed changes. If uncertain, preserve
 the hold and reconcile native effects first. If already adopted with different
 scope, obtain new approval and register a separate request against the actual
 current adoption and generation. Never manufacture missing receipts.

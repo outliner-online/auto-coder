@@ -135,6 +135,8 @@ class SpecificationAdoptionService:
                 raise ValueError("Awaiting the confirmed specification publication and its authorized passing review")
             binding = self._confirmed(operation, ticket)
             attempt = self.store.possible_spec_merge(binding_id)
+            if binding.publication_attempt.startswith("operator-amendment-") and (attempt is None or not self.candidates.state.family_pass_survives(ticket)):
+                raise ValueError("Amendment requires the retained passing review and controller merge attempt")
             if attempt is not None:
                 self._check_receipt(binding_id, ticket, attempt)
             result_sha = self._merged_commit(operation, ticket)
