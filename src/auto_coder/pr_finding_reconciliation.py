@@ -14,7 +14,7 @@ import string
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 
 if TYPE_CHECKING:
     from .github_app_reviewer import ReviewerAppIdentity
@@ -731,11 +731,11 @@ def _candidate_labels(candidate: ObservationCandidate) -> set[str]:
     return {candidate.observation_identity, source.correction_identity} - {""} if source else set()
 
 
-def _implementation_scope_binding(
+def _implementation_scope_bindings(
     candidate: ObservationCandidate,
     result: AdversarialValidationResult,
     causal_alias: BlockerAlias,
-) -> Optional[tuple[RequirementObservation, BlockerAlias]]:
+) -> Iterator[tuple[RequirementObservation, BlockerAlias]]:
     """Derive the boundary from the accepted finding independently of owner claims."""
     finding = candidate.finding_ref
     context = result.correction_reference_context
@@ -751,17 +751,21 @@ def _implementation_scope_binding(
         or finding.correction_identity == finding.finding_identity
         or finding.correction_identity.startswith(CANONICAL_CORRECTION_PREFIX)
     ):
-        return None
+        return
 
     # Only the controller's expansion of a structured reference carries
     # source provenance. Free-form observations never acquire it by similarity.
-    matches = [
+    # Count even ineligible copies so a duplicate cannot disappear in filtering.
+    counts = Counter(item.observation_id for item in result.requirement_observations)
+    source_digest = finding.observation_source_digest
+    matches = (
         item
         for item in result.requirement_observations
-        if item.requirement_id in candidate.requirement_ids
+        if counts[item.observation_id] == 1
+        and item.requirement_id in candidate.requirement_ids
         and item.observation_id == _observation_identity(item.requirement_id, finding.finding_identity)
         and item.scope_anchor == finding.finding_identity
-        and item.source_finding_digest == finding.observation_source_digest
+        and item.source_finding_digest == source_digest
         and not item.remaining_question
         and item.owner_concern_id == finding.correction_identity
         and item.outcome == item.evidence_outcome == "VIOLATED"
@@ -771,16 +775,12 @@ def _implementation_scope_binding(
         and item.validation_snapshot == item.assessment_validation_snapshot == context.validation_snapshot
         and item.requirement_manifest_identity == item.assessment_requirement_manifest_identity == context.requirement_manifest_identity
         and item.evidence_origin_id == _observation_evidence_origin_identity(item)
-    ]
-    if len(matches) != 1:
-        return None
-    (item,) = matches
-    if sum(other.observation_id == item.observation_id for other in result.requirement_observations) != 1:
-        return None
-    # Commit the complete accepted execution alongside the attempt-bound
-    # finding. Replaying an existing finding never backfills this evidence.
-    payload = json.dumps([causal_alias.alias_value, asdict(item)], sort_keys=True)
-    return item, BlockerAlias(alias_type="ordinary_implementation_scope_v1", alias_value=hashlib.sha256(payload.encode()).hexdigest())
+    )
+    # One finding can demonstrate separate boundaries for several requirements.
+    # Keep the existing per-execution alias format and never backfill on replay.
+    for item in matches:
+        payload = json.dumps([causal_alias.alias_value, asdict(item)], sort_keys=True)
+        yield item, BlockerAlias(alias_type="ordinary_implementation_scope_v1", alias_value=hashlib.sha256(payload.encode()).hexdigest())
 
 
 def ordinary_repair_observations(
@@ -821,9 +821,7 @@ def ordinary_repair_observations(
         if snapshot.get_blockers_for_alias(ORDINARY_LABEL_ALIAS, _label_alias(candidate).alias_value) != (owner,):
             continue
         causal = _observation_alias(candidate, snapshot.api_origin, snapshot.repository, snapshot.pr_number, head_sha, context.base_sha, result.attempt_id)
-        binding = _implementation_scope_binding(candidate, result, causal)
-        if binding is not None:
-            item, alias = binding
+        for item, alias in _implementation_scope_bindings(candidate, result, causal):
             if snapshot.get_blockers_for_alias(alias.alias_type, alias.alias_value) == (owner,):
                 scoped_owners[item.observation_id] = owner.blocker_id
 
@@ -925,9 +923,7 @@ def reconcile_pr_findings_before_publication(
         observation_alias = _observation_alias(cand, snapshot.api_origin, repo_name, pr_number, head_sha, base_sha, attempt_id)
         publication_aliases = [observation_alias, _label_alias(cand)]
         if cand.finding_ref and attempt_id == val_result.attempt_id and label_counts[cand.finding_ref.correction_identity] == 1:
-            scope_binding = _implementation_scope_binding(cand, val_result, observation_alias)
-            if scope_binding is not None:
-                publication_aliases.append(scope_binding[1])
+            publication_aliases.extend(alias for _, alias in _implementation_scope_bindings(cand, val_result, observation_alias))
         replay_owners = snapshot.get_blockers_for_alias(observation_alias.alias_type, observation_alias.alias_value)
         if len(replay_owners) > 1 or replay_owners and matched_blocker_id and replay_owners[0].blocker_id != matched_blocker_id:
             return FindingReconciliationResult(snapshot=snapshot, is_ambiguous=True, ambiguity_reason="Ordinary observation has contradictory retained ownership")

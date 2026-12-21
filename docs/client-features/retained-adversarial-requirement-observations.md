@@ -104,6 +104,13 @@ the correction identity when exactly one finding claims it, the requirement
 belongs to that finding and no other concern or test gap claims the label.
 A shared requirement or similar description cannot establish this link.
 
+When one finding demonstrates violations of several requirements, each
+requirement can have its own reference to that finding. Publication records
+each unique observation separately. Ordinary repair rechecks each binding
+and includes all proven scopes in one correction for the blocker. Duplicate
+observation IDs cannot authorize that scope, even if one copy is stale.
+Replaying the same publication or repair creates no additional delivery.
+
 Only the copy passed to ordinary bounded repair uses the canonical owner.
 While stale rollback blocks processing, repair-only intake checks the original
 observation owner directly against the canonical concern. Once rollback clears,
