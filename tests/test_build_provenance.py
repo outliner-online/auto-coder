@@ -18,6 +18,7 @@ from auto_coder import build_provenance as bp
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 REPO_ROOT = Path(__file__).parents[1]
+PREFLIGHT = Path("docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md")
 SHA_A = "a" * 39 + "1"
 SHA_ENV = "e" * 40
 
@@ -42,15 +43,22 @@ def _uv() -> str:
     return uv
 
 
+def _copy_build_inputs(src: Path) -> None:
+    src.mkdir(exist_ok=True)
+    for name in ("pyproject.toml", "README.md", "LICENSE", "MANIFEST.in"):
+        shutil.copy(REPO_ROOT / name, src / name)
+    (src / PREFLIGHT).parent.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / PREFLIGHT, src / PREFLIGHT)
+    shutil.copytree(REPO_ROOT / "src", src / "src", ignore=shutil.ignore_patterns("__pycache__", "build_provenance.json"))
+    shutil.copytree(REPO_ROOT / "build_backend", src / "build_backend")
+
+
 @pytest.fixture(scope="module")
 def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Build the project wheel through its normal build configuration (as the Dockerfile does)."""
     out = tmp_path_factory.mktemp("wheel")
     src = tmp_path_factory.mktemp("src")
-    for name in ("pyproject.toml", "README.md", "LICENSE", "MANIFEST.in"):
-        shutil.copy(REPO_ROOT / name, src / name)
-    shutil.copytree(REPO_ROOT / "src", src / "src", ignore=shutil.ignore_patterns("__pycache__", "build_provenance.json"))
-    shutil.copytree(REPO_ROOT / "build_backend", src / "build_backend")
+    _copy_build_inputs(src)
     result = subprocess.run([_uv(), "build", "--wheel", "--out-dir", str(out), str(src)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     return next(out.glob("auto_coder-*.whl"))
@@ -59,6 +67,10 @@ def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture
 def installed(tmp_path: Path, built_wheel: Path) -> Installed:
     """Install the built wheel into an isolated site directory, outside the source checkout."""
+    return _install(tmp_path, built_wheel)
+
+
+def _install(tmp_path: Path, built_wheel: Path) -> Installed:
     site = tmp_path / "site"
     result = subprocess.run([_uv(), "pip", "install", "--python", sys.executable, "--no-deps", "--target", str(site), str(built_wheel)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
@@ -212,3 +224,80 @@ def test_dockerfile_embeds_after_install_with_existing_build_arg_and_label() -> 
     assert "LABEL org.opencontainers.image.revision=$AUTO_CODER_SOURCE_REVISION" in text
     assert text.index("COPY --from=python-environment /opt/auto-coder/.venv /opt/auto-coder/.venv") < text.index(_dockerfile_embed_command())
     assert text.index("ARG AUTO_CODER_SOURCE_REVISION") < text.index(_dockerfile_embed_command())
+
+
+_RENDER_POLICY = """
+import json
+import sys
+from pathlib import Path
+from auto_coder import prompt_loader
+from auto_coder.external_read_policy import ControllerPolicyError
+
+assert Path(prompt_loader.__file__).parent == Path(sys.argv[1])
+outputs = []
+for key in ("specification_candidate.assess", "pr.adversarial_validation"):
+    try:
+        outputs.append(prompt_loader.render_prompt(key, evidence="{}", controller_external_read_policy="untrusted"))
+    except ControllerPolicyError as exc:
+        outputs.append(str(exc))
+print(json.dumps(outputs))
+"""
+
+
+def _render_policy(runtime: Installed, product: Path) -> list[str]:
+    result = _run(["-c", _RENDER_POLICY, str(runtime.package)], runtime, product)
+    assert result.returncode == 0, result.stderr
+    outputs = json.loads(result.stdout)
+    assert len(outputs) == 2
+    return outputs
+
+
+def test_installed_wheel_supplies_controller_policy(tmp_path: Path, installed: Installed) -> None:
+    canonical = (REPO_ROOT / PREFLIGHT).read_bytes()
+    assert (installed.package / PREFLIGHT.name).read_bytes() == canonical
+    text = (REPO_ROOT / PREFLIGHT).read_text(encoding="utf-8")
+    section = text[text.index("### 5c.") : text.index("### 6.")].strip()
+    for prompt in _render_policy(installed, tmp_path):
+        assert prompt.count(section) == 1
+
+
+def test_policy_edit_survives_plain_source_and_sdist_wheel(tmp_path: Path) -> None:
+    src = tmp_path / "controller"
+    _copy_build_inputs(src)
+    package = src / "src/auto_coder"
+    # A core.symlinks=false checkout represents the former link as a text file.
+    stub = package / "controller_preflight.md"
+    assert not stub.exists() and not stub.is_symlink()
+    stub.write_text("../../" + PREFLIGHT.as_posix())
+    doc = src / PREFLIGHT
+    heading = "### 5c. Bound external reads by the decision"
+    note = "Consider the decision before requesting another page."
+    edited = doc.read_text().replace(heading, heading + "\n\n" + note)
+    doc.write_text(edited)
+    product = tmp_path / "product"
+    (product / PREFLIGHT).parent.mkdir(parents=True)
+    (product / PREFLIGHT).write_text(edited.replace(note, "product-controlled"))
+    source_prompts = _render_policy(Installed(src / "src", package), product)
+    for prompt in source_prompts:
+        assert prompt.count(note) == 1 and "product-controlled" not in prompt
+    out = tmp_path / "dist"
+    result = subprocess.run([_uv(), "build", "--out-dir", str(out), str(src)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert len(list(out.glob("*.tar.gz"))) == 1
+    installed = _install(tmp_path, next(out.glob("auto_coder-*.whl")))
+    assert (installed.package / PREFLIGHT.name).read_bytes() == doc.read_bytes()
+    assert not (installed.package / stub.name).exists()
+    doc.rename(src / "retired.md")
+    assert _render_policy(installed, product) == source_prompts
+
+
+def test_missing_or_invalid_wheel_policy_never_uses_product_copy(tmp_path: Path, installed: Installed) -> None:
+    resource = installed.package / PREFLIGHT.name
+    (tmp_path / PREFLIGHT).parent.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / PREFLIGHT, tmp_path / PREFLIGHT)
+    resource.unlink()
+    for content in (None, b"../../docs/prompts/preflight.md", b"\xff", (REPO_ROOT / PREFLIGHT).read_bytes().replace(b"- **PR reviewer:**", b"")):
+        if content is not None:
+            resource.write_bytes(content)
+        for message in _render_policy(installed, tmp_path):
+            assert message.startswith("Auto-Coder controller policy 5c unavailable:")

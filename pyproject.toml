@@ -81,6 +81,9 @@ dev = [
     "types-toml>=0.10.8.20260518",
 ]
 
+[tool.setuptools.cmdclass]
+build_py = "preflight_build.BuildPy"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
