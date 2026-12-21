@@ -12,7 +12,7 @@ from typing import Any
 
 from .github_request_governor import GitHubRequestDeferred
 from .managed_family import DependencySyncPending, FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope, declared_children
-from .managed_family_admission import FamilyAdmission, FamilyRoutingPass, managed_family_gate, routing_family_gate
+from .managed_family_admission import FamilyAdmission, registered_issue_gate
 from .managed_specification_workflow import ManagedSpecificationWorkflow
 from .objective_evidence import extract_objective
 from .security_utils import redact_string
@@ -410,9 +410,7 @@ class ManagedIssueIntake:
                 if _time(event.get("created_at")) >= submitted_at:
                     raise _OwnerSubmissionRequired(f"Member #{live.number} closed or reopened after submission; repeat the owner submission")
 
-    def observe(
-        self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool], *, observation: Mapping[str, object] | None = None, invalidation_revision: int | None = None, fresh_invalidation: bool = False, routing_pass: FamilyRoutingPass | None = None
-    ) -> FamilyAdmission:
+    def observe(self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool], *, observation: Mapping[str, object] | None = None, invalidation_revision: int | None = None, fresh_invalidation: bool = False) -> FamilyAdmission:
         try:
             since = self.activate(repository)
             # Registered work always takes precedence. An unregistered Bot's
@@ -430,12 +428,7 @@ class ManagedIssueIntake:
                 # A management submission may have arrived during the state read.
                 if workflow.plans.for_issue(repository, issue) is None:
                     return FamilyAdmission("blocked", NON_HUMAN_DENIAL)
-            if routing_pass is not None:
-                if fresh_invalidation:
-                    routing_pass.invalidate()
-                if observation is not None:
-                    routing_pass.observe_issue(repository, issue, dict(observation))
-            existing = managed_family_gate(workflow.github, repository, issue, work=self.work) if routing_pass is None else routing_family_gate(workflow.github, repository, issue, routing_pass, work=self.work)
+            existing = registered_issue_gate(workflow.github, repository, issue, work=self.work)
             if existing is not None:
                 return existing
             invalidate = getattr(workflow.github, "invalidate_issue_reads_for_adjudication", None)
@@ -506,7 +499,7 @@ class ManagedIssueIntake:
                 groups = tuple((item.number,) for item in children)
             plan = workflow.authority.submit(repository, issue, request, pair=pair, groups=groups, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
             publication = workflow.advance(plan)
-            gate = managed_family_gate(workflow.github, repository, issue, work=self.work)
+            gate = registered_issue_gate(workflow.github, repository, issue, work=self.work)
             if gate is None:
                 raise FamilyDeferred("The accepted specification family cannot yet be read back")
             failures = [group.detail for group in publication.groups if group.status in {"blocked", "deferred"} and group.detail]

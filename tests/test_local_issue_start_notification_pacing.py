@@ -68,7 +68,7 @@ def test_runner_readback_pacing_survives_restart_and_eventually_confirms(tmp_pat
     retain(replace(job, job_id="different-repository", repository="other/repo"), StartNotificationState.INDETERMINATE)
 
     def runner_for(current_store):
-        ports = IssueJobAuthorizationPorts(GitHubClient("fake-token"), "main", lambda _: True, lambda *_: None, lambda *_: None, lambda *_: None, lambda *_: "generation")
+        ports = IssueJobAuthorizationPorts(GitHubClient("fake-token"), "main", lambda _: True, lambda *_: None, lambda *_: "generation")
         adapter = IssueLocalJobAdapter(ports, "owner/repo", current_store, None, tmp_path)
         return LocalJobRunner(current_store, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters={LocalJobKind.ISSUE_IMPLEMENTATION: adapter})
 

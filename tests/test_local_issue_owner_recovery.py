@@ -119,13 +119,17 @@ def test_dead_controller_execution_remains_owned_by_unsettled_job(retained_resul
     assert store.get(checkpoint.job_id).state is LocalJobState.RESULT_RECORDED
 
 
-@pytest.mark.parametrize("condition", ["missing", "changed_contract", "replacement", "retired", "unreadable_contract"])
+@pytest.mark.parametrize("condition", ["missing", "changed_prose", "changed_contract", "replacement", "retired", "unreadable_contract"])
 def test_retained_publication_restores_only_missing_current_owner(retained_result, condition):
     engine, slots, store, owner, execution, checkpoint, remote, snapshot = retained_result
     job = store.get(checkpoint.job_id)
     assert job is not None
     slots.release(owner)
     if condition == "changed_contract":
+        from tests.issue_execution_support import adopt_issue
+
+        adopt_issue("owner/repo", 61, document="## Objective\nDeliver outcome 61.\n\n## Requirements\nREQ-001: Preserve another property.\n", amend=True)
+    elif condition == "changed_prose":
         snapshot["body"] += "\nREQ-002: Preserve another property."
     elif condition == "replacement":
         assert slots.reserve_new(owner)
@@ -137,8 +141,9 @@ def test_retained_publication_restores_only_missing_current_owner(retained_resul
     with traces.start_execution(repository="owner/repo", item_type="issue", item_number=61, origin="explicit-single-target", stage_id="issue.local-completion", label="retained result"):
         result = engine._resume_local_issue_publications("owner/repo", slots, job_id=job.job_id, origin="explicit-single-target")[0]
     events = [event for event in traces.get_snapshot(repository="owner/repo", item_type="issue", item_number=61).events if event.stage_id == "issue.local-publication-finalization" and event.facts.get("job_id") == job.job_id]
-    assert events[-1].facts["owner_restored"] is (condition == "missing")
-    if condition == "missing":
+    restored = condition in {"missing", "changed_prose"}
+    assert events[-1].facts["owner_restored"] is restored
+    if restored:
         assert result.disposition == "published", result.diagnostic
         assert result.pr_number == 77
         assert slots.owner_incarnation(owner) == job.owner_incarnation

@@ -253,7 +253,7 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
 
     def published_contract():
         if not ordinary_cloud:
-            return current_job_contract(github, record)
+            return current_job_contract(github, record, recovery=True)
         # A settled publication already has an attempt pin. Never re-admit
         # the source Issue or reconstruct its family to route a PR.
         contract = contracts.current(repository, record.target_number, expected_adoption_id=record.adopted_specification_id)

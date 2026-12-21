@@ -28,7 +28,7 @@ def implementation_prompt(contract: ManagedImplementationContract, *, publicatio
     )
 
 
-def current_job_contract(github, job: LocalJobRecord) -> ManagedImplementationContract:
+def current_job_contract(github, job: LocalJobRecord, *, recovery: bool = False) -> ManagedImplementationContract:
     """Refuse old or unqualified prompts once an Issue has entered the adopted-specification workflow."""
     from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
@@ -40,6 +40,7 @@ def current_job_contract(github, job: LocalJobRecord) -> ManagedImplementationCo
         job.upstream_attempt,
         incarnation=job.upstream_incarnation,
         expected_adoption_id=job.adopted_specification_id or None,
+        recovery=recovery,
     )
     from .specification_repository import specification_pair_identity
 
@@ -78,7 +79,7 @@ def require_cloud_issue_receipt(run, github=None) -> None:
     if not run.adoption_id or not run.implementation_attempt or not run.implementation_incarnation:
         raise ManagedContractUnavailable("The historical cloud task has no adopted specification and admitted execution")
     resolver = ManagedImplementationContracts(github)
-    baseline = resolver.admitted_baseline(run.repo_name, run.issue_number)
+    baseline = resolver.admitted_baseline(run.repo_name, run.issue_number, cloud_owner=True)
     if (baseline.adoption_id, implementation_branch(baseline.pair.implementation, run.issue_number, guard=resolver.dispatch_guard), baseline.pair.specification.canonical_name, baseline.pair.specification.target_branch) != (
         run.adoption_id,
         run.base_branch,

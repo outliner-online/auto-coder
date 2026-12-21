@@ -592,12 +592,12 @@ def test_reconciliation_deferral_classification_never_parses_messages():
 
 
 @pytest.mark.parametrize("declared_parent", [True, False])
-def test_native_parent_transport_failure_defers_candidate_without_dispatch(tmp_path, monkeypatch, declared_parent):
+def test_native_target_transport_failure_defers_candidate_without_dispatch(tmp_path, monkeypatch, declared_parent):
     engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
     if declared_parent:
         issue["body"] += "\nParent-Issue: #6"
     error = _github_error(GitHubApiOutcome.TRANSPORT_FAILURE, delivery=DeliveryCertainty.INDETERMINATE, status=None)
-    engine.github.get_parent_issue_details_strict = MagicMock(side_effect=error)
+    engine.github.get_issue_dispatch_snapshot_strict = MagicMock(side_effect=error)
 
     with patch.object(engine, "_process_single_candidate_reserved") as implementation:
         result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=dict(issue), priority=0), engine.config)
@@ -612,7 +612,7 @@ def test_native_parent_transport_failure_defers_candidate_without_dispatch(tmp_p
     assert obligation.reason is PendingReason.INDETERMINATE
     assert obligation.throttle_attempts == 0
     engine.pending_work_scheduler.wake.assert_called_once_with()
-    engine.github.get_parent_issue_details_strict.assert_called_once_with("owner/repo", 7, fresh=True)
+    engine.github.get_issue_dispatch_snapshot_strict.assert_called_once_with("owner/repo", 7)
     implementation.assert_not_called()
 
 
@@ -1344,21 +1344,12 @@ def _native_pending_engine(tmp_path, monkeypatch):
     return engine, store, github.issues[7]
 
 
-@pytest.mark.parametrize(
-    "reader",
-    [
-        "get_issue_dispatch_snapshot_strict",
-        "get_parent_issue_details_strict",
-        "get_direct_sub_issues_strict",
-        "get_blocked_by_strict",
-    ],
-)
 @pytest.mark.parametrize("refused_read", [1, 2, 3])
 @pytest.mark.parametrize("wrapped", [True, False])
-def test_native_family_recheck_retains_admission_deferral(tmp_path, monkeypatch, reader, refused_read, wrapped):
+def test_native_target_recheck_retains_admission_deferral(tmp_path, monkeypatch, refused_read, wrapped):
     engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
     deferred = _admission_deferral()
-    original = getattr(engine.github, reader)
+    original = engine.github.get_issue_dispatch_snapshot_strict
     observed = 0
 
     def read(*args, **kwargs):
@@ -1366,11 +1357,11 @@ def test_native_family_recheck_retains_admission_deferral(tmp_path, monkeypatch,
         observed += 1
         if observed == refused_read:
             if wrapped:
-                raise ParentOperationalError("Native family evidence unavailable") from deferred
+                raise ParentOperationalError("Native target evidence unavailable") from deferred
             raise deferred
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(engine.github, reader, read)
+    monkeypatch.setattr(engine.github, "get_issue_dispatch_snapshot_strict", read)
     with patch.object(engine, "_process_single_candidate_reserved") as provider:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), engine.config)
     assert observed == refused_read
@@ -1385,13 +1376,15 @@ def test_native_family_recheck_retains_admission_deferral(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("boundary", ["direct", "refill"])
-def test_native_family_transport_throttle_is_retained_across_intake_origins(tmp_path, monkeypatch, boundary):
+def test_native_target_transport_throttle_is_retained_across_intake_origins(tmp_path, monkeypatch, boundary):
     engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
     github = engine.github
     github.get_open_entities_strict.return_value = OpenGitHubEntities(issues=[OpenGitHubIssue(7)])
     github.get_issue_details.side_effect = lambda raw: dict(raw)
     error = _github_error(GitHubApiOutcome.PRIMARY_THROTTLED, retry_after=90)
-    monkeypatch.setattr(github, "get_direct_sub_issues_strict", MagicMock(side_effect=error))
+    # Refill first enumerates the open target before attempting dispatch.
+    replies = [dict(issue), error] if boundary == "refill" else [error]
+    monkeypatch.setattr(github, "get_issue_dispatch_snapshot_strict", MagicMock(side_effect=replies))
     with patch.object(engine, "_process_single_candidate_reserved") as provider:
         if boundary == "refill":
             assert not asyncio.run(engine._refill_normal_implementation_slots("owner/repo"))
@@ -1405,7 +1398,7 @@ def test_native_family_transport_throttle_is_retained_across_intake_origins(tmp_
 
 
 @pytest.mark.parametrize("retained_owner", [False, True])
-def test_changed_native_family_never_dispatches_an_adopted_revision(tmp_path, monkeypatch, retained_owner):
+def test_changed_native_identity_never_dispatches_an_adopted_revision(tmp_path, monkeypatch, retained_owner):
     engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
     slots = engine.implementation_slots
     owner = ImplementationOwner("issue", 7)
@@ -1413,11 +1406,11 @@ def test_changed_native_family_never_dispatches_an_adopted_revision(tmp_path, mo
         execution = slots.start_execution(owner)
         assert slots.record_provider_session(owner, "earlier-provider")
         slots.finish_execution(owner, execution)
-    issue["body"] += "\nParent-Issue: #6"
+    issue["id"] += 1
     with patch.object(engine, "_process_single_candidate_reserved") as provider:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), engine.config)
-    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED and not result.success, result
-    assert "parent" in result.target_reason.lower()
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED and not result.success, result
+    assert "identified" in result.target_reason
     assert not store.all_pending()
     assert slots.has_provider_sessions(owner) is retained_owner
     provider.assert_not_called()
