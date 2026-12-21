@@ -911,6 +911,158 @@ def test_fresh_staged_runtime_binding_never_returns_stale_verified_identity(tmp_
     assert "runtime_binding" not in after_reconstruction
 
 
+def test_empty_shutdown_requires_durable_pristine_state(tmp_path: Path) -> None:
+    supervisor = WorkerSupervisor(config(tmp_path))
+    store = supervisor.store
+    assert not supervisor._can_exit_before_launch()
+    store.write(store.initial_state())
+    assert supervisor._can_exit_before_launch()
+    for conflict in (supervisor.worker_socket, tmp_path / "last-terminal.json"):
+        conflict.touch()
+        assert not supervisor._can_exit_before_launch()
+        conflict.unlink()
+    for change in (
+        {"stopped": 0},
+        {"stop_verified": False},
+        {"last_worker": {"runtime_id": "bootstrap"}},
+        {"launch_intent": {"generation": "pending"}},
+        {"operations": {"launch": {"request": {"operation": "START"}, "result": {"status": "IN_PROGRESS"}}}},
+        {"operations": {"stop": {"result": {"status": "UNKNOWN"}}}},
+    ):
+        store.write({**store.initial_state(), **change})
+        before = store.path.read_bytes()
+        assert not supervisor._can_exit_before_launch()
+        assert store.path.read_bytes() == before
+    store.path.write_text("{")
+    assert not supervisor._can_exit_before_launch()
+
+
+def test_shutdown_during_runtime_probe_blocks_late_start(tmp_path: Path) -> None:
+    supervisor = WorkerSupervisor(config(tmp_path))
+    supervisor.store.write(supervisor.store.initial_state())
+    resolve = supervisor._resolve_runtime
+
+    def interrupted(runtime_id):
+        supervisor._handle_shutdown(signal.SIGTERM, None)
+        return resolve(runtime_id)
+
+    with patch.object(supervisor, "_resolve_runtime", side_effect=interrupted), patch("auto_coder.worker_supervisor.subprocess.Popen") as spawn:
+        assert supervisor.apply({"operation": "START", "operation_id": "late"}) == {"status": "CONFLICT"}
+        spawn.assert_not_called()
+    assert supervisor.store.is_pristine()
+
+
+@pytest.mark.timeout(45)
+@pytest.mark.parametrize("history", ["fresh", "unknown-stop", "prior-worker", "missing", "socket"])
+def test_empty_supervisor_sigterm(tmp_path: Path, history: str, _use_real_commands: None, _use_real_sleep: None) -> None:
+    fixture = Path(__file__).resolve().parent / "fixtures" / "supervisor_bridge_worker.py"
+    entry = """
+import sys
+from dataclasses import replace
+from auto_coder.worker_supervisor import SupervisorConfig, WorkerSupervisor
+
+config = replace(SupervisorConfig.environment(), child_command=(sys.executable, sys.argv[1]))
+WorkerSupervisor(config).run()
+"""
+    # Keep both Unix socket paths short even in deeply nested checkouts.
+    environment = {
+        "HOME": str(tmp_path),
+        "PATH": os.defpath,
+        "PYTHONPATH": str(fixture.parents[2] / "src"),
+        "AUTO_CODER_SUPERVISOR_INSTANCE_ID": "beta-worker",
+        "AUTO_CODER_CHANNEL": "beta",
+        "AUTO_CODER_REPOSITORY": "owner/repo",
+        "AUTO_CODER_RUNTIME_ROOT": "/proc/self/cwd",
+        "AUTO_CODER_WORKSPACE_ROOT": str(tmp_path),
+        "AUTO_CODER_SUPERVISOR_AUTO_START": "0",
+    }
+    journal = tmp_path / "supervisor" / "state.json"
+    inspect = {"operation_id": "inspect", "operation": "INSPECT"}
+    for attempt in range(2):
+        process = subprocess.Popen([sys.executable, "-c", entry, str(fixture)], cwd=tmp_path, env=environment, start_new_session=True)
+        endpoint = Path(f"/proc/{process.pid}/cwd/supervisor/control.sock")
+        children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
+        try:
+            observed = request(endpoint, inspect)
+            print("INSPECT", process.pid, observed, children.read_text())
+            assert observed["status"] == "UNKNOWN"
+            assert observed["worker"] is None and observed["alive"] is False
+            assert children.read_text() == ""
+            incarnation = observed["supervisor_incarnation"]
+            if not attempt:
+                original = incarnation
+                initial = json.loads(journal.read_text()) if journal.exists() else {}
+                assert initial.get("operations", {}) == {}
+                assert initial.get("launch_intent") is None and initial.get("last_worker") is None
+                if history == "unknown-stop":
+                    assert request(endpoint, {"operation_id": "prior", "operation": "REQUEST_GRACEFUL_STOP"}) == {"status": "UNKNOWN"}
+                    prior = journal.read_bytes()
+                elif history == "prior-worker":
+                    initial.update(selected_runtime_id="bootstrap", last_worker={"runtime_id": "bootstrap", "deployment_generation": "prior"})
+                    journal.write_text(json.dumps(initial))
+                elif history == "missing":
+                    journal.unlink()
+                elif history == "socket":
+                    with socket.socket(socket.AF_UNIX) as conflict:
+                        conflict.bind(str(endpoint.parents[1] / "management.sock"))
+                process.terminate()
+                assert process.wait(timeout=10) == 0
+                persisted = json.loads(journal.read_text())
+                print("after SIGTERM", process.pid, process.returncode, persisted)
+                assert not (tmp_path / "last-terminal.json").exists()
+                if history == "unknown-stop":
+                    assert journal.read_bytes() == prior
+                elif history != "fresh":
+                    assert persisted["operations"]["container-shutdown-" + original]["result"] == {"status": "UNKNOWN"}
+                if history == "fresh":
+                    # A persisted empty journal must suppress even first-boot auto-start.
+                    environment["AUTO_CODER_SUPERVISOR_AUTO_START"] = "1"
+                continue
+
+            assert incarnation != original
+            start = {"operation": "START", "operation_id": "explicit", "expected_supervisor_incarnation": incarnation}
+            result = request(endpoint, start)
+            print("START", result, json.loads(journal.read_text()))
+            if history != "fresh":
+                assert result == {"status": "NEEDS_ATTENTION"}
+                assert json.loads(journal.read_text()) == persisted
+                assert children.read_text() == ""
+                return
+            assert result["status"] == "RUNNING"
+            assert persisted == initial == {"schema_version": 1, "operations": {}, "worker": None, "stopped": False}
+            assert request(endpoint, start) == result
+            worker = result["worker"]
+            pid = worker["pid"]
+            for _ in range(300):
+                live = request(endpoint, inspect)["worker"]
+                if live and live["process_run_id"]:
+                    break
+                time.sleep(0.02)
+            else:
+                raise AssertionError("fixture did not publish a run ID")
+            proc = Path(f"/proc/{pid}")
+            stat_fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            print("worker", pid, stat_fields[1], stat_fields[19], live["process_run_id"])
+            assert children.read_text().split() == [str(pid)]
+            assert stat_fields[1] == str(process.pid)
+            assert stat_fields[19] == worker["start_token"] == live["start_token"]
+            assert (proc / "cmdline").read_bytes().split(b"\0") == [os.fsencode(sys.executable), os.fsencode(fixture), b""]
+            state = json.loads(journal.read_text())
+            assert list(state["operations"]) == ["explicit"]
+            assert state["operations"]["explicit"]["result"] == result
+            assert state["worker"]["pid"] == live["pid"] == pid
+            assert state["worker"]["deployment_generation"] == live["deployment_generation"] == worker["deployment_generation"]
+            (tmp_path / "fixture-release").touch()
+            process.terminate()
+            assert process.wait(timeout=10) == 0
+            assert json.loads((tmp_path / "last-terminal.json").read_text())["process_run_id"] == live["process_run_id"]
+            assert json.loads(journal.read_text())["stop_verified"] is True
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+
+
 def test_pid1_start_on_boot_and_sigterm_drains_child(tmp_path: Path, _use_real_commands: None, _use_real_sleep: None) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()

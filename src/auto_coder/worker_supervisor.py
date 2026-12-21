@@ -621,6 +621,9 @@ class WorkerSupervisor:
             return {"status": "UNAVAILABLE"}
 
         with self._lock:
+            # SIGTERM may have arrived during the unlocked runtime probe.
+            if self._shutdown_requested and operation in {"START", "RESTART_WORKER"}:
+                return {"status": "CONFLICT"}
             try:
                 state = self.store.read()
             except (OSError, ValueError) as error:
@@ -1304,12 +1307,31 @@ class WorkerSupervisor:
                 # end the long-lived Supervisor request service.
                 pass
 
+    def _no_worker_evidence(self) -> bool:
+        for path in (self.worker_socket, self.worker_socket.with_name("last-terminal.json")):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+        return self.child is None
+
+    def _can_exit_before_launch(self) -> bool:
+        with self._lock:
+            return self.store.is_pristine() and self._no_worker_evidence()
+
     def run(self) -> None:
         """Hold one exclusive runtime owner for the lifetime of the server."""
         self.control_socket.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Existing lock files also distinguish a lost journal from first boot.
+        fresh = not self.config.start_on_boot and all(path.name == "supervisor.log" for path in self.control_socket.parent.iterdir())
         with exclusive_runtime_owner(self.control_socket.parent):
             self._owns_runtime = True
             try:
+                if fresh and not os.path.lexists(self.store.path) and self._no_worker_evidence():
+                    self.store.write(self.store.initial_state())
                 self._run_exclusive()
             finally:
                 self._owns_runtime = False
@@ -1352,6 +1374,9 @@ class WorkerSupervisor:
                 if self._reboot_recovery_requested_at is not None and time.monotonic() - self._reboot_recovery_requested_at >= 0.5:
                     self._exit_for_reboot_if_eligible()
                 if self._shutdown_requested:
+                    if self._can_exit_before_launch():
+                        logger.info("Supervisor shutdown before first worker launch")
+                        return
                     if self.store.read().get("legacy_maintenance") is not None:
                         from .release_maintenance import control
 
