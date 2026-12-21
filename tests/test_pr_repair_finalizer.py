@@ -544,14 +544,14 @@ def observer(remote: Path, base: str):
     return observe
 
 
-@pytest.mark.parametrize("replacement", ["ancestor", "divergent"])
+@pytest.mark.parametrize("replacement", ["ancestor", "divergent", "descendant"])
 def test_finalizer_lease_refuses_changed_remote_without_retry(tmp_path: Path, _use_real_commands, replacement: str) -> None:
     source, remote, head, base = repository(tmp_path)
     store, claim, _prepared, _artifact = completed_job(tmp_path, source, head, base)
     if replacement == "ancestor":
         changed = base
     else:
-        git(source, "switch", "main")
+        git(source, "switch", "feature" if replacement == "descendant" else "main")
         (source / "other.txt").write_text("other\n")
         git(source, "add", ".")
         git(source, "commit", "-m", "other")

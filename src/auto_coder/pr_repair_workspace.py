@@ -8,7 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from loguru import logger
@@ -213,8 +213,16 @@ class PRRepairWorkspaceProducer:
         head_private_ref = "refs/remotes/authorized/pr-head"
         base_private_ref = "refs/remotes/authorized/pr-base"
         self._git(workspace, "fetch", "--no-tags", "origin", f"+refs/heads/{authority.head_ref}:{head_private_ref}")
-        if self._git(workspace, "rev-parse", f"{head_private_ref}^{{commit}}") != authority.head_sha:
-            raise PRRepairWorkspaceError("authorized PR head ref no longer resolves to retained H")
+        fetched = self._git(workspace, "rev-parse", f"{head_private_ref}^{{commit}}")
+        advanced_from = ""
+        if fetched != authority.head_sha:
+            from .cloud_pr_followup import follows_pr_head
+
+            if not follows_pr_head(record):
+                raise PRRepairWorkspaceError("authorized PR head ref no longer resolves to retained H")
+            self._git(workspace, "merge-base", "--is-ancestor", authority.head_sha, fetched)
+            advanced_from = authority.head_sha
+            authority = replace(authority, head_sha=fetched)
         # PR metadata can retain B after its base branch advances. Fetch the
         # admitted commit itself; substituting today's branch tip changes the
         # job's source contract, while requiring B to remain the tip stalls it.
@@ -239,6 +247,7 @@ class PRRepairWorkspaceProducer:
             owner_generation=None,
             ownership_anchor=ownership_anchor,
             reconstruction_source=str(repository),
+            advanced_from=advanced_from,
         ):
             raise PRRepairWorkspaceError("job authority changed before workspace binding")
         source_files = self._commit_files(workspace, authority.head_sha)

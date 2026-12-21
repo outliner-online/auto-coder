@@ -190,6 +190,7 @@ class CodexExecCloudClient(LLMClientBase):
         from .cloud_pr_followup import claim_correction, confirm_correction, correction_origin
 
         correction = correction_origin(managed.job) if managed else ""
+        ci_correction = bool(correction and managed and managed.job.kind == LocalJobKind.PR_CI_FAILURE)
         if correction:
             if noedit or session_id or transport != "push" or managed is None or managed.job.cloud_predecessor:
                 raise LocalContinuationError("Cloud PR correction requires its admitted push")
@@ -260,7 +261,17 @@ class CodexExecCloudClient(LLMClientBase):
             payload = render_prompt("codex_exec_cloud.operation", include_header=False, payload=payload, execution=identity.execution_id, pending=managed.job.cloud_hosted_check or "none")
             claim_send(store, identity, payload, delivery.ref, history)
         if correction:
-            assert delivery
+            assert delivery and managed
+            if ci_correction:
+                captured = json.loads(json.loads(managed.job.invocation_input)["invocation_input"])
+                payload += "\n\n" + render_prompt(
+                    "codex_exec_cloud.ci_correction",
+                    include_header=False,
+                    pr_url=f"https://github.com/{identity.repository}/pull/{identity.target_number}",
+                    tested=captured["ci_tested_sha"],
+                    urls="\n".join(captured["failed_ci_urls"]),
+                    base=base,
+                )
             history = claim_correction(delivery, identity, payload)
         observer = CloudStartObserver(store, identity, allow_recovery=delivery is None)
         self._progress = store, identity.execution_id
@@ -318,7 +329,11 @@ class CodexExecCloudClient(LLMClientBase):
             assert managed
             confirm_turn(store, identity, history, payload, turn.message, managed.job.cloud_hosted_check or "none")
         if correction:
-            confirm_correction(store, identity, history, payload, turn.message)
+            confirm_correction(store, identity, history, payload, turn.message, ci=ci_correction)
+            if ci_correction and turn.message == "NO_CHANGE":
+                assert delivery
+                delivery.verify()
+                return turn.message
         answer = turn.message
         accepted_tree = state.tree if state else base
         has_edit_result = state.has_edit_result if state else False
