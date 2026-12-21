@@ -271,6 +271,14 @@ class LocalJobRecord:
 
 
 @dataclass(frozen=True)
+class CIRouteUpgrade:
+    """Publication proof for one ordinary same-target retirement."""
+
+    origin: str
+    source: LocalJobRecord
+
+
+@dataclass(frozen=True)
 class LocalJobClaim:
     record: LocalJobRecord
     acquired: bool
@@ -443,6 +451,7 @@ class LocalJobStore:
                 owner_kind TEXT NOT NULL, owner_number INTEGER NOT NULL, owner_incarnation TEXT NOT NULL,
                 execution_id TEXT NOT NULL, successor_head TEXT NOT NULL, successor_base TEXT NOT NULL,
                 retired_at REAL NOT NULL, released_at REAL)""")
+            connection.execute("CREATE TABLE IF NOT EXISTS local_ci_route_upgrades (job_id TEXT PRIMARY KEY, successor_attempt TEXT UNIQUE NOT NULL)")
             connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS pending_ci_release ON local_ci_retirements(repository, pr_number) WHERE released_at IS NULL")
             claim_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(local_pr_repair_claims)")}
             for name in ("head_repository", "head_ref", "base_repository", "base_ref", "edit_base"):
@@ -1221,7 +1230,18 @@ class LocalJobStore:
         with self._ci_release_connection() as connection:
             connection.execute("UPDATE local_ci_retirements SET released_at=? WHERE job_id=? AND released_at IS NULL", (time.time(), job_id))
 
-    def retire_ci_repair(self, job: LocalJobRecord, claim: RetainedPRRepairClaim, owner_kind: str, owner_number: int, incarnation: str, head: str, base: str) -> bool:
+    @staticmethod
+    def ci_route_successor(job: LocalJobRecord, origin: str, head_ref: str, base_ref: str) -> str:
+        return hashlib.sha256(json.dumps([job.job_id, origin, head_ref, base_ref], separators=(",", ":")).encode()).hexdigest()
+
+    def released_ci_successor(self, job: LocalJobRecord, origin: str, head_ref: str, base_ref: str) -> str | None:
+        """Only a journalled, released route upgrade can reopen settled evidence."""
+        attempt = self.ci_route_successor(job, origin, head_ref, base_ref)
+        with self._ci_release_connection() as db:
+            row = db.execute("SELECT 1 FROM local_ci_route_upgrades u JOIN local_ci_retirements r USING(job_id) WHERE u.job_id=? AND u.successor_attempt=? AND r.released_at IS NOT NULL", (job.job_id, attempt)).fetchone()
+        return attempt if row else None
+
+    def retire_ci_repair(self, job: LocalJobRecord, claim: RetainedPRRepairClaim, owner_kind: str, owner_number: int, incarnation: str, head: str, base: str, *, upgrade: CIRouteUpgrade | None = None) -> bool:
         """Race provider entry and commit its losing fence together with the release obligation."""
         if job.kind is not LocalJobKind.PR_CI_FAILURE or job.provider_entered or not job.implementation_execution_id or not incarnation:
             return False
@@ -1244,6 +1264,22 @@ class LocalJobStore:
             return False
         with self._operation_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if upgrade:
+                # No provider intent may have appeared during the remote reads.
+                _, thread, source_id = upgrade.origin.split(":", 2)
+                source = connection.execute("SELECT * FROM local_jobs WHERE job_id=?", (source_id,)).fetchone()
+                if not source or self._record(source) != upgrade.source or upgrade.source.owner_incarnation != incarnation:
+                    return False
+                row = connection.execute("SELECT * FROM local_jobs WHERE job_id=?", (job.job_id,)).fetchone()
+                if not row or self._record(row) != job or (head, base) != (claim.head_sha, claim.base_identity):
+                    return False
+                if connection.execute("SELECT 1 FROM local_continuation_intents WHERE job_id=? UNION ALL SELECT 1 FROM local_continuation_tasks WHERE job_id=?", (job.job_id, job.job_id)).fetchone():
+                    return False
+                starts = connection.execute("SELECT job_id,thread_id,status FROM codex_cloud_starts WHERE job_id IN (?,?) OR requested_thread=? OR thread_id=?", (job.job_id, source_id, thread, thread)).fetchall()
+                if [tuple(row) for row in starts] != [(source_id, thread, "observed")]:
+                    return False
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_pr_sends'").fetchone() and connection.execute("SELECT 1 FROM cloud_pr_sends WHERE job_id=? OR origin=? OR thread_id=?", (job.job_id, source_id, thread)).fetchone():
+                    return False
             now = time.time()
             changed = connection.execute(
                 "UPDATE local_jobs SET state=?, updated_at=? WHERE job_id=? AND repository=? AND target_number=? AND kind=? "
@@ -1284,6 +1320,8 @@ class LocalJobStore:
                 "INSERT INTO local_ci_retirements VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (job.job_id, job.repository, job.target_number, job.state.value, job.runner_owner, job.execution_incarnation, owner_kind, owner_number, incarnation, job.implementation_execution_id, head, base, now),
             )
+            if upgrade:
+                connection.execute("INSERT INTO local_ci_route_upgrades VALUES (?,?)", (job.job_id, self.ci_route_successor(job, upgrade.origin, claim.head_ref, claim.base_ref)))
             return True
 
     def settle_unentered_pr_repair(self, record: LocalJobRecord, diagnostic: str) -> bool:

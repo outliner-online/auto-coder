@@ -196,19 +196,12 @@ def _verify_ci_owner(store: LocalJobStore, job: LocalJobRecord, source: LocalJob
         raise ValueError("Cloud CI implementation authority changed")
 
 
-def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity, payload: str) -> tuple[str, ...]:
+def verify_correction_history(jobs: LocalJobStore, source: LocalJobRecord, thread: str) -> tuple[_ThreadHistory, tuple[str, ...], LocalJobRecord | None]:
+    """Read the native implementation and prior turns without reserving a send."""
     from .cloud_followup_history import read_history
 
-    managed = delivery.managed
-    job = managed.job
-    origin = correction_origin(job)
-    _, thread, key = origin.split(":", 2)
-    source = managed.store.get(key)
-    if not source or source.repository != job.repository or source.diagnostic != f"pr:{job.target_number}" or source.backend_name != job.backend_name or identity.requested_thread != thread:
-        raise ValueError("Cloud correction target changed")
-    old = _predecessor(managed.store, source)
-    store = CloudProgressStore.for_job_store(managed.store)
-    with store._connect() as db:
+    old = _predecessor(jobs, source)
+    with jobs._operation_connection() as db:
         db.execute("BEGIN")
         chain = _chain(db, source, old)
     if chain.thread != thread:
@@ -233,9 +226,22 @@ def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity,
         ):
             raise ValueError("Cloud Issue continuation lacks matching native delivery evidence")
     _, summary = CloudDelivery.parse_receipt(implementation.answer)
-    artifact = managed.store.get_execution_result_artifact(key, source.execution_incarnation)
+    artifact = jobs.get_execution_result_artifact(source.job_id, source.execution_incarnation)
     if not artifact or artifact.artifact_id != source.result_reference or json.loads(artifact.output).get("output") != summary:
         raise ValueError("Original Cloud answer disagrees with the published implementation")
+    return chain, ids, old
+
+
+def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity, payload: str) -> tuple[str, ...]:
+    managed = delivery.managed
+    job = managed.job
+    origin = correction_origin(job)
+    _, thread, key = origin.split(":", 2)
+    source = managed.store.get(key)
+    if not source or source.repository != job.repository or source.diagnostic != f"pr:{job.target_number}" or source.backend_name != job.backend_name or identity.requested_thread != thread:
+        raise ValueError("Cloud correction target changed")
+    chain, ids, old = verify_correction_history(managed.store, source, thread)
+    store = CloudProgressStore.for_job_store(managed.store)
     if not managed.authorize_entry or not managed.authorize_entry(job):
         raise ValueError("Cloud PR correction authority changed")
     delivery.verify()
