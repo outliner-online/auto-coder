@@ -139,7 +139,7 @@ from .issue_stage_routing import (
 )
 from .label_manager import LabelManager
 from .llm_backend_config import active_repo_context, get_pr_review_allowlist_from_config, get_review_adjudicator_allowlist_from_config
-from .local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore, LocalJobStoreUnavailable
+from .local_job_handoff import CIRouteUpgrade, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore, LocalJobStoreUnavailable, RetainedPRRepairClaim
 from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
 from .managed_family import FamilyDeferred
@@ -151,7 +151,7 @@ from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
 from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver, PlanningPrRoleConsumer, PlanningPrRoleHandoffStore
 from .pr_automation_guard import PRAutomationRefused
-from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
+from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext, ReviewRepairRouteDecision
 from .pr_processor import _create_pr_analysis_prompt as _engine_pr_prompt
 from .pr_processor import _get_pr_diff as _pr_get_diff
 from .pr_processor import draft_pr_repair_authority_scope, process_pull_request
@@ -3267,6 +3267,69 @@ class AutomationEngine:
             store.confirm_ci_release(release["job_id"])
         return True
 
+    def _verified_ci_upgrade(self, store: LocalJobStore, job: LocalJobRecord, claim: RetainedPRRepairClaim, metadata: dict, owner: ImplementationOwner, incarnation: str) -> tuple[CIRouteUpgrade, ReviewRepairRouteDecision] | None:
+        """Only the original, never-routed CI offer may acquire a same-thread successor."""
+        from .cloud_pr_followup import ci_evidence, verify_correction_history
+        from .llm_backend_config import get_llm_config
+        from .local_pr_repair_job import local_pr_repair_evidence_identity
+        from .pr_automation_guard import assess_pr_automation
+        from .pr_processor import ReviewRepairRouteDisposition, _select_recovered_review_repair_route
+        from .pr_repair_dispatch import RepairKind
+
+        if owner.kind != "issue" or not job.adopted_specification_id or job.upstream_attempt != job.upstream_incarnation:
+            return None
+        if job.result_reference or job.invocation_outcome or not claim.failed_check_identities:
+            return None
+        captured = json.loads(job.invocation_input)
+        if not isinstance(captured, dict) or "recovered_origin" in captured:
+            return None
+        evidence = local_pr_repair_evidence_identity(job.adopted_specification_id, claim.head_sha, claim.base_identity, RepairKind.CI_FAILURE, claim.failed_check_identities)
+        if evidence != job.upstream_attempt or evidence != claim.source_evidence_identity or hashlib.sha256(job.invocation_input.encode()).hexdigest() != job.input_identity:
+            return None
+        expected = {
+            "repository": job.repository,
+            "pr_number": job.target_number,
+            "kind": RepairKind.CI_FAILURE.value,
+            "head_repository": claim.head_repository,
+            "base_repository": claim.base_repository,
+            "head_ref": claim.head_ref,
+            "base_ref": claim.base_ref,
+            "head_sha": claim.head_sha,
+            "base_identity": claim.base_identity,
+            "backend_name": job.backend_name,
+            "adopted_specification_id": job.adopted_specification_id,
+            "implementation_execution_id": job.implementation_execution_id,
+            "upstream_attempt": evidence,
+            "upstream_incarnation": evidence,
+            "source_evidence_identity": evidence,
+        }
+        if any(captured.get(k) != v for k, v in expected.items()):
+            return None
+        if get_llm_config(repo_name=job.repository).resolve_backend_type(job.backend_name) != "codex-exec-cloud":
+            return None
+        ci_evidence(job.repository, claim.head_sha, claim.failed_check_identities)
+        if not assess_pr_automation(self.github, job.repository, job.target_number).allowed:
+            return None
+        route = _select_recovered_review_repair_route(job.repository, metadata, self.github, None, ci=True)
+        if (
+            route.disposition is not ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS
+            or not route.recovered_origin.startswith("cloud-publication:")
+            or route.evidence is None
+            or route.evidence.head_sha != claim.head_sha
+            or (route.base_ref, route.base_sha, route.backend_name) != (claim.base_ref, claim.base_identity, job.backend_name)
+        ):
+            return None
+        _, thread, key = route.recovered_origin.split(":", 2)
+        source = store.get(key)
+        if not source or (source.target_number, source.owner_incarnation, source.adopted_specification_id) != (owner.number, incarnation, job.adopted_specification_id):
+            return None
+        if source.cloud_predecessor:
+            return None
+        chain, _, _ = verify_correction_history(store, source, thread)
+        if chain.turns:
+            return None
+        return CIRouteUpgrade(route.recovered_origin, source), route
+
     def _reconcile_ci_retirement(self, repository: str, candidate: Candidate, slots: ImplementationSlotRepository, owner: ImplementationOwner, explicit_only: bool) -> bool:
         """Recover an interrupted release before deciding whether ordinary PR work may proceed."""
         from .local_job_handoff import LocalJobState
@@ -3290,24 +3353,68 @@ class AutomationEngine:
         def identity(metadata: Mapping[str, Any]) -> tuple[str, ...]:
             return tuple(value for side in ("head", "base") for value in (metadata[side]["repo"]["full_name"], metadata[side]["ref"], metadata[side]["sha"]))
 
+        def open_target(pr: Mapping[str, Any]) -> bool:
+            return pr.get("number") == number and pr.get("state") == "open" and pr.get("merged") is False and pr.get("merged_at") is None
+
+        def classification(pr: dict) -> tuple[object, ...]:
+            # Match the inputs to author, local publication, draft and automation
+            # checks. Activity counters and timestamps convey no repair authority.
+            from .automation_config import get_author_id
+            from .pr_automation_guard import has_pending_pr_label
+            from .utils import get_pr_author_login
+
+            user = pr.get("user") or {}
+            return (
+                get_author_id(pr),
+                get_pr_author_login(pr),
+                user.get("login"),
+                user.get("id"),
+                user.get("type"),
+                pr.get("body"),
+                pr.get("draft"),
+                pr.get("mergeable") is False,
+                pr.get("commits"),
+                has_pending_pr_label(pr.get("labels")),
+                pr["head"]["repo"].get("id"),
+                pr["base"]["repo"].get("id"),
+            )
+
         metadata = self.github.get_pull_request_metadata_strict(repository, number)
-        if metadata.get("number") != number or metadata.get("state") != "open" or metadata.get("merged") is not False or metadata.get("merged_at") is not None:
+        if not open_target(metadata):
             return False
         current = identity(metadata)
         previous = (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity)
         if not all(isinstance(value, str) and value.strip() == value and value for value in current + previous):
             return False
-        if current == previous or current != identity(candidate.data) or current[0] != repository or current[3] != repository or previous[0] != repository or previous[3] != repository:
+        if current != identity(candidate.data) or current[0] != repository or current[3] != repository or previous[0] != repository or previous[3] != repository:
             return False
 
         from .cloud_pr_followup import follows_pr_head
 
-        if current[:2] == previous[:2] and current[3:] == previous[3:] and follows_pr_head(job):
+        upgrade = None
+        if current == previous:
+            try:
+                initial_classification = classification(metadata)
+                proof = self._verified_ci_upgrade(store, job, claim, metadata, owner, incarnation)
+            except Exception:
+                return False
+            if not proof:
+                return False
+            upgrade, route = proof
+        elif current[:2] == previous[:2] and current[3:] == previous[3:] and follows_pr_head(job):
             return False
         if slots.resolve_owner("pr", metadata, self.github) != owner:
             return False
 
         prior_state = job.state
+
+        def retire(record: LocalJobRecord) -> bool:
+            args = (record, claim, owner.kind, owner.number, incarnation, current[2], current[5])
+            if upgrade:
+                if record.invocation_input != job.invocation_input or record.input_identity != job.input_identity:
+                    return False
+                return store.retire_ci_repair(*args, upgrade=upgrade)
+            return store.retire_ci_repair(*args)
 
         def settle() -> bool:
             nonlocal prior_state
@@ -3316,7 +3423,7 @@ class AutomationEngine:
             with fence as latest:
                 if not latest:
                     return False
-                if store.retire_ci_repair(job, claim, owner.kind, owner.number, incarnation, current[2], current[5]):
+                if retire(job):
                     return True
                 # A runner refusing entry returns its claim to PENDING without a
                 # completion wake. Reconcile once while both fences still hold.
@@ -3326,12 +3433,31 @@ class AutomationEngine:
                 if pending is None or pending.state is not LocalJobState.PENDING or pending.job_id != job.job_id or pending.implementation_execution_id != job.implementation_execution_id:
                     return False
                 prior_state = pending.state
-                return store.retire_ci_repair(pending, claim, owner.kind, owner.number, incarnation, current[2], current[5])
+                return retire(pending)
 
-        # The SQLite transition competes directly with mark_provider_entered.
-        # Never wait for a provider holding the CI observation barrier.
-        if not slots.release_superseded_ci_execution(owner, incarnation, number, job.implementation_execution_id, job.job_id, settle):
-            return False
+        # Changed-target retirement must never wait on a provider's CI barrier.
+        with ExitStack() as checks:
+            if upgrade:
+                from .ci_repair_authority import current_ci_failure_authority
+                from .pr_processor import _select_recovered_review_repair_route
+
+                authority = checks.enter_context(current_ci_failure_authority(self.github, repository, number, claim.head_sha, recovery_policies=getattr(self.config, "CI_CANCELLATION_RECOVERY", ())))
+                if not authority.allowed or not authority.snapshot or authority.head_sha != claim.head_sha or authority.failure_identities != claim.failed_check_identities:
+                    return False
+                subject = authority.snapshot.subject
+                if (subject.repository, subject.pr_number, subject.head_sha) != (repository, number, claim.head_sha):
+                    return False
+                latest = self.github.get_pull_request_metadata_strict(repository, number)
+                try:
+                    if not open_target(latest) or identity(latest) != current or classification(latest) != initial_classification:
+                        return False
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    return False
+                verified = _select_recovered_review_repair_route(repository, latest, self.github, None, ci=True)
+                if verified != route:
+                    return False
+            if not slots.release_superseded_ci_execution(owner, incarnation, number, job.implementation_execution_id, job.job_id, settle, upgrade=upgrade):
+                return False
         store.confirm_ci_release(job.job_id)
         _record_pr_stage_result(
             number,
@@ -3344,7 +3470,7 @@ class AutomationEngine:
                 "job_id": job.job_id,
                 "backend": job.backend_name,
                 "repair_kind": claim.repair_kind,
-                "reason": "Authoritative PR head/base changed before provider entry",
+                "reason": "CI_ORIGIN_UPGRADED" if upgrade else "Authoritative PR head/base changed before provider entry",
                 "provider_started": False,
                 "prior_state": prior_state.value,
                 "prior_head": claim.head_sha,

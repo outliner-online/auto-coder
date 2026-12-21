@@ -2775,10 +2775,14 @@ def _local_pr_repair_operation_identity(
     evidence_identity: str,
     *,
     forced_retry: bool,
+    origin: str = "",
+    head_ref: str = "",
+    base_ref: str = "",
 ) -> tuple[str, Optional[LocalJobRecord]]:
     """Select the durable operation identity for one exact evidence observation.
 
-    Ordinary observations replay the stable evidence identity. When that
+    Ordinary observations replay the stable evidence identity, except for
+    a released pre-entry route upgrade with a pinned successor. When that
     envelope already settled (for example after ``CANNOT_FIX``), only an
     explicit forced retry may admit a successor attempt; otherwise the settled
     prior is returned so the caller can report why admission is refused.
@@ -2788,6 +2792,13 @@ def _local_pr_repair_operation_identity(
     prior = store.pr_repair_for_attempt(repo_name, pr_number, job_kind, evidence_identity)
     if prior is None or prior.state is not LocalJobState.SETTLED:
         return evidence_identity, None
+    if job_kind is LocalJobKind.PR_CI_FAILURE and origin.startswith("cloud-publication:"):
+        successor = store.released_ci_successor(prior, origin, head_ref, base_ref)
+        if successor:
+            replacement = store.pr_repair_for_attempt(repo_name, pr_number, job_kind, successor)
+            if replacement is None or replacement.state is not LocalJobState.SETTLED:
+                return successor, None
+            prior = replacement
     if not forced_retry:
         return evidence_identity, prior
     retry = 1
@@ -2871,6 +2882,9 @@ def _offer_selected_local_pr_repair(
             LocalJobKind.PR_CI_FAILURE if kind is RepairKind.CI_FAILURE else LocalJobKind.PR_MERGE_CONFLICT,
             evidence_identity,
             forced_retry=context.forced_retry,
+            origin=origin,
+            head_ref=str(head.get("ref") or ""),
+            base_ref=str(base.get("ref") or ""),
         )
         history_reason = ""
     except RuntimeError as exc:
