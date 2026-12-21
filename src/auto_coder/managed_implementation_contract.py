@@ -14,7 +14,8 @@ from typing import Any
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_destination import implementation_branch, retained_destination
 from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
-from .issue_stage_routing import ImplementationRetryRequest
+from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
+from .local_job_handoff import LocalJobRecord, LocalJobStore
 from .prompt_loader import render_prompt
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactResult, SpecificationArtifactSuccess, parse_specification_artifact, validate_artifact_reference
 from .specification_repository import ResolvedSpecificationPair
@@ -201,6 +202,82 @@ class ManagedImplementationContracts:
                 raise ManagedContractUnavailable("The cloud task no longer owns an open Issue")
             self._require_family(repository, number, adoption=state.adopted.adoption_id)
         return state.adopted
+
+    @_checked()
+    def settled_predecessor(self, repository: str, issue: int, adoption: str, generation: str, jobs: LocalJobStore | None, routing: IssueStageRoutingStore, *, manual_retry: bool = False) -> LocalJobRecord | None:
+        """Prove a cross-adoption local transition, never infer settlement from an idle slot."""
+        from .cloud_manager import CloudManager
+        from .cloud_run import CloudRunRepository
+        from .local_job_handoff import InvocationOutcome, LocalJobState
+        from .managed_family import ManagedFamilyStore
+        from .managed_family_admission import _revision_matches, adopted_implementation_generation
+        from .specification_repository import SpecificationPairStore, specification_pair_identity
+
+        state = self.work.work(repository, issue)
+        current = state.adopted
+        history = self.work.history(repository, issue)
+        plan = ManagedFamilyStore(self.work, existing=True).for_issue(repository, issue)
+        if not current or current.adoption_id != adoption or history[-1] != current or state.hold or state.reservation or state.terminal or not plan or adopted_implementation_generation(plan, issue, current) != generation:
+            raise ManagedContractUnavailable("The active adoption or family changed")
+        jobs = jobs or LocalJobStore()
+        evidence = jobs.issue_job_evidence(repository, issue)
+        receipts = self.dispatch_guard.local_issue_handoffs(repository, issue)
+        if not evidence and not receipts and not self.work.retained_implementation_work(repository, issue):
+            return None
+        if evidence and all(entry.job.adopted_specification_id == adoption for entry in evidence):
+            return None
+        if not evidence or len(evidence) != len(receipts):
+            raise ManagedContractUnavailable("Unresolved provider handoff or missing local result")
+        retries = routing.retry_requests(repository, issue)
+        owned = {(prior.attempt_id, prior.generation, prior.ownership_reference) for prior in retries if prior.status == "owned" and prior.generation != generation}
+        transferred = {(entry.job.upstream_attempt, entry.job.owner_generation, entry.job.implementation_execution_id) for entry in evidence if not entry.job.upstream_attempt.isdigit() and entry.job.adopted_specification_id != adoption}
+        if owned != transferred:
+            raise ManagedContractUnavailable("Prior retry ownership and settled job evidence disagree")
+        prior = {revision.adoption_id: revision for revision in history[:-1]}
+        remaining = {receipt.identity.implementation_attempt_id: receipt for receipt in receipts}
+        predecessor = None
+        for entry in evidence:
+            job = entry.job
+            receipt = remaining.pop(job.upstream_attempt, None)
+            if not receipt or receipt.identity.full_repository_name != repository or receipt.claim_incarnation != job.upstream_incarnation or receipt.backend_name != job.backend_name:
+                raise ManagedContractUnavailable("The local job does not own the retained handoff")
+            if job.adopted_specification_id == adoption:
+                if not any(r.status == "owned" and r.generation == generation and r.attempt_id == job.upstream_attempt and r.ownership_reference == job.implementation_execution_id for r in retries):
+                    raise ManagedContractUnavailable("The current handoff lacks its owned retry")
+                if self.work.implementation_attempt_adoption(repository, issue, job.upstream_attempt, job.upstream_incarnation) != adoption or self.work.implementation_attempt_adoption(repository, issue, "slot-execution", job.implementation_execution_id) != adoption:
+                    raise ManagedContractUnavailable("The current handoff lacks its original pins")
+                continue
+            predecessor = job
+            old = prior.get(job.adopted_specification_id)
+            if not old or not _revision_matches(self.work, plan, issue, old) or adopted_implementation_generation(plan, issue, old) != job.owner_generation:
+                raise ManagedContractUnavailable("The predecessor does not match this submitted member")
+            slot_pin = self.work.implementation_attempt_adoption(repository, issue, "slot-execution", job.implementation_execution_id)
+            attempt_pin = self.work.implementation_attempt_adoption(repository, issue, job.upstream_attempt, job.upstream_incarnation)
+            if not job.runner_owner or not job.owner_incarnation or not job.execution_incarnation or slot_pin != old.adoption_id or attempt_pin != old.adoption_id:
+                raise ManagedContractUnavailable("The predecessor lacks exact execution and attempt pins")
+            if job.state != LocalJobState.SETTLED or not job.provider_entered or any(effect.state != "skipped" for effect in entry.effects) or job.invocation_outcome != InvocationOutcome.CANNOT_FIX:
+                raise ManagedContractUnavailable("The prior implementation or publication is not settled without effects")
+            artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
+            if not artifact or artifact.job_id != job.job_id or artifact.execution_incarnation != job.execution_incarnation or artifact.artifact_id != job.result_reference or artifact.outcome != job.invocation_outcome or artifact.output != "CANNOT_FIX":
+                raise ManagedContractUnavailable("Missing exact predecessor result")
+            pair = old.pair
+            if SpecificationPairStore().read(repository, issue, job.upstream_attempt) != pair or job.specification_pair_identity != specification_pair_identity(pair) or (job.specification_repository, job.specification_branch) != (pair.specification.canonical_name, pair.specification.target_branch):
+                raise ManagedContractUnavailable("The retained repository pair does not match")
+            branch = implementation_branch(pair.implementation, issue, guard=self.dispatch_guard, known_explicit=job.explicit_destination)
+            if job.implementation_target_branch != branch or job.source_ref != f"refs/remotes/origin/{branch}" or not job.publication_remote or not re.fullmatch("[a-f0-9]{40}", job.source_commit) or hashlib.sha256(job.invocation_input.encode()).hexdigest() != job.input_identity:
+                raise ManagedContractUnavailable("The predecessor source is not attributable")
+        role = self.ledger_for(repository).get_active(issue, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repository)
+        if role.disposition != WorkflowBindingDisposition.NOT_FOUND or self.work.retained_product_prs(repository, issue):
+            raise ManagedContractUnavailable("Implementation publication requires reconciliation")
+        if CloudManager(repository).read_bindings_strict().get(str(issue)) or CloudRunRepository(repository).list_for_issue(issue):
+            raise ManagedContractUnavailable("Provider ownership requires reconciliation")
+        if self.work.work(repository, issue) != state:
+            raise ManagedContractUnavailable("Adoption changed during successor admission")
+        # Once a successor exists, further explicit requests belong to the
+        # usual same-adoption retry service, including its live-writer checks.
+        if manual_retry and evidence[-1].job.adopted_specification_id == adoption:
+            return None
+        return predecessor
 
     @_checked()
     def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision:

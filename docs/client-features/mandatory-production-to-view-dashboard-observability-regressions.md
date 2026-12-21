@@ -441,3 +441,10 @@ or Codex Cloud loses the target before launch. The same tests count actual
 CLI and HTTP entries, verify ordinary submissions and reopen durable retry
 state. See [dashboard observability](../dashboard-observability.md) for the
 runnable command and production events.
+
+The worker records `issue.specification-successor` when a replacement
+specification acquires retry ownership. The completed stage describes the
+acquisition only. Look for `issue.dispatch.local-job` for a local handoff
+and subsequent publication and verification events for delivery. The
+[verification inventory](../dashboard-observability.md#replacement-specification-ownership)
+covers the separate automatic and manual origins.

@@ -508,6 +508,23 @@ class IssueDispatchGuard:
             logger.error(f"Issue dispatch ownership read failed for {identity}: {exc}")
             return DispatchResult(identity, DispatchOutcome.DEFERRED, diagnostic=f"ownership read failed: {exc}", tracking_complete=False)
 
+    def local_issue_handoffs(self, repository: str, issue: int) -> tuple[DispatchResult, ...]:
+        """Require every handoff to be a transferred local claim in one strict snapshot."""
+        owner, name = repository.split("/", 1)
+        with self._process_lock, self._connect() as connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? COLLATE NOCASE AND repository_name=? COLLATE NOCASE AND issue_number=?",
+                (owner, name, issue),
+            ).fetchall()
+            legacy = connection.execute(
+                "SELECT 1 FROM legacy_issue_dispatch_ownership WHERE repository_owner=? COLLATE NOCASE AND repository_name=? COLLATE NOCASE AND issue_number=?",
+                (owner, name, issue),
+            ).fetchone()
+            if legacy or any(row["state"] != "local_job_handoff" for row in rows):
+                raise ValueError("Unresolved or non-local provider ownership")
+            return tuple(self._result_from_row(connection, IssueAttemptIdentity(row["repository_owner"], row["repository_name"], issue, row["attempt_id"]), row) for row in rows)
+
     def inspect_pending_claim(self, identity: IssueAttemptIdentity) -> Optional[DispatchResult]:
         """Return only the exact pre-adapter claim for ``identity``.
 

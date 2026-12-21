@@ -53,7 +53,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
-from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, SuccessorGuard
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 
 if TYPE_CHECKING:
@@ -197,44 +197,62 @@ def acquire_explicit_retry(
     after the slot write, the next caller recovers the exact R/A/G binding from
     the slot rather than starting another execution.
     """
+    with slots.serialize(ImplementationOwner("issue", target_number)):
+        return acquire_serialized_retry(routing, slots, repository, target_number, generation, request_id, github_client=github_client, bypass_capacity=bypass_capacity, retained_issue=retained_issue)
+
+
+def acquire_serialized_retry(
+    routing: IssueStageRoutingStore,
+    slots: ImplementationSlotRepository,
+    repository: str,
+    target_number: int,
+    generation: str,
+    request_id: str,
+    *,
+    github_client: object | None,
+    bypass_capacity: bool,
+    retained_issue: LocalJobRecord | None = None,
+    successor_guard: SuccessorGuard | None = None,
+) -> ImplementationRetryRequest:
+    """Acquire while holding the same owner lock as predecessor validation."""
     if slots.repo_name != repository:
         raise ValueError("slot repository does not match retry repository")
     owner = ImplementationOwner("issue", target_number)
-    with slots.serialize(owner):
-        request = routing.claim_retry_acquisition(request_id, repository, target_number, generation)
-        if request.status in {"owned", "invalidated"}:
-            return request
-        from .cloud_manager import CloudManager
+    request = routing.claim_retry_acquisition(request_id, repository, target_number, generation)
+    if request.status in {"owned", "invalidated"}:
+        return request
+    from .cloud_manager import CloudManager
 
-        predecessor = CloudManager(repository).read_bindings_strict().get(str(target_number))
-        request = routing.capture_retry_predecessor(
-            request_id,
-            predecessor.provider if predecessor is not None else None,
-            predecessor.task_id if predecessor is not None else None,
-            predecessor.backend_name if predecessor is not None else None,
-        )
-        recovered = slots.retry_acquisition_reference(owner, request.request_id, request.attempt_id, request.generation)
-        if recovered is not None:
-            return routing.mark_retry_owned(request_id, recovered)
-        # Validate any historical binding through the strict public reader;
-        # start_execution deliberately accepts legacy callers and therefore
-        # cannot interpret a malformed value as explicit retry authority.
-        slots.implementation_generation(owner)
-        execution_id = slots.start_execution(
-            owner,
-            bypass_capacity=bypass_capacity,
-            github_client=github_client,
-            generation=generation,
-            retry_request_id=request.request_id,
-            implementation_attempt_id=request.attempt_id,
-            retained_issue=retained_issue,
-        )
-        if execution_id is None:
-            return routing.defer_retry_acquisition(request_id, "local execution contention or capacity unavailable")
-        # The generation tombstone remains historical; this request is the
-        # narrow authority for a distinct attempt of that exact generation.
-        routing.record_implementation_owned(repository, target_number, generation)
-        return routing.mark_retry_owned(request_id, execution_id)
+    predecessor = CloudManager(repository).read_bindings_strict().get(str(target_number))
+    request = routing.capture_retry_predecessor(
+        request_id,
+        predecessor.provider if predecessor is not None else None,
+        predecessor.task_id if predecessor is not None else None,
+        predecessor.backend_name if predecessor is not None else None,
+    )
+    recovered = slots.retry_acquisition_reference(owner, request.request_id, request.attempt_id, request.generation)
+    if recovered is not None:
+        return routing.mark_retry_owned(request_id, recovered)
+    # Validate any historical binding through the strict public reader;
+    # start_execution deliberately accepts legacy callers and therefore
+    # cannot interpret a malformed value as explicit retry authority.
+    slots.implementation_generation(owner)
+    execution_id = slots.start_execution(
+        owner,
+        bypass_capacity=bypass_capacity,
+        github_client=github_client,
+        generation=generation,
+        retry_request_id=request.request_id,
+        implementation_attempt_id=request.attempt_id,
+        retained_issue=retained_issue,
+        successor_guard=successor_guard,
+    )
+    if execution_id is None:
+        return routing.defer_retry_acquisition(request_id, "local execution contention or capacity unavailable")
+    # The generation tombstone remains historical; this request is the
+    # narrow authority for a distinct attempt of that exact generation.
+    routing.record_implementation_owned(repository, target_number, generation)
+    return routing.mark_retry_owned(request_id, execution_id)
 
 
 def invalidate_explicit_retry(

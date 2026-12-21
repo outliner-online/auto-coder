@@ -6334,3 +6334,15 @@ event or dashboard schema is introduced. Run
 `bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_history.py::test_supervised_patch`
 to verify the production `llm.local-execution` start and result for the same
 invocation, including completed patch import and stale-input failure.
+
+## Replacement specification ownership
+
+In ordinary Issue processing, `issue.specification-successor` identifies the
+owned request, attempt, generation and owner after a settled predecessor.
+The generic stage-result detail displays the acquisition separately from
+`issue.manual-retry` and the subsequent provider handoff. A duplicate wake
+uses `issue.implementation-duplicate-suppression`. Neither event establishes
+publication or CI and review success.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_ordinary_amendment tests/test_ordinary_cloud_read_deferral.py::test_amendment_refuses_unresolved_ownership tests/test_ordinary_cloud_read_deferral.py::test_overlapping_amendment_after_restart`
+to check the worker trace and durable ownership.
