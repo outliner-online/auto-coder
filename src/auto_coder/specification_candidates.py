@@ -731,7 +731,7 @@ class SpecificationCandidateService:
                 return CandidateResult("blocked", "Invalid amendment repair size", review.binding, ticket)
             digest = self._repair_digest(review, repair.documents)
             constraints = tuple(entry.choice.option for entry in history if entry.choice and entry.choice.option != _KEEP_SCOPE)
-            evidence = await asyncio.to_thread(review_amendment_delta, amendment, work.submitted_issues[0], review.documents[amendment.issue], document, observation.head_sha, digest, self.prompt_runner, constraints)
+            evidence = await asyncio.to_thread(review_amendment_delta, amendment, work.submitted_issues[0], review.documents[amendment.issue], document, observation.head_sha, digest, self.prompt_runner, constraints, review.decision)
             if evidence:
                 scope_review = (digest, evidence)
             else:

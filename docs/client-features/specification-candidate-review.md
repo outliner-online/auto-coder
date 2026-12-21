@@ -274,7 +274,12 @@ For a registered amendment the controller compares the proposed obligations
 by stable ID against the reviewed parent and immutable approved document.
 It checks prior adoption for retired IDs. Direct restoration of approved
 content or intact submitted requirements with their associated scenarios
-needs no additional assessment.
+needs no additional assessment. The fixed Objective and a verified link to its
+immutable source identify the same objective. Scenario links count anywhere
+on a line. Changes to unlinked scenario prose require an owner decision.
+For a further repair on the exact authenticated successor, the approved
+source handles use that successor, including its owner-approved additions.
+The decision does not transfer to a different head.
 
 An unadopted parent can contain drift. A repair may remove unsupported
 requirements and their checks on that PR. Each removal requires independent

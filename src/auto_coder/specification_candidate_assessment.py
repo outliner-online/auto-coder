@@ -162,10 +162,12 @@ def _obligations(document: str, issue: int) -> dict[str, str]:
     return {item.requirement_id: item.text for item in manifest.requirements}
 
 
-def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIssueText, parent: str, proposed: str, head: str, digest: str, runner: Callable[[str], str] | None, owner_constraints: tuple[str, ...]) -> str | None:
+def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIssueText, parent: str, proposed: str, head: str, digest: str, runner: Callable[[str], str] | None, owner_constraints: tuple[str, ...], decision: dict[str, str | int] | None = None) -> str | None:
     """Check unpublished bytes in a fresh read-only review, isolated from the repair conversation."""
     issue = amendment.issue
-    approved = amendment.approved_document
+    if decision and (decision.get("candidate_head") != head or decision.get("document_sha256") != hashlib.sha256(parent.encode()).hexdigest() or decision.get("issue") != issue or decision.get("binding_id") != amendment.binding_id):
+        return None
+    approved = parent if decision else amendment.approved_document
     baseline = _obligations(approved, issue)
     revised = _obligations(proposed, issue)
     previous = _obligations(amendment.adopted_document, issue)
@@ -178,7 +180,8 @@ def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIss
         after = _sections(proposed)
     except ValueError:
         return None
-    if before.get("objective") != after.get("objective"):
+    intent = CandidateIntent(issue, extract_objective(submitted.body).text or "", submitted.source_identity)
+    if not intent.objective or not all(_matches_objective(intent, doc) for doc in (approved, proposed)):
         return None
     # The branch identifies the edit, never its authority. Check inherited drift
     # against the registered baseline too, even when the author left it intact.
@@ -202,7 +205,7 @@ def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIss
         scenarios = source.get("acceptance scenarios", "").splitlines()
         if all(re.fullmatch(r"REQ-[0-9]{3}: .+", line) for line in scenarios):
             expected = before.get("acceptance scenarios", "").splitlines() + [line for line in scenarios if line.partition(":")[0] in additions]
-            other = (before.keys() | after.keys()) - {"requirements", "acceptance scenarios"}
+            other = (before.keys() | after.keys()) - {"requirements", "acceptance scenarios", "objective"}
             if sorted(after.get("acceptance scenarios", "").splitlines()) == sorted(expected) and all(before.get(key) == after.get(key) for key in other):
                 return "Restored submitted requirements and scenarios: " + ", ".join(sorted(additions))
     changes: dict[str, str] = {}
@@ -253,10 +256,16 @@ def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIss
     def scenarios_by_id(sections: dict[str, str]) -> dict[str, set[str]]:
         result: dict[str, set[str]] = {}
         for line in sections.get("acceptance scenarios", "").splitlines():
-            for key in re.findall(r"REQ-[0-9]{3}", line.partition(":")[0]):
+            for key in re.findall(r"\bREQ-\d{3}\b", line):
                 result.setdefault(key, set()).add(line)
         return result
 
+    # A continuation without an ID cannot be assigned to a specific obligation.
+    def unlinked(sections: dict[str, str]) -> list[str]:
+        return [line for line in sections.get("acceptance scenarios", "").splitlines() if line.strip() and not re.search(r"\bREQ-\d{3}\b", line)]
+
+    if unlinked(before) != unlinked(after) or unlinked(parent_sections) != unlinked(after):
+        return None
     old_cases = scenarios_by_id(before)
     parent_cases = scenarios_by_id(parent_sections)
     new_cases = scenarios_by_id(after)
@@ -289,6 +298,8 @@ def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIss
         "sources": sources,
         "allowed_sources": {key: sorted(handles) for key, handles in citations.items()},
     }
+    if decision:
+        data["authenticated_amendment_decision"] = decision
     # The response binds both the repair occurrence and this exact source map.
     review_digest = hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     data["digest"] = review_digest
@@ -319,18 +330,24 @@ def review_amendment_delta(amendment: AmendmentEvidence, submitted: SubmittedIss
     return response
 
 
+def _matches_objective(intent: CandidateIntent, document: str) -> bool:
+    objective = extract_objective(document)
+    if objective.status != "PRESENT":
+        return False
+    if objective.text in (intent.objective, intent.source_identity):
+        return True
+    reference = re.fullmatch(r"\[[^\[\]\n]+\]\(([^()\n]+)\)", objective.text or "")
+    return bool(reference and reference[1] == intent.source_identity)
+
+
 def _document_findings(intent: CandidateIntent, document: str, previous: str | None) -> list[str]:
     issues = []
     try:
         sections = _sections(document)
     except ValueError as exc:
         return [str(exc)]
-    objective = extract_objective(document)
-    if objective.status != "PRESENT" or objective.text not in (intent.objective, intent.source_identity):
-        # A document can refer directly to the immutable source of its Objective.
-        reference = re.fullmatch(r"\[[^\[\]\n]+\]\(([^()\n]+)\)", objective.text or "")
-        if not reference or reference[1] != intent.source_identity:
-            issues.append("Restore the confirmed Objective verbatim or explicitly reference its immutable source.")
+    if not _matches_objective(intent, document):
+        issues.append("Restore the confirmed Objective verbatim or explicitly reference its immutable source.")
     manifest = build_normative_issue_manifest(intent.issue_number, "", _artifact_contract_body(document) or "")
     if not manifest.explicit_contract_valid:
         issues.append(manifest.error or "An explicit, valid Requirements section is required.")

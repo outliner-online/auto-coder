@@ -1346,6 +1346,11 @@ def registered_amendment(tmp_path, monkeypatch, *, documentation=False, submissi
     old = before.adopted
     original = subprocess.check_output(["git", "show", old.commit + ":changes/7.md"], cwd=env.s).decode()
     approved = original.replace("value 7", "value 70").replace("equals 7", "equals 70")
+    if extra == "linked":
+        source = env.prompts[0]["original_submitted_issues"][0]["source_identity"]
+        approved = "## Objective\n[confirmed](" + source + ")\n\n## Requirements" + approved.split("## Requirements", 1)[1]
+    if extra == "suffix":
+        approved = approved.replace("\n\n## Non-goals", "\nCancellation: verify no writes after cancellation for REQ-001.\n\n## Non-goals")
     if extra == "approved":
         approved = approved.replace("\n\n## Acceptance Scenarios", "\nREQ-008: Retain the original order of results.\n\n## Acceptance Scenarios").replace("\n\n## Non-goals", "\nREQ-008: Check result order.\n\n## Non-goals")
     elif extra == "adopted":
@@ -1553,7 +1558,10 @@ def test_revised_amendment_requires_current_review_and_integration(tmp_path, mon
         "unrelated_handle",
         "unknown_handle",
         "stale_map",
+        "linked",
+        "suffix",
         "large_owner",
+        "repair_owner",
         "interrupted_response",
         "interrupted_message",
         "interrupted_tree",
@@ -1600,7 +1608,7 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
         submission += f"\n## Non-goals\nREQ-007: {policy}\n"
     if case == "missing":
         submission = ""
-    env, store, pending, binding, ref, first, approved = registered_amendment(tmp_path, monkeypatch, submission=submission)
+    env, store, pending, binding, ref, first, approved = registered_amendment(tmp_path, monkeypatch, submission=submission, extra=case if case in ("linked", "suffix") else "")
     old = pending.adopted
     adopted = subprocess.check_output(["git", "show", old.commit + ":changes/7.md"], cwd=env.s).decode()
     head = first
@@ -1624,6 +1632,7 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
         "owner",
         "changed",
         "large_owner",
+        "repair_owner",
         "edited_owner",
         "replayed_owner",
         "draft_owner",
@@ -1677,6 +1686,10 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
             assert len(prompt.encode()) <= 96 * 1024
             assert data["parent"] == git(env.s, "show", head + ":changes/7.md") + "\n"
             assert "findings" not in data and "owner_selection" not in data
+            if case == "suffix":
+                assert data["changes"]["acceptance REQ-001"] == "verify"
+                assert "Cancellation:" in data["parent"] and "Cancellation:" not in data["proposed"]
+                return json.dumps({"digest": data["digest"], "evidence": {}})
             if case == "policy":
                 # A complete-looking review misuses the batch obligation for a different ID.
                 assert data["changed_requirement_ids"] == ["REQ-002", "REQ-007"]
@@ -1792,7 +1805,7 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
 
     result = asyncio.run(assess())
     expected_calls = ["review", "repair"]
-    if case not in ("restore", "revised", "stale"):
+    if case not in ("restore", "linked", "revised", "stale"):
         expected_calls.append("scope_review")
     assert calls == expected_calls
     assert store.work(PRODUCT, 7) == pending and env.sends == initial_sends
@@ -1932,7 +1945,7 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
             assert result.status == "blocked" and writes == []
             return
         assert subprocess.check_output(["git", "show", ref + ":changes/7.md"], cwd=env.s) == document.encode()
-    if case in ("restore", *owner_cases, "revised", "equivalent", "paraphrase", "long"):
+    if case in ("restore", "linked", *owner_cases, "revised", "equivalent", "paraphrase", "long"):
         assert result.status == "repaired", result.detail
         assert len(writes) == 1
         assert writes[0]["branch"] == {"repositoryNameWithOwner": SPEC, "branchName": binding.head_ref}
@@ -1942,6 +1955,47 @@ def test_amendment_repair_authority(tmp_path, monkeypatch, case):
         published = git(env.s, "show", ref + ":changes/7.md")
         assert all(text in published for text in paraphrases.get(case, ("value 70 in outcomes.py.", batch)))
         assert (policy in published) == (case in owner_cases)
+        if case == "linked":
+            from auto_coder.specification_candidate_assessment import CandidateIntent, _matches_objective
+
+            source = env.prompts[0]["original_submitted_issues"][0]["source_identity"]
+            literal = published.split("## Objective\n")[1].split("\n\n")[0]
+            assert "[confirmed]" in approved and "[confirmed]" not in published
+            assert not _matches_objective(CandidateIntent(7, literal, source), approved.replace(source, "wrong-source"))
+        if case == "repair_owner":
+            successor = git(env.s, "rev-parse", ref)
+
+            def further(prompt):
+                data = json.loads(prompt.split("Exact candidate input:\n")[1])
+                assert data["authenticated_amendment_decision"]["candidate_head"] == successor
+                if data["operation"] == "scope_review":
+                    assert data["sources"]["approved:REQ-007"] == policy
+                    assert data["changes"] == {"acceptance REQ-001": "verify"}
+                    return json.dumps({"digest": data["digest"], "evidence": {"acceptance REQ-001": {"kind": "verify", "citation": "approved:scenario:1", "reason": "Import and check the same constant against 70."}}})
+                response = {
+                    "status": "repair",
+                    "documents": {},
+                    "findings": ["Clarify the import assertion."],
+                    "choices": [],
+                    "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}],
+                    "amendment_scope": {"binding_id": binding.binding_id, "initial_commit": first, "candidate_head": successor, "intent": "preserved"},
+                }
+                if data["operation"] == "repair":
+                    content = {
+                        **CONTENT,
+                        "requirements": [{"id": "REQ-001", "text": "Expose OUTCOME_7 with value 70 in outcomes.py."}, {"id": "REQ-002", "text": batch}, {"id": "REQ-007", "text": policy}],
+                        "acceptance_scenarios": [{"requirement_ids": ["REQ-001"], "text": "Import OUTCOME_7 from outcomes and compare it with 70."}, {"requirement_ids": ["REQ-002"], "text": example}, {"requirement_ids": ["REQ-007"], "text": "Check the reserved quota."}],
+                    }
+                    response.update(status="written", findings=[], documents={"7": content})
+                return json.dumps(response)
+
+            env.answer = further
+            repaired = asyncio.run(assess())
+            assert repaired.status == "repaired", repaired.detail
+            assert len(writes) == 2 and writes[-1]["expectedHeadOid"] == successor
+            assert git(env.s, "show", ref + ":changes/7.md") == published.replace("Import outcomes and check OUTCOME_7 equals 70.", "Import OUTCOME_7 from outcomes and compare it with 70.")
+            assert env.sends == initial_sends and store.work(PRODUCT, 7) == pending
+            return
         if case in owner_cases:
             verify_decision_successor(env, store, pending, binding, ref, offer, approved, document, case)
             assert len(writes) == 1
