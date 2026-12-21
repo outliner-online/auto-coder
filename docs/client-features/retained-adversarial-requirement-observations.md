@@ -75,6 +75,27 @@ cross-provider PR projection.
 ## Ordinary implementation repair after publication
 
 A finding can name a different correction identity from its finding identity.
+When one fresh demonstrated finding supplies the whole observation, the
+ordinary reviewer can reference it in `requirement_observations` using exactly
+four fields.
+
+```json
+{"finding_ref":"lost-write","owner_concern_id":"persist-before-ack","requirement_id":"#99/REQ-001","outcome":"VIOLATED"}
+```
+
+The controller resolves the finding and correction IDs together against the
+same response's validated findings and checks the implicated requirement.
+It derives the observation ID from the qualified requirement and finding
+identity. The normalized finding supplies the counterexample, evidence,
+source location and required behavior. The reference cannot supply any of
+those fields. Independent observations retain their existing full form.
+
+Only the controller records the source finding digest. The publisher verifies
+the execution origin and assessment inputs, then records a separate alias
+binding the derived observation to the attempt-specific finding during
+canonical admission. Copying the label, anchor or prose into a separate
+observation confers no such association.
+
 After native confirmation, the controller checks the complete accepted finding
 against the publication alias for that PR, head, base and attempt. The exact
 finding and correction label pair must also identify the same open rooted
@@ -86,7 +107,9 @@ A shared requirement or similar description cannot establish this link.
 Only the copy passed to ordinary bounded repair uses the canonical owner.
 While stale rollback blocks processing, repair-only intake checks the original
 observation owner directly against the canonical concern. Once rollback clears,
-ordinary processing can apply the published label pair to the same retained review.
+ordinary processing can revalidate the scope alias from the retained review.
+Older publications without that alias cannot use this association. Replay
+never adds a missing link to an existing finding.
 
 The original observation ID, evidence and expected outcome determine the requested correction.
 The accepted result and publication history stay unchanged. Restart uses the

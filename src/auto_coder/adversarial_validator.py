@@ -196,6 +196,11 @@ class AdversarialValidationFinding:
     original_native_finding_id: Optional[int] = None
 
     @property
+    def observation_source_digest(self) -> str:
+        """Identify the complete normalized finding used to produce an observation."""
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+    @property
     def all_requirement_ids(self) -> List[str]:
         """Return every requirement implicated by this concrete finding."""
         return list(dict.fromkeys([requirement_id for requirement_id in [self.requirement_id, *self.requirement_ids] if requirement_id]))
@@ -2497,7 +2502,7 @@ def _resolve_review_ids(parsed: dict, aliases: dict[str, str]) -> str:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            if isinstance(row, _DuplicateAwareDict) and set(row.duplicate_keys) & {"requirement_id", "requirement_ids", "observation_id"}:
+            if isinstance(row, _DuplicateAwareDict) and set(row.duplicate_keys) & {"requirement_id", "requirement_ids", "observation_id", "finding_ref", "finding_identity", "correction_identity", "owner_concern_id"}:
                 return section
             key = row.get("requirement_id")
             if isinstance(key, str):
@@ -2731,6 +2736,7 @@ def parse_adversarial_validation_response(
                 if not isinstance(raw_observations, list):
                     return _parse_error(raw_response, "schema_error", "Malformed requirement observations", "requirement_observations must be a list")
                 requirement_observations: List[RequirementObservation] = []
+                finding_refs: list[tuple[str, str, str]] = []
                 seen_observation_ids: set[str] = set()
                 valid_observation_outcomes = {"ESTABLISHED", "VIOLATED", *INCOMPLETE_OBSERVATION_OUTCOMES}
                 for item in raw_observations:
@@ -2740,6 +2746,22 @@ def parse_adversarial_validation_response(
                         return _parse_error(raw_response, "schema_error", "Mismatched focused observation", "The observation changed the selected assessment")
                     requirement_id = str(item.get("requirement_id", "")).strip()
                     owner_concern_id = str(item.get("owner_concern_id", "")).strip()
+                    if "finding_ref" in item:
+                        # Resolve only after the finding schema, classification and
+                        # compaction checks. A reference cannot supply any evidence.
+                        if (
+                            focused
+                            or set(item) != {"finding_ref", "requirement_id", "owner_concern_id", "outcome"}
+                            or not all(isinstance(value, str) and value.strip() for value in item.values())
+                            or item["outcome"] != "VIOLATED"
+                            or requirement_id not in manifest
+                            or owner_concern_id.startswith(CANONICAL_CORRECTION_PREFIX)
+                            or isinstance(item, _DuplicateAwareDict)
+                            and item.duplicate_keys
+                        ):
+                            return _parse_error(raw_response, "schema_error", "Invalid finding observation reference", "Expected only the finding, correction owner, requirement and VIOLATED outcome")
+                        finding_refs.append((item["finding_ref"].strip(), owner_concern_id, requirement_id))
+                        continue
                     requirement_text = manifest.get(requirement_id, "")
                     supplied_id = str(item.get("observation_id", "")).strip()
                     if supplied_id:
@@ -2978,6 +3000,29 @@ def parse_adversarial_validation_response(
                         setattr(existing, field_name, "\n\n".join(merged_values))
                 findings = compacted_findings
                 _populate_finding_requirement_text(findings, manifest)
+                for finding_id, owner_id, rid in finding_refs:
+                    referenced_finding = findings_by_counterexample.get((finding_id, owner_id))
+                    if referenced_finding is None or rid not in referenced_finding.all_requirement_ids or finding_id == owner_id:
+                        return _parse_error(raw_response, "schema_error", "Unbound finding observation reference", "No demonstrated finding owns this correction and requirement")
+                    derived_id = _observation_identity(rid, finding_id)
+                    if derived_id in seen_observation_ids:
+                        return _parse_error(raw_response, "schema_error", "Duplicate requirement observation", f"observation {derived_id} appears more than once")
+                    seen_observation_ids.add(derived_id)
+                    requirement_observations.append(
+                        RequirementObservation(
+                            observation_id=derived_id,
+                            owner_concern_id=referenced_finding.correction_identity,
+                            requirement_id=rid,
+                            requirement_text=manifest[rid],
+                            scope_anchor=referenced_finding.finding_identity,
+                            scope=referenced_finding.counterexample,
+                            outcome="VIOLATED",
+                            evidence=referenced_finding.evidence,
+                            evidence_source=f"{referenced_finding.anchor_path}:{referenced_finding.anchor_line}" if referenced_finding.anchor_line else referenced_finding.anchor_path,
+                            expected_correction_outcome=referenced_finding.required_behavior,
+                            source_finding_digest=referenced_finding.observation_source_digest,
+                        )
+                    )
 
                 if unverified_suspicion and not findings:
                     for entry in requirement_coverage:

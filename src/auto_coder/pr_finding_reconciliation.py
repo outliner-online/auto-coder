@@ -12,6 +12,7 @@ import json
 import re
 import string
 import uuid
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Optional, Sequence
 
@@ -22,6 +23,8 @@ from .adversarial_validator import (
     AdversarialValidationFinding,
     AdversarialValidationResult,
     TestOracleGap,
+    _observation_evidence_origin_identity,
+    _observation_identity,
 )
 from .canonical_pr_blocker_ledger import (
     AssociationAmbiguityError,
@@ -723,6 +726,63 @@ def ordinary_observation_bindings(
     return tuple(bindings)
 
 
+def _candidate_labels(candidate: ObservationCandidate) -> set[str]:
+    source = candidate.finding_ref or candidate.gap_ref
+    return {candidate.observation_identity, source.correction_identity} - {""} if source else set()
+
+
+def _implementation_scope_binding(
+    candidate: ObservationCandidate,
+    result: AdversarialValidationResult,
+    causal_alias: BlockerAlias,
+) -> Optional[tuple[RequirementObservation, BlockerAlias]]:
+    """Derive the boundary from the accepted finding independently of owner claims."""
+    finding = candidate.finding_ref
+    context = result.correction_reference_context
+    if (
+        not result.needs_fix
+        or not result.attempt_id
+        or context is None
+        or finding is None
+        or finding.evidence_classification != "DEMONSTRATED"
+        or not finding.counterexample.strip()
+        or not finding.finding_identity
+        or not finding.correction_identity
+        or finding.correction_identity == finding.finding_identity
+        or finding.correction_identity.startswith(CANONICAL_CORRECTION_PREFIX)
+    ):
+        return None
+
+    # Only the controller's expansion of a structured reference carries
+    # source provenance. Free-form observations never acquire it by similarity.
+    matches = [
+        item
+        for item in result.requirement_observations
+        if item.requirement_id in candidate.requirement_ids
+        and item.observation_id == _observation_identity(item.requirement_id, finding.finding_identity)
+        and item.scope_anchor == finding.finding_identity
+        and item.source_finding_digest == finding.observation_source_digest
+        and not item.remaining_question
+        and item.owner_concern_id == finding.correction_identity
+        and item.outcome == item.evidence_outcome == "VIOLATED"
+        and not item.reuses_prior_evidence
+        and item.observed_head_sha == item.assessment_head_sha == context.head_sha
+        and item.observed_base_sha == item.assessment_base_sha == context.base_sha
+        and item.validation_snapshot == item.assessment_validation_snapshot == context.validation_snapshot
+        and item.requirement_manifest_identity == item.assessment_requirement_manifest_identity == context.requirement_manifest_identity
+        and item.evidence_origin_id == _observation_evidence_origin_identity(item)
+    ]
+    if len(matches) != 1:
+        return None
+    (item,) = matches
+    if sum(other.observation_id == item.observation_id for other in result.requirement_observations) != 1:
+        return None
+    # Commit the complete accepted execution alongside the attempt-bound
+    # finding. Replaying an existing finding never backfills this evidence.
+    payload = json.dumps([causal_alias.alias_value, asdict(item)], sort_keys=True)
+    return item, BlockerAlias(alias_type="ordinary_implementation_scope_v1", alias_value=hashlib.sha256(payload.encode()).hexdigest())
+
+
 def ordinary_repair_observations(
     snapshot: BlockerLedgerSnapshot,
     result: AdversarialValidationResult,
@@ -740,42 +800,40 @@ def ordinary_repair_observations(
 
     claims: dict[str, list[tuple[ObservationCandidate, BlockerSnapshot]]] = {}
     for candidate, owner in bindings:
-        source = candidate.finding_ref or candidate.gap_ref
-        if source is not None:
-            for label in {candidate.observation_identity, source.correction_identity} - {""}:
-                claims.setdefault(label, []).append((candidate, owner))
+        for label in _candidate_labels(candidate):
+            claims.setdefault(label, []).append((candidate, owner))
+
+    context = result.correction_reference_context
+    scoped_owners: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for label, matches in claims.items():
+        if label.startswith(CANONICAL_CORRECTION_PREFIX):
+            continue
+        direct = direct_owners.get(label, set())
+        candidate, owner = matches[0]
+        if len(matches) != 1 or direct - {owner.blocker_id}:
+            ambiguous.add(label)
+            continue
+        if direct or context is None or label == candidate.observation_identity:
+            continue
+        if owner.category != "IMPLEMENTATION" or not owner.get_root_comment_ids() or candidate.observation_identity not in owner.concern_ids:
+            continue
+        if snapshot.get_blockers_for_alias(ORDINARY_LABEL_ALIAS, _label_alias(candidate).alias_value) != (owner,):
+            continue
+        causal = _observation_alias(candidate, snapshot.api_origin, snapshot.repository, snapshot.pr_number, head_sha, context.base_sha, result.attempt_id)
+        binding = _implementation_scope_binding(candidate, result, causal)
+        if binding is not None:
+            item, alias = binding
+            if snapshot.get_blockers_for_alias(alias.alias_type, alias.alias_value) == (owner,):
+                scoped_owners[item.observation_id] = owner.blocker_id
 
     projected = []
     for item in result.requirement_observations:
-        label = item.owner_concern_id
-        matches = claims.get(label, [])
-        if not matches or label.startswith(CANONICAL_CORRECTION_PREFIX):
-            projected.append(item)
-            continue
-        # Keep ambiguous progress visible to suppress whole-blocker fallback,
-        # even when one sibling also uses the label as its canonical concern.
-        direct = direct_owners.get(label, set())
-        candidate, owner = matches[0]
-        finding = candidate.finding_ref
-        if len(matches) != 1 or direct - {owner.blocker_id}:
+        # Keep ambiguous progress visible to suppress whole-blocker fallback.
+        if item.owner_concern_id in ambiguous:
             projected.append(replace(item, owner_concern_id=""))
-        elif (
-            not direct
-            and finding is not None
-            and finding.correction_identity == label
-            and finding.finding_identity in owner.concern_ids
-            and finding.evidence_classification == "DEMONSTRATED"
-            and finding.counterexample.strip()
-            and owner.category == "IMPLEMENTATION"
-            and owner.get_root_comment_ids()
-            and snapshot.get_blockers_for_alias(ORDINARY_LABEL_ALIAS, _label_alias(candidate).alias_value) == (owner,)
-            and item.requirement_id in candidate.requirement_ids
-            and item.outcome == item.evidence_outcome == "VIOLATED"
-            and not item.reuses_prior_evidence
-            and item.observed_head_sha == item.assessment_head_sha == head_sha
-            and item.requirement_manifest_identity == item.assessment_requirement_manifest_identity
-        ):
-            projected.append(replace(item, owner_concern_id=f"{CANONICAL_CORRECTION_PREFIX}{owner.blocker_id}"))
+        elif item.observation_id in scoped_owners:
+            projected.append(replace(item, owner_concern_id=f"{CANONICAL_CORRECTION_PREFIX}{scoped_owners[item.observation_id]}"))
         else:
             projected.append(item)
     return projected
@@ -837,6 +895,7 @@ def reconcile_pr_findings_before_publication(
     snapshot = ledger.get_snapshot(api_origin, repo_name, pr_number, require_retained_state=True)
 
     candidates = _ordinary_observation_candidates(val_result, issue_number)
+    label_counts = Counter(label for candidate in candidates for label in _candidate_labels(candidate))
 
     # Validate every explicit reference before admitting any new observation.
     # A contradictory reference must not quietly become another correction.
@@ -864,6 +923,11 @@ def reconcile_pr_findings_before_publication(
         matched_blocker_id: Optional[str] = canonical_owners.get(candidate_index)
         canonical_reference = matched_blocker_id is not None
         observation_alias = _observation_alias(cand, snapshot.api_origin, repo_name, pr_number, head_sha, base_sha, attempt_id)
+        publication_aliases = [observation_alias, _label_alias(cand)]
+        if cand.finding_ref and attempt_id == val_result.attempt_id and label_counts[cand.finding_ref.correction_identity] == 1:
+            scope_binding = _implementation_scope_binding(cand, val_result, observation_alias)
+            if scope_binding is not None:
+                publication_aliases.append(scope_binding[1])
         replay_owners = snapshot.get_blockers_for_alias(observation_alias.alias_type, observation_alias.alias_value)
         if len(replay_owners) > 1 or replay_owners and matched_blocker_id and replay_owners[0].blocker_id != matched_blocker_id:
             return FindingReconciliationResult(snapshot=snapshot, is_ambiguous=True, ambiguity_reason="Ordinary observation has contradictory retained ownership")
@@ -923,7 +987,7 @@ def reconcile_pr_findings_before_publication(
             # An exact identity match preserves the blocker's original authoritative boundary; the
             # observation may name it differently (a finding anchors to a file, a gap to a boundary).
             boundary = target_blocker.authoritative_boundary if matched_blocker_id and target_blocker is not None and target_blocker.authoritative_boundary else cand.authoritative_boundary
-            aliases = [observation_alias, _label_alias(cand)]
+            aliases = publication_aliases
             if cand.gap_ref and cand.gap_ref.gap_id:
                 aliases.append(BlockerAlias(alias_type="test_oracle_gap", alias_value=cand.gap_ref.gap_id))
             if target_blocker is not None:
@@ -976,7 +1040,7 @@ def reconcile_pr_findings_before_publication(
                     ambiguity_reason=str(exc),
                 )
         else:
-            aliases_to_add: list[BlockerAlias] = [*split_aliases, observation_alias, _label_alias(cand)]
+            aliases_to_add: list[BlockerAlias] = [*split_aliases, *publication_aliases]
             if cand.gap_ref and cand.gap_ref.gap_id:
                 aliases_to_add.append(BlockerAlias(alias_type="test_oracle_gap", alias_value=cand.gap_ref.gap_id))
 

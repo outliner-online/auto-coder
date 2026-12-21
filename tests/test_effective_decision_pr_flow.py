@@ -3038,7 +3038,7 @@ def test_established_behavior_focused_test_handoff(flow_env: Env, monkeypatch: p
     flow.merge.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["current", "sibling", "ambiguous", "collision", "absent", "unverified", "head", "manifest", "unowned", "reused", "missing-pair"])
+@pytest.mark.parametrize("case", ["current", "sibling", "ambiguous", "collision", "absent", "unverified", "head", "manifest", "unowned", "reused", "missing-pair", "unrelated", "extra", "copied-anchor", "copied-prose", "changed-description", "missing-scope", "duplicate-id"])
 def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     from auto_coder.ordinary_closure_evidence import serialize_ordinary_result
 
@@ -3052,6 +3052,22 @@ def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.M
     raw["findings"][0].update(finding_identity=label, required_behavior=outcome, actual_behavior="Focus went to the detached launcher.")
     raw["summary"] = raw["requirement_coverage"][0]["evidence"] = "Focus went to the detached launcher."
     observation = raw["requirement_observations"][0]
+    finding = raw["findings"][0]
+    finding.update(counterexample="Given an open menu, when the launcher remounts and Escape is pressed, focus stays on the detached node.", evidence=observation["evidence"])
+    if case == "copied-prose":
+        observation.update(scope_anchor=label, scope=finding["counterexample"], scope_description="", evidence_source="src/state.py:40", source_finding_digest="forged")
+    elif case not in {"unrelated", "copied-anchor", "absent", "unverified"}:
+        # No second description or execution is supplied by the model.
+        observation = dict(finding_ref=label, requirement_id="#2401/REQ-001", owner_concern_id=correction, outcome="VIOLATED")
+        raw["requirement_observations"] = [observation]
+    if case in {"unrelated", "extra", "copied-anchor"}:
+        other = dict(requirement_id="#2401/REQ-001", owner_concern_id=correction, outcome="VIOLATED", evidence_source="src/state.py:40", scope_anchor="save-record", scope="An update deletes saved state.", evidence="No record survives.", expected_correction_outcome="Save the new state.")
+        if case == "extra":
+            raw["requirement_observations"].append(other)
+        elif case == "copied-anchor":
+            observation.update(scope_anchor=label, scope=other["scope"])
+        else:
+            observation.update(other)
     if case in {"sibling", "ambiguous", "collision"}:
         raw["findings"].append(
             dict(
@@ -3075,22 +3091,34 @@ def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.M
     assert retained.publication == "CONFIRMED" and retained.ordinary_correction is not None
     review = retained.ordinary_correction.restore()
     assert review.findings[0].correction_identity == correction
-    assert review.requirement_observations[0].owner_concern_id == observation["owner_concern_id"]
+    observed = next(item for item in review.requirement_observations if item.scope_anchor == label) if "finding_ref" in observation else review.requirement_observations[0]
+    assert observed.owner_concern_id == observation["owner_concern_id"]
+    if "finding_ref" in observation:
+        assert observed.scope == finding["counterexample"]
+        assert observed.evidence == finding["evidence"]
+        assert observed.expected_correction_outcome == outcome
     blockers = flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr).get_open_blockers()
     assert len(blockers) == len(raw["findings"])
     blocker = next(b for b in blockers if b.concern_ids == (label,))
     assert all(b.category == "IMPLEMENTATION" and len(b.get_root_comment_ids()) == 1 for b in blockers)
     assert flow.handoffs == 0
-    if case == "missing-pair":
+    scope_aliases = [a for b in blockers for a in b.aliases if a.alias_type == "ordinary_implementation_scope_v1"]
+    assert len(scope_aliases) == int(case not in {"unrelated", "copied-anchor", "copied-prose", "ambiguous", "collision", "absent", "unverified"})
+    if case in {"missing-pair", "missing-scope"}:
         from auto_coder.ordinary_correction_references import ORDINARY_LABEL_ALIAS
 
+        alias = ORDINARY_LABEL_ALIAS if case == "missing-pair" else "ordinary_implementation_scope_v1"
         with flow.env.ledger._connect() as connection:
-            removed = connection.execute("DELETE FROM blocker_aliases WHERE alias_type = ?", (ORDINARY_LABEL_ALIAS,)).rowcount
+            removed = connection.execute("DELETE FROM blocker_aliases WHERE alias_type = ?", (alias,)).rowcount
         assert removed == 1
-    if case in {"head", "manifest", "unowned", "reused"}:
-        item = review.requirement_observations[0]
+    if case in {"head", "manifest", "unowned", "reused", "changed-description", "duplicate-id"}:
+        item = observed
         if case == "head":
             item.assessment_head_sha = "f" * 40
+        elif case == "duplicate-id":
+            review.requirement_observations.append(replace(item, scope="An unrelated data loss.", expected_correction_outcome="Save the new state."))
+        elif case == "changed-description":
+            item.scope_description = "A different retained assessment."
         elif case == "unowned":
             item.owner_concern_id = "another-unpublished-owner"
         elif case == "reused":
@@ -3102,11 +3130,11 @@ def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.M
         EffectiveDecisionStore(REPO).save(retained)
     flow.env = flow.env.reconstructed()
     actions = flow.run(public_origin=True)
-    expected = int(case in {"current", "sibling"})
+    expected = int(case in {"current", "sibling", "extra"})
     assert flow.handoffs == expected, actions
     if expected:
         requested = flow.handoff_text().split("**CURRENT OUTSTANDING CORRECTIONS:**")[1].split("\n\n**")[0]
-        assert outcome in requested and review.requirement_observations[0].observation_id in requested
+        assert outcome in requested and observed.observation_id in requested
         assert blocker.blocker_id in flow.handoff_text()
         assert "Save the new state." not in requested
     flow.run(public_origin=True)
@@ -3117,7 +3145,7 @@ def test_ordinary_distinct_correction_owner(flow_env: Env, monkeypatch: pytest.M
         (target,) = bundles[0].blockers
         assert target.blocker_id == blocker.blocker_id
         (concern,) = target.outstanding_concerns
-        assert concern.concern_id == review.requirement_observations[0].observation_id
-        assert concern.expected_outcome == outcome and concern.evidence == observation["evidence"]
+        assert concern.concern_id == observed.observation_id
+        assert concern.expected_outcome == outcome and concern.evidence == finding["evidence"]
     assert flow.model_calls == len(flow.reviews) == 1
     assert flow.retained().ordinary_correction.payload == retained.ordinary_correction.payload
