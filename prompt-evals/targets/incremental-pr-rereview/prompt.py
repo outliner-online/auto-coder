@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from runpy import run_path
 from string import Template
 
 import yaml
@@ -25,7 +26,9 @@ def _production_template(prompts, template):
 def render(context):
     """Assemble the same self-contained incremental prompt production sends."""
     variables = context["vars"]
-    prompts = yaml.safe_load((Path(__file__).resolve().parents[3] / "src/auto_coder/prompts.yaml").read_text(encoding="utf-8"))
+    package = Path(__file__).resolve().parents[3] / "src/auto_coder"
+    policy = run_path(str(package / "external_read_policy.py"))["external_read_policy"]()
+    prompts = yaml.safe_load((package / "prompts.yaml").read_text(encoding="utf-8"))
     rereview = Template(_production_template(prompts, prompts["pr"]["adversarial_validation_rereview"])).substitute(
         previous_head_sha="accepted-head",
         current_head_sha="current-head",
@@ -72,4 +75,4 @@ def render(context):
         "closure_extension": "",
     }
     main = _production_template(prompts, prompts["pr"]["adversarial_validation"])
-    return Template(main).substitute(values)
+    return Template(main).substitute(values, controller_external_read_policy=policy)
