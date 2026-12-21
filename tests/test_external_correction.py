@@ -113,12 +113,11 @@ def command(spec, apply=False):
     return CliRunner().invoke(main, args + (["--apply"] if apply else []), env={"GITHUB_TOKEN": "test"})
 
 
-def test_cli_and_pending_worker(failed, monkeypatch):
+def test_cli_and_pending_worker(failed, monkeypatch, tmp_path, _use_real_commands):
     f = failed
     spec = f.spec
     before = f.store.get(f.request)
     monkeypatch.setattr(worker, "_get_claimed_review_thread_state", lambda *a, **kw: worker.ClaimedReviewThreadGateState())
-    monkeypatch.setattr(worker, "isolated_pr_head_worktree", lambda *_: nullcontext(f.directory))
     monkeypatch.setattr(worker, "get_linked_issues_context", lambda *_: "original contract")
     monkeypatch.setattr("auto_coder.cli_helpers.resolve_adversarial_validation_availability", lambda **kw: SimpleNamespace(backend_manager=MagicMock()))
     invoke = MagicMock(return_value=json.dumps({"thread_dispositions": [_disposition("target-1", "STILL_VALID")]}))
@@ -133,7 +132,10 @@ def test_cli_and_pending_worker(failed, monkeypatch):
     process()
     assert "completed correction has no retained result commit" in str(actions)
     invoke.assert_not_called()
-    result = command(spec)
+    with sqlite3.connect(f.ledger.database_path) as allowance, sqlite3.connect(external.default_canonical_pr_blocker_db_path()) as canonical:
+        versions = [db.execute("PRAGMA data_version").fetchone() for db in (allowance, canonical)]
+        result = command(spec)
+        assert [db.execute("PRAGMA data_version").fetchone() for db in (allowance, canonical)] == versions
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["status"] == "preview"
     assert json.loads(result.stdout)["evidence"]["incarnation"] == before.incarnation
@@ -144,6 +146,20 @@ def test_cli_and_pending_worker(failed, monkeypatch):
         assert json.loads(result.stdout)["status"] == status
     assert f.store.get(f.request) == before
     assert f.ledger.get_snapshot(*f.ns).epoch == f.authority.epoch
+    # The service checkout has never seen the separately published child.
+    from tests.test_local_review_repair import _git
+
+    _git(f.directory, "update-ref", "refs/pull/42/head", f.head)
+    fresh = tmp_path / "fresh-worker"
+    fresh.mkdir()
+    _git(fresh, "init")
+    origin = "https://github.com/owner/repo.git"
+    _git(fresh, "remote", "add", "origin", origin)
+    _git(fresh, "config", f"url.{f.directory.as_uri()}.insteadOf", origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("AUTO_CODER_WORKSPACE_ROOT", str(fresh))
+    monkeypatch.chdir(tmp_path)
+    assert _git(fresh, "cat-file", "--batch-all-objects", "--batch-check") == ""
     from auto_coder.execution_trace import TraceCollector, get_trace_collector
     from tests.test_dashboard_observability import _mounted_detail
 
@@ -168,6 +184,7 @@ def test_cli_and_pending_worker(failed, monkeypatch):
     with patch("auto_coder.dashboard.ui") as ui:
         _mounted_detail(ui, "pr", 42)
     assert any("operator-1" in str(call) and "local-validation-scoped" in str(call) for call in ui.table.call_args_list), actions
+    assert _git(fresh, "cat-file", "-t", f.head) == "commit"
     assert invoke.call_count == 1, actions
     assert invoke.call_args.kwargs["is_noedit"] is True
     assert "Original counterexample 1" in invoke.call_args.args[0] and "Original counterexample 2" not in invoke.call_args.args[0]
@@ -279,7 +296,8 @@ def test_cannot_replace_other_verifications(failed, state):
 
 
 @pytest.mark.parametrize("change", ["head", "run", "active", "root"])
-def test_worker_revalidates_before_using_bound_evidence(failed, change):
+def test_worker_revalidates_before_using_bound_evidence(failed, change, monkeypatch):
+    monkeypatch.setattr(worker, "isolated_pr_head_worktree", lambda *_: nullcontext(failed.directory))
     f = failed
     assert command(f.spec, True).exit_code == 0
     if change == "head":
@@ -344,3 +362,16 @@ def test_owner_requires_exact_workspace_token(failed, change):
     result = command(f.spec, True)
     assert result.exit_code == 1 and "Correction owner or settled result mismatch" in result.output
     f.client.get_pull_request_metadata_strict.assert_not_called()
+
+
+@pytest.mark.parametrize("ledger", ["allowance", "canonical"])
+def test_preview_rejects_incomplete_schema_without_repair(failed, ledger):
+    path = failed.ledger.database_path if ledger == "allowance" else external.default_canonical_pr_blocker_db_path()
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE operation_journal")
+        db.commit()
+        before = db.execute("PRAGMA data_version").fetchone()
+        result = command(failed.spec)
+        assert db.execute("PRAGMA data_version").fetchone() == before
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='operation_journal'").fetchall() == []
+        assert result.exit_code == 1

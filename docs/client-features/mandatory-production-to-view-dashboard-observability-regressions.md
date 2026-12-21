@@ -449,3 +449,7 @@ On scoped verification of a manually forwarded Cloud head, correlate
 `external_correction_source_job` in the repair delegation facts with
 `verification_source_job` in the operator preview. This identifies the
 prior controller publication. The manual child has no publication receipt.
+
+For an external request, `validation_complete` records the scoped report.
+Even an `ADDRESSED` disposition leaves closure to ordinary review. The
+worker emits no scoped `pr.review-thread-closure` stage for that request.

@@ -697,7 +697,7 @@ def test_upgrade_refusals(published, monkeypatch, fault):
             assert db.execute("SELECT native_turn FROM cloud_pr_sends WHERE job_id=?", (old.job_id,)).fetchone()[0] == ("repair" if fault == "sent" else None)
 
 
-@pytest.mark.parametrize("fault", ["none", "foreign", "gap", "assignment", "receipt", "thread", "later_head", "lost_receipt"])
+@pytest.mark.parametrize("fault", ["none", "addressed", "restart", "foreign", "gap", "assignment", "receipt", "thread", "later_head", "lost_receipt", "review_attempt", "review_owner", "review_base", "review_route", "publish_run"])
 def test_manual_child_verification(published, monkeypatch, tmp_path, fault):
     """Legacy explicit-local correction on a controller-published Cloud PR."""
     from unittest.mock import patch
@@ -705,6 +705,7 @@ def test_manual_child_verification(published, monkeypatch, tmp_path, fault):
     from auto_coder import external_correction as external
     from auto_coder.canonical_pr_blocker_ledger import BlockerAdmissionPayload, BlockerAlias, CanonicalPRBlockerLedger
     from auto_coder.github_app_reviewer import ReviewerAppIdentity
+    from auto_coder.github_ci_observer import ci_read_phase
     from auto_coder.local_review_repair import LocalReviewRepairRequest
     from tests.test_external_correction import command, retain_failed_job
     from tests.test_local_review_validation import _disposition
@@ -789,15 +790,56 @@ def test_manual_child_verification(published, monkeypatch, tmp_path, fault):
     monkeypatch.setattr(pr_processor, "isolated_pr_head_worktree", lambda *_: nullcontext(checkout))
     monkeypatch.setattr("auto_coder.cli_helpers.resolve_adversarial_validation_availability", lambda **kw: SimpleNamespace(backend_manager=object()))
     f.config.ENABLE_ADVERSARIAL_VALIDATION = True
+
+    addressed = fault in {"addressed", "restart"}
+    canonical_before = blockers.get_snapshot(*ns)
+
+    def review_response(*args, **kwargs):
+        if fault == "review_attempt":
+            run["run_attempt"] += 1
+        elif fault == "review_route":
+            lose_receipt()
+        elif fault == "review_owner":
+            f.thread.comments[0] = replace(f.thread.comments[0], author_login="somebody-else")
+        elif fault == "review_base":
+            pr["base"]["ref"] = "another-branch"
+        return json.dumps({"thread_dispositions": [_disposition(f.thread.id, "ADDRESSED" if addressed else "STILL_VALID")]})
+
+    def publish_response(*args, **kwargs):
+        if fault in {"publish_run", "restart"}:
+            run["id"] += 1
+        return SimpleNamespace(success=True)
+
     with (
-        patch("auto_coder.local_review_validation.run_llm_prompt", return_value=json.dumps({"thread_dispositions": [_disposition(f.thread.id, "STILL_VALID")]})) as review,
-        patch.object(pr_processor, "publish_adversarial_review", return_value=SimpleNamespace(success=True)) as publish,
+        ci_read_phase("worker"),
+        patch("auto_coder.local_review_validation.run_llm_prompt", side_effect=review_response) as review,
+        patch.object(pr_processor, "publish_adversarial_review", side_effect=publish_response) as publish,
         patch.object(pr_processor, "resolve_addressed_review_threads") as closure,
         patch.object(pr_processor, "run_adversarial_validation") as broad,
         patch("auto_coder.pr_correction_job.offer_pr_correction_job") as offer,
         patch.object(pr_processor, "_merge_pr") as merge,
     ):
         processed = support.ordinary(f)
+        if fault == "restart":
+            assert "Local repair verification failed" in str(processed.actions_taken)
+            assert ledger.get_snapshot(*ns).epoch == authority.epoch
+            run["id"] = spec.run_id
+            processed = support.ordinary(f)
+    if fault.startswith(("review_", "publish_")):
+        review.assert_called_once()
+        from auto_coder.local_review_validation import LocalRepairVerificationStore
+
+        checkpoint = LocalRepairVerificationStore(repairs.path.with_name("local_review_verifications.sqlite3")).get(spec.generation, head)
+        assert checkpoint.phase == "completed"
+        assert checkpoint.published == checkpoint.publication_started == (fault == "publish_run")
+        assert publish.call_count == int(fault == "publish_run")
+        assert "Local repair verification failed" in str(processed.actions_taken), processed.actions_taken
+        closure.assert_not_called()
+        offer.assert_not_called()
+        broad.assert_not_called()
+        merge.assert_not_called()
+        assert repairs.get(request) == before and ledger.get_snapshot(*ns).epoch == authority.epoch
+        return
     if fault in {"lost_receipt", "later_head"}:
         assert "Local repair verification failed" in str(processed.actions_taken), processed.actions_taken
         review.assert_not_called()
@@ -815,7 +857,23 @@ def test_manual_child_verification(published, monkeypatch, tmp_path, fault):
     broad.assert_not_called()
     offer.assert_not_called()
     merge.assert_not_called()
-    assert ledger.get_snapshot(*ns).get_blocker_allowance(identity).failed_count == 1
+    report = publish.call_args.args[3]
+    assert report.result == "INCONCLUSIVE" and not report.allows_auto_merge
+    assert report.external_correction_request_id == spec.request_id
+    assert processed.target_reason == "Scoped local correction verification completed; full PR validation is still required"
+    assert processed.final_gate is None and processed.repair_result is None
+    assert all(event.stage_id != "pr.review-thread-closure" for event in f.events)
+    allowance = ledger.get_snapshot(*ns)
+    assert allowance.get_outstanding_generation() is None
+    assert allowance.get_blocker_allowance(identity).failed_count == (0 if addressed else 1)
+    if addressed:
+        settlement = allowance.get_generation(spec.generation).get_settlement(identity)
+        assert settlement.settlement.value == "CORRECTED" and not settlement.charged
+        assert blockers.get_snapshot(*ns) == canonical_before
+        assert canonical_before.get_open_blockers() == canonical_before.get_blockers_for_alias("github_root_comment", "201")
+        assert not f.thread.is_resolved
+        gate = pr_processor._get_claimed_review_thread_state(native, "owner/repo", 91, config=f.config)
+        assert f.thread in gate.blocking_unresolved, gate
     assert repairs.get(request) == before and jobs.get(source.job_id) == source
     assert jobs.get_effect_strict(source.job_id, source.execution_incarnation, "push").evidence == baseline
     assert jobs.get_effect_strict(before.local_job_id, jobs.get(before.local_job_id).execution_incarnation, "push") is None

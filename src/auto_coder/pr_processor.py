@@ -4015,20 +4015,23 @@ def _verify_pending_local_correction(
             observed_targets.update((thread.thread_id, thread) for thread in selected if thread.thread_id in claimed_ids or (reviewer_identity.matches_login(thread.root_author_login) and any(thread.original_finding.lstrip().startswith(heading) for heading in _ADVERSARIAL_THREAD_HEADINGS)))
             return selected
 
-        result = run_pending_local_repair_verification(
-            repo_name,
-            pr_number,
-            head_sha,
-            select_threads=select_threads,
-            linked_issue_contract=lambda: get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data),
-            worktree=lambda: isolated_pr_head_worktree(repo_name, pr_number, head_sha),
-            publish=publish,
-            head_is_current=lambda: github_client.get_pull_request_head_sha_strict(repo_name, pr_number) == head_sha,
-            retry_failed=retry_failed,
-            github_client=github_client,
-        )
+        with contextlib.ExitStack() as sources:
+            result = run_pending_local_repair_verification(
+                repo_name,
+                pr_number,
+                head_sha,
+                select_threads=select_threads,
+                linked_issue_contract=lambda: get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data),
+                worktree=lambda: isolated_pr_head_worktree(repo_name, pr_number, head_sha),
+                external_source=lambda: Path(sources.enter_context(isolated_pr_head_worktree(repo_name, pr_number, head_sha))),
+                publish=publish,
+                head_is_current=lambda: github_client.get_pull_request_head_sha_strict(repo_name, pr_number) == head_sha,
+                retry_failed=retry_failed,
+                github_client=github_client,
+            )
         pending_count = len(result.unverified_local_repairs)
-        if any(item.status == "ADDRESSED" and item.thread_id in observed_targets for item in result.thread_dispositions):
+        # External verification settles only the allowance generation. Ordinary review owns finding closure.
+        if not result.external_correction_request_id and any(item.status == "ADDRESSED" and item.thread_id in observed_targets for item in result.thread_dispositions):
             closure = resolve_addressed_review_threads(github_client, repo_name, pr_number, head_sha, tuple(observed_targets.values()), result.thread_dispositions, ledger=CanonicalPRBlockerLedger(), base_sha=str((pr_data.get("base") or {}).get("sha") or ""))
             unfinished = tuple(getattr(closure, "unfinished_outcomes", ()))
             actions.append(f"Scoped local correction thread closure for PR #{pr_number}: {len(closure)} confirmed, {len(unfinished)} unfinished")

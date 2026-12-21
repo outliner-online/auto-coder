@@ -175,7 +175,9 @@ The original per-comment execution identities remain stable. See
 
 Use `auto-coder pr-repair bind-external` from the target repository checkout
 under the worker's state directory and account. Both commits must already be
-available locally. Preview the proposed evidence first. For the Outliner
+available in the operator checkout. Preview uses read-only ledger connections
+and rejects incomplete schemas without initializing or migrating them.
+Preview the proposed evidence first. For the Outliner
 incident, use the exact repository name from the worker and a unique operator
 request ID.
 
@@ -205,12 +207,20 @@ An existing verification must be a confirmed published missing-commit report.
 
 Apply leaves the original job, allowance and failure intact. It enables the
 next ordinary pending-verification pass without scheduling another editor.
-The worker rechecks the binding, including exact head and workflow attempt,
-and archives the old missing-commit report when reserving a retry. Other
+The worker fetches the exact PR head into its isolated verification worktree
+before checking the binding. The service checkout need not already contain
+the commit. The worker archives the old missing-commit report when reserving
+a retry. Before publishing a report and again before settlement, it checks
+the binding against fresh CI run and attempt evidence, the current base and
+route, the native finding and its owner, and the pinned source. Stale evidence
+blocks the effect and preserves the verification checkpoint. Other
 attempts retain the normal replay and publication rules. A changed head or
-unavailable evidence blocks verification. Only the independent scoped report
-can settle the covered root through the usual publication and current-head
-checks. Thread closure, full validation and merge keep their existing gates.
+unavailable evidence blocks verification. An independently published
+`ADDRESSED` disposition settles the allowance generation without charging
+a failure. The native thread and canonical Strong finding remain open for
+ordinary review, including when a worker resumes from a retained report.
+The external verification grants no authority to close a finding, approve
+the PR, send another correction or merge.
 
 ### A manually forwarded Cloud PR tip
 

@@ -128,6 +128,7 @@ def settle_local_review_repair_validation(
     store: Optional[LocalReviewRepairStore] = None,
     expected_generation_id: Optional[str] = None,
     external_request_id: str = "",
+    external_source: Optional[Path] = None,
 ) -> None:
     """Settle only independently adjudicated feedback after the published result."""
     ledger = ledger or RepairAllowanceLedger()
@@ -142,14 +143,14 @@ def settle_local_review_repair_validation(
     record = store.get(request, generation.bundle_reference)
     if external_request_id:
         evidence = store.external_evidence(request, record, generation.generation_id) if record and expected_generation_id else None
-        if not evidence or evidence["request"]["request_id"] != external_request_id:
+        if external_source is None or not evidence or evidence["request"]["request_id"] != external_request_id:
             raise RuntimeError("External correction evidence changed before settlement")
         result_sha = head_sha
     else:
         result_sha = record.result_sha if record else ""
     if not result_sha:
         return
-    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", result_sha, head_sha], capture_output=True)
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", result_sha, head_sha], cwd=external_source, capture_output=True)
     if ancestry.returncode != 0:
         if external_request_id:
             raise RuntimeError("External correction commit unavailable at settlement")

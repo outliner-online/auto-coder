@@ -6355,3 +6355,9 @@ ends at the retained baseline. The ordinary correction prerequisite still
 returns `UNAVAILABLE`. Run
 `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py::test_manual_child_verification`
 to exercise the CLI, worker trace, refusal and stale evidence cases.
+
+An externally bound `ADDRESSED` report completes scoped verification without
+a `pr.review-thread-closure` event. The manual child test above checks the
+initial result and restart after publication. Run
+`bash scripts/test.sh --ci-tests-only tests/test_local_review_validation.py::test_scoped_thread_resolution_requires_eligible_ordinary_claim`
+to check that ordinary eligible claims still reach the closure stage.

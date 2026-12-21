@@ -1127,7 +1127,10 @@ def test_external_recovered_verification(recovered, monkeypatch, tmp_path):
     assert review.call_count == 1, processed.actions_taken
     assert review.call_args.kwargs["is_noedit"] is True
     publish.assert_called_once()
-    closure.assert_called_once()
+    closure.assert_not_called()
+    assert not publish.call_args.args[3].allows_auto_merge
+    assert not f.thread.is_resolved
+    assert len(blockers.get_snapshot(*ns).get_open_blockers()) == 1
     broad.assert_not_called()
     offer.assert_not_called()
     assert RepairAllowanceLedger().get_snapshot(*ns).get_outstanding_generation() is None

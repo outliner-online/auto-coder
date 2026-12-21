@@ -18,6 +18,7 @@ from .canonical_pr_blocker_ledger import CanonicalPRBlockerLedger, default_canon
 from .ci_observation import CIConclusion, ObservationSubject, WorkflowObservation
 from .durable_repair_allowance import GenerationLifecycleState, GenerationSnapshot, RepairAllowanceLedger, _make_namespace_key
 from .git_info import parse_github_repo_from_url
+from .github_ci_observer import end_ci_read_phase
 from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore, default_local_job_db_path
 from .local_review_repair import LocalReviewRepairRequest, _remote_head, get_origin_push_url, local_review_repair_db_path
 from .pr_correction_job import PRCorrectionJobAdapter
@@ -113,20 +114,21 @@ def _live(client: GitHubClient, spec: ExternalCorrection, branch: str):
     return pr
 
 
-def bind_external(client: GitHubClient, spec: ExternalCorrection, apply: bool = False) -> tuple[str, Binding]:
+def bind_external(client: GitHubClient, spec: ExternalCorrection, apply: bool = False, *, source: Path | None = None) -> tuple[str, Binding]:
     """Preview or atomically bind exact evidence without modifying the failed attempt."""
     from .pr_processor import ReviewRepairRouteDisposition, _review_feedback_identity, _select_review_repair_route, resolve_reviewer_app_identity
 
     repo, pr, head = spec.repository, spec.pr, spec.expected_head
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII) or repo.split("/")[1] in (".", "..") or not re.fullmatch("[a-f0-9]{40}", head) or not re.fullmatch("[a-f0-9]{64}", spec.blocker) or not re.fullmatch(r"[\w.-]{1,128}", spec.request_id, re.ASCII):
         raise ValueError("Invalid repository, expected head, blocker digest or request ID")
+    source_root = source if source is not None else Path.cwd()
     path = local_review_repair_db_path(repo)
     ledger = RepairAllowanceLedger()
     jobs = default_local_job_db_path()
     canonical = default_canonical_pr_blocker_db_path()
     if not all(p.is_file() for p in (path, ledger.database_path, jobs, canonical)):
         raise ValueError("Required retained state is missing")
-    snapshot = ledger.get_snapshot(ORIGIN, repo, pr)
+    snapshot = ledger.get_snapshot(ORIGIN, repo, pr, read_only=True)
     generation = snapshot.get_outstanding_generation()
     identity = f"{repo}#{pr}:local:{spec.blocker}"
     if (
@@ -140,14 +142,14 @@ def bind_external(client: GitHubClient, spec: ExternalCorrection, apply: bool = 
         or generation.pending_validations
     ):
         raise ValueError("Expected one exact unsettled local finding after a failed correction")
-    blockers = CanonicalPRBlockerLedger().get_snapshot(ORIGIN, repo, pr)
+    blockers = CanonicalPRBlockerLedger().get_snapshot(ORIGIN, repo, pr, read_only=True)
     mode = "rw" if apply else "ro"
     with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=30)) as db:
         db.row_factory = sqlite3.Row
-        for schema, source in (("jobs", jobs), ("allowance", ledger.database_path), ("canonical", canonical)):
-            db.execute(f"ATTACH DATABASE ? AS {schema}", (f"{source.as_uri()}?mode={mode}",))
+        for schema, database in (("jobs", jobs), ("allowance", ledger.database_path), ("canonical", canonical)):
+            db.execute(f"ATTACH DATABASE ? AS {schema}", (f"{database.as_uri()}?mode={mode}",))
         job, request, incarnation = _owner(db, spec, generation)
-        url = get_origin_push_url(Path.cwd())
+        url = get_origin_push_url(source_root)
         if parse_github_repo_from_url(url) != repo or (request.expected_push_url and request.expected_push_url != url):
             raise ValueError("Unexpected origin")
         branch = request.head_ref
@@ -178,10 +180,10 @@ def bind_external(client: GitHubClient, spec: ExternalCorrection, apply: bool = 
                 raise ValueError("Recovered correction owner or base changed")
             if route.base_sha != request.base_sha:
                 client.require_pr_publication_descendant_strict(repo, request.base_sha, route.base_sha)
-        parents = subprocess.run(["git", "--no-replace-objects", "rev-list", "--parents", "-1", head], capture_output=True, text=True, check=True).stdout.split()
-        if parents != [head, request.head_sha] or _remote_head(Path.cwd(), branch) != (True, head):
+        parents = subprocess.run(["git", "--no-replace-objects", "rev-list", "--parents", "-1", head], cwd=source_root, capture_output=True, text=True, check=True).stdout.split()
+        if parents != [head, request.head_sha] or _remote_head(source_root, branch) != (True, head):
             raise ValueError("Expected origin branch tip to be a direct single-parent correction")
-        if subprocess.run(["git", "--no-replace-objects", "diff-tree", "--quiet", request.head_sha, head], capture_output=True).returncode != 1:
+        if subprocess.run(["git", "--no-replace-objects", "diff-tree", "--quiet", request.head_sha, head], cwd=source_root, capture_output=True).returncode != 1:
             raise ValueError("Expected a nonempty correction diff")
         roots = [t for t in client.get_pr_review_threads_strict(repo, pr) if t.comments and _review_feedback_identity(f"{repo}#{pr}:local:", t, 0) == identity]
         if len(roots) != 1 or roots[0].comments_truncated or roots[0].is_resolved:
@@ -199,6 +201,8 @@ def bind_external(client: GitHubClient, spec: ExternalCorrection, apply: bool = 
             or len([a for a in owners[0].aliases if a.alias_type == SOURCE_ALIAS_TYPE and a.alias_value]) != 1
         ):
             raise ValueError("Missing authenticated open Strong finding")
+        # A worker observation from before the reviewer or publisher is stale.
+        end_ci_read_phase("external correction authority check")
         ci = _check_github_actions_status(repo, data, AutomationConfig(), client)
         observation = ci.observation
         if not ci.success or ci.error or ci.in_progress or not observation or not observation.complete or observation.subject != ObservationSubject(ORIGIN, repo, pr, head):
@@ -216,8 +220,8 @@ def bind_external(client: GitHubClient, spec: ExternalCorrection, apply: bool = 
             execution=job.execution_incarnation,
             recovered_origin=route.recovered_origin,
             verification_source_job=route.verification_source_job,
-            base_ref=route.base_ref,
-            base_sha=route.base_sha,
+            base_ref=route.base_ref or data["base"]["ref"],
+            base_sha=route.base_sha or data["base"].get("sha", ""),
             canonical_blocker=owners[0].blocker_id,
             thread=roots[0].id,
             root=root.database_id,
