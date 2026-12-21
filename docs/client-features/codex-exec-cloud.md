@@ -638,7 +638,9 @@ or changed binding cannot authorize settlement. A clean workspace can
 receive the verified staged edit again. A workspace with changes must
 already reproduce the exact staged tree. The controller checks the tree
 and parent before publication and conditionally advances the original
-repair record. A publication checkpoint ends this receipt consumption path.
+repair record. If the controller cannot obtain the Git identity before
+committing, the original disconnect and sealed answer remain available
+for another ordinary pass under the same checks. A publication checkpoint ends this receipt consumption path.
 The existing Git send and readback rules still apply.
 
 If a verified `CANNOT_FIX` reaches `terminal_failure` before the allowance

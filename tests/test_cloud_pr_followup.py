@@ -970,6 +970,7 @@ def test_manual_child_verification(published, monkeypatch, tmp_path, fault):
             "crash_late",
             "crash_staged",
             "crash_handoff",
+            "identity_retry",
             "crash_owner",
             "crash_receipt",
             "crash_dirty",
@@ -1014,7 +1015,7 @@ def test_disconnected_review(published, monkeypatch, case):
     answer = "CANNOT_FIX"
     if case == "malformed":
         answer = "ACTION_SUMMARY: no receipt"
-    if case in ("staged", "lease", "stale", "wrong_ref", "crash_staged", "crash_handoff", "crash_dirty", "crash_head"):
+    if case in ("staged", "lease", "stale", "wrong_ref", "crash_staged", "crash_handoff", "identity_retry", "crash_dirty", "crash_head"):
         staged = stage_correction(fixture, head)
         answer = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: Corrected fixture output"
 
@@ -1170,6 +1171,24 @@ def test_disconnected_review(published, monkeypatch, case):
         assert fixture.calls == [["fixture-codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]]
         assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
         return
+    if case == "identity_retry":
+        from auto_coder.controller_git_identity import ControllerGitIdentityError
+
+        attempts = []
+
+        def unavailable(repository, workspace):
+            attempts.append(repository)
+            raise ControllerGitIdentityError("temporarily unavailable")
+
+        with monkeypatch.context() as fault:
+            fault.setattr("auto_coder.pr_repair_finalizer.PRRepairJobFinalizer.commit_environment", staticmethod(unavailable))
+            support.ordinary(fixture)
+        assert attempts == [request.repository]
+        assert repairs.get(request) == before
+        assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+        assert git(before.workspace_path, "write-tree") == git(fixture.case.remote, "rev-parse", staged + "^{tree}")
+        assert history.calls == ["list", "repair", "list"]
+        case = "staged"
     crashed = case.startswith("crash_")
     if crashed:
         interrupted = []

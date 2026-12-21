@@ -1087,7 +1087,9 @@ def recover_confirmed_local_review_repair(
             return LocalReviewRepairOutcome("indeterminate", "recovered Cloud changes no longer match staging")
     failure = commit_review_edits(request, worktree, durable=bool(record.local_job_id))
     if failure:
-        store.transition(request, claim, "indeterminate", reason=failure, workspace_path=str(worktree))
+        # Identity lookup precedes Git. Keep the sealed disconnect eligible for replay.
+        if disconnected is None or not failure.startswith(IDENTITY_FAILURE):
+            store.transition(request, claim, "indeterminate", reason=failure, workspace_path=str(worktree))
         return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after recovery: {failure}")
     result_sha = subprocess.run(
         ["git", "rev-parse", "HEAD"],
