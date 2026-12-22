@@ -66,3 +66,46 @@ def test_parallel_intake_allocates_one_identity(tmp_path):
     assert len(results[0]) == 1
     snapshot = CanonicalPRBlockerLedger(path).get_snapshot("https://api.github.com", "owner/repo", 1)
     assert len(snapshot.blockers) == 1
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_local_external_scope_precedes_contract_resolution(tmp_path, monkeypatch, available):
+    from unittest.mock import MagicMock, call, patch
+
+    from auto_coder import pr_processor
+    from auto_coder.automation_config import AutomationConfig
+    from auto_coder.util.gh_cache import PullRequestRoutingMetadata
+
+    repo = "owner/repo"
+    client = MagicMock()
+    pr = {"number": 5467, "base": {"ref": "main"}, "head": {"ref": "feature", "sha": "a" * 40}}
+    evidence = PullRequestRoutingMetadata("https://api.github.com", repo, 5467, "open", "<!-- auto-coder:local-llm -->", repo, "feature", "a" * 40)
+    route = pr_processor.ReviewRepairRouteDecision(pr_processor.ReviewRepairRouteDisposition.LOCAL_REQUIRED, "local", evidence)
+    comment = ReviewThreadComment(database_id=4191399314, body="Revert nullable boolean defaults", author_login="human")
+    thread = ReviewThread(id="external-thread", comments=[comment])
+    ledger = CanonicalPRBlockerLedger(tmp_path / "blockers.sqlite3")
+    monkeypatch.setattr(pr_processor, "CanonicalPRBlockerLedger", lambda: ledger)
+    monkeypatch.setattr(pr_processor, "_select_review_repair_route", lambda *_args: route)
+    if not available:
+        monkeypatch.setattr(pr_processor, "render_bounded_repair_payload", lambda _bundle: "")
+    with (
+        patch("auto_coder.managed_implementation_contract.ManagedImplementationContracts") as contracts,
+        patch("auto_coder.local_review_repair.admit_local_repair_allowance", return_value=(object(), "")) as allowance,
+        patch("auto_coder.local_review_repair.select_local_review_repair_candidates", return_value=["codex"]),
+        patch("auto_coder.pr_correction_job.offer_pr_correction_job") as offer,
+    ):
+        contracts.return_value.resolve_pr.return_value.render.return_value = "Adopted contract"
+        contracts.return_value.resolve_pr.return_value.adoption.adoption_id = "fixture-adoption"
+        result = pr_processor._delegate_cloud_review_thread_repair(repo, pr, client, (thread,), AutomationConfig())
+    if not available:
+        assert list(result) == ["Local review repair was not admitted for PR #5467: external feedback scope is unavailable"]
+        contracts.assert_not_called()
+        client.get_pull_request_metadata_strict.assert_not_called()
+        allowance.assert_not_called()
+        offer.assert_not_called()
+        return
+    assert contracts.return_value.resolve_pr.call_args_list == [call(repo, 5467), call(repo, 5467, require_managed=False)]
+    offer.assert_called_once()
+    prompt = offer.call_args.args[0].prompt
+    (blocker,) = ledger.get_snapshot(evidence.api_origin, repo, 5467).blockers
+    assert blocker.blocker_id in prompt and comment.body in prompt and "Adopted contract" in prompt

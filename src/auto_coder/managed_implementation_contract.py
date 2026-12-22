@@ -475,12 +475,16 @@ class ManagedImplementationContracts:
         self.work.retain_implementation_binding(b)
         return b
 
-    @_checked()
     def resolve_pr(self, repository: str, pr_number: int, *, require_managed: bool = False) -> ManagedImplementationContract | None:
+        return self.resolve_pr_with_target(repository, pr_number, require_managed=require_managed)[0]
+
+    @_checked()
+    def resolve_pr_with_target(self, repository: str, pr_number: int, *, require_managed: bool = False) -> tuple[ManagedImplementationContract | None, dict | None]:
+        """Retain the native PR observation already used to verify the implementation role."""
         b = self.product_role(repository, pr_number, require_managed=require_managed)
         if b is None:
-            return None
-        return self._resolve_product(repository, pr_number, b)[0]
+            return None, None
+        return self._resolve_product(repository, pr_number, b)
 
     @_checked()
     def cloud_ci_input(self, repository: str, pr_number: int, captured_id: str) -> tuple[ManagedImplementationContract, dict]:
