@@ -460,6 +460,7 @@ def _execute_pending_strong_audit(
     pr_number: int,
     inputs: TwoTierGateInputs,
     *,
+    github_client: Any = None,
     allow_retry_override: bool = False,
     admit_review: Optional[Callable[[], None]] = None,
     expected_version: Optional[int] = None,
@@ -580,36 +581,40 @@ def _execute_pending_strong_audit(
                 if not evidence.success:
                     diagnostic = redact_string(evidence.stderr.strip() or evidence.stdout.strip() or "no Git diagnostic")[:2000]
                     raise RuntimeError(f"required {evidence_name} evidence is unavailable (exit={evidence.returncode}): {diagnostic}")
+            from .strong_ci_evidence import strong_ci_evidence
             from .strong_correction_scope import review_context
 
-            review_input = ReviewExecutionInput(
-                mode=ReviewMode.STRONG_AUDIT,
-                round_id=claim.claim_id,
-                attempt_id=f"{claim.open_epoch}:{claim.based_on_version}",
-                head_sha=inputs.head_sha,
-                base_sha=inputs.base_sha,
-                contract=inputs.contract,
-                policy=inputs.policy,
-                repository_evidence="Pinned initial source snapshot. Tracked paths:\n" + tracked.stdout,
-                correction_scope_context=review_context(repo_name, pr_number),
-                diff_evidence=diff.stdout,
-                repository=repo_name,
-                pr_number=pr_number,
-            )
-            source_snapshot = capture_review_workspace(worktree, inputs.head_sha)
-            if admit_review is not None:
-                admit_review()
-            try:
-                with bind_editable_review(source_snapshot), bind_pr_review_designation():
-                    result = execute_review(review_input, availability.backend_manager, worktree)
-                    assert_review_workspace_unchanged()
-            except ReviewChangesProduced as changes:
-                ReviewerSessionRegistry().invalidate_transport_for_pr(repo_name, pr_number)
-                if changes.strong_findings is None:
-                    reason = changes.refusal_reason or "The Strong reviewer left source edits without a demonstrated input-head finding"
-                    inputs.gate.state.abandon_claim(pr_number, claim.claim_id, reason)
-                    return False, reason
-                result = changes.strong_findings
+            with strong_ci_evidence(github_client, repo_name, pr_number, inputs.head_sha, inputs.base_sha, inputs.contract.requirements_text) as (packet, finalize):
+                review_input = ReviewExecutionInput(
+                    mode=ReviewMode.STRONG_AUDIT,
+                    round_id=claim.claim_id,
+                    attempt_id=f"{claim.open_epoch}:{claim.based_on_version}",
+                    head_sha=inputs.head_sha,
+                    base_sha=inputs.base_sha,
+                    contract=inputs.contract,
+                    policy=inputs.policy,
+                    repository_evidence="Pinned initial source snapshot. Tracked paths:\n" + tracked.stdout,
+                    correction_scope_context=review_context(repo_name, pr_number),
+                    strong_ci=packet,
+                    finalize_strong_ci=finalize,
+                    diff_evidence=diff.stdout,
+                    repository=repo_name,
+                    pr_number=pr_number,
+                )
+                source_snapshot = capture_review_workspace(worktree, inputs.head_sha)
+                if admit_review is not None:
+                    admit_review()
+                try:
+                    with bind_editable_review(source_snapshot), bind_pr_review_designation():
+                        result = execute_review(review_input, availability.backend_manager, worktree)
+                        assert_review_workspace_unchanged()
+                except ReviewChangesProduced as changes:
+                    ReviewerSessionRegistry().invalidate_transport_for_pr(repo_name, pr_number)
+                    if changes.strong_findings is None:
+                        reason = changes.refusal_reason or "The Strong reviewer left source edits without a demonstrated input-head finding"
+                        inputs.gate.state.abandon_claim(pr_number, claim.claim_id, reason)
+                        return False, reason
+                    result = changes.strong_findings
         reusable = (
             result.is_complete
             and result.mode == ReviewMode.STRONG_AUDIT
@@ -684,6 +689,7 @@ def _renew_stale_strong_round(github_client: Any, repo_name: str, pr_number: int
         repo_name,
         pr_number,
         inputs,
+        github_client=github_client,
         current_target=current_target,
         admit_review=lambda: _require_pr_automation(github_client, repo_name, pr_number),
     )
@@ -10048,6 +10054,7 @@ def _coordinate_pr_review(
                         repo_name,
                         pr_number,
                         two_tier_inputs,
+                        github_client=github_client,
                         allow_retry_override=force_adversarial_validation,
                         expected_version=pending_snapshot.transition_version,
                         current_target=current_strong_target,
