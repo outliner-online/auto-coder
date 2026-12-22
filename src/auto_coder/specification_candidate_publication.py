@@ -207,6 +207,22 @@ def _message(binding: WorkflowPrBinding, source_sha: str, additions: list[dict[s
     return f"Update specifications for {binding.implementation_repository}", f"Specification binding: {binding.binding_id}\nImplementation source: {source_sha}\nDocuments: {payload_hash}"
 
 
+def _decision_message(body: str, request_id: str) -> str:
+    return f"{body}\nAmendment request: {request_id}"
+
+
+def matches_decision_commit(checkout: Path, binding: WorkflowPrBinding, source: str, documents: Mapping[int, str], head: str, parent: str, tree: str, request_id: str) -> bool:
+    """Check the native snapshot against the saved CAS without reissuing any writes."""
+    title, body = _message(binding, source, _additions(documents))
+    expected = title + "\n\n" + _decision_message(body, request_id)
+    if int(_git(checkout, "cat-file", "-s", _sha(head))) > AMENDMENT_MAX_BYTES:
+        return False
+    raw = _git(checkout, "cat-file", "commit", head)
+    headers, _, message = raw.partition(b"\n\n")
+    ancestry = [line for line in headers.splitlines() if line.startswith((b"tree ", b"parent "))]
+    return ancestry == [b"tree " + tree.encode(), b"parent " + parent.encode()] and message.rstrip(b"\n") == expected.encode()
+
+
 def _missing_ref(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", None)
     return status == 404
@@ -311,6 +327,8 @@ class SpecificationCandidatePublisher:
         *,
         authorize: Callable[[], object] | None = None,
         pin_initial: Callable[[str, str], None] | None = None,
+        on_confirmed: Callable[[str], None] | None = None,
+        prepare_decision: Callable[[str, bool], str] | None = None,
     ) -> WorkflowPrBinding:
         """Draft at the expected S base or repair at the expected candidate head.
 
@@ -329,10 +347,20 @@ class SpecificationCandidatePublisher:
         lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)
         with file_lock(lock):
-            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions, authorize, pin_initial)
+            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions, authorize, pin_initial, on_confirmed, prepare_decision)
 
     def _publish_reserved(
-        self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]], authorize: Callable[[], object] | None, pin_initial: Callable[[str, str], None] | None
+        self,
+        binding: WorkflowPrBinding,
+        ledger: WorkflowPrBindingRepository,
+        repository_id: int | None,
+        source_sha: str,
+        expected_head: str,
+        additions: list[dict[str, str]],
+        authorize: Callable[[], object] | None,
+        pin_initial: Callable[[str, str], None] | None,
+        on_confirmed: Callable[[str], None] | None,
+        prepare_decision: Callable[[str, bool], str] | None,
     ) -> WorkflowPrBinding:
         repository = binding.repository
         owner, repo = repository.split("/")
@@ -370,6 +398,8 @@ class SpecificationCandidatePublisher:
                 authorize()
             ref = api.git.create_ref(owner, repo, ref="refs/heads/" + branch, sha=_sha(first["sha"]))
         current = _sha(ref["object"]["sha"])
+        if prepare_decision:
+            message = _decision_message(message, prepare_decision(planned, current == expected_head))
         if current != expected_head:
             # Recovery of a successful CAS whose response or subsequent PR
             # creation was lost. Another attempt or another parent is stale.
@@ -391,7 +421,10 @@ class SpecificationCandidatePublisher:
             current = _sha(result["data"]["createCommitOnBranch"]["commit"]["oid"])
         if pin_initial:
             pin_initial(binding.binding_id, current)
-        return self._confirm_pr(binding, ledger, current, number if existing is not None else None, authorize)
+        confirmed = self._confirm_pr(binding, ledger, current, number if existing is not None else None, authorize)
+        if on_confirmed:
+            on_confirmed(current)
+        return confirmed
 
     def _confirm_pr(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, current: str, number: int | None, authorize: Callable[[], object] | None) -> WorkflowPrBinding:
         repository, branch = binding.repository, binding.head_ref

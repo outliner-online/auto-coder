@@ -15,11 +15,11 @@ from .external_read_policy import ControllerPolicyError
 from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore, OperatorAmendment
 from .objective_evidence import ObjectiveAnchorStore, SubmittedIssueText, extract_objective
 from .planning_pr_observer import PlanningPrObservation
-from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, CandidateTransportUnavailable, evaluate_candidate
+from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, CandidateTransportUnavailable, evaluate_candidate, review_amendment_delta
 from .specification_candidate_checks import CandidateFeedback, candidate_feedback
 from .specification_candidate_family import CandidateFamilyEvidence, family_evidence, selected_original_issues
-from .specification_candidate_publication import AMENDMENT_MAX_BYTES, AmendmentEvidence, CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher, amendment_evidence
-from .specification_candidate_state import CandidateFamilyReceipt, CandidateIdentity, CandidateStore, CandidateTicket
+from .specification_candidate_publication import AMENDMENT_MAX_BYTES, AmendmentEvidence, CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher, amendment_evidence, matches_decision_commit
+from .specification_candidate_state import CandidateFamilyReceipt, CandidateIdentity, CandidateStore, CandidateTicket, repair_option
 from .specification_product_source import ProductSourceUnavailable
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
 from .util.gh_cache import GitHubClient
@@ -28,6 +28,9 @@ from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, 
 if TYPE_CHECKING:
     from .automation_engine import AutomationEngine
     from .specification_work_state import SpecOperation, WorkStateStore
+
+
+_KEEP_SCOPE = "Keep the registered scope and exclude the unverified changes."
 
 
 def _digest(value: object) -> str:
@@ -81,6 +84,7 @@ class _Review:
     feedback: CandidateFeedback
     ticket: CandidateTicket
     amendment: AmendmentEvidence | None = None
+    decision: dict[str, str | int] | None = None
 
 
 @dataclass(frozen=True)
@@ -443,7 +447,27 @@ class SpecificationCandidateService:
             work.family.digest() if work.family else "",
             self._source_digest(work.submitted_issues, (amendment.publication_attempt, amendment.adoption_id, amendment.adopted_commit) if amendment else None),
         )
-        return _Review(work, binding, observation, snapshot.base_sha, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity, predecessor=published.review.ticket if published else None), amendment)
+        decision = None
+        if amendment:
+            scope = self._decision_scope(binding, amendment, identity)
+            # Reconcile before observe() supersedes the selected parent. The
+            # snapshot has already verified the live PR and exact native head.
+            intent = self.state.pending_decision_publication(binding.binding_id, scope)
+            if intent:
+                selected, tree, request_id = intent
+                parent = selected.identity.head_sha
+                if parent != identity.head_sha and matches_decision_commit(self.specification_checkout, binding, identity.product_sha, documents, identity.head_sha, parent, tree, request_id):
+                    self.state.confirm_decision_publication(selected, documents[amendment.issue], scope, identity.head_sha)
+            decision = self.state.published_decision(scope, identity.head_sha, documents[amendment.issue])
+            if decision:
+                identity = replace(identity, inputs_digest=_digest((digest, decision)))
+        return _Review(work, binding, observation, snapshot.base_sha, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity, predecessor=published.review.ticket if published else None), amendment, decision)
+
+    @staticmethod
+    def _decision_scope(binding: WorkflowPrBinding, amendment: AmendmentEvidence, identity: CandidateIdentity) -> str:
+        # The observation, feedback and head change on publication. The registered
+        # destination, immutable source and approved amendment must stay fixed.
+        return _digest((asdict(binding), asdict(amendment), identity.pair_identity, identity.product_sha, identity.members, identity.submitted_issues_digest))
 
     @staticmethod
     def _source_digest(sources: tuple[SubmittedIssueText, ...], amendment: tuple[str, str, str] | None) -> str:
@@ -508,7 +532,7 @@ class SpecificationCandidateService:
         prior_choices = tuple(
             f"Prior owner selection at specification commit {entry.ticket.identity.head_sha} " f"({entry.choice.source_identity}): {entry.choice.option}. Independently assess the current revision."
             for entry in self.state.history(review.binding.binding_id)
-            if entry.choice and entry.ticket.identity.members == review.ticket.identity.members and entry.ticket.identity.head_sha != review.observation.head_sha
+            if entry.choice and not entry.choice.is_repair_approval and entry.ticket.identity.members == review.ticket.identity.members and entry.ticket.identity.head_sha != review.observation.head_sha
         )
         history = self.state.history(review.binding.binding_id)
         last = history[-1] if history else None
@@ -527,10 +551,16 @@ class SpecificationCandidateService:
             documents=review.documents,
             previous_documents=previous,
             amendment=review.amendment,
+            authenticated_decision=review.decision,
             findings=(*findings, *dict.fromkeys(prior_choices), *prior_findings),
             selection=selection,
             prompt_runner=self.prompt_runner,
         )
+
+    @staticmethod
+    def _repair_digest(review: _Review, documents: dict[int, str]) -> str:
+        identity = review.ticket.identity
+        return _digest((identity.binding_id, identity.head_sha, identity.product_sha, identity.inputs_digest, identity.submitted_issues_digest, documents))
 
     async def _publish_repair(self, engine: AutomationEngine, review: _Review) -> CandidateResult:
         current = await self._refresh(engine, review.binding.binding_id)
@@ -543,13 +573,32 @@ class SpecificationCandidateService:
         if current.amendment and (set(documents) != {current.amendment.issue} or len(documents[current.amendment.issue].encode()) > AMENDMENT_MAX_BYTES):
             return CandidateResult("blocked", "Invalid amendment repair member or size")
 
+        def scope_authorized() -> bool:
+            if not current.amendment or self.state.reviewed_repair(current.ticket, self._repair_digest(current, documents)):
+                return True
+            return self.state.approved_repair(current.ticket, documents[current.amendment.issue])
+
+        if not scope_authorized():
+            return CandidateResult("blocked", "Unverified amendment repair requires an explicit owner decision", current.binding, current.ticket)
+
         def authorize_repair() -> None:
             # Recheck local authority inside the publication lock, including
             # immediately before the expected-head write.
             evidence = self._amendment(current.binding, current.work.pair, current.base_sha, current.observation.head_sha, current.ticket.identity.product_sha)
-            if evidence != current.amendment or self.state.pending_repair(current.ticket) != pending:
+            if evidence != current.amendment or self.state.pending_repair(current.ticket) != pending or not scope_authorized():
                 raise FamilyBlocked("Amendment repair was superseded before publication")
 
+        def prepare_decision(tree: str, sending: bool) -> str:
+            assert current.amendment is not None
+            scope = self._decision_scope(current.binding, current.amendment, current.ticket.identity)
+            return self.state.prepare_decision_publication(current.ticket, documents[current.amendment.issue], scope, tree, sending)
+
+        def confirm_decision(successor: str) -> None:
+            assert current.amendment is not None
+            scope = self._decision_scope(current.binding, current.amendment, current.ticket.identity)
+            self.state.confirm_decision_publication(current.ticket, documents[current.amendment.issue], scope, successor)
+
+        selected = current.amendment and self.state.approved_repair(current.ticket, documents[current.amendment.issue])
         bound = await asyncio.to_thread(
             self.publisher.publish,
             current.work.pair,
@@ -559,6 +608,8 @@ class SpecificationCandidateService:
             documents,
             current.observation.head_sha,
             authorize=authorize_repair if current.amendment else None,
+            on_confirmed=confirm_decision if selected else None,
+            prepare_decision=prepare_decision if selected else None,
         )
         return CandidateResult("repaired", detail, bound)
 
@@ -625,6 +676,7 @@ class SpecificationCandidateService:
             prior = history[-1]
             if (
                 prior.status == "choice"
+                and self.state.repair_proposal(prior.ticket) is None
                 and prior.ticket.identity.head_sha == ticket.identity.head_sha
                 and prior.ticket.identity.members == ticket.identity.members
                 and prior.ticket.identity.product_sha == ticket.identity.product_sha
@@ -638,6 +690,8 @@ class SpecificationCandidateService:
         selected = choice.option if choice else None
         options: tuple[str, ...] = ()
         repair: CandidateAssessment | None = None
+        proposal = None
+        scope_review = None
         family_receipt = None
         retain = "Keep the originally confirmed Objective for this candidate."
         preflight = "Request fresh Objective scope preflight for the changed behavior."
@@ -670,6 +724,21 @@ class SpecificationCandidateService:
                     result = repair
                     status, findings = "decision", result.findings
             options = tuple(f"{item.label} — {item.consequence}" for item in result.choices)
+        if status == "repair" and repair and repair.status == "written" and review.amendment:
+            amendment = review.amendment
+            document = repair.documents[amendment.issue]
+            if len(document.encode()) > AMENDMENT_MAX_BYTES:
+                return CandidateResult("blocked", "Invalid amendment repair size", review.binding, ticket)
+            digest = self._repair_digest(review, repair.documents)
+            constraints = tuple(entry.choice.option for entry in history if entry.choice and entry.choice.option != _KEEP_SCOPE)
+            evidence = await asyncio.to_thread(review_amendment_delta, amendment, work.submitted_issues[0], review.documents[amendment.issue], document, observation.head_sha, digest, self.prompt_runner, constraints, review.decision)
+            if evidence:
+                scope_review = (digest, evidence)
+            else:
+                status = "decision"
+                proposal = document
+                findings = ("The proposed amendment repair contains changes outside the verified scope. An explicit owner decision is required.", *findings)
+                options = (_KEEP_SCOPE, repair_option(document))
         if status == "ready" and (feedback.blockers or feedback.checks):
             status, findings = "blocked", (*feedback.blockers, *("Required check pending or failed: " + name for name in feedback.checks))
         if status not in {"ready", "repair", "decision", "blocked"}:
@@ -691,13 +760,13 @@ class SpecificationCandidateService:
                 return CandidateResult("deferred", "Candidate inputs changed during findings publication")
         current = fresh.ticket
         if status == "decision":
-            if not self.state.record(current, "choice", detail, options=options, family=family_receipt):
+            if not self.state.record(current, "choice", detail, options=options, proposal=proposal, family=family_receipt):
                 return CandidateResult("deferred", "The decision request was superseded")
             return CandidateResult("decision_required", detail, review.binding, current, options)
         if status == "repair":
             if repair is None or repair.status != "written" or repair.documents == review.documents:
                 return CandidateResult("deferred", "Repair must produce a changed candidate for review")
-            if not self.state.record_repair(current, detail, repair.documents, family=family_receipt):
+            if not self.state.record_repair(current, detail, repair.documents, scope_review=scope_review, family=family_receipt):
                 return CandidateResult("deferred", "A different assessment already settled this occurrence")
             return await self._publish_repair(engine, fresh)
         if not self.state.record(current, status, detail, family=family_receipt):
