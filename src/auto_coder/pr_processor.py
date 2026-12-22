@@ -10600,7 +10600,7 @@ def _handle_pr_merge(
             return actions
         if watched_head:
             try:
-                ci_watch_store = DurableInvalidationQueue(Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser())
+                ci_watch_store = DurableInvalidationQueue(Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser(), for_ci_watch=True)
                 if ci_ready_enabled() and ci_watch_store.readiness is not None:
                     ci_watch_store.readiness.observe(repo_name, pr_number, pr_data)
                 ci_watch_store.retire_ci_watches(repo_name, pr_number, watched_head)
@@ -10851,7 +10851,7 @@ def _handle_pr_merge(
                     return actions
                 invalidation_path = Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser()
                 try:
-                    watch_store = DurableInvalidationQueue(invalidation_path)
+                    watch_store = DurableInvalidationQueue(invalidation_path, for_ci_watch=True)
                     watch_created = watch_store.ensure_ci_watch(repo_name, pr_number, head_sha or "", workflow_id)
                 except Exception as exc:
                     logger.error(f"CI watch persistence blocked dispatch {dispatch_identity.key()}: {exc}")
