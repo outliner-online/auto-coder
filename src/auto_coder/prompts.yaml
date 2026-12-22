@@ -794,6 +794,13 @@ pr:
     stage, commit, push, merge, or mutate GitHub. Return the required review
     response with the supplied identity values unchanged.
 
+  strong_inconclusive_reason: |-
+    For INCONCLUSIVE only, return empty findings and a top-level `inconclusive_reason`
+    with one code: RUNTIME (a necessary check could not run or finish),
+    READ_EVIDENCE (necessary source or evidence could not be read or obtained),
+    CONTRACT (a missing or ambiguous requirement prevents a decision), or OTHER
+    (another verification limit). Do not include free text or tool output in this field.
+
   two_tier_review_execution: |-
     You are executing the explicitly tagged PR reviewer role $mode.
     $review_permissions
@@ -920,7 +927,7 @@ pr:
     Never report a test as executed unless observed execution evidence proves
     its execution against the relevant source snapshot.
     The caller owns the review mode; do not include a `mode` field in the response.
-    The decision key is `result`; never return a `verdict` key.
+    The decision key is `result`; never return a `verdict` key.$strong_reason_instruction
 
   adversarial_validation_closure_extension: |-
     ORDINARY STRONG-FINDING CLOSURE EXTENSION (non-authorizing):
