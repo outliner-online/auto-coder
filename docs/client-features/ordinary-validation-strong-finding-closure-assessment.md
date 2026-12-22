@@ -8,7 +8,9 @@ diff, repository evidence, round, revision, and ordinary attempt identity. The
 reviewer returns the ordinary verdict and a separate `closure_assessment` in the
 same semantic response; no extraction or closure-only model call is made.
 
-The controller binds omitted computable identity fields to the captured input
+New closure responses must echo the [contract label](independent-strong-audit-and-ordinary-closure.md#contract-identity-in-the-reviewer-response),
+round, attempt and head in the nested assessment. The controller binds other
+omitted computable identity fields to the captured input
 and rejects contradictory identities, missing or duplicate dispositions,
 unknown finding IDs, missing evidence, or invalid scope. A complete assessment
 retains the actual ordinary backend/model provenance and independently reports

@@ -946,7 +946,9 @@ pr:
     For both assessments use #<owning Issue number>/REQ-NNN or REQ-NNN
     only if unique in the full bound manifest. Never change the owner. Legacy
     extracted requirements retain their exact generated IDs from the manifest.
-    This illustrative envelope omits ordinary coverage fields for brevity;
+    Copy contract_identity as an exact JSON string. The illustrative envelope
+    omits identity fields and ordinary coverage fields for brevity. Include
+    every supplied identity field inside closure_assessment, and
     supply all applicable ordinary fields and one disposition per accepted finding:
     ```json
     {

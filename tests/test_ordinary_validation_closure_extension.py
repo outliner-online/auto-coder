@@ -287,3 +287,29 @@ def test_nested_obsolete_verdict_cannot_authorize_closure() -> None:
     assert result.result == "PASS"
     assert result.closure_assessment_diagnostic == "Invalid result"
     assert result.closure_assessment is not None and not result.closure_assessment.grants_closure_evidence
+
+
+def test_admitted_closure_requires_its_own_short_echo_and_complete_identity():
+    from auto_coder.adversarial_validator import _closure_prompt_extension
+
+    original = _closure_input()
+    expected = original.bind_contract_echo(original.contract.identity)
+    prompt = _closure_prompt_extension(expected, [])
+    assert "contract_identity=C3\n" in prompt
+    assert original.contract.identity not in prompt
+    payload = _ordinary_payload()
+    assessment = payload["closure_assessment"]
+    assert isinstance(assessment, dict)
+    assessment.update(round_id="round-1", attempt_id="7:3", repository="owner/repo", pr_number=2405, open_epoch=7, attempt_sequence=3, finding_set_revision=4, head_sha=expected.head_sha, base_sha=expected.base_sha, audited_head_sha=expected.audited_head_sha, policy_identity=expected.policy.identity)
+    for label in (None, "S3", "C2", original.contract.identity, "C3"):
+        if label is not None:
+            assessment["contract_identity"] = label
+        parsed = parse_adversarial_validation_response(json.dumps(payload), closure_input=expected)
+        assert parsed.result == "PASS"
+        if label not in (None, "C3"):
+            assert parsed.closure_assessment is None
+            assert parsed.closure_assessment_diagnostic == "Closure assessment contradicts controller-owned contract_identity"
+            continue
+        assert parsed.closure_assessment is not None
+        assert parsed.closure_assessment.grants_closure_evidence is (label == "C3")
+        assert parsed.closure_assessment.contract_identity == original.contract.identity

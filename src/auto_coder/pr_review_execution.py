@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Mapping, Optional, Sequence, Tuple
@@ -64,6 +64,32 @@ class ReviewExecutionInput:
     correction_scope_context: str = ""
     audited_head_sha: str = ""
 
+    # Only newly admitted PR invocations carry a short echo. Historical
+    # invocation inputs retain the original full-ID protocol.
+    admitted_input: Optional[ReviewExecutionInput] = field(default=None, repr=False)
+
+    def bind_contract_echo(self, contract_identity: str) -> ReviewExecutionInput:
+        if self.admitted_input is not None or contract_identity != self.contract.identity:
+            raise ValueError("Conflicting review contract binding")
+        bound = replace(self, admitted_input=self)
+        if not bound.contract_echo:
+            raise ValueError("Unavailable review contract binding")
+        return bound
+
+    @property
+    def contract_echo(self) -> str:
+        if self.admitted_input is None:
+            return self.contract.identity
+        if self.admitted_input != replace(self, admitted_input=None) or not self.repository.strip() or self.pr_number <= 0 or not self.round_id or not self.attempt_id:
+            return ""
+        if self.mode is ReviewMode.STRONG_AUDIT:
+            # The controller assigns epoch:transition_version under the PR lock.
+            match = re.fullmatch(r"(0|[1-9][0-9]*):(0|[1-9][0-9]{0,8})", self.attempt_id)
+            return "S" + match[2] if match and match[1] == str(self.open_epoch) else ""
+        if self.mode is ReviewMode.ORDINARY_CLOSURE and type(self.attempt_sequence) is int and 0 < self.attempt_sequence < 10**9:
+            return f"C{self.attempt_sequence}"
+        return ""
+
 
 @dataclass(frozen=True)
 class FindingDisposition:
@@ -112,6 +138,8 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         raise ValueError("ORDINARY_CLOSURE requires the accepted finding bundle")
     if embedded_closure and review_input.mode is not ReviewMode.ORDINARY_CLOSURE:
         raise ValueError("Only ORDINARY_CLOSURE can be embedded in ordinary validation")
+    if not review_input.contract_echo:
+        raise ValueError("Unavailable review contract binding")
     findings = json.dumps([_finding_payload(item) for item in review_input.findings], indent=2, sort_keys=True)
     return render_prompt(
         "pr.two_tier_review_execution",
@@ -122,7 +150,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         attempt_id=review_input.attempt_id,
         head_sha=review_input.head_sha,
         base_sha=review_input.base_sha,
-        contract_identity=review_input.contract.identity,
+        contract_identity=review_input.contract_echo,
         policy_identity=review_input.policy.identity,
         issue_ids=json.dumps(review_input.contract.issue_ids),
         repository=review_input.repository,
@@ -503,17 +531,21 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
         _log_review_parse_failure(presentation_error or "Reviewer output is not an object", response)
         return _diagnostic(expected, reviewer_provenance, presentation_error or "Reviewer output is not an object")
 
-    identities = {
+    if not expected.contract_echo:
+        return _diagnostic(expected, reviewer_provenance, "Unavailable review contract binding")
+    identities: dict[str, object] = {
         "round_id": expected.round_id,
         "attempt_id": expected.attempt_id,
         "head_sha": expected.head_sha,
         "base_sha": expected.base_sha,
-        "contract_identity": expected.contract.identity,
+        "contract_identity": expected.contract_echo,
         "policy_identity": expected.policy.identity,
         "finding_set_revision": expected.finding_set_revision,
     }
+    if expected.admitted_input is not None:
+        identities.update(repository=expected.repository, pr_number=expected.pr_number, open_epoch=expected.open_epoch, attempt_sequence=expected.attempt_sequence, audited_head_sha=expected.audited_head_sha or expected.head_sha)
     for key, value in identities.items():
-        if raw.get(key) != value:
+        if type(raw.get(key)) is not type(value) or raw.get(key) != value:
             return _diagnostic(expected, reviewer_provenance, f"Mismatched or missing {key}")
     verdict = raw.get("result")
     if not isinstance(verdict, str) or verdict not in {"PASS", "FINDINGS", "INCONCLUSIVE"}:

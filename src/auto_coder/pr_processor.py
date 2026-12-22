@@ -595,7 +595,8 @@ def _execute_pending_strong_audit(
                 diff_evidence=diff.stdout,
                 repository=repo_name,
                 pr_number=pr_number,
-            )
+                open_epoch=claim.open_epoch,
+            ).bind_contract_echo(claim.contract_identity)
             source_snapshot = capture_review_workspace(worktree, inputs.head_sha)
             if admit_review is not None:
                 admit_review()
@@ -736,7 +737,7 @@ def _capture_ordinary_closure_input(repo_name: str, pr_number: int, inputs: TwoT
             finding_set_revision=snapshot.finding_set_revision,
             findings=snapshot.open_findings,
             audited_head_sha=strong_round.head_sha,
-        )
+        ).bind_contract_echo(strong_round.contract_identity)
     )
 
 

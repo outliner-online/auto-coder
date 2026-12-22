@@ -50,7 +50,7 @@ from auto_coder.github_app_reviewer import GitHubAppReviewer, ReviewerAppConfig
 from auto_coder.pr_processor import TwoTierGateInputs, _execute_pending_strong_audit, _GitHubReviewEffectTransport, _retain_accepted_finding_roots
 from auto_coder.pr_review_cycle import FIXED, INVALID, OPEN, ContractSnapshot, FindingDisposition, PrReviewCycleRepository, RoundProvenance, StrongPolicyIdentity
 from auto_coder.pr_review_effects import AcceptedReviewPayload
-from auto_coder.pr_review_execution import parse_review_result
+from auto_coder.pr_review_execution import build_review_prompt, parse_review_result
 from auto_coder.review_thread_validation import ClaimedReviewThread
 from auto_coder.reviewer_session_registry import ReviewerSession, ReviewerSessionRegistry, TestOracleGap
 from auto_coder.two_tier_pr_gate import TwoTierPrGate
@@ -165,12 +165,20 @@ def accept_strong(env: Env, pr: int, findings: list[dict[str, Any]], *, head: Op
         yield str(env.worktree)
 
     def transport(review_input, backend_manager, cwd):
+        prompt = build_review_prompt(review_input)
+        label = next(line.split("=", 1)[1] for line in prompt.splitlines() if line.startswith("contract_identity="))
+        assert label.startswith("S") and len(label) <= 10
         payload = {
             "round_id": review_input.round_id,
             "attempt_id": review_input.attempt_id,
             "head_sha": review_input.head_sha,
             "base_sha": review_input.base_sha,
-            "contract_identity": review_input.contract.identity,
+            "contract_identity": label,
+            "repository": review_input.repository,
+            "pr_number": review_input.pr_number,
+            "open_epoch": review_input.open_epoch,
+            "attempt_sequence": review_input.attempt_sequence,
+            "audited_head_sha": review_input.head_sha,
             "policy_identity": review_input.policy.identity,
             "finding_set_revision": review_input.finding_set_revision,
             "result": "FINDINGS",
