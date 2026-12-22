@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Mapping, Optional, Sequence, Tuple
+from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 from .backend_manager import BackendManager, run_llm_prompt
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged
@@ -63,6 +63,8 @@ class ReviewExecutionInput:
     findings: Tuple[Finding, ...] = field(default_factory=tuple)
     correction_scope_context: str = ""
     audited_head_sha: str = ""
+    strong_ci: str = ""
+    finalize_strong_ci: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         finding_set_revision=review_input.finding_set_revision,
         findings=findings,
         repository_evidence=review_input.repository_evidence,
+        strong_ci=render_prompt("pr.strong_ci", include_header=False, packet=review_input.strong_ci) if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.strong_ci else "",
         cumulative_diff=review_input.diff_evidence,
         correction_scope_context=review_input.correction_scope_context,
     )
@@ -150,7 +153,12 @@ def execute_review(
     execution_token = bind_command_execution_cwd(execution_cwd)
     try:
         _verify_head(execution_cwd, review_input.head_sha)
-        response = run_llm_prompt(build_review_prompt(review_input), backend_manager=backend_manager, is_noedit=not pr_review_designated())
+        prompt = build_review_prompt(review_input)
+        if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.finalize_strong_ci is not None:
+            packet = review_input.finalize_strong_ci()
+            if packet != review_input.strong_ci:
+                prompt = build_review_prompt(replace(review_input, strong_ci=packet, finalize_strong_ci=None))
+        response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
         identity = backend_manager.get_current_backend_identity()
         provenance = "/".join(str(part) for part in identity) if isinstance(identity, tuple) else "unavailable"
         result = parse_review_result(response, review_input, provenance)
