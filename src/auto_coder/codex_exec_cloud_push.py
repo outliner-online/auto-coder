@@ -46,6 +46,13 @@ class CloudDelivery:
 
     @classmethod
     def prepare(cls, managed: MuseJobObservationContext, binding: LocalWorkspaceBinding, execution_id: str) -> CloudDelivery:
+        delivery = cls.for_execution(managed, binding, execution_id)
+        delivery.verify(preparing=True)
+        return delivery
+
+    @classmethod
+    def for_execution(cls, managed: MuseJobObservationContext, binding: LocalWorkspaceBinding, execution_id: str) -> CloudDelivery:
+        """Bind the reserved ref. A retained delivery verifies it during fetch."""
         job = managed.job
         if job.kind == LocalJobKind.PR_CI_FAILURE:
             claim = managed.store.get_pr_repair_claim(job.job_id)
@@ -68,9 +75,7 @@ class CloudDelivery:
             branch = job.source_ref
         source = "refs/heads/" + branch
         _git(binding.workspace, "check-ref-format", source)
-        delivery = cls(managed, binding, _origin(binding.caller_root, job.repository), source, staging_ref(job, execution_id))
-        delivery.verify(preparing=True)
-        return delivery
+        return cls(managed, binding, _origin(binding.caller_root, job.repository), source, staging_ref(job, execution_id))
 
     @property
     def _local_ref(self) -> str:

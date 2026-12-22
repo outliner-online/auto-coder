@@ -234,6 +234,7 @@ from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, 
 from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
+    from .cloud_pr_followup import PendingCorrection
     from .ordinary_pair_admission import OrdinaryPreparedClaim
 
 logger = get_logger(__name__)
@@ -3156,6 +3157,7 @@ class ReviewRepairRouteDecision:
     defer_correction: bool = False
     # A proven prior publication never makes the current head executable.
     verification_source_job: str = ""
+    pending_correction: Optional["PendingCorrection"] = None
 
     @property
     def synchronous(self) -> bool:
@@ -12658,6 +12660,7 @@ def _read_review_repair_routing_metadata(repo_name: str, pr_number: int, pr_data
 
 def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_client: Any, evidence: Optional[PullRequestRoutingMetadata], *, ci: bool = False, verification_request: Optional[LocalReviewRepairRequest] = None) -> ReviewRepairRouteDecision:
     """Authenticate synchronous recovery independently of markers and task history."""
+    from .cloud_pr_followup import UnconfirmedCorrection
     from .cloud_run import CloudRunRepository
     from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
     from .issue_publication_recovery import is_local_job_publication_key, resolve_recovered_publication_origin
@@ -12804,7 +12807,7 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, str(boundary), evidence, base_ref=base["ref"], base_sha=base["sha"], defer_correction=True, verification_source_job=record.job_id)
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS, "authenticated recovered synchronous correction", evidence, origin, record.backend_name, base["ref"], base["sha"])
     except Exception as exc:
-        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"recovered synchronous authority is unavailable: {exc}", evidence, defer_correction=ordinary)
+        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"recovered synchronous authority is unavailable: {exc}", evidence, defer_correction=ordinary, pending_correction=exc.intent if ordinary and not ci and isinstance(exc, UnconfirmedCorrection) else None)
 
 
 def _select_review_repair_route(
@@ -13269,6 +13272,16 @@ def _delegate_cloud_review_thread_repair(
     """
     pr_number = int(pr_data["number"])
     route = _select_review_repair_route(repo_name, pr_data, github_client)
+    if route.pending_correction and config is not None and not validated_head_sha:
+        from .pr_correction_job import recover_disconnected_review
+
+        try:
+            recovered = recover_disconnected_review(repo_name, pr_number, github_client, route.pending_correction)
+        except Exception as exc:
+            logger.warning("Cloud correction remains fenced for PR #{} ({})", pr_number, type(exc).__name__)
+        else:
+            if recovered:
+                return CloudReviewRepairResult([f"Recovered Cloud correction for PR #{pr_number}: {recovered.reason}"], deferred=recovered.phase != "terminal_failure", route_disposition="RECOVERED_SYNCHRONOUS", local_phase=recovered.phase)
     if validated_head_sha and route.disposition is ReviewRepairRouteDisposition.CLOUD:
         return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: explicit-local route has changed"], route_disposition="CONFLICT")
     if route.synchronous:
