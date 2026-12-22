@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import stat
@@ -10,12 +11,12 @@ import zlib
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from .ci_observation import CheckObservation, CIObservationSnapshot, ObservationAvailability, WorkflowObservation
+from .ci_observation import CheckObservation, CIConclusion, CIObservationSnapshot, ObservationAvailability, WorkflowObservation
 from .ci_review_logs import ReviewLogs, SearchableLog
 from .github_ci_observer import is_current_ci_observation
 from .hosted_issue_gate import HostedJob
 from .logger_config import get_logger
-from .reviewer_ci_profiles import MAX_JOB_LOG_BYTES, hosted_scenarios, ordinary_checkout, standalone_checkout
+from .reviewer_ci_profiles import MAX_JOB_LOG_BYTES, checkout_evidence, hosted_scenarios, ordinary_checkout, standalone_checkout, verify_current_checkout
 from .validation_runners import redact_verification_text
 
 logger = get_logger(__name__)
@@ -396,6 +397,73 @@ def _catalog_job(entry: object, run_id: str, attempt: int, head_sha: str, seen: 
     return item, job
 
 
+@dataclass(frozen=True)
+class StrongMergeProof:
+    reviewed_base_sha: str
+    canonical_base_sha: str
+    checkout_sha: str
+    ordered_parents: tuple[str, str]
+
+
+def _run_review_branch(payload: object, reviewed_base: str) -> str:
+    """Called only after the native run has exactly one matching PR."""
+    associations = _object(payload).get("pull_requests")
+    if not isinstance(associations, list) or len(associations) != 1:
+        return ""
+    base = _object(associations[0]).get("base")
+    if not isinstance(base, dict) or base.get("sha") != reviewed_base:
+        return ""
+    branch = base.get("ref")
+    return branch if isinstance(branch, str) else ""
+
+
+@dataclass(frozen=True)
+class StrongJobEvidence:
+    workflow: str
+    run_id: str
+    attempt: int
+    job_id: int
+    checkout_sha: str
+    checkout: str
+    job_key: str
+    native_merge_proof: StrongMergeProof | None
+    # Native number, exact name digest, conclusion, inert search terms.
+    steps: tuple[tuple[int, str, str, tuple[str, ...]], ...]
+
+
+def _strong_job(run: CIRunReviewEvidence, job: CIJobReviewEvidence, native: dict[str, object], verified_merge: StrongMergeProof | None, hints: frozenset[str]) -> StrongJobEvidence | None:
+    """Project native metadata only. Even default step names can contain shell commands."""
+    if not run.run_attempt or not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]{1,128}\.ya?ml", run.workflow_path):
+        return None
+    standalone = job.checkout == "standalone_head" and job.checkout_sha == run.associated_head_sha
+    synthetic = job.checkout == "synthetic_merge" and verified_merge is not None and job.checkout_sha == verified_merge.checkout_sha
+    if job.log_source != "complete" or not (standalone or synthetic):
+        return None
+    if native.get("status") != "completed" or native.get("conclusion") != "success":
+        return None
+    steps = native.get("steps")
+    if not isinstance(steps, list) or len(steps) > 64:
+        return None
+    outcomes = []
+    previous = 0
+    for step in steps:
+        if not isinstance(step, dict):
+            return None
+        number, name, conclusion = step.get("number"), step.get("name"), step.get("conclusion")
+        if type(number) is not int or not previous < number <= 65535 or not isinstance(name, str) or not 0 < len(name) <= 512:
+            return None
+        if step.get("status") != "completed" or conclusion not in ("success", "failure", "skipped", "cancelled"):
+            return None
+        # Never render ordered provider prose. Only terms already in the
+        # contract and fixed test categories can be used as search keys.
+        words = set(re.findall(r"[a-z0-9]{4,}", name.lower()))
+        terms = tuple(sorted(w for w in words & (hints | {"regression", "tests", "test"}) if len(w) <= 32)[:8])
+        outcomes.append((number, hashlib.sha256(name.encode()).hexdigest(), conclusion, terms))
+        previous = number
+    key = job.name if re.fullmatch(r"[a-z0-9_-]{1,64}(?: / [a-z0-9_-]{1,64})?", job.name) else ""
+    return StrongJobEvidence(run.workflow_path, run.run_id, run.run_attempt, job.job_id, job.checkout_sha, "synthetic_merge_supporting_only" if synthetic else "standalone_head", key, verified_merge if synthetic else None, tuple(outcomes))
+
+
 def collect_ci_review_evidence(
     client: Any,
     observation: CIObservationSnapshot | None,
@@ -404,6 +472,8 @@ def collect_ci_review_evidence(
     head_sha: str,
     *,
     hosted_jobs: list[HostedJob] | None = None,
+    strong_jobs: list[StrongJobEvidence] | None = None,
+    strong_base: str = "",
     hosted_selector: str = "",
     hosted_only: bool = False,
     retrieval_hints: str = "",
@@ -482,6 +552,8 @@ def collect_ci_review_evidence(
     native_jobs: dict[tuple[int, int], dict[str, object]] = {}
     staged: dict[tuple[int, int], str] = {}
     eligible: set[int] = set()
+    review_branches: dict[int, str] = {}
+    merge_candidates: set[tuple[str, str, str]] = set()
     hosted_logs: dict[tuple[int, int], str] = {}
     admitted_facts: dict[int, WorkflowObservation] = {}
     for fact in facts:
@@ -495,7 +567,13 @@ def collect_ci_review_evidence(
             if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]*", run_id) or type(attempt) is not int or attempt <= 0:
                 raise _NativeIdentityMismatch("invalid run or attempt")
             path = f"/repos/{repository}/actions/runs/{run_id}"
-            same_repo, hosted = _run_matches(api(path, verb="GET"), fact, repository, pr_number, head_sha)
+            run_payload = api(path, verb="GET")
+            same_repo, hosted = _run_matches(run_payload, fact, repository, pr_number, head_sha)
+            if strong_jobs is not None and (not hosted or fact.conclusion is not CIConclusion.SUCCESS):
+                runs.append(replace(run_result, disposition="unavailable"))
+                continue
+            if strong_jobs is not None:
+                review_branches[len(runs)] = _run_review_branch(run_payload, strong_base)
             seen: set[int] = set()
             page_size = min(100, limits.max_jobs_per_run)
             for page in range(1, (limits.max_jobs_per_run + page_size - 1) // page_size + 1):
@@ -559,6 +637,8 @@ def collect_ci_review_evidence(
             jobs = [replace(job, disposition="ambiguous", log_source="ambiguous", diagnostic="Incomplete native catalog exceeds job limit") if job.disposition == "omitted" else job for job in run.jobs]
             runs[ri] = replace(run, jobs=tuple(jobs), diagnostic="Native job catalog exceeds job limit")
     positions = [(ri, ji) for ri, run in enumerate(runs) for ji, job in enumerate(run.jobs) if job.disposition == "omitted"]
+    if strong_jobs is not None:
+        positions = [(ri, ji) for ri, ji in positions if runs[ri].jobs[ji].conclusion == "success"]
     named_positions = [(ri, ji) for ri, ji in positions if f"{runs[ri].workflow_path}::{runs[ri].jobs[ji].name}" == hosted_selector]
     named_position = named_positions[0] if len(named_positions) == 1 else None
     if hosted_only:
@@ -630,7 +710,15 @@ def collect_ci_review_evidence(
                         changed_jobs[job_index] = item
                         continue
                     log = _decode_log(data, limits)
-                    kind, sha = ordinary_checkout(native if native.get("_checkout_eligible") else {}, log, repository, head_sha, merge_sha, pr_number) if not over_budget else ("unknown", "")
+                    checkout_job = native if native.get("_checkout_eligible") else {}
+                    if over_budget:
+                        kind, sha = "unknown", ""
+                    elif strong_jobs is None:
+                        kind, sha = ordinary_checkout(checkout_job, log, repository, head_sha, merge_sha, pr_number)
+                    else:
+                        kind, sha, parent = checkout_evidence(checkout_job, log, repository, head_sha, None, pr_number, strong=True)
+                        if kind == "synthetic_merge" and review_branches.get(run_index):
+                            merge_candidates.add((sha, parent, review_branches[run_index]))
                     if (run_index, job_index) in hosted_positions and run_index in eligible and kind == "standalone_head" and item.conclusion == "success" and name == item.name:
                         # Searchable review files have a separate budget from hosted proof.
                         if member.file_size <= slice_bytes or ((run_index, job_index) == named_position and member.file_size <= MAX_JOB_LOG_BYTES and len(log.encode()) <= MAX_JOB_LOG_BYTES):
@@ -678,12 +766,26 @@ def collect_ci_review_evidence(
                 archive.close()
         runs[run_index] = replace(run, jobs=tuple(changed_jobs))
 
+    verified_merge = None
+    # Separate the recorded review base from the Git parent of the checkout.
+    # Authenticate one unambiguous candidate before the final attempt reads.
+    if len(merge_candidates) == 1 and re.fullmatch("[0-9a-f]{40}", strong_base) and current(observation):
+        candidate, logged_parent, branch = merge_candidates.pop()
+        try:
+            canonical = verify_current_checkout(client, repository, pr_number, head_sha, candidate, subsystem="adversarial-ci-evidence", review_base=strong_base, review_branch=branch)
+            if canonical == logged_parent and candidate not in (canonical, strong_base):
+                verified_merge = StrongMergeProof(strong_base, canonical, candidate, (canonical, head_sha))
+        except Exception:
+            logger.debug("Strong synthetic checkout proof unavailable")
     for run_index, fact in admitted_facts.items():
         if not current(observation):
             break
         try:
             # A newly started attempt must not hide behind an older observation.
-            same_repo, hosted = _run_matches(api(f"/repos/{repository}/actions/runs/{fact.execution.run_id}", verb="GET"), fact, repository, pr_number, head_sha)
+            run_payload = api(f"/repos/{repository}/actions/runs/{fact.execution.run_id}", verb="GET")
+            same_repo, hosted = _run_matches(run_payload, fact, repository, pr_number, head_sha)
+            if strong_jobs is not None and review_branches.get(run_index) != _run_review_branch(run_payload, strong_base):
+                return superseded("Native review base association changed during collection")
             run_result = runs[run_index]
             if not hosted:
                 eligible.discard(run_index)
@@ -754,6 +856,20 @@ def collect_ci_review_evidence(
         return superseded("CI observation invalidated during hosted verification")
     if hosted_jobs is not None:
         hosted_jobs.extend(pending_jobs)
+    if strong_jobs is not None:
+        # Both native run reads must confirm a successful same-repository PR.
+        # Publish only after the archive, final identity and epoch checks.
+        ranked = []
+        for index, pos in positions:
+            run = runs[index]
+            if index not in eligible or admitted_facts[index].conclusion is not CIConclusion.SUCCESS or run.disposition == "unavailable":
+                continue
+            job_evidence = _strong_job(run, run.jobs[pos], native_jobs[index, pos], verified_merge if review_branches.get(index) else None, hints)
+            if job_evidence is not None:
+                score = max(((len(hints.intersection(terms)), "regression" in terms, len(terms)) for _, _, _, terms in job_evidence.steps), default=(0, False, 0))
+                ranked.append((score, job_evidence))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        strong_jobs.extend(job for _, job in ranked[:8])
     partial = any(run.disposition != "complete" for run in runs)
     collected = replace(evidence, disposition="partial" if partial else "complete", runs=tuple(runs))
     logger.debug("CI review evidence for {}#{} cycle={} disposition={} runs={} log_requests={}", repository, pr_number, observation.cycle_id, collected.disposition, len(runs), len(requested))

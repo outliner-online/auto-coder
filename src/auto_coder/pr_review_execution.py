@@ -63,6 +63,7 @@ class ReviewExecutionInput:
     findings: Tuple[Finding, ...] = field(default_factory=tuple)
     correction_scope_context: str = ""
     audited_head_sha: str = ""
+    strong_ci: str = ""
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         finding_set_revision=review_input.finding_set_revision,
         findings=findings,
         repository_evidence=review_input.repository_evidence,
+        strong_ci=render_prompt("pr.strong_ci", include_header=False, packet=review_input.strong_ci) if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.strong_ci else "",
         cumulative_diff=review_input.diff_evidence,
         correction_scope_context=review_input.correction_scope_context,
     )
