@@ -126,3 +126,114 @@ def test_unpublished_strong_findings_defer_before_review_and_repair(flow_env: En
     assert flow.model_calls == 0 and flow.handoffs == 0, actions
     assert flow.status.outcome is PRProcessingOutcome.DEFERRED
     assert flow_env.cycle.snapshot(flow.pr).pending_effect
+
+
+@pytest.mark.parametrize("case", ["current", "missing", "changed", "wrong_pr", "stale_base", "missing_resolution", "empty_manifest", "scope_unavailable", "stale_head", "recovered", "route_base_sha", "route_base_ref", "route_missing_base", "route_head_ref", "unwitnessed"])
+def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
+    import json
+    from dataclasses import replace
+
+    from auto_coder.adversarial_validator import managed_requirement_manifest_identity
+    from auto_coder.issue_context import managed_review_context
+    from auto_coder.local_job_handoff import LocalJobStore
+    from auto_coder.pr_correction_job import offer_pr_correction_job
+    from auto_coder.pr_processor import ReviewRepairRouteDecision, ReviewRepairRouteDisposition
+
+    flow = make_flow(flow_env, monkeypatch, 7529, "local")
+    flow.real_local_allowance = True
+    resolution = flow.specifications.revisions[REPO, flow.pr]
+    managed = resolution.managed_contract
+    assert managed is not None
+    contract = replace(CONTRACT, adopted_identity=resolution.adopted_identity, adopted_context=managed_review_context(managed))
+    monkeypatch.setattr("tests.test_accepted_finding_bridge.CONTRACT", contract)
+    flow.accept_finding(gap=False)
+    inputs = replace(flow.gate_inputs, head_repository=REPO, head_ref="feature-branch", resolution=None if case == "missing_resolution" else resolution)
+    monkeypatch.setattr("auto_coder.pr_processor._two_tier_gate_inputs", lambda *_args: inputs)
+    live = {**flow.pr_data(), "state": "open"}
+    current = managed
+    if case == "missing":
+        current = None
+    elif case == "changed":
+        flow.specifications.adopt(REPO, flow.pr, 2401, "## Requirements\nREQ-001: Preserve revised findings.\n")
+        current = flow.specifications.revisions[REPO, flow.pr].managed_contract
+        assert current is not None and current != managed
+    elif case == "wrong_pr":
+        live["number"] += 1
+    elif case == "stale_base":
+        live["base"]["sha"] = "b" * 40
+    elif case == "stale_head":
+        live["head"]["sha"] = "c" * 40
+    elif case == "empty_manifest":
+        monkeypatch.setattr("auto_coder.adversarial_validator.managed_requirement_manifest_identity", lambda _resolution: "")
+    elif case == "scope_unavailable":
+        monkeypatch.setattr("auto_coder.pr_processor.render_bounded_repair_payload", lambda _bundle: "")
+    elif case == "unwitnessed":
+        live = None
+
+    recovered = case == "recovered" or case.startswith("route_")
+    if recovered:
+
+        def recovered_route(disposition, reason, evidence):
+            if case == "route_head_ref":
+                evidence = replace(evidence, head_ref="other")
+            return ReviewRepairRouteDecision(
+                ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS,
+                reason,
+                evidence,
+                recovered_origin="cloud-publication:11111111-1111-4111-8111-111111111111:fixture",
+                backend_name="codex-exec-cloud",
+                base_ref={"route_base_ref": "other", "route_missing_base": ""}.get(case, "main"),
+                base_sha={"route_base_sha": "d" * 40, "route_missing_base": ""}.get(case, flow.env.base),
+            )
+
+        monkeypatch.setattr("tests.test_effective_decision_pr_flow.ReviewRepairRouteDecision", recovered_route)
+
+    # Other PR lifecycle checks resolve the contract independently. Count only
+    # the paired role/target resolution used for the outbound job.
+    monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts.resolve_pr", lambda self, repo, number, **kw: current if (repo, number) == (REPO, flow.pr) else None)
+    resolutions = []
+
+    def verified_target(self, repo, number, **kw):
+        resolutions.append((repo, number))
+        return current, live if current else None
+
+    monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts.resolve_pr_with_target", verified_target)
+    monkeypatch.setattr("auto_coder.local_review_repair.select_local_review_repair_candidates", lambda _repo: ["codex-exec-cloud"])
+    jobs = LocalJobStore(flow_env.tmp / "jobs.sqlite")
+    offered = []
+
+    def capture(request, backend):
+        job = offer_pr_correction_job(request, backend, store=jobs)
+        offered.append(job)
+        return job
+
+    monkeypatch.setattr(flow, "_local_offer", capture)
+    flow.client.get_pull_request_metadata_strict.reset_mock()
+    actions = flow.run()
+    flow.client.get_pull_request_metadata_strict.assert_not_called()
+    assert resolutions == [(REPO, flow.pr)]
+    assert flow.model_calls == flow.merge.call_count == 0
+    assert flow.status.outcome is PRProcessingOutcome.DEFERRED
+    if case not in ("current", "recovered"):
+        assert offered == [], actions
+        assert any("Strong finding correction for PR #7529 is deferred: The reviewed Strong" in action for action in actions), actions
+        return
+    assert len(offered) == 1 and offered[0] is not None, actions
+    job = jobs.get(offered[0].job_id)
+    assert job is not None and job.backend_name == "codex-exec-cloud"
+    assert (job.repository, job.target_number) == (REPO, flow.pr)
+    payload = json.loads(job.invocation_input)
+    assert (payload["base_ref"], payload["base_sha"]) == (("main", flow.env.base) if recovered else ("", ""))
+    assert job.adopted_specification_id == payload["adopted_specification_id"] == managed.adoption.adoption_id
+    revision = managed_requirement_manifest_identity(resolution)
+    assert revision not in (contract.identity, resolution.adopted_identity, managed.adoption.adoption_id)
+    prompt = payload["prompt"]
+    assert prompt.count("Requirement Manifest Revision:") == 1
+    assert f"Requirement Manifest Revision: `{revision}`" in prompt
+    assert f"Reviewed Head SHA: `{flow.head}`" in prompt
+    assert managed.render() in prompt and "finding-a" in prompt and flow.retained().blocker_ids[0] in prompt
+    flow.run(force=True)
+    flow.client.get_pull_request_metadata_strict.assert_not_called()
+    assert resolutions == [(REPO, flow.pr)] * 2
+    assert [item.job_id for item in offered] == [job.job_id, job.job_id]
+    assert jobs.get(job.job_id).invocation_input == job.invocation_input

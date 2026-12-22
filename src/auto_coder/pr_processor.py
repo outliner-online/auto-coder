@@ -235,6 +235,7 @@ from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
     from .cloud_pr_followup import PendingCorrection
+    from .managed_implementation_contract import ManagedImplementationContract
     from .ordinary_pair_admission import OrdinaryPreparedClaim
 
 logger = get_logger(__name__)
@@ -1941,6 +1942,50 @@ def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thre
     return store.add_pending_discussion_markers(retained, thread_ids)
 
 
+@dataclass(frozen=True)
+class _StrongRepairSource:
+    inputs: TwoTierGateInputs
+    accepted: StrongAuditRound
+    ledger_revision: int
+
+    def local_manifest(self, target: ExistingPrRepairTarget, route: "ReviewRepairRouteDecision", managed: Optional["ManagedImplementationContract"], live: Optional[dict]) -> str:
+        """Bind only managed Strong corrections to the reviewed adoption and live PR."""
+        from .adversarial_validator import managed_requirement_manifest_identity
+
+        inputs = self.inputs
+        resolution = inputs.resolution
+        if resolution and (resolution.error or resolution.managed_unavailable):
+            raise RuntimeError("The reviewed Strong repair adoption is unavailable or changed")
+        if managed is None and not inputs.contract.adopted_identity and not (resolution and resolution.managed_contract):
+            return ""
+        if resolution is None or managed is None or not managed.adoption.adoption_id or managed != resolution.managed_contract or resolution.adopted_identity != inputs.contract.adopted_identity:
+            raise RuntimeError("The reviewed Strong repair adoption is unavailable or changed")
+        repo, number = target.repo_name, target.pr_number
+        evidence = route.evidence
+        if evidence is None or live is None or live.get("state") != "open" or not inputs.base_sha:
+            raise RuntimeError("The reviewed Strong repair target is unavailable")
+        head, base = live["head"], live["base"]
+        # Explicit local routes carry only head evidence. Recovered routes also
+        # bind the base, which must agree with the adoption's native PR read.
+        route_base = (route.base_ref, route.base_sha)
+        if (
+            (inputs.gate.repository, managed.adoption.repository, live.get("number")) != (repo, repo, number)
+            or ((route.disposition is ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS or any(route_base)) and route_base != (target.base_branch, inputs.base_sha))
+            or (evidence.repository, evidence.number, evidence.state) != (repo, number, "open")
+            or (inputs.head_repository, inputs.head_ref, inputs.head_sha) != (repo, target.head_branch, target.head_sha)
+            or (head["repo"]["full_name"], head["ref"], head["sha"]) != (repo, target.head_branch, target.head_sha)
+            or (base["repo"]["full_name"], base["ref"], base["sha"]) != (repo, target.base_branch, inputs.base_sha)
+        ):
+            raise RuntimeError("The reviewed Strong repair target changed")
+        current, _ = _outstanding_strong_round(inputs, number)
+        if current != self.accepted:
+            raise RuntimeError("The accepted Strong repair round changed")
+        revision = managed_requirement_manifest_identity(resolution)
+        if not revision:
+            raise RuntimeError("The reviewed Strong requirement manifest is unavailable")
+        return revision
+
+
 def _repair_strong_findings_before_validation(
     github_client: Any,
     repo_name: str,
@@ -1998,7 +2043,7 @@ def _repair_strong_findings_before_validation(
         )
         bodies, blocker_ids = _compose_actionable_feedback(github_client, repo_name, pr_number, records)
         report = "\n\n".join(_render_two_tier_finding(finding) for finding in current_findings)
-        result = _send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, inputs.head_sha, report, github_client, bodies or (report,), config=config, canonical_blocker_ids=blocker_ids)
+        result = _send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, inputs.head_sha, report, github_client, bodies or (report,), config=config, canonical_blocker_ids=blocker_ids, strong_source=_StrongRepairSource(inputs, strong_round, projection.ledger_revision))
         actions.extend(result)
         handoff, wait_reason = _record_handoff_state(repo_name, pr_data, github_client, result)
         retry_not_before = getattr(result, "retry_not_before", None) or retry_not_before
@@ -13089,7 +13134,7 @@ def _revalidate_cloud_origin(repo_name: str, pr_number: int, origin: CloudTaskOr
     return f"Codex PR attribution is {current.disposition.value}: {boundary}"
 
 
-def _render_canonical_correction_scope(repo_name: str, pr_number: int, canonical_blocker_ids: Sequence[str], target: Any) -> str:
+def _render_canonical_correction_scope(repo_name: str, pr_number: int, canonical_blocker_ids: Sequence[str], target: ExistingPrRepairTarget, *, manifest_revision: str, ledger_revision: Optional[int]) -> str:
     """Render the original canonical identities, qualified requirements and scope for a local repair."""
     if not canonical_blocker_ids:
         return ""
@@ -13097,6 +13142,8 @@ def _render_canonical_correction_scope(repo_name: str, pr_number: int, canonical
         ledger = CanonicalPRBlockerLedger()
         snapshot = ledger.get_snapshot("https://api.github.com", repo_name, pr_number, require_retained_state=True)
         known = sorted(str(bid) for bid in canonical_blocker_ids if snapshot.get_blocker(str(bid)))
+        if manifest_revision and (snapshot.ledger_revision != ledger_revision or not set(canonical_blocker_ids) <= {blocker.blocker_id for blocker in snapshot.get_open_blockers()}):
+            return ""
         if not known:
             return ""
         bundle = build_repair_handoff_bundle(
@@ -13106,9 +13153,11 @@ def _render_canonical_correction_scope(repo_name: str, pr_number: int, canonical
             head_branch=target.head_branch,
             base_branch=target.base_branch,
             reviewed_head_sha=target.head_sha,
-            requirement_manifest_revision="",
+            requirement_manifest_revision=manifest_revision,
             target_blocker_ids=known,
         )
+        if manifest_revision and {blocker.blocker_id for blocker in bundle.blockers} != set(canonical_blocker_ids):
+            return ""
         return render_bounded_repair_payload(bundle)
     except Exception as exc:
         logger.warning(f"Canonical correction scope for PR #{pr_number} is unavailable: {exc}")
@@ -13268,6 +13317,7 @@ def _delegate_cloud_review_thread_repair(
     validated_feedback_carries_canonical_scope: bool = False,
     allow_current_head_reassessment: bool = False,
     allow_no_commit_checkpoint: bool = True,
+    strong_source: Optional[_StrongRepairSource] = None,
 ) -> CloudReviewRepairResult:
     """Assign unresolved review feedback to its authenticated correction lane.
 
@@ -13364,14 +13414,22 @@ def _delegate_cloud_review_thread_repair(
             scope_blocker_ids = tuple(sorted(external_ids))
             if not validated_feedback_carries_canonical_scope:
                 scope_blocker_ids = tuple(canonical_blocker_ids) + scope_blocker_ids
-            bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, scope_blocker_ids, target)
+            from .managed_implementation_contract import ManagedImplementationContracts
+
+            contracts = ManagedImplementationContracts(github_client)
+            if strong_source:
+                managed, live = contracts.resolve_pr_with_target(repo_name, pr_number)
+                manifest_revision = strong_source.local_manifest(target, route, managed, live)
+            else:
+                managed = contracts.resolve_pr(repo_name, pr_number)
+                manifest_revision = ""
+            bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, scope_blocker_ids, target, manifest_revision=manifest_revision, ledger_revision=strong_source.ledger_revision if strong_source else None)
+            if manifest_revision and not bounded_scope:
+                raise RuntimeError("The reviewed Strong correction scope is unavailable or changed")
             if external_ids and not bounded_scope:
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback scope is unavailable"], route_disposition="LOCAL_REQUIRED")
             if bounded_scope:
                 feedback = f"{bounded_scope}\n\n{feedback}"
-            from .managed_implementation_contract import ManagedImplementationContracts
-
-            managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
             contract = managed.render() if managed is not None else get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
             details = render_prompt("pr.local_review_correction", actionable_feedback=feedback, linked_issue_contract=contract)
             prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
@@ -14747,6 +14805,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     requirement_observations: Sequence[Any] = (),
     confirmed_gaps: Sequence[TestOracleGap] = (),
     accepted_review: Optional[AdversarialValidationResult] = None,
+    strong_source: Optional[_StrongRepairSource] = None,
 ) -> List[str]:
     """Route validated findings to explicit-local repair or the owning task.
 
@@ -14853,6 +14912,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
             validated_head_sha=head_sha,
             canonical_blocker_ids=canonical_blocker_ids,
             canonical_owner_roots=canonical_owner_roots,
+            strong_source=strong_source,
             validated_feedback_carries_canonical_scope=bool(canonical_blocker_ids and requirement_observations),
         )
     feedback_marker = adversarial_validation_codex_feedback_marker(head_sha)

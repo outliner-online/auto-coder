@@ -55,6 +55,18 @@ Every repair handoff is bound to a deterministic, collision-resistant bundle ide
   bundle receive an explicit refusal/deferral. The system never silently mutates a bundle
   under an existing ID or falls back to an unvalidated raw review report.
 
+For an accepted Strong finding on a managed PR, the local correction job
+(including `codex-exec-cloud`) uses the same manifest revision as ordinary
+repair. It derives that revision from the adopted specification identity and
+ordered qualified Requirements. The Strong round's contract identity binds the
+review, and the adoption ID remains part of local job ownership. Before offering
+the job, the controller checks the current adoption, PR head and base, accepted
+round and canonical blocker revision. It reuses the native PR response from
+adoption verification and the revalidated route without another metadata read.
+Recovered synchronous routes must also supply a matching base branch and commit.
+Missing or changed evidence defers the correction without sending raw feedback.
+Existing job and retry identities stay unchanged.
+
 ## Unmet Correction Communication & Defect Warning
 
 When a corrective generation fails to resolve an open blocker:
