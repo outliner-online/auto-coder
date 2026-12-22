@@ -195,7 +195,7 @@ class CIWebhookDelivery:
 class DurableInvalidationQueue:
     """SQLite-backed dirty-entity set with generation-based in-flight coalescing."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, for_ci_watch: bool = False) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(path, check_same_thread=False)
         try:
@@ -205,6 +205,9 @@ class DurableInvalidationQueue:
             logger.warning("CI readiness file identity unavailable")
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._lock = threading.Lock()
+        # A standalone watch may be the first opener of a new or legacy queue.
+        # SQLite advances schema_version for actual DDL, not IF NOT EXISTS no-ops.
+        prior_schema = self._connection.execute("PRAGMA schema_version").fetchone() if for_ci_watch else None
         self._connection.executescript("""
             CREATE TABLE IF NOT EXISTS entity_invalidations (
                 repository TEXT NOT NULL,
@@ -412,7 +415,8 @@ class DurableInvalidationQueue:
             self._connection.execute("CREATE INDEX IF NOT EXISTS github_delivery_entity_events ON github_deliveries(repository,entity_type,entity_number,event_type)")
         except sqlite3.Error:
             pass  # Optional negative-reuse indexing cannot gate queue initialization.
-        self._reconcile_ci_correlations()
+        if not for_ci_watch or prior_schema != self._connection.execute("PRAGMA schema_version").fetchone():
+            self._reconcile_ci_correlations()
         self._queue_path = path.absolute()
         self.readiness: CIReadyStore | None = None
         self._readiness_thread: threading.Thread | None = None

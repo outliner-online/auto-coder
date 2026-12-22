@@ -19,6 +19,13 @@ PR admission. No per-PR polling thread, run-appearance timeout, or monitor-owned
 merge path remains.  Dispatch claims remain a separate
 suppressing safety record when observations are missing or unavailable.
 
+Ordinary PR registration and manual dispatch open an initialized queue without
+replaying startup SHA correlation recovery. Creating or migrating the schema,
+opening the queue normally at startup, and explicit recovery still reconcile
+legacy receipts. Watch retirement and registration still require SQLite writes.
+If persistence fails, PR processing defers or dispatch is blocked. A concurrent
+writer can therefore still delay or prevent registration.
+
 While a PR claim is processing, periodic watches for that PR keep their
 original deadlines but do not wake the scheduler or advance the claim's
 generation. The controller rechecks processing state in the watch transaction.

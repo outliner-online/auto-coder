@@ -62,19 +62,15 @@ def controller(tmp_path, monkeypatch, wire):
     return engine
 
 
-@pytest.fixture
-def fallback(controller, tmp_path, monkeypatch, wire, request):
+def _attempt_dispatch(controller, path, monkeypatch, wire, receipt):
     """Select the existing dispatch branch without changing the normal known-empty wait policy."""
-    path = tmp_path / "dispatch.db"
     monkeypatch.setattr("auto_coder.dispatch_claim_store._default_store", DispatchClaimStore(path))
-    identity = DispatchIdentity(REPO, 93, HEAD, "ci.yml")
     client = controller.github
     install_pr_history(client, HEAD)
     decisions = [
         PRProgressDecision(ProgressRoute.ADMIT_CANDIDATE, "mergeable", CIEvidenceState.MISSING),
         PRProgressDecision(ProgressRoute.DISPATCH_CI, "manual fallback", CIEvidenceState.KNOWN_EMPTY),
     ]
-    receipt = getattr(request, "param", 12)
     response = (204, None, {}) if receipt is None else (200, {"workflow_run_id": receipt}, {})
     wire.replies.extend([(200, {"workflow_runs": []}, {}), (200, {"check_runs": []}, {}), response])
     with (
@@ -87,7 +83,15 @@ def fallback(controller, tmp_path, monkeypatch, wire, request):
         patch.object(client, "get_pull_request_metadata_strict", return_value=PR),
         patch.object(client, "get_pr_review_threads_strict", return_value=[]),
     ):
-        actions = pr_processor._handle_pr_merge(client, REPO, PR, controller.config, {})
+        return pr_processor._handle_pr_merge(client, REPO, PR, controller.config, {})
+
+
+@pytest.fixture
+def fallback(controller, tmp_path, monkeypatch, wire, request):
+    path = tmp_path / "dispatch.db"
+    identity = DispatchIdentity(REPO, 93, HEAD, "ci.yml")
+    receipt = getattr(request, "param", 12)
+    actions = _attempt_dispatch(controller, path, monkeypatch, wire, receipt)
     assert "Triggered ci.yml" in str(actions), [r.url.path for r in wire.sent]
     assert [(r.method, r.url.path) for r in wire.sent] == [("GET", PATHS[1]), ("GET", PATHS[2]), ("POST", f"/repos/{REPO}/actions/workflows/ci.yml/dispatches")]
     assert json.loads(wire.sent[-1].read()) == {"ref": PR["head"]["ref"], "return_run_details": True}
@@ -1045,3 +1049,103 @@ def test_watch_selection_races_processing(tmp_path, monkeypatch):
     assert timer.claim(REPO).identity.number == 94
     assert not worker.complete(claim)
     assert timer.promote_due_ci_watches(REPO, now=1010) == 1
+
+
+def test_ordinary_registration_under_writer_reservation(controller, monkeypatch, tmp_path):
+    db = controller.invalidations._connection
+    assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    old = "b" * 40
+    with db:
+        db.execute("UPDATE ci_watches SET head_sha = ?", (old,))
+    statements = []
+    connect = sqlite3.connect
+
+    def traced(path, *args, **kwargs):
+        connection = connect(path, *args, **kwargs)
+        if path == tmp_path / "queue.db":
+            connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    monkeypatch.delenv("AUTO_CODER_CI_READY_ENABLED", raising=False)
+    monkeypatch.setattr(pr_processor, "_reject_unsafe_codex_cloud_pr", Mock(return_value=pr_processor.UnsafeCodexCloudPRResult(authoritative_pr_data=PR)))
+    gate = Mock(return_value=True)
+    monkeypatch.setattr(pr_processor, "_continue_requested_ci_evidence_before_terminal_routes", gate)
+    status = pr_processor.ProcessedPRResult(pr_data=PR, outcome=pr_processor.PRProcessingOutcome.SUCCESS)
+
+    def register():
+        return pr_processor._handle_pr_merge(controller.github, REPO, {**PR, "head": {"sha": old}}, controller.config, {}, status)
+
+    watches = "SELECT head_sha, active FROM ci_watches ORDER BY head_sha"
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        assert register() == ["Skipping merge for PR #93: durable CI watch unavailable"]
+        assert status.outcome is pr_processor.PRProcessingOutcome.DEFERRED
+        gate.assert_not_called()
+        assert db.execute(watches).fetchall() == [(old, 1)]
+        assert statements[-2].startswith("UPDATE ci_watches SET active = 0")
+        assert statements[-1] == "ROLLBACK"
+    assert register() == []
+    gate.assert_called_once_with(controller.github, REPO, PR, controller.config, [], status)
+    assert db.execute(watches).fetchall() == [(HEAD, 1), (old, 0)]
+    assert "BEGIN IMMEDIATE" not in statements
+
+
+def test_watch_and_dispatch_leave_legacy_work_for_startup(controller, request, tmp_path):
+    db = controller.invalidations._connection
+    with db:
+        db.execute("INSERT INTO ci_correlations VALUES (?, ?, 1, 1, 1, 3, 'pending')", (REPO, HEAD))
+        db.execute("INSERT INTO ci_webhook_deliveries(repository, delivery_id, event_type, head_sha, received_at) VALUES (?, 'legacy', 'check_run', ?, 1)", (REPO, HEAD))
+    request.getfixturevalue("fallback")
+    pending = "SELECT correlation_pending FROM ci_webhook_deliveries WHERE delivery_id = 'legacy'"
+    assert db.execute(pending).fetchone() == (0,)
+    restarted = DurableInvalidationQueue(tmp_path / "queue.db")
+    assert db.execute(pending).fetchone() == (1,)
+    with db:
+        db.execute("UPDATE ci_webhook_deliveries SET correlation_pending = 0")
+    restarted.recover(REPO)
+    assert db.execute(pending).fetchone() == (1,)
+    with db:
+        db.execute("DROP TABLE ci_correlation_schedule")
+    migrated = DurableInvalidationQueue(tmp_path / "queue.db", for_ci_watch=True)
+    assert migrated._connection.execute("SELECT repository, head_sha, not_before FROM ci_correlation_schedule").fetchall() == [(REPO, HEAD, 3)]
+
+
+def test_failed_current_watch_insert_blocks_progress(controller):
+    db = controller.invalidations._connection
+    with db:
+        db.execute("DELETE FROM ci_watches")
+        db.execute("CREATE TRIGGER reject_watch BEFORE INSERT ON ci_watches BEGIN SELECT RAISE(ABORT, 'watch unavailable'); END")
+    with (
+        patch.object(pr_processor, "_reject_unsafe_codex_cloud_pr", return_value=pr_processor.UnsafeCodexCloudPRResult()),
+        patch.object(pr_processor, "_continue_requested_ci_evidence_before_terminal_routes") as gate,
+    ):
+        status = pr_processor.ProcessedPRResult(pr_data=PR, outcome=pr_processor.PRProcessingOutcome.SUCCESS)
+        assert pr_processor._handle_pr_merge(controller.github, REPO, PR, controller.config, {}, status) == ["Skipping merge for PR #93: durable CI watch unavailable"]
+        assert status.outcome is pr_processor.PRProcessingOutcome.DEFERRED
+        gate.assert_not_called()
+    assert db.execute("SELECT COUNT(*) FROM ci_watches").fetchone() == (0,)
+
+
+def test_non_watch_openers_still_fail_closed_on_reconciliation_error(controller):
+    from auto_coder.recovered_family_validation import recovered_publication_family_phase
+
+    db = controller.invalidations._connection
+    with db:
+        db.execute("INSERT INTO ci_correlations VALUES (?, ?, 1, 1, 1, 3, 'pending')", (REPO, HEAD))
+        db.execute("CREATE TRIGGER reject_replay BEFORE INSERT ON ci_correlation_schedule BEGIN SELECT RAISE(ABORT, 'startup failed'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="startup failed"):
+        AutomationEngine(controller.github, controller.config)
+    with pytest.raises(sqlite3.IntegrityError, match="startup failed"):
+        with recovered_publication_family_phase(controller.github, REPO, 99):
+            pytest.fail("Recovery proceeded without a usable journal")
+
+
+def test_failed_workflow_watch_blocks_dispatch(controller, tmp_path, monkeypatch, wire):
+    db = controller.invalidations._connection
+    with db:
+        db.execute("CREATE TRIGGER reject_dispatch BEFORE INSERT ON ci_watches WHEN NEW.workflow_id = 'ci.yml' BEGIN SELECT RAISE(ABORT, 'workflow unavailable'); END")
+    actions = _attempt_dispatch(controller, tmp_path / "dispatch.db", monkeypatch, wire, 12)
+    assert actions == ["Blocked triggering ci.yml for PR #93: durable CI watch unavailable"]
+    assert [(r.method, r.url.path) for r in wire.sent] == [("GET", PATHS[1]), ("GET", PATHS[2])]
+    assert db.execute("SELECT head_sha, workflow_id FROM ci_watches WHERE active = 1").fetchall() == [(HEAD, "")]
