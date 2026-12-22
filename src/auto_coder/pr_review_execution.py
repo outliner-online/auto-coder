@@ -96,6 +96,7 @@ class ReviewExecutionResult:
     open_epoch: int = 0
     attempt_sequence: int = 0
     audited_head_sha: str = ""
+    inconclusive_reason: str = ""
 
     @property
     def is_complete(self) -> bool:
@@ -117,6 +118,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
     findings = json.dumps([_finding_payload(item) for item in review_input.findings], indent=2, sort_keys=True)
     return render_prompt(
         "pr.two_tier_review_execution",
+        strong_reason_instruction="\n" + render_prompt("pr.strong_inconclusive_reason", include_header=False) if review_input.mode is ReviewMode.STRONG_AUDIT else "",
         review_permissions=render_prompt("pr.editable_review_permissions" if pr_review_designated() else "pr.read_only_review_permissions", include_header=False),
         response_object="the nested `closure_assessment` object" if embedded_closure else "the JSON response",
         mode=review_input.mode.value,
@@ -531,7 +533,12 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
         findings = _parse_findings(raw.get("findings"), expected, allow_scope=True)
         if findings is None or (verdict == "FINDINGS") != bool(findings) or (verdict == "PASS" and findings):
             return _diagnostic(expected, reviewer_provenance, "Strong finding bundle is incomplete or contradicts verdict")
-        return _result(expected, reviewer_provenance, str(verdict), findings=findings)
+        if verdict == "INCONCLUSIVE":
+            reason = raw.get("inconclusive_reason")
+            if not isinstance(reason, str) or reason not in {"RUNTIME", "READ_EVIDENCE", "CONTRACT", "OTHER"}:
+                reason = "UNSPECIFIED"
+            return _result(expected, reviewer_provenance, verdict, inconclusive_reason=reason)
+        return _result(expected, reviewer_provenance, verdict, findings=findings)
 
     dispositions = _parse_dispositions(raw.get("dispositions"))
     expected_ids = {item.finding_id for item in expected.findings}
@@ -669,6 +676,7 @@ def _result(
     scope: Optional[ScopeAssessment] = None,
     scope_evidence: str = "",
     diagnostic: str = "",
+    inconclusive_reason: str = "",
 ) -> ReviewExecutionResult:
     return ReviewExecutionResult(
         mode=expected.mode,
@@ -686,6 +694,7 @@ def _result(
         scope=scope,
         scope_evidence=scope_evidence,
         diagnostic=diagnostic,
+        inconclusive_reason=inconclusive_reason,
         repository=expected.repository,
         pr_number=expected.pr_number,
         open_epoch=expected.open_epoch,

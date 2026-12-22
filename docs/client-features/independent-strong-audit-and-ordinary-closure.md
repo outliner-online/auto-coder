@@ -53,6 +53,23 @@ without erasing findings or approving a merge. Regressions:
 also drives the production reentry: a renewed PASS at the same repair head admits
 exact closure of retained findings without dispatching another implementation.
 
+For a valid Strong Audit `INCONCLUSIVE` with empty findings, the reviewer
+reports one top-level `inconclusive_reason` code. The existing waiting reason
+shows, for example, `strong reviewer returned INCONCLUSIVE (READ_EVIDENCE)`.
+`READ_EVIDENCE` means necessary evidence could not be obtained, `RUNTIME`
+means a necessary check could not run or finish, `CONTRACT` means a missing
+or ambiguous requirement prevented a decision, and `OTHER` covers remaining
+limits. Missing, unknown or malformed values become `UNSPECIFIED`. The
+controller never infers a category from surrounding output or copies free
+text into this reason. Earlier uncategorized responses cannot establish why
+verification stopped.
+
+The claim is released and the audit stays pending with the same retry policy.
+Only the text in the existing wait changes. Trace events, dashboard fields,
+admission and merge decisions are unchanged. The synthetic regression
+`test_strong_inconclusive_wait_reason` checks the rendered prompt, parser,
+returned decision and reloaded wait without a live reviewer.
+
 The output parser validates every execution identity and required field. Invalid,
 stale, incomplete, contradictory, or unavailable output becomes an explicit
 non-complete diagnostic, never PASS. Before schema validation, normalization

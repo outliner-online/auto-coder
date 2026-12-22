@@ -81,6 +81,7 @@ def test_editable_review_prompt_preserves_scope_and_independent_approval(mode: R
     assert "strictly read-only" not in prompt
     assert "Do not execute test wrappers" not in prompt
     assert "$review_permissions" not in prompt
+    assert ("inconclusive_reason" in prompt) == (mode is ReviewMode.STRONG_AUDIT)
 
 
 @pytest.mark.parametrize("mode", list(ReviewMode))
@@ -94,7 +95,7 @@ def test_prompt_identity_instructions_produce_parseable_response(mode: ReviewMod
         if separator:
             payload[key] = int(value) if key == "finding_set_revision" else value
     assert "mode" not in payload
-    payload.update(result="PASS", findings=[])
+    payload.update(result="PASS", findings=[], inconclusive_reason="OTHER")
     if mode is ReviewMode.ORDINARY_CLOSURE:
         payload.update(
             dispositions=[{"finding_id": "finding-a", "status": "FIXED", "evidence": "Both production paths preserve state."}],
@@ -105,6 +106,7 @@ def test_prompt_identity_instructions_produce_parseable_response(mode: ReviewMod
     assert result.diagnostic == ""
     assert result.verdict == "PASS"
     assert result.mode is mode
+    assert result.inconclusive_reason == ""
 
 
 @pytest.mark.parametrize("reported_mode", [None, "STRONG_AUDIT", "ORDINARY_CLOSURE", "unknown"])
@@ -411,5 +413,15 @@ def test_strong_audit_blocked_verification_cannot_grant_closure():
     result = parse_review_result(json.dumps(payload), expected, "reviewer/model")
     assert result.diagnostic == ""
     assert result.verdict == "INCONCLUSIVE"
+    assert result.inconclusive_reason == "UNSPECIFIED"
     assert result.findings == ()
     assert not result.grants_closure_evidence
+
+
+def test_strong_inconclusive_reason_cannot_replace_identity_failure():
+    expected = _input()
+    payload = {**_identity(expected), "head_sha": "stale", "result": "INCONCLUSIVE", "findings": [], "inconclusive_reason": "RUNTIME"}
+    result = parse_review_result(json.dumps(payload), expected, "reviewer/model")
+    assert result.diagnostic == "Mismatched or missing head_sha"
+    assert not result.is_complete
+    assert result.inconclusive_reason == ""

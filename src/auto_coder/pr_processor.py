@@ -627,7 +627,10 @@ def _execute_pending_strong_audit(
             and result.pr_number == pr_number
             and (result.head_sha, result.base_sha, result.contract_identity, result.policy_identity) == expected_identity[:4]
         )
-        return finish(PendingStrongResult(result.verdict, result.reviewer_provenance, result.findings), reusable, result.diagnostic)
+        diagnostic = result.diagnostic
+        if not diagnostic and result.verdict == "INCONCLUSIVE":
+            diagnostic = f"strong reviewer returned INCONCLUSIVE ({result.inconclusive_reason or 'UNSPECIFIED'})"
+        return finish(PendingStrongResult(result.verdict, result.reviewer_provenance, result.findings), reusable, diagnostic)
     except PRAutomationRefused:
         inputs.gate.state.reject_stale_claim(pr_number, claim.claim_id)
         raise
