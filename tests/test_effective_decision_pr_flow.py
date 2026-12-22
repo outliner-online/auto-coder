@@ -646,7 +646,7 @@ class Flow:
         client.get_pr_comments_strict = client.get_pr_comments
         client.get_pr_reviews_strict.return_value = []
         client.get_pull_request_head_sha_strict.side_effect = lambda *_a, **_k: self.live_head or self.head
-        client.get_pull_request.side_effect = lambda *_a, **_k: {"head": {"sha": self.live_head or self.head}, "base": {"sha": self.current_base}}
+        client.get_pull_request.side_effect = lambda *_a, **_k: {"head": {**self.pr_data()["head"], "sha": self.live_head or self.head}, "base": {"sha": self.current_base}}
 
         def current_state(*_a: object, **_k: object) -> ClaimedReviewThreadGateState:
             if self.production_thread_collection:
