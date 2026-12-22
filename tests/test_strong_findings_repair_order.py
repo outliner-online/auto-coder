@@ -128,7 +128,9 @@ def test_unpublished_strong_findings_defer_before_review_and_repair(flow_env: En
     assert flow_env.cycle.snapshot(flow.pr).pending_effect
 
 
-@pytest.mark.parametrize("case", ["current", "missing", "changed", "wrong_pr", "stale_base", "missing_resolution", "empty_manifest", "scope_unavailable", "stale_head", "recovered", "route_base_sha", "route_base_ref", "route_missing_base", "route_head_ref", "unwitnessed"])
+@pytest.mark.parametrize(
+    "case", ["current", "missing", "changed", "wrong_pr", "stale_base", "missing_resolution", "empty_manifest", "scope_unavailable", "stale_head", "recovered", "route_base_sha", "route_base_ref", "route_missing_base", "route_head_ref", "unwitnessed", "pending", "publication_failed"]
+)
 def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
     import json
     from dataclasses import replace
@@ -146,7 +148,24 @@ def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
     assert managed is not None
     contract = replace(CONTRACT, adopted_identity=resolution.adopted_identity, adopted_context=managed_review_context(managed))
     monkeypatch.setattr("tests.test_accepted_finding_bridge.CONTRACT", contract)
-    flow.accept_finding(gap=False)
+    pending = case in ("pending", "publication_failed")
+    if pending:
+        from auto_coder.github_app_reviewer import ReviewerAppConfig
+        from auto_coder.pr_review_effects import ReviewEffectRepository
+        from tests.test_accepted_finding_bridge import accept_strong, finding_json
+        from tests.test_effective_decision_application import reviewer_for
+
+        flow.gate_inputs = accept_strong(flow_env, flow.pr, [finding_json("finding-a", gap=False)])
+        before = flow_env.cycle.snapshot(flow.pr).accepted_strong_round
+        assert before.publication_status == "PENDING"
+        reviewer = reviewer_for(flow_env.tmp, monkeypatch, flow.router)
+        reviewer._api_url = "https://api.github.com"
+        monkeypatch.setattr("auto_coder.pr_processor.load_reviewer_app_config", lambda **kw: ReviewerAppConfig("4765828", "client", flow_env.tmp / "reviewer.pem"))
+        monkeypatch.setattr("auto_coder.pr_processor.GitHubAppReviewer", lambda config: reviewer)
+        if case == "publication_failed":
+            flow.router.review_failure = RuntimeError("Publication unavailable")
+    else:
+        flow.accept_finding(gap=False)
     inputs = replace(flow.gate_inputs, head_repository=REPO, head_ref="feature-branch", resolution=None if case == "missing_resolution" else resolution)
     monkeypatch.setattr("auto_coder.pr_processor._two_tier_gate_inputs", lambda *_args: inputs)
     live = {**flow.pr_data(), "state": "open"}
@@ -210,11 +229,26 @@ def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
     monkeypatch.setattr(flow, "_local_offer", capture)
     flow.client.get_pull_request_metadata_strict.reset_mock()
     actions = flow.run()
-    flow.client.get_pull_request_metadata_strict.assert_not_called()
-    assert resolutions == [(REPO, flow.pr)]
+    if pending:
+        flow.client.get_pull_request_metadata_strict.assert_called_once_with(REPO, flow.pr)
+        flow.client.get_pull_request_metadata_strict.reset_mock()
+    else:
+        flow.client.get_pull_request_metadata_strict.assert_not_called()
     assert flow.model_calls == flow.merge.call_count == 0
     assert flow.status.outcome is PRProcessingOutcome.DEFERRED
-    if case not in ("current", "recovered"):
+    if pending:
+        snapshot = flow_env.cycle.snapshot(flow.pr)
+        receipts = ReviewEffectRepository(REPO).confirmed_strong_publications(flow.pr, before.round_id)
+        assert len(flow.reviews) == 1, actions
+        if case == "publication_failed":
+            assert snapshot.accepted_strong_round == before and snapshot.pending_effect
+            assert receipts == () and resolutions == [] and offered == []
+            assert any("Strong finding publication is pending" in action for action in actions)
+            return
+        assert snapshot.accepted_strong_round == replace(before, publication_status="ACKNOWLEDGED")
+        assert not snapshot.pending_effect and len(receipts) == 1
+    assert resolutions == [(REPO, flow.pr)], actions
+    if case not in ("current", "recovered", "pending"):
         assert offered == [], actions
         assert any("Strong finding correction for PR #7529 is deferred: The reviewed Strong" in action for action in actions), actions
         return
@@ -235,5 +269,8 @@ def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
     flow.run(force=True)
     flow.client.get_pull_request_metadata_strict.assert_not_called()
     assert resolutions == [(REPO, flow.pr)] * 2
+    if pending:
+        assert len(flow.reviews) == 1
+        assert ReviewEffectRepository(REPO).confirmed_strong_publications(flow.pr, before.round_id) == receipts
     assert [item.job_id for item in offered] == [job.job_id, job.job_id]
     assert jobs.get(job.job_id).invocation_input == job.invocation_input

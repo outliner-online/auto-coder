@@ -65,7 +65,11 @@ round and canonical blocker revision. It reuses the native PR response from
 adoption verification and the revalidated route without another metadata read.
 Recovered synchronous routes must also supply a matching base branch and commit.
 Missing or changed evidence defers the correction without sending raw feedback.
-Existing job and retry identities stay unchanged.
+When Strong publication succeeds in the same pass, only the transition from
+pending to acknowledged may differ from the captured round. The controller
+rechecks the acknowledged round before handing off the correction. Existing job
+and retry identities stay unchanged. For ordinary external feedback, an
+unavailable canonical scope stops local repair before contract resolution.
 
 ## Unmet Correction Communication & Defect Warning
 

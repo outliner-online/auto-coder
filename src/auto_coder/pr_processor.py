@@ -163,7 +163,9 @@ from .pr_repair_guard import (
     check_pr_repair_exhaustion,
     publish_exhaustion_comment_deduped,
 )
-from .pr_review_cycle import PHASE_ORDINARY_CLOSURE, PHASE_STRONG_PENDING, VERDICT_FINDINGS, VERDICT_PASS, ClaimContendedError, ContractSnapshot, Finding
+from .pr_review_cycle import EFFECT_STRONG_PUBLICATION, PHASE_ORDINARY_CLOSURE, PHASE_STRONG_PENDING, PUBLICATION_ACKNOWLEDGED
+from .pr_review_cycle import PUBLICATION_PENDING as STRONG_PUBLICATION_PENDING
+from .pr_review_cycle import VERDICT_FINDINGS, VERDICT_PASS, ClaimContendedError, ContractSnapshot, Finding
 from .pr_review_cycle import FindingDisposition as DurableFindingDisposition
 from .pr_review_cycle import NotApplicableError, PendingStrongResult, RoundProvenance, StaleTransitionError, StrongAuditRound, StrongPolicyIdentity
 from .pr_review_effects import CONFIRMED, REJECTED, UNCERTAIN, AcceptedReviewPayload, EffectAttempt, EffectOperation, ReviewEffectExecutor, ReviewEffectRepository
@@ -1978,7 +1980,7 @@ class _StrongRepairSource:
         ):
             raise RuntimeError("The reviewed Strong repair target changed")
         current, _ = _outstanding_strong_round(inputs, number)
-        if current != self.accepted:
+        if self.accepted.publication_status != PUBLICATION_ACKNOWLEDGED or current != self.accepted:
             raise RuntimeError("The accepted Strong repair round changed")
         revision = managed_requirement_manifest_identity(resolution)
         if not revision:
@@ -2002,10 +2004,15 @@ def _repair_strong_findings_before_validation(
         strong_round, _ = _outstanding_strong_round(inputs, pr_number)
         if strong_round is None or strong_round.verdict != VERDICT_FINDINGS or strong_round.head_sha != inputs.head_sha:
             return False
-        if inputs.gate.state.snapshot(pr_number).pending_effect:
+        pending_effect = inputs.gate.state.snapshot(pr_number).pending_effect
+        if pending_effect:
             published, reason = _consume_pending_two_tier_publication(repo_name, pr_number, inputs, _ClosureTargetObserver(github_client, repo_name, pr_number), github_client=github_client)
             if not published:
                 raise RuntimeError(f"Strong finding publication is pending: {reason}")
+            if pending_effect == EFFECT_STRONG_PUBLICATION and strong_round.publication_status == STRONG_PUBLICATION_PENDING:
+                # Expect only the confirmed acknowledgement. Local admission
+                # still compares every field against the retained round.
+                strong_round = replace(strong_round, publication_status=PUBLICATION_ACKNOWLEDGED)
         bridge, target = _accepted_state_inputs(repo_name, pr_data, inputs.head_sha)
         projection = project_accepted_findings(bridge, target, ())
         records = tuple(record for record in outstanding_records(projection) if record.round_id == strong_round.round_id)
@@ -13416,13 +13423,10 @@ def _delegate_cloud_review_thread_repair(
                 scope_blocker_ids = tuple(canonical_blocker_ids) + scope_blocker_ids
             from .managed_implementation_contract import ManagedImplementationContracts
 
-            contracts = ManagedImplementationContracts(github_client)
+            manifest_revision = ""
             if strong_source:
-                managed, live = contracts.resolve_pr_with_target(repo_name, pr_number)
+                managed, live = ManagedImplementationContracts(github_client).resolve_pr_with_target(repo_name, pr_number)
                 manifest_revision = strong_source.local_manifest(target, route, managed, live)
-            else:
-                managed = contracts.resolve_pr(repo_name, pr_number)
-                manifest_revision = ""
             bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, scope_blocker_ids, target, manifest_revision=manifest_revision, ledger_revision=strong_source.ledger_revision if strong_source else None)
             if manifest_revision and not bounded_scope:
                 raise RuntimeError("The reviewed Strong correction scope is unavailable or changed")
@@ -13430,6 +13434,8 @@ def _delegate_cloud_review_thread_repair(
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback scope is unavailable"], route_disposition="LOCAL_REQUIRED")
             if bounded_scope:
                 feedback = f"{bounded_scope}\n\n{feedback}"
+            if not strong_source:
+                managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
             contract = managed.render() if managed is not None else get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
             details = render_prompt("pr.local_review_correction", actionable_feedback=feedback, linked_issue_contract=contract)
             prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
