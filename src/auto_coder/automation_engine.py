@@ -7195,6 +7195,9 @@ class AutomationEngine:
                 return family_admission.generation
 
             def dispatch_issue(retry_authority: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
+                if retry_authority is not None and not manual_retry:
+                    self._get_local_job_store()
+                    return self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, retry_authority=retry_authority, explicit_only=explicit_only)
                 if retry_authority is not None:
                     if explicit_only:
                         return self._process_single_candidate_reserved(
@@ -7246,11 +7249,11 @@ class AutomationEngine:
             def record_retry_authority(authority: ImplementationRetryRequest, is_manual: bool) -> None:
                 _record_issue_stage_result(
                     item_number,
-                    "issue.manual-retry",
-                    f"issue#{item_number} manual retry authorized",
+                    "issue.manual-retry" if is_manual else "issue.specification-successor",
+                    f"issue#{item_number} manual retry authorized" if is_manual else f"issue#{item_number} replacement specification admitted",
                     Outcome.COMPLETED,
                     {
-                        "reason": "explicit --only --force --retry" if is_manual else "automatic stale-Jules recovery",
+                        "reason": "explicit --only --force --retry" if is_manual else "settled implementation superseded by adoption",
                         "owner": owner.key,
                         "request_id": authority.request_id,
                         "attempt_id": authority.attempt_id,
@@ -7259,11 +7262,12 @@ class AutomationEngine:
                     },
                 )
 
-            service = IssueImplementationService(self.issue_stage_routing, slots, self._get_local_job_store() if manual_retry else None)
+            service = IssueImplementationService(self.issue_stage_routing, slots, self._get_local_job_store() if manual_retry else self.local_job_store)
             request = IssueImplementationRequest(
                 repository=repo_name,
                 target_number=item_number,
                 initial_generation=initial_implementation_generation,
+                adoption_id=family_admission.adoption_id,
                 explicit_only=explicit_only,
                 continue_execution=continue_execution,
                 manual_retry=manual_retry,

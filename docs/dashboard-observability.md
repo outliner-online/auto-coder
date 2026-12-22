@@ -6307,6 +6307,18 @@ one-use wake consumption, duplicate and ordinary-hint controls without execution
 or settlement. Independent future retry metadata and other pending outcomes
 retain their existing deadlines.
 
+## Replacement specification ownership
+
+In ordinary Issue processing, `issue.specification-successor` identifies the
+owned request, attempt, generation and owner after a settled predecessor.
+The generic stage-result detail displays the acquisition separately from
+`issue.manual-retry` and the subsequent provider handoff. A duplicate wake
+uses `issue.implementation-duplicate-suppression`. Neither event establishes
+publication or CI and review success.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_ordinary_amendment tests/test_ordinary_cloud_read_deferral.py::test_amendment_refuses_unresolved_ownership tests/test_ordinary_cloud_read_deferral.py::test_overlapping_amendment_after_restart tests/test_ordinary_cloud_read_deferral.py::test_successor_restart_before_handoff`
+to check the worker trace and durable ownership.
+
 ### Registered Issue processing (#3375)
 
 `AutomationEngine.observe_managed_issue` reports the registered plan and local

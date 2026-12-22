@@ -457,3 +457,10 @@ prior controller publication. The manual child has no publication receipt.
 For an external request, `validation_complete` records the scoped report.
 Even an `ADDRESSED` disposition leaves closure to ordinary review. The
 worker emits no scoped `pr.review-thread-closure` stage for that request.
+
+The worker records `issue.specification-successor` when a replacement
+specification acquires retry ownership. The completed stage describes the
+acquisition only. Look for `issue.dispatch.local-job` for a local handoff
+and subsequent publication and verification events for delivery. The
+[verification inventory](../dashboard-observability.md#replacement-specification-ownership)
+covers the separate automatic and manual origins.

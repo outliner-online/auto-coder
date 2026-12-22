@@ -95,8 +95,8 @@ class ProductScenario(Scenario):
     def artifact(self, contents):
         return super().artifact(REQUIREMENTS if contents == DOCUMENT else contents)
 
-    def __init__(self, path):
-        super().__init__(path)
+    def __init__(self, path, *, runtime=False):
+        super().__init__(path, runtime=runtime)
         self.github = ProductGit(self, self.github)
         (self.p / "product.py").write_text(PRODUCT_FILE)
         git(self.p, "add", "product.py")

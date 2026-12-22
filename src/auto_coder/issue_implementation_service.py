@@ -17,15 +17,16 @@ from .cloud_run import CloudRunRepository
 from .deployment_channel import repository_dispatch_authority
 from .implementation_ownership import (
     OwnershipStartDecision,
+    acquire_serialized_retry,
     begin_implementation_ownership,
     confirm_implementation_ownership,
     evaluate_implementation_start,
 )
-from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, SuccessorGuard
 from .issue_dispatch import DispatchOutcome
 from .issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposition, IssueRetryOrigin
-from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
-from .local_job_handoff import LocalJobStore
+from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore, RetryRequestConflict
+from .local_job_handoff import LocalJobRecord, LocalJobStore
 from .logger_config import get_logger
 from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts, bind_execution_adoption
 
@@ -45,6 +46,7 @@ class IssueImplementationRequest:
     retry_request_id: Optional[str] = None
     urgent: bool = False
     resume_owned_generation: bool = False
+    adoption_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,7 +105,29 @@ class IssueImplementationService:
             retry_deferred = False
             already_owned = False
 
-            if not inherited_execution:
+            predecessor = None
+            if request.adoption_id and not inherited_execution:
+                try:
+                    contracts = ManagedImplementationContracts(ports.reconciliation_client or ports.github_client)
+                    if len(contracts.work.history(request.repository, owner.number)) > 1:
+                        with self._slots.serialize(owner):
+                            predecessor = contracts.settled_predecessor(request.repository, owner.number, request.adoption_id, generation, self._local_jobs, self._routing, manual_retry=request.manual_retry)
+                            if predecessor:
+                                retry_authority = self._successor(request, owner, ports, predecessor, contracts)
+                                if retry_authority is None:
+                                    already_owned = True
+                                elif retry_authority.status == "owned":
+                                    execution_id = retry_authority.ownership_reference
+                                else:
+                                    retry_deferred = True
+                                    result.actions = ["Deferred - replacement implementation awaits ownership"]
+                except (ManagedContractUnavailable, RetryRequestConflict) as exc:
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.actions = [f"Deferred - reconcile retained implementation: {exc}"]
+                    result.refill_retry_required = True
+                    return result
+
+            if not inherited_execution and not predecessor:
                 if request.manual_retry:
                     if request.retry_request_id is None:
                         raise ValueError("manual retry requires a durable request id")
@@ -181,6 +205,11 @@ class IssueImplementationService:
                     if not inherited_execution and ports.bind_validation_identity is not None and not ports.bind_validation_identity(execution_id):
                         result.error = "Could not bind implementation ownership to validated Issue generation"
                         return result
+                    if predecessor and request.adoption_id:
+                        if contracts.settled_predecessor(request.repository, owner.number, request.adoption_id, generation, self._local_jobs, self._routing) != predecessor:
+                            raise ManagedContractUnavailable("Replacement implementation evidence changed")
+                        if retry_authority is None or self._slots.retry_acquisition_reference(owner, retry_authority.request_id, retry_authority.attempt_id, generation) != execution_id:
+                            raise ManagedContractUnavailable("Replacement execution lost retry ownership")
                     adopted = contracts.admit_execution(request.repository, request.target_number, execution_id, generation, self._slots, inherited=inherited_execution)
                 except ManagedContractUnavailable as exc:
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
@@ -204,7 +233,7 @@ class IssueImplementationService:
                 else:
                     self._slots.finish_execution(owner, execution_id)
                 if result.cloud_submission_not_started is True:
-                    self._routing.record_implementation_not_started(request.repository, request.target_number, generation, result.error or "all dispatch candidates confirmed not started")
+                    self._routing.record_implementation_not_started(request.repository, request.target_number, generation, result.error or "all dispatch candidates confirmed not started", successor=retry_authority if predecessor else None)
                     if ports.record_not_started is not None:
                         ports.record_not_started(generation, result.error)
                     # The typed read wait settles only its exact operation and
@@ -226,6 +255,84 @@ class IssueImplementationService:
                 if ports.reconcile_after_dispatch:
                     self._slots.reconcile(ports.reconciliation_client)
         return result
+
+    def _successor(self, request: IssueImplementationRequest, owner: ImplementationOwner, ports: IssueImplementationPorts, predecessor: LocalJobRecord, contracts: ManagedImplementationContracts) -> ImplementationRetryRequest | None:
+        """Called under owner serialization. Never retire stopped work or inherit its thread."""
+        repo, issue, generation = request.repository, owner.number, request.initial_generation
+        key = f"specification-successor-{generation}"
+        if request.manual_retry:
+            if not request.retry_request_id or request.retry_request_id.startswith(("cloud-followup-", "specification-successor-")):
+                raise ManagedContractUnavailable("Replacement requires a distinct retry request")
+            key = request.retry_request_id
+        retries = self._routing.retry_requests(repo, issue)
+        unstarted = [r for r in retries if r.generation == generation and r.confirmed_unstarted]
+        if unstarted and not request.manual_retry:
+            if not self._routing.implementation_not_started(repo, issue, generation) and not any(r.generation == generation and r.status == "owned" and not r.confirmed_unstarted for r in retries):
+                raise ManagedContractUnavailable("Missing the successor non-start receipt")
+            key += "-" + unstarted[-1].attempt_id
+        stale = []
+        for prior in retries:
+            if prior.confirmed_unstarted:
+                if prior.request_id == key:
+                    raise ManagedContractUnavailable("A non-started retry requires a fresh request")
+                continue
+            if prior.request_id == key and (prior.generation != generation or prior.status == "invalidated"):
+                raise ManagedContractUnavailable("Retry request does not authorize the current generation")
+            if prior.status == "owned" and prior.generation == generation:
+                return None
+            if prior.status == "pending" and (prior.request_id != key or prior.generation != generation):
+                if (
+                    prior.generation != generation
+                    and prior.request_id.startswith(f"specification-successor-{prior.generation}")
+                    and prior.predecessor_captured
+                    and not prior.predecessor_provider
+                    and prior.refusal == "local execution contention or capacity unavailable"
+                    and not prior.ownership_reference
+                    and self._slots.implementation_generation(owner) != prior.generation
+                    and not self._routing.is_implementation_owned(repo, issue, prior.generation)
+                ):
+                    stale.append(prior)
+                else:
+                    raise ManagedContractUnavailable("Another retry has unresolved ownership")
+        gate = evaluate_implementation_start(self._routing, self._slots, repo, owner, generation)
+        if gate.decision is OwnershipStartDecision.ALREADY_OWNED:
+            return None
+        if not gate.may_start or self._slots.has_qualifying_implementation_activity(owner):
+            raise ManagedContractUnavailable("Implementation ownership is still active")
+        previous = self._slots.implementation_generation(owner)
+        if previous is not None and previous != predecessor.owner_generation and not (self._routing.implementation_not_started(repo, issue, previous) and (previous == generation or any(r.generation == previous and r.confirmed_unstarted for r in retries))):
+            raise ManagedContractUnavailable("The retained slot generation changed")
+        if previous == predecessor.owner_generation and not self._slots.matches_retained_issue(predecessor):
+            raise ManagedContractUnavailable("The retained slot no longer belongs to the settled job")
+        incarnation = self._slots.owner_incarnation(owner)
+        revision = self._slots.owner_activity_revision(owner)
+        if ports.refresh_generation() != generation:
+            raise ManagedContractUnavailable("The submitted family changed before successor acquisition")
+
+        def check_adoption() -> None:
+            state = contracts.work.work(repo, issue)
+            if not state.adopted or state.adopted.adoption_id != request.adoption_id or state.hold or state.terminal or state.reservation:
+                raise ManagedContractUnavailable("Active adoption changed before replacement acquisition")
+
+        check_adoption()
+        for prior in stale:
+            if self._routing.invalidate_retry_request(prior.request_id, generation, "Replacement changed after capacity refusal").status != "invalidated":
+                raise ManagedContractUnavailable("Stale successor acquired ownership")
+        begin_implementation_ownership(self._routing, repo, owner, gate)
+        self._routing.accept_retry_request(key, repo, issue, generation)
+        guard = SuccessorGuard(incarnation, previous, revision, check_adoption)
+        try:
+            return acquire_serialized_retry(self._routing, self._slots, repo, issue, generation, key, github_client=ports.github_client, bypass_capacity=request.explicit_only, successor_guard=guard)
+        except ManagedContractUnavailable:
+            # The slot compare refused before writing. Do not leave a pending
+            # automatic request blocking a subsequently adopted generation.
+            if not request.manual_retry:
+                from .managed_family_admission import registered_issue_gate
+
+                changed = registered_issue_gate(contracts.github, repo, issue, work=contracts.work)
+                if changed and changed.eligible and changed.generation != generation:
+                    self._routing.invalidate_retry_request(key, changed.generation, "Adoption changed before acquisition")
+            raise
 
     def _start(
         self,

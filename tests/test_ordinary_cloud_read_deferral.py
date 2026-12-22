@@ -45,8 +45,8 @@ class Provider:
 
 
 class DispatchScenario:
-    def __init__(self, tmp_path, monkeypatch):
-        self.env = Scenario(tmp_path, runtime=True)
+    def __init__(self, tmp_path, monkeypatch, scenario=Scenario):
+        self.env = scenario(tmp_path, runtime=True)
         self.clock = 2000000000.0
         self.deadline = self.clock + 120
         self.site = ""
@@ -114,16 +114,17 @@ class DispatchScenario:
         incarnation = self.slots.owner_incarnation(self.owner)
         return CodexWorkAccounting(self.slots).snapshot(self.owner, incarnation).operations
 
-    def engine_dispatch(self):
+    def engine_dispatch(self, **options):
         self.checks = 0
         self.phase = "ordinary-admission"
         self.slots = ImplementationSlotRepository(PRODUCT, 2)
         engine = AutomationEngine(self.env.github, self.config)
+        engine.local_job_store = getattr(self, "jobs", None)
         engine.implementation_slots = self.slots
         self.routing = engine.issue_stage_routing
         with get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
             self.execution_id = execution.scope.execution_id
-            return engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(self.env.github.family.issues[17]), 0), self.config, origin="worker")
+            return engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(self.env.github.family.issues[17]), 0), self.config, origin="worker", **options)
 
 
 @pytest.mark.parametrize("site", ["provider-entry", "fenced-revalidation"])
@@ -322,4 +323,285 @@ def test_adopted_revision_change_during_wait_cannot_retarget_the_attempt(tmp_pat
     s.site, s.clock = "", s.deadline + 1
     assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.DEFERRED
     assert s.retained().read_deferral == first.read_deferral
+    assert s.provider.calls == []
+
+
+def _local_attempt(tmp_path, monkeypatch, fault=""):
+    from auto_coder.local_job_handoff import LocalJobStore
+    from tests.test_specification_product_verification import ProductScenario
+
+    s = DispatchScenario(tmp_path, monkeypatch, ProductScenario)
+    s.jobs = LocalJobStore()
+    config = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex"]}, "backends": {"codex": {"backend_type": "codex"}}})
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_: config)
+    monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_: None)
+    options = dict(explicit_only=True, force=True, retry=True, retry_request_id="original-retry") if fault == "explicit" else {}
+    first = s.engine_dispatch(**options)
+    assert first.dispatch_result and first.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED, first
+    return _finish_attempt(s, first.dispatch_result.provider_reference, tmp_path, fault)
+
+
+def _finish_attempt(s, job_id, tmp_path, fault=""):
+    from auto_coder.local_job_handoff import InvocationOutcome
+
+    claim = s.jobs.claim(job_id, "fixture-runner")
+    assert claim.acquired
+    assert s.jobs.bind_workspace(
+        claim,
+        workspace_path=tmp_path,
+        source_commit=s.env.product_sha,
+        source_ref="refs/remotes/origin/other" if fault == "source" else "refs/remotes/origin/main",
+        work_branch="issue-17",
+        publication_remote="origin",
+        owner_incarnation=s.slots.owner_incarnation(s.owner),
+        owner_generation=s.slots.implementation_generation(s.owner),
+    )
+    assert s.jobs.mark_provider_entered(claim)
+    if fault == "running":
+        return s
+    outcome = InvocationOutcome.CANNOT_FIX
+    artifact = s.jobs.persist_result_artifact(claim, outcome, "CANNOT_FIX")
+    assert s.jobs.record_result(claim, outcome, artifact.artifact_id)
+    assert s.jobs.mark_downstream_pending(claim)
+    if fault == "publication":
+        assert s.jobs.record_effect(claim, "pr_dispatch", "indeterminate", "response lost")
+    assert s.jobs.settle(claim, "cannot_fix")
+    s.slots.finish_execution(s.owner, claim.record.implementation_execution_id)
+    return s
+
+
+def _replace(s):
+    s.env.artifact(DOCUMENT.replace("late requirement", "amended requirement"))
+    s.env.adopt("replacement", 72)
+
+
+def test_ordinary_amendment(tmp_path, monkeypatch):
+    from auto_coder.issue_local_job import IssueJobAuthorizationPorts, IssueLocalJobAdapter
+    from auto_coder.local_job_handoff import LocalJobStore
+    from auto_coder.managed_family_admission import managed_family_gate
+
+    s = _local_attempt(tmp_path, monkeypatch)
+    (old,) = s.jobs.issue_job_evidence(PRODUCT, 17)
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert not s.routing.retry_requests(PRODUCT, 17)
+    _replace(s)
+    second = s.engine_dispatch()
+    assert second.dispatch_result and second.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED, second
+    assert second.dispatch_result.provider_reference != old.job.job_id
+    (retry,) = s.routing.retry_requests(PRODUCT, 17)
+    assert retry.status == "owned"
+    assert retry.ownership_reference != old.job.implementation_execution_id
+    assert retry.attempt_id != old.job.upstream_attempt
+    assert s.slots.retry_acquisition_reference(s.owner, retry.request_id, retry.attempt_id, retry.generation) == retry.ownership_reference
+    events = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=17).events
+    (event,) = [event for event in events if event.execution_id == s.execution_id and event.stage_id == "issue.specification-successor"]
+    assert event.outcome == Outcome.COMPLETED.value and event.facts["attempt_id"] == retry.attempt_id
+    from unittest.mock import patch
+
+    from tests.test_dashboard_observability import _mounted_detail
+
+    with patch("auto_coder.dashboard.ui") as ui:
+        diagram = _mounted_detail(ui, "issue", 17, PRODUCT)
+    assert "replacement specification admitted" in diagram
+    assert "manual retry authorized" not in diagram
+    s.jobs = LocalJobStore()
+    job = s.jobs.get(second.dispatch_result.provider_reference)
+    assert (job.upstream_attempt, job.implementation_execution_id, job.adopted_specification_id, job.cloud_predecessor) == (retry.attempt_id, retry.ownership_reference, s.env.adoption.adoption_id, "")
+    assert f"{s.env.commit}/changes/17.md" in job.invocation_input and "amended requirement" in job.invocation_input
+    for record in (old.job, job):
+        assert s.env.work.implementation_attempt_adoption(PRODUCT, 17, "slot-execution", record.implementation_execution_id) == record.adopted_specification_id
+        assert s.env.work.implementation_attempt_adoption(PRODUCT, 17, record.upstream_attempt, record.upstream_incarnation) == record.adopted_specification_id
+    ports = IssueJobAuthorizationPorts(s.env.github, "main", lambda _: True, lambda repo, issue, snapshot: snapshot, lambda repo, snapshot, _: managed_family_gate(s.env.github, repo, 17, work=s.env.work).generation)
+    adapter = IssueLocalJobAdapter(ports, PRODUCT, s.jobs, s.slots, s.env.p)
+    assert not adapter.authorize_provider_entry(old.job)
+    entries = []
+    for _ in range(2):
+        claim = s.jobs.claim(job.job_id, "new-runner")
+        if claim.acquired and adapter.authorize_provider_entry(claim.record) and s.jobs.mark_provider_entered(claim):
+            entries.append(claim.record.job_id)
+        assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert entries == [job.job_id]
+    assert s.routing.retry_requests(PRODUCT, 17) == (retry,)
+    prior, current = s.jobs.issue_job_evidence(PRODUCT, 17)
+    assert prior == old and current.job.job_id == job.job_id and current.job.provider_entered
+    assert s.jobs.get_result_artifact(old.job.result_reference).output == "CANNOT_FIX"
+    assert s.provider.calls == []
+
+    s.env.ledger = WorkflowPrBindingRepository(PRODUCT)
+
+    def reserve_current():
+        return s.env.ledger.reserve(
+            target_branch="main", head_repository=PRODUCT, head_ref="product-17", purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(17,), publication_attempt=job.job_id, implementation_repository=PRODUCT, specification_repository=PAIR.specification.canonical_name, specification_branch="planned"
+        ).binding
+
+    monkeypatch.setattr(s.env, "reserve_product", reserve_current)
+    contract = s.env.published({"README.md": "Document the change.\n"})
+    duplicate = s.engine_dispatch()
+    assert duplicate.target_outcome is ExplicitTargetOutcome.SKIPPED, duplicate
+    assert s.jobs.issue_job_evidence(PRODUCT, 17) == (prior, current)
+    assert s.routing.retry_requests(PRODUCT, 17) == (retry,) and s.provider.calls == []
+    assert contract.adoption.adoption_id == job.adopted_specification_id
+    ctx, review = s.env.reviewed(contract)
+    verifier = s.env.verifier()
+    assert verifier.ordinary_verdict(contract, 31, ctx.product_head_sha, ctx.product_base_sha) is None
+    accepted = verifier.record_pr(contract, 31, ctx, review)
+    assert accepted.status == "pass", accepted.reason
+    monkeypatch.setattr("auto_coder.pr_processor._two_tier_gate_inputs", lambda *_: None)
+    assert verifier.current_pass(accepted.verification_id)
+    s.env.github.conclusion = "failure"
+    assert verifier.current_pass(accepted.verification_id) is None
+    s.env.github.conclusion = "success"
+    s.env.github.request_changes = True
+    assert verifier.current_pass(accepted.verification_id) is None
+
+
+@pytest.mark.parametrize("fault", ["running", "publication", "changed", "manual-running", "pending", "role", "slot", "stale-retry", "unknown-retry", "source"])
+def test_amendment_refuses_unresolved_ownership(tmp_path, monkeypatch, fault):
+    s = _local_attempt(tmp_path, monkeypatch, fault.removeprefix("manual-"))
+    before = s.jobs.issue_job_evidence(PRODUCT, 17)
+    _replace(s)
+    if fault == "unknown-retry":
+        s.routing.accept_retry_request("missing-handoff", PRODUCT, 17, before[0].job.owner_generation)
+        s.routing.mark_retry_owned("missing-handoff", "unknown-execution")
+    if fault == "role":
+        s.env.ledger = WorkflowPrBindingRepository(PRODUCT)
+        assert s.env.reserve_product()
+    if fault == "stale-retry":
+        s.routing.accept_retry_request("replayed", PRODUCT, 17, before[0].job.owner_generation)
+    if fault == "pending":
+        s.routing.accept_retry_request("other", PRODUCT, 17, before[0].job.owner_generation)
+    if fault in {"changed", "slot"}:
+        start = ImplementationSlotRepository.start_execution
+
+        def change_during_start(slots, *args, **kwargs):
+            if fault == "slot":
+                assert slots.record_provider_session(s.owner, "competing")
+            else:
+                s.env.artifact(DOCUMENT.replace("late requirement", "third requirement"))
+                s.env.adopt("third", 73)
+            return start(slots, *args, **kwargs)
+
+        monkeypatch.setattr(ImplementationSlotRepository, "start_execution", change_during_start)
+    options = dict(explicit_only=True, force=True, retry=True) if fault.startswith("manual") else {}
+    if fault == "stale-retry":
+        options = dict(explicit_only=True, force=True, retry=True, retry_request_id="replayed")
+    result = s.engine_dispatch(**options)
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED, result
+    assert s.jobs.issue_job_evidence(PRODUCT, 17) == before
+    assert len(IssueDispatchGuard().local_issue_handoffs(PRODUCT, 17)) == 1
+    assert s.provider.calls == []
+    assert s.slots.implementation_generation(s.owner) == before[0].job.owner_generation
+    if fault == "changed":
+        assert s.routing.retry_requests(PRODUCT, 17)[0].status == "invalidated"
+    if fault not in {"changed", "pending", "slot", "stale-retry", "unknown-retry"}:
+        assert not s.routing.retry_requests(PRODUCT, 17)
+
+
+def test_overlapping_amendment_after_restart(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy
+
+    from auto_coder.local_job_handoff import LocalJobStore
+    from auto_coder.managed_family_admission import managed_family_gate
+
+    s = _local_attempt(tmp_path, monkeypatch)
+    _replace(s)
+    generation = managed_family_gate(s.env.github, PRODUCT, 17).generation
+    # A pre-upgrade wake acquired a slot, then deferred before sending.
+    execution = s.slots.start_execution(s.owner, generation=generation)
+    assert execution
+    s.env.work.pin_implementation_attempt(s.env.adoption, "slot-execution", execution)
+    s.routing.record_implementation_owned(PRODUCT, 17, generation)
+    s.slots.finish_execution(s.owner, execution)
+    s.routing.record_implementation_not_started(PRODUCT, 17, generation, "pre-dispatch refusal")
+    workers = [copy(s), copy(s)]
+    for worker in workers:
+        worker.jobs = LocalJobStore()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda worker: worker.engine_dispatch(), workers))
+    assert sum(bool(result.dispatch_result and result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED) for result in results) == 1, results
+    (authority,) = s.routing.retry_requests(PRODUCT, 17)
+    assert authority.status == "owned" and authority.ownership_reference != execution
+    assert s.slots.active_execution_ids(s.owner) == (authority.ownership_reference,)
+    _, new = s.jobs.issue_job_evidence(PRODUCT, 17)
+    assert new.job.upstream_attempt == authority.attempt_id
+    assert s.provider.calls == []
+
+
+def test_amendment_after_owned_explicit_attempt(tmp_path, monkeypatch):
+    s = _local_attempt(tmp_path, monkeypatch, "explicit")
+    (prior,) = s.routing.retry_requests(PRODUCT, 17)
+    (old,) = s.jobs.issue_job_evidence(PRODUCT, 17)
+    assert (prior.status, prior.attempt_id, prior.ownership_reference) == ("owned", old.job.upstream_attempt, old.job.implementation_execution_id)
+    _replace(s)
+    replay = s.engine_dispatch(explicit_only=True, force=True, retry=True, retry_request_id=prior.request_id)
+    assert replay.target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert s.routing.retry_requests(PRODUCT, 17) == (prior,)
+    assert s.jobs.issue_job_evidence(PRODUCT, 17) == (old,)
+    result = s.engine_dispatch()
+    assert result.dispatch_result and result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED, result
+    original, successor = s.routing.retry_requests(PRODUCT, 17)
+    assert original == prior and successor.attempt_id != prior.attempt_id
+    assert s.jobs.get(result.dispatch_result.provider_reference).upstream_attempt == successor.attempt_id
+    _finish_attempt(s, result.dispatch_result.provider_reference, tmp_path)
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
+    manual = s.engine_dispatch(explicit_only=True, force=True, retry=True, retry_request_id="current-retry")
+    assert manual.dispatch_result and manual.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED, manual
+    latest = s.routing.retry_request("current-retry")
+    assert latest.generation == successor.generation and latest.attempt_id != successor.attempt_id
+    assert s.jobs.get(manual.dispatch_result.provider_reference).upstream_attempt == latest.attempt_id
+
+
+@pytest.mark.parametrize("case", ["retry", "replace", "capacity", "uncertain", "live"])
+def test_successor_restart_before_handoff(tmp_path, monkeypatch, case):
+    from auto_coder.local_job_handoff import LocalJobStore
+    from auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+
+    s = _local_attempt(tmp_path, monkeypatch)
+    _replace(s)
+    if case in ("retry", "replace"):
+
+        def refuse(*args, **kwargs):
+            raise ManagedContractUnavailable("temporary pre-dispatch refusal")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(ManagedImplementationContracts, "admit_execution", refuse)
+            first = s.engine_dispatch()
+        assert first.cloud_submission_not_started is True
+        (prior,) = s.routing.retry_requests(PRODUCT, 17)
+        assert prior.confirmed_unstarted and s.routing.implementation_not_started(PRODUCT, 17, prior.generation)
+    else:
+        assert s.slots.release_unbound_idle_owner(s.owner)
+        occupied = [ImplementationOwner("issue", n) for n in (21, 22)]
+        for owner in occupied:
+            assert s.slots.start_execution(owner, generation="other")
+        first = s.engine_dispatch()
+        assert first.capacity_deferred, first
+        (prior,) = s.routing.retry_requests(PRODUCT, 17)
+        assert prior.status == "pending" and not prior.ownership_reference and prior.refusal
+        for owner in occupied:
+            s.slots.finish_execution(owner, s.slots.active_execution_ids(owner)[0], release_unused_reservation=True)
+            s.slots.release_unbound_idle_owner(owner)
+        if case == "uncertain":
+            s.routing.defer_retry_acquisition(prior.request_id, "unknown result")
+        if case == "live":
+            assert s.slots.start_execution(s.owner, generation=prior.generation, retry_request_id=prior.request_id, implementation_attempt_id=prior.attempt_id)
+    if case != "retry":
+        s.env.artifact(DOCUMENT.replace("late requirement", "third requirement"))
+        s.env.adopt("third", 73)
+    s.jobs = LocalJobStore()
+    assert len(s.jobs.issue_job_evidence(PRODUCT, 17)) == 1
+    second = s.engine_dispatch()
+    if case in ("live", "uncertain"):
+        assert second.target_outcome is ExplicitTargetOutcome.DEFERRED, second
+        assert len(s.jobs.issue_job_evidence(PRODUCT, 17)) == 1
+        assert s.routing.retry_request(prior.request_id).status == "pending"
+        return
+    assert second.dispatch_result and second.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED, second
+    old, new = s.routing.retry_requests(PRODUCT, 17)
+    assert old.status == ("invalidated" if case == "capacity" else "owned")
+    assert new.status == "owned" and new.attempt_id != old.attempt_id
+    assert s.jobs.get(second.dispatch_result.provider_reference).adopted_specification_id == s.env.adoption.adoption_id
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert len(s.jobs.issue_job_evidence(PRODUCT, 17)) == 2
     assert s.provider.calls == []

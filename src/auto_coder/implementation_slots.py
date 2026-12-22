@@ -41,6 +41,16 @@ class ImplementationOwner:
         return f"{self.kind}:{self.number}"
 
 
+@dataclass(frozen=True)
+class SuccessorGuard:
+    """Expected idle reservation and current adoption at the slot write."""
+
+    incarnation: str | None
+    generation: str | None
+    activity_revision: int | None
+    check_adoption: Callable[[], None]
+
+
 class ImplementationSlotUnavailable(RuntimeError):
     """Raised when an independent implementation cannot reserve a slot."""
 
@@ -711,6 +721,7 @@ class ImplementationSlotRepository:
         implementation_attempt_id: Optional[str] = None,
         fresh_admission_check: Optional[Callable[[], Optional[str]]] = None,
         retained_issue: Optional["LocalJobRecord"] = None,
+        successor_guard: SuccessorGuard | None = None,
     ) -> Optional[str]:
         """Atomically admit and durably identify one mutating execution.
 
@@ -741,6 +752,12 @@ class ImplementationSlotRepository:
         process_identity = self._current_process_identity()
         with self._state_lock():
             owners = self._read()
+            if successor_guard is not None:
+                expected = (successor_guard.incarnation, successor_guard.generation, successor_guard.activity_revision)
+                prior = owners.get(owner.key, {})
+                if (prior.get("incarnation"), prior.get("implementation_generation"), prior.get("activity_revision")) != expected or prior.get("executions") or prior.get("provider_sessions") or prior.get("implementation_prs"):
+                    return None
+                successor_guard.check_adoption()
             if retained_issue is not None:
                 if owner != ImplementationOwner("issue", retained_issue.target_number) or retry_request_id != "cloud-followup-" + retained_issue.job_id or generation != retained_issue.owner_generation or not self._matches_retained_issue(owners.get(owner.key), retained_issue):
                     raise ImplementationSlotUnavailable("Cloud follow-up lost its exact settled Issue reservation")
@@ -832,6 +849,8 @@ class ImplementationSlotRepository:
                 execution["implementation_attempt_id"] = implementation_attempt_id
             if process_identity is not None:
                 execution.update({"boot_id": process_identity.boot_id, "process_start_ticks": process_identity.start_ticks})
+            if successor_guard is not None:
+                successor_guard.check_adoption()
             executions.append(execution)
             if retry_request_id is not None:
                 # The duplicate-execution check above proves there is no live
