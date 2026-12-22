@@ -243,6 +243,24 @@ attempt archive plus redirect per observed run. An ineligible first run read
 ends collection for that run before the catalog. No archive is needed without
 an eligible job. Reaccepting a retained candidate performs no such collection.
 
+The private observation stays active through workspace capture, final
+automation admission, head verification and prompt rendering. At the local
+handoff to the backend manager, the controller checks the original observation
+and retires the private phase under the existing CI delivery barrier. A matching
+accepted delivery or local fence replaces the selected packet with explicit
+unavailable evidence and an empty job list. The controller renders that prompt
+again without fetching CI or invoking another reviewer. It releases the
+barrier before rendering again or calling the provider. Later events cannot
+recall a dispatched prompt. Final review and merge checks remain independent.
+
+Early exits also retire the private phase. A local fence leaves an outer
+ordinary observation intact. Accepted deliveries still revoke all matching
+active observations, including an outer one. Unrelated deliveries preserve
+both. The regression `test_strong_dispatch_freshness` in
+`tests/test_strong_ci_evidence.py` exercises durable acceptance, the production
+review entry and backend manager with a synthetic client. Live normal E2E is
+exempt for this correction and was not run.
+
 The collector selects successful same-repository pull-request runs confirmed
 on both reads. Each successful job needs a complete attributable log and a
 verified first checkout. A standalone checkout must identify the pinned head.

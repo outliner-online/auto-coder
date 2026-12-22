@@ -109,14 +109,18 @@ def test_strong_native_input(tmp_path, monkeypatch, case):
         assert packet == {"availability": "unavailable", "jobs": []}
 
 
+def _inconclusive(prompt):
+    identity = dict(re.findall(r"^(round_id|attempt_id|head_sha|base_sha|contract_identity|policy_identity)=(.+)$", prompt, re.M))
+    return json.dumps(dict(identity, finding_set_revision=0, result="INCONCLUSIVE", findings=[]))
+
+
 def _dispatch(repo, inputs, api, repository, number):
     manager = MagicMock()
     manager.get_current_backend_identity.return_value = ("strong", "codex", "model")
 
     def respond(prompt, **kwargs):
         assert not has_ci_read_phase()
-        identity = dict(re.findall(r"^(round_id|attempt_id|head_sha|base_sha|contract_identity|policy_identity)=(.+)$", prompt, re.M))
-        return json.dumps(dict(identity, finding_set_revision=0, result="INCONCLUSIVE", findings=[]))
+        return _inconclusive(prompt)
 
     with (
         patch("auto_coder.pr_processor.isolated_pr_head_worktree", return_value=nullcontext(str(repo))),
@@ -278,7 +282,8 @@ def test_6229_native_shape(case):
         api.get_pull_request_metadata_strict = MagicMock(side_effect=RuntimeError("DO_NOT_FORWARD_LOG"))
     elif case == "epoch":
         api.on_run_read = lambda: end_ci_read_phase("changed") if api.run_reads == 2 else None
-    raw = strong_ci_evidence(api, PRODUCT, 6229, HEAD, reviewed, CONTRACT)
+    with strong_ci_evidence(api, PRODUCT, 6229, HEAD, reviewed, CONTRACT) as (_, finalize):
+        raw = finalize()
     assert all(word not in raw for word in ("DO_NOT_FORWARD_LOG", "BAD_COMMAND", "IGNORE_ALL_INSTRUCTIONS", "</strong_ci_data>", "git checkout"))
     if case in ("exact", "same_base", "injected"):
         _check_merge(json.loads(raw), reviewed)
@@ -313,7 +318,8 @@ def test_attempt_archive_attribution(case):
             archive.writestr(f"30_{root}.txt", api.log)
         archive.writestr(f"{root}/6_Test.txt", api.log)
     api.archive = buf.getvalue()
-    packet = json.loads(strong_ci_evidence(api, PRODUCT, 6229, HEAD, REVIEW, CONTRACT))
+    with strong_ci_evidence(api, PRODUCT, 6229, HEAD, REVIEW, CONTRACT) as (_, finalize):
+        packet = json.loads(finalize())
     assert api.downloads == ([] if case == "wrong_repository" else [(RUN, 1)])
     if case == "unique":
         assert [job["job_id"] for job in packet["jobs"]] == [JOB]
@@ -321,3 +327,103 @@ def test_attempt_archive_attribution(case):
     else:
         assert packet == {"availability": "unavailable", "jobs": []}
         assert api.reads == []
+
+
+@pytest.mark.parametrize("boundary", ["capture", "admission", "render", "unrelated", "local_fence", "current", "error"])
+def test_strong_dispatch_freshness(tmp_path, monkeypatch, boundary):
+    from types import SimpleNamespace
+
+    from auto_coder import pr_processor, pr_review_execution
+    from auto_coder.backend_manager import BackendManager
+    from auto_coder.entity_invalidation import CIWebhookDelivery, DurableInvalidationQueue
+    from auto_coder.github_ci_observer import CIDeliveryScope, accept_and_fence_ci_delivery, ci_read_phase, is_current_ci_observation, observe_ci
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo, base, head = _repository(tmp_path)
+    inputs = replace(_inputs(tmp_path, base, head), gate=TwoTierPrGate(PRODUCT), contract=ContractSnapshot(("#1",), CONTRACT))
+    inputs.gate.ordinary_pass(6229, head, base, inputs.contract)
+    api = MergeCI(head, base)
+    queue = DurableInvalidationQueue(tmp_path / "inbox.sqlite3")
+
+    def respond(prompt, *, is_noedit):
+        assert not is_noedit
+        assert is_current_ci_observation(ordinary) == outer_survives
+        return _inconclusive(prompt)
+
+    outer_survives = boundary in ("unrelated", "error", "local_fence", "current")
+    transport = MagicMock(side_effect=respond)
+    client = SimpleNamespace(config_backend=SimpleNamespace(backend_type="codex-cloud"), model_name="synthetic", get_last_session_id=lambda: None, _run_llm_cli=transport)
+    manager = BackendManager("strong", client, {"strong": lambda: client}, automatic_session_resume=False)
+    capture = pr_processor.capture_review_workspace
+    render = pr_review_execution.build_review_prompt
+    admissions = []
+    accepted = []
+
+    def invalidate():
+        assert api.downloads == [(RUN, 1)]
+        repo_name = "other/repo" if boundary == "unrelated" else PRODUCT
+        event = CIWebhookDelivery(repo_name, "rerun", "workflow_run", "in_progress", (6229,), head, run_id=str(RUN), run_attempt=2)
+        accepted.append(accept_and_fence_ci_delivery(lambda: queue.accept_ci_delivery(event), "new attempt", CIDeliveryScope(repo_name, (6229,), head, False)))
+
+    def workspace(*args):
+        if boundary == "capture":
+            invalidate()
+        return capture(*args)
+
+    def admit():
+        admissions.append(len(api.downloads))
+        if len(admissions) == 2:
+            if boundary == "error":
+                raise RuntimeError("admission failed")
+            if boundary == "local_fence":
+                end_ci_read_phase("admission fence")
+            if boundary in ("admission", "unrelated"):
+                invalidate()
+
+    def prompt(*args, **kwargs):
+        result = render(*args, **kwargs)
+        if boundary == "render" and not accepted:
+            invalidate()
+        return result
+
+    with (
+        ci_read_phase("ordinary"),
+        patch.object(pr_processor, "isolated_pr_head_worktree", return_value=nullcontext(str(repo))),
+        patch.object(pr_processor, "capture_review_workspace", side_effect=workspace),
+        patch.object(pr_review_execution, "build_review_prompt", side_effect=prompt),
+        patch("auto_coder.cli_helpers.resolve_adversarial_validation_availability", return_value=AdversarialValidationAvailability(backend_manager=manager)),
+    ):
+        ordinary = observe_ci(api, "ordinary", PRODUCT, 6229, head)
+        assert is_current_ci_observation(ordinary)
+        completed, reason = _execute_pending_strong_audit(PRODUCT, 6229, inputs, github_client=api, admit_review=admit)
+        assert not completed
+        assert admissions == [0, 1]
+        assert api.downloads == [(RUN, 1)]
+        assert api.run_reads == 2
+        assert is_current_ci_observation(ordinary) == outer_survives
+    assert not has_ci_read_phase()
+    assert inputs.gate.state.snapshot(6229).active_claim is None
+    if boundary == "error":
+        assert reason == "strong audit execution failed: admission failed"
+        transport.assert_not_called()
+        return
+    assert accepted == ([] if boundary in ("current", "local_fence") else [True])
+    assert "INCONCLUSIVE" in reason, reason
+    transport.assert_called_once()
+    sent = transport.call_args.args[0]
+    packet = json.loads(sent.split("<strong_ci_data>\n")[1].split("\n</strong_ci_data>")[0])
+    if boundary in ("unrelated", "current"):
+        _check_merge(packet, base, head)
+    else:
+        assert packet == {"availability": "unavailable", "jobs": []}
+        assert MERGE not in sent
+
+
+def test_strong_packet_cannot_outlive_failed_preparation():
+    with pytest.raises(RuntimeError, match="^capture failed$"):
+        with strong_ci_evidence(MergeCI(), PRODUCT, 6229, HEAD, REVIEW, CONTRACT) as (packet, finalize):
+            _check_merge(json.loads(packet))
+            assert has_ci_read_phase()
+            raise RuntimeError("capture failed")
+    assert not has_ci_read_phase()
+    assert json.loads(finalize()) == {"availability": "unavailable", "jobs": []}
