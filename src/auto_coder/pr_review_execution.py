@@ -144,6 +144,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
     return render_prompt(
         "pr.two_tier_review_execution",
         review_permissions=render_prompt("pr.editable_review_permissions" if pr_review_designated() else "pr.read_only_review_permissions", include_header=False),
+        identity_instructions=render_prompt("pr.embedded_closure_identity" if embedded_closure else "pr.standalone_review_identity", include_header=False),
         response_object="the nested `closure_assessment` object" if embedded_closure else "the JSON response",
         mode=review_input.mode.value,
         round_id=review_input.round_id,
@@ -543,7 +544,14 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
         "finding_set_revision": expected.finding_set_revision,
     }
     if expected.admitted_input is not None:
-        identities.update(repository=expected.repository, pr_number=expected.pr_number, open_epoch=expected.open_epoch, attempt_sequence=expected.attempt_sequence, audited_head_sha=expected.audited_head_sha or expected.head_sha)
+        optional = {
+            "repository": expected.repository,
+            "pr_number": expected.pr_number,
+            "open_epoch": expected.open_epoch,
+            "attempt_sequence": expected.attempt_sequence,
+            "audited_head_sha": expected.audited_head_sha or expected.head_sha,
+        }
+        identities.update({key: value for key, value in optional.items() if key in raw})
     for key, value in identities.items():
         if type(raw.get(key)) is not type(value) or raw.get(key) != value:
             return _diagnostic(expected, reviewer_provenance, f"Mismatched or missing {key}")

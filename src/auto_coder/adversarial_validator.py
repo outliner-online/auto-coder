@@ -3135,11 +3135,9 @@ def parse_adversarial_validation_response(
                         if contradiction is not None:
                             result_object.closure_assessment_diagnostic = f"Closure assessment contradicts controller-owned {contradiction}"
                         else:
-                            # A new invocation needs the actual echo and invocation
-                            # identifiers. Keep filling optional controller metadata.
+                            # Only the short label must come from the reviewer.
                             if closure_input.admitted_input is not None:
-                                for key in ("contract_identity", "round_id", "attempt_id", "head_sha"):
-                                    del identities[key]
+                                del identities["contract_identity"]
                             bound_assessment.update(identities)
                             try:
                                 closure_result = parse_review_result(

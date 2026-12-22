@@ -72,6 +72,12 @@ results already contain parsed evidence and require no echo translation.
 Results, correction evidence, publication and final target checks continue
 using the full controller identity. No trace event fields or stages change.
 
+Strong responses must echo `round_id`, `attempt_id`, `head_sha`, `base_sha`,
+`contract_identity`, `policy_identity` and `finding_set_revision`. The controller
+supplies `repository`, `pr_number`, `open_epoch`, `attempt_sequence` and
+`audited_head_sha`. A short-label response may omit these five fields.
+If present, they must match the controller's values and JSON types.
+
 The output parser validates every execution identity and required field. Invalid,
 stale, incomplete, contradictory, or unavailable output becomes an explicit
 non-complete diagnostic, never PASS. Before schema validation, normalization

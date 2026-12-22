@@ -270,7 +270,7 @@ def test_closure_prompt_uses_one_result_envelope_and_exact_requirement_ids() -> 
     assert '"closure_assessment": {' in prompt
     assert '"result": "PASS"' in prompt
     assert '"verdict"' not in prompt
-    assert "copy every value exactly into the nested `closure_assessment` object" in prompt
+    assert "In the nested `closure_assessment` object, echo only `contract_identity`" in prompt
     assert '["#2405/REQ-003"]' in prompt
     result = parse_adversarial_validation_response(json.dumps(_ordinary_payload()), closure_input=_closure_input())
     assert result.result == "PASS"
@@ -289,7 +289,7 @@ def test_nested_obsolete_verdict_cannot_authorize_closure() -> None:
     assert result.closure_assessment is not None and not result.closure_assessment.grants_closure_evidence
 
 
-def test_admitted_closure_requires_its_own_short_echo_and_complete_identity():
+def test_admitted_closure_requires_only_its_short_echo_for_identity():
     from auto_coder.adversarial_validator import _closure_prompt_extension
 
     original = _closure_input()
@@ -300,7 +300,6 @@ def test_admitted_closure_requires_its_own_short_echo_and_complete_identity():
     payload = _ordinary_payload()
     assessment = payload["closure_assessment"]
     assert isinstance(assessment, dict)
-    assessment.update(round_id="round-1", attempt_id="7:3", repository="owner/repo", pr_number=2405, open_epoch=7, attempt_sequence=3, finding_set_revision=4, head_sha=expected.head_sha, base_sha=expected.base_sha, audited_head_sha=expected.audited_head_sha, policy_identity=expected.policy.identity)
     for label in (None, "S3", "C2", original.contract.identity, "C3"):
         if label is not None:
             assessment["contract_identity"] = label
@@ -313,3 +312,45 @@ def test_admitted_closure_requires_its_own_short_echo_and_complete_identity():
         assert parsed.closure_assessment is not None
         assert parsed.closure_assessment.grants_closure_evidence is (label == "C3")
         assert parsed.closure_assessment.contract_identity == original.contract.identity
+
+        if label == "C3":
+            closure = parsed.closure_assessment
+            assert (closure.round_id, closure.attempt_id, closure.head_sha) == ("round-1", "7:3", expected.head_sha)
+            assert (closure.repository, closure.pr_number, closure.open_epoch, closure.attempt_sequence) == ("owner/repo", 2405, 7, 3)
+
+
+@pytest.mark.parametrize("key,value", [("round_id", "round-2"), ("attempt_id", "7:2"), ("head_sha", "1" * 40), ("pr_number", 2406), ("repository", "other/repo"), ("open_epoch", 6), ("attempt_sequence", 3.0)])
+def test_admitted_closure_rejects_contradictory_optional_metadata(key, value):
+    original = _closure_input()
+    expected = original.bind_contract_echo(original.contract.identity)
+    payload = _ordinary_payload()
+    assessment = payload["closure_assessment"]
+    assert isinstance(assessment, dict)
+    assessment["contract_identity"] = "C3"
+    assessment[key] = value
+    parsed = parse_adversarial_validation_response(json.dumps(payload), closure_input=expected)
+    assert parsed.result == "PASS"
+    assert parsed.closure_assessment is None
+    assert parsed.closure_assessment_diagnostic == f"Closure assessment contradicts controller-owned {key}"
+
+
+def test_closure_echo_cannot_cross_admitted_revisions_or_legacy_invocations():
+    original = _closure_input()
+    admitted = original.bind_contract_echo(original.contract.identity)
+    stale = replace(admitted, contract=replace(original.contract, adopted_identity="different-revision"))
+    payload = _ordinary_payload()
+    assessment = payload["closure_assessment"]
+    assert isinstance(assessment, dict)
+    assessment["contract_identity"] = "C3"
+    answer = json.dumps(payload)
+    changed = parse_adversarial_validation_response(answer, closure_input=stale)
+    assert changed.closure_assessment is None
+    assert changed.closure_assessment_diagnostic == "Closure context unavailable: contract_identity"
+    for label in ("C3", original.contract.identity[:-1], original.contract.identity):
+        assessment["contract_identity"] = label
+        legacy = parse_adversarial_validation_response(json.dumps(payload), closure_input=original)
+        if label == original.contract.identity:
+            assert legacy.closure_assessment is not None and legacy.closure_assessment.grants_closure_evidence
+        else:
+            assert legacy.closure_assessment is None
+            assert legacy.closure_assessment_diagnostic == "Closure assessment contradicts controller-owned contract_identity"
