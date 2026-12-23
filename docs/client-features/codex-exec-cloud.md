@@ -542,6 +542,17 @@ event or dashboard state. It uses the existing hosted pending and pass paths.
 
 ## Ordinary PR corrections on the implementation thread
 
+When creating an implementation PR, the controller checks the retained Issue
+dispatch for the job’s backend and attempt incarnation. For `codex-exec-cloud`
+it omits the local marker and removes exact `<!-- auto-coder:local-llm -->`
+and `<!-- auto-coder:local -->` comments from generated text. This also applies
+when a follow-up or restarted controller creates the PR through the same path.
+A transferred job needs a matching dispatch from a known local provider
+to carry a local marker. If that evidence is unavailable or contradictory,
+the controller removes both comments without assigning a provider or
+changing publication eligibility. Direct local publication without a job
+keeps its default marker. Existing PRs are unchanged.
+
 After a successful synchronous Issue push and controller publication, the
 confirmed implementation role locates the original Issue job. Auto-Coder
 reopens the settled result, dispatch, owner, adoption, publication receipts
