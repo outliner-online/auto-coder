@@ -603,8 +603,14 @@ def _process_issue_codex_cloud_mode(
     implementation_attempt: Optional[str] = None,
     implementation_incarnation: str = "",
     destination: Optional[IssueDestination] = None,
+    *,
+    ordinary_dispatch: bool = False,
 ) -> List[str]:
     """Submit an issue to Codex Cloud and persist its task identifier.
+
+    Only the ordinary adapter consumes typed accounting and publication
+    refusals. Direct callers also carry managed attempt identities, but
+    expect deferred actions when another caller wins admission.
 
     Dispatch is guarded by a durable `CloudRun` record keyed by
     (issue_number, attempt): if a Codex Cloud run already exists for the
@@ -889,7 +895,12 @@ def _process_issue_codex_cloud_mode(
     # Retry reconstruction imports claimed handoffs as outstanding work. Reject
     # a competing retry before reconstruction can project that unsent claim.
     fresh = bool(implementation_incarnation and implementation_attempt and not manual_retry and retry_authority is None)
-    publication_role = None if fresh else reserve_publication()
+    try:
+        publication_role = None if fresh else reserve_publication()
+    except IssuePublicationBlocked as exc:
+        if ordinary_dispatch:
+            raise
+        return [str(exc)]
     if publication_role is not None and publication_role.disposition is not WorkflowBindingDisposition.RESERVED:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
 
@@ -904,7 +915,7 @@ def _process_issue_codex_cloud_mode(
         fence, work_identity = production_codex_issue_fence(repo_name, issue_number, "submission", claim.product_publication_attempt, implementation_slots)
     except Exception as exc:
         reason = f"Deferred Codex Cloud task for issue #{issue_number}: retirement accounting is unavailable: {exc}"
-        if fresh:
+        if fresh and ordinary_dispatch:
             raise IssueAccountingDeferred(reason) from exc
         if (
             preparing_fence
@@ -932,7 +943,8 @@ def _process_issue_codex_cloud_mode(
                     raise RuntimeError("Retry publication withdrawal was not confirmed")
 
             retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic=reason, expected_claim=retry_handoff, withdraw_unsubmitted=withdraw_unsubmitted)
-            raise IssuePublicationBlocked(implementation_incarnation, reason, accounting_refused=True) from exc
+            if ordinary_dispatch:
+                raise IssuePublicationBlocked(implementation_incarnation, reason, accounting_refused=True) from exc
         return [reason]
 
     entered_fence = False
@@ -984,7 +996,11 @@ def _process_issue_codex_cloud_mode(
 
     try:
         claim, submission = fence.execute(work_identity, claim_and_submit)
-    except (CloudDestinationConflict, IssueProviderNotStarted, IssuePublicationBlocked):
+    except IssuePublicationBlocked as exc:
+        if ordinary_dispatch:
+            raise
+        return [str(exc)]
+    except (CloudDestinationConflict, IssueProviderNotStarted):
         raise
     except AutoCoderUsageLimitError:
         if publication_role is None:
@@ -1000,7 +1016,10 @@ def _process_issue_codex_cloud_mode(
         raise
     except Exception as exc:
         if fresh and not entered_fence:
-            raise IssueAccountingDeferred(f"Deferred Codex Cloud task for issue #{issue_number}: accounting fence refused entry: {exc}") from exc
+            reason = f"Deferred Codex Cloud task for issue #{issue_number}: accounting fence refused entry: {exc}"
+            if ordinary_dispatch:
+                raise IssueAccountingDeferred(reason) from exc
+            return [reason]
         if isinstance(exc, OSError):
             return [f"Deferred Codex Cloud task for issue #{issue_number}: could not persist submission claim: {exc}"]
         return [f"Deferred Codex Cloud task for issue #{issue_number}: fenced submission failed: {exc}"]

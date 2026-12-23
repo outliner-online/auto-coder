@@ -238,6 +238,7 @@ class OrdinaryIssueAdapterComposition:
                         request.issue_data,
                         request.config,
                         request.github_client,
+                        ordinary_dispatch=True,
                         **({"destination": destination} if destination and destination.explicit else {}),
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,

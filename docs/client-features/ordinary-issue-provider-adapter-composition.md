@@ -16,6 +16,13 @@ binding, or matching accepted Codex run rather than action text.
 
 ## Ordinary Codex Cloud publication conflicts
 
+Direct Codex Cloud callers can also supply a managed attempt and incarnation.
+They receive a list of actions on accounting or publication refusal, including
+when a concurrent submission makes a reconstruction receipt stale. The ordinary
+adapter explicitly opts into typed refusals with `ordinary_dispatch=True`.
+Only the invocation refused before entry is deferred. The winning submission
+retains its publication role and delivery evidence even if its response is lost.
+
 A reserved implementation role excludes competing publishers before submission.
 Only a confirmed binding identifies a native PR. Provider delivery has separate
 evidence in the submission journal. A missing task ID cannot rule out delivery.
