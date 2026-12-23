@@ -177,6 +177,7 @@ class FakeGitData:
         self.tags: dict[str, dict[str, object]] = {}
         self.creates = 0
         self.ref_status = 201
+        self.pending_ref_reads: list[int] = []
         self.run_status = "completed"
         self.run_conclusion: object = "success"
         self.current_attempt = 2
@@ -269,6 +270,8 @@ class FakeGitData:
                 )
             return GitDataResponse(200, {"total_count": len(jobs), "jobs": jobs})
         if method == "GET" and path.startswith("git/ref/tags/"):
+            if self.ref is not None and self.pending_ref_reads:
+                return GitDataResponse(self.pending_ref_reads.pop(0))
             if self.ref_read_exception and self.ref is not None:
                 raise RuntimeError("GitHub Git-data request unavailable")
             return GitDataResponse(200, self.ref) if self.ref is not None else GitDataResponse(404)
@@ -721,6 +724,92 @@ def test_failed_current_rerun_is_refused_before_reusing_original_tag() -> None:
     with pytest.raises(SourceEvidenceError, match="completed successful"):
         publisher(remote).publish(record(run_attempt=3), "2026-01-02T04:04:05Z")
     assert remote.creates == 1
+
+
+@pytest.mark.parametrize("misses", [0, 1, 2])
+def test_publication_cli_confirms_created_ref(monkeypatch: pytest.MonkeyPatch, misses: int) -> None:
+    remote = FakeGitData()
+    waits: list[int] = []
+    monkeypatch.setattr("auto_coder.tested_source_refs.sleep", waits.append)
+    remote.current_attempt = 1
+    remote.pending_ref_reads = [404] * misses
+    expected = record(run_attempt=1)
+    monkeypatch.setenv("AUTO_CODER_PUBLICATION_REPOSITORY", "owner/repo")
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setattr("auto_coder.tested_source_refs.GitHubGitDataClient", lambda token, repo: remote)
+    monkeypatch.setattr("auto_coder.tested_source_refs.record_from_checkout", lambda *args: expected)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["tested_source_refs", "--repository", "owner/repo", "--source-sha", SHA, "--run-id", "17", "--run-attempt", "1", "--workflow-id", "23", "--tagger-date", "2026-01-02T03:04:05Z"],
+    )
+    assert publication_main() == 0
+    assert waits == [1, 2][:misses]
+    ref = ("GET", f"git/ref/tags/auto-coder-tested-{SHA}")
+    run = ("GET", "actions/runs/17")
+    jobs = ("GET", "actions/runs/17/attempts/1/jobs?per_page=100")
+    assert remote.requests == [
+        run,
+        jobs,
+        run,
+        ref,
+        ("POST", "git/tags"),
+        run,
+        jobs,
+        run,
+        ("POST", "git/refs"),
+        *([ref] * (1 + misses)),
+        ("GET", f"git/tags/{TAG_OID}"),
+        ("GET", "actions/runs/17/attempts/1"),
+        jobs,
+    ]
+    assert remote.tags[TAG_OID]["message"] == serialize_record(expected)
+
+
+@pytest.mark.parametrize(
+    "status, reads, waits, reason",
+    [
+        (201, [404, 404, 404], [1, 2], "not observable"),
+        (201, [404, 429], [1], "readback is unavailable"),
+        (201, [403], [], "readback is unavailable"),
+        (422, [404], [], "not observable"),
+        (429, [404], [], "not observable"),
+        (503, [404], [], "not observable"),
+        (None, [404], [], "not observable"),
+    ],
+)
+def test_publication_stops_on_missing_or_unavailable_ref(monkeypatch, status, reads, waits, reason):
+    remote = FakeGitData()
+    if status is None:
+        remote.ref_exception_after_create = True
+    else:
+        remote.ref_status = status
+    remote.pending_ref_reads = reads.copy()
+    delays: list[int] = []
+    monkeypatch.setattr("auto_coder.tested_source_refs.sleep", delays.append)
+    with pytest.raises(SourceEvidenceError, match=f"{reason}; publication outcome is uncertain"):
+        publisher(remote).publish(record(), "2026-01-02T03:04:05Z")
+    assert delays == waits
+    assert [item for item in remote.requests if item[0] == "POST"] == [("POST", "git/tags"), ("POST", "git/refs")]
+    assert remote.requests[remote.requests.index(("POST", "git/refs")) + 1 :] == [("GET", f"git/ref/tags/auto-coder-tested-{SHA}")] * len(reads)
+
+
+def test_delayed_ref_must_point_to_created_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    remote = FakeGitData()
+    remote.pending_ref_reads = [404]
+    remote.ref_oid_after_create = OTHER_SHA
+    remote.tags[OTHER_SHA] = {
+        "tag": f"auto-coder-tested-{SHA}",
+        "message": serialize_record(record()),
+        "object": {"type": "commit", "sha": SHA},
+    }
+    delays: list[int] = []
+    monkeypatch.setattr("auto_coder.tested_source_refs.sleep", delays.append)
+    with pytest.raises(SourceEvidenceError, match="conflicts with the object just created"):
+        publisher(remote).publish(record(), "2026-01-02T03:04:05Z")
+    assert delays == [1]
+    assert remote.requests[-1] == ("GET", f"git/tags/{OTHER_SHA}")
+    assert [item for item in remote.requests if item[0] == "POST"] == [("POST", "git/tags"), ("POST", "git/refs")]
 
 
 def test_lost_ref_create_response_is_recovered_only_by_exact_readback() -> None:

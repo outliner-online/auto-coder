@@ -11,6 +11,7 @@ import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from time import sleep
 from typing import Literal
 
 from .build_identity import resolve_build_identity
@@ -268,6 +269,14 @@ class TestedSourcePublisher:
             logger.warning("Tested-source ref create response was unavailable; performing exact readback")
         try:
             observed = self.read(record.source_sha)
+            # Only an accepted create followed by an exact-ref 404 can lag visibility.
+            if ref_response is not None and ref_response.status == 201:
+                for delay in (1, 2):
+                    if observed is not None:
+                        break
+                    logger.warning(f"Created tested-source ref is not yet visible; repeating exact readback in {delay}s")
+                    sleep(delay)
+                    observed = self.read(record.source_sha)
         except RuntimeError as exc:
             raise TestedSourceError("tested-source ref readback is unavailable; publication outcome is uncertain") from exc
         if observed is None:
