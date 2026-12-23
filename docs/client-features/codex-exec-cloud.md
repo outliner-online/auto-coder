@@ -65,6 +65,23 @@ Do not copy legacy task IDs, best-of-N attempts or local sandbox flags into
 the new configuration. The CLI uses its saved ChatGPT credentials. Raw CLI
 option lists and multiple attempts are rejected.
 
+## Replacement specifications
+
+After a settled implementation and a new adoption, the ordinary worker uses
+the current repository's ranked backends. For a fresh automatic successor
+that reaches the legacy backend, the worker first runs
+`codex cloud exec --help` on PATH without a prompt. A failed help command
+leaves that candidate unsubmitted. The existing dispatch guard can then
+try the next eligible configuration for the same logical attempt. With
+only the unsupported legacy route, work defers. Configure
+`codex-exec-cloud` and its repository environment for the hosted route.
+
+A new hosted job starts in its own workspace and requests a fresh thread.
+The old result stays bound to its original adoption. A failed help check
+today cannot establish whether a previous submission reached Cloud.
+Missing task IDs after a send and unresolved provider entries continue
+to suppress replacement work.
+
 ## Results and limits
 
 The CLI receives the prompt on stdin. Normally a successful exit, a thread identity,

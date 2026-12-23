@@ -6332,6 +6332,12 @@ publication or CI and review success.
 Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_ordinary_amendment tests/test_ordinary_cloud_read_deferral.py::test_amendment_refuses_unresolved_ownership tests/test_ordinary_cloud_read_deferral.py::test_overlapping_amendment_after_restart tests/test_ordinary_cloud_read_deferral.py::test_successor_restart_before_handoff`
 to check the worker trace and durable ownership.
 
+For a legacy CLI capability failure, `issue.dispatch.codex-cloud` records
+a skipped candidate and the reason before submission. A subsequent
+`issue.dispatch.local-job` identifies the accepted backend alias and job.
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_successor_cli`
+to verify stage order, reopened receipts and unknown delivery retention.
+
 ### Registered Issue processing (#3375)
 
 `AutomationEngine.observe_managed_issue` reports the registered plan and local

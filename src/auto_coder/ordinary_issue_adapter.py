@@ -232,6 +232,17 @@ class OrdinaryIssueAdapterComposition:
             )
             try:
                 if backend_type == "codex-cloud":
+                    # Check PATH before creating a legacy retry journal or entering
+                    # the provider. Never infer non-delivery from a send's output.
+                    retry = request.retry_authority
+                    if retry and retry.request_id.startswith("specification-successor-") and RetryDispatchRepository(request.repo_name).get(retry.request_id) is None:
+                        from .utils import CommandExecutor
+
+                        probe = CommandExecutor.run_command(["codex", "cloud", "exec", "--help"], timeout=10, stream_output=False)
+                        if not probe.success:
+                            reason = "Legacy codex cloud exec unavailable before successor submission"
+                            request.effects.record_dispatch_stage(issue_number, "issue.dispatch.codex-cloud", f"issue#{issue_number} {reason}", Outcome.SKIPPED, {"backend_name": candidate.backend_name, "reason": reason})
+                            return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=reason)
                     actions = request.effects.process_codex_cloud(
                         request.repo_name,
                         request.issue_data,
