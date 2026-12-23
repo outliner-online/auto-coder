@@ -12,7 +12,7 @@ import json
 import os
 import threading
 import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Optional
@@ -75,6 +75,8 @@ class WorkflowBindingResult:
     disposition: WorkflowBindingDisposition
     binding: Optional[WorkflowPrBinding] = None
     diagnostic: str = ""
+    # Invocation-local evidence, never persisted or inferred from a reserved state.
+    newly_reserved: bool = field(default=False, compare=False)
 
 
 class WorkflowPrBindingRepository:
@@ -408,7 +410,7 @@ class WorkflowPrBindingRepository:
                 self._write_member_claims(claim_ledger)
                 records[binding.binding_id] = asdict(binding)
                 value["revision"] = revision
-                return WorkflowBindingResult(WorkflowBindingDisposition.RESERVED, binding), True
+                return WorkflowBindingResult(WorkflowBindingDisposition.RESERVED, binding, newly_reserved=not member_claims), True
 
             return self._mutate(operation)
 
@@ -556,13 +558,15 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding lookup failed: {type(exc).__name__}")
 
-    def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None, require_unpublished: bool = False, resume_withdrawal: bool = False) -> WorkflowBindingResult:
+    def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None, require_unpublished: bool = False, resume_withdrawal: bool = False, current_reservation: Optional[WorkflowPrBinding] = None) -> WorkflowBindingResult:
         """Authoritatively withdraw a binding while retaining its immutable identity."""
 
         def operation(value):
             records = value["bindings"]
             assert isinstance(records, dict)
             raw = records.get(binding_id)
+            if current_reservation is not None and (raw is None or self._binding(raw) != current_reservation):
+                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="Publication reservation changed before withdrawal"), False
             if resume_withdrawal and (raw is None or self._binding(raw).state != "withdrawn"):
                 return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="No existing withdrawal to resume"), False
             if raw is None:
@@ -593,6 +597,15 @@ class WorkflowPrBindingRepository:
             return WorkflowBindingResult(WorkflowBindingDisposition.CONFIRMED, retired), True
 
         def retire_with_claims(claim_ledger):
+            if current_reservation is not None:
+                role = current_reservation
+                if role.state != "reserved" or role.pr_number is not None or role.repository != self.repository or role.binding_id != binding_id:
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="Expected an unpublished reservation")
+                for member in role.members:
+                    key = self._member_claim_key(role.implementation_repository, WorkflowPrPurpose(role.purpose), member)
+                    claim = claim_ledger["claims"].get(key)
+                    if not isinstance(claim, dict) or (claim.get("repository"), claim.get("binding_id"), claim.get("publication_attempt")) != (self.repository, binding_id, role.publication_attempt):
+                        return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="Publication member claim changed before withdrawal")
             result = self._mutate(operation)
             if result.disposition is WorkflowBindingDisposition.CONFIRMED and result.binding is not None:
                 claims = claim_ledger["claims"]
