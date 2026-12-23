@@ -81,6 +81,7 @@ class AdapterOutcome:
     diagnostic: str = ""
     tracking_complete: bool = True
     read_deferral: Optional[IssueProviderReadDeferral] = None
+    publication_blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,7 @@ class DispatchResult:
     claim_incarnation: str = ""
     admitted: bool = False
     read_deferral: Optional[IssueProviderReadDeferral] = None
+    publication_blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -909,6 +911,9 @@ class IssueDispatchGuard:
             last = self.finalize(claim, observation)
             if last.outcome != DispatchOutcome.NOT_STARTED:
                 return last
+            if observation.publication_blocked:
+                # Release only this claim. Publication refusal ends the whole pass.
+                return replace(last, outcome=DispatchOutcome.DEFERRED, claim_incarnation="", publication_blocked=True)
 
         if last is not None:
             return replace(

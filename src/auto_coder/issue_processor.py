@@ -603,8 +603,14 @@ def _process_issue_codex_cloud_mode(
     implementation_attempt: Optional[str] = None,
     implementation_incarnation: str = "",
     destination: Optional[IssueDestination] = None,
+    *,
+    ordinary_dispatch: bool = False,
 ) -> List[str]:
     """Submit an issue to Codex Cloud and persist its task identifier.
+
+    Only the ordinary adapter consumes typed accounting and publication
+    refusals. Direct callers also carry managed attempt identities, but
+    expect deferred actions when another caller wins admission.
 
     Dispatch is guarded by a durable `CloudRun` record keyed by
     (issue_number, attempt): if a Codex Cloud run already exists for the
@@ -850,32 +856,113 @@ def _process_issue_codex_cloud_mode(
         specification_repository=specification_repository,
         specification_branch=specification_branch,
     )
-    publication_role = WorkflowPrBindingRepository(repo_name).reserve(
-        target_branch=implementation_branch,
-        head_repository=repo_name,
-        head_ref=publication_head_ref,
-        purpose=WorkflowPrPurpose.IMPLEMENTATION,
-        members=(issue_number,),
-        publication_attempt=claim.product_publication_attempt,
-        implementation_repository=repo_name,
-        specification_repository=specification_repository,
-        specification_branch=specification_branch,
-    )
-    if publication_role.disposition is not WorkflowBindingDisposition.RESERVED:
-        return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
     from .codex_work_fence import production_codex_issue_fence
+    from .issue_provider_deferral import IssueAccountingDeferred, IssuePublicationBlocked
 
+    def reserve_publication() -> WorkflowBindingResult:
+        publication_role = WorkflowPrBindingRepository(repo_name).reserve(
+            target_branch=implementation_branch,
+            head_repository=repo_name,
+            head_ref=publication_head_ref,
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(issue_number,),
+            publication_attempt=claim.product_publication_attempt,
+            implementation_repository=repo_name,
+            specification_repository=specification_repository,
+            specification_branch=specification_branch,
+        )
+        blocker = publication_role.binding
+        if (
+            implementation_incarnation
+            and implementation_attempt
+            and not manual_retry
+            and publication_role.disposition is WorkflowBindingDisposition.CONFLICT
+            and blocker is not None
+            and blocker.publication_attempt != claim.product_publication_attempt
+            and blocker.state in {"reserved", "confirmed"}
+            and blocker.purpose == WorkflowPrPurpose.IMPLEMENTATION.value
+            and blocker.implementation_repository == repo_name
+            and issue_number in blocker.members
+        ):
+            # The competing role and its delivery evidence belong to another attempt.
+            reason = f"Codex Cloud attempt {attempt} not submitted for issue #{issue_number}: implementation role {blocker.binding_id} is {blocker.state} for {blocker.publication_attempt}"
+            if retry_dispatch is not None and retry_authority is not None:
+                assert retry_handoff is not None
+                retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic=reason, expected_claim=retry_handoff)
+            raise IssuePublicationBlocked(implementation_incarnation, reason)
+        return publication_role
+
+    # Retry reconstruction imports claimed handoffs as outstanding work. Reject
+    # a competing retry before reconstruction can project that unsent claim.
+    fresh = bool(implementation_incarnation and implementation_attempt and not manual_retry and retry_authority is None)
+    try:
+        publication_role = None if fresh else reserve_publication()
+    except IssuePublicationBlocked as exc:
+        if ordinary_dispatch:
+            raise
+        return [str(exc)]
+    if publication_role is not None and publication_role.disposition is not WorkflowBindingDisposition.RESERVED:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
+
+    preparing_fence = False
     try:
         if implementation_slots is None:
             implementation_slots = ImplementationSlotRepository(repo_name, config.MAX_CONCURRENT_IMPLEMENTATIONS)
         owner = ImplementationOwner("issue", issue_number)
         if implementation_slots.owner_incarnation(owner) is None and not implementation_slots.reserve(owner):
             raise RuntimeError("implementation capacity is unavailable")
+        preparing_fence = True
         fence, work_identity = production_codex_issue_fence(repo_name, issue_number, "submission", claim.product_publication_attempt, implementation_slots)
     except Exception as exc:
-        return [f"Deferred Codex Cloud task for issue #{issue_number}: retirement accounting is unavailable: {exc}"]
+        reason = f"Deferred Codex Cloud task for issue #{issue_number}: retirement accounting is unavailable: {exc}"
+        if fresh and ordinary_dispatch:
+            raise IssueAccountingDeferred(reason) from exc
+        if (
+            preparing_fence
+            and not manual_retry
+            and implementation_incarnation
+            and retry_authority is not None
+            and retry_authority.predecessor_captured
+            and not retry_authority.request_id.startswith(("cloud-followup-", "specification-successor-"))
+            and retry_dispatch is not None
+            and retry_handoff is not None
+            and retry_handoff.attempt_id == implementation_attempt
+            and retry_handoff.launch_config.get("publication_attempt") == claim.product_publication_attempt
+            and publication_role is not None
+            and publication_role.newly_reserved
+            and publication_role.binding is not None
+        ):
+            # Only setup failed. No execute callback, CloudRun claim or send
+            # was attempted. Never retire a replayed or reconstructed role.
+            prepared = publication_role.binding
+
+            def withdraw_unsubmitted() -> None:
+                roles = WorkflowPrBindingRepository(repo_name)
+                withdrawn = roles.retire(prepared.binding_id, current_reservation=prepared, require_unpublished=True)
+                if withdrawn.disposition is not WorkflowBindingDisposition.CONFIRMED or withdrawn.binding is None or withdrawn.binding.state != "withdrawn":
+                    raise RuntimeError("Retry publication withdrawal was not confirmed")
+
+            retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic=reason, expected_claim=retry_handoff, withdraw_unsubmitted=withdraw_unsubmitted)
+            if ordinary_dispatch:
+                raise IssuePublicationBlocked(implementation_incarnation, reason, accounting_refused=True) from exc
+        return [reason]
+
+    entered_fence = False
 
     def claim_and_submit():
+        nonlocal publication_role, entered_fence
+        entered_fence = True
+        if fresh:
+            # execute holds the owner lock and registered this operation. Preserve
+            # the exact role through final revalidation, claim and provider entry.
+            try:
+                publication_role = reserve_publication()
+            except IssuePublicationBlocked:
+                fence.record_delivery(work_identity, accepted=False, indeterminate=False, evidence_id=f"publication-blocked:{implementation_incarnation}")
+                raise
+            if publication_role.disposition is not WorkflowBindingDisposition.RESERVED:
+                raise RuntimeError(f"workflow PR role is unavailable: {publication_role.diagnostic}")
+        assert publication_role is not None
         try:
             revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
         except Exception as exc:
@@ -909,9 +996,15 @@ def _process_issue_codex_cloud_mode(
 
     try:
         claim, submission = fence.execute(work_identity, claim_and_submit)
+    except IssuePublicationBlocked as exc:
+        if ordinary_dispatch:
+            raise
+        return [str(exc)]
     except (CloudDestinationConflict, IssueProviderNotStarted):
         raise
     except AutoCoderUsageLimitError:
+        if publication_role is None:
+            raise
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic="usage limit before submission")
         claim.submission_outcome = "definitely-not-submitted"
@@ -921,10 +1014,16 @@ def _process_issue_codex_cloud_mode(
         fence.record_delivery(work_identity, accepted=False, indeterminate=False, evidence_id="usage-limit-before-submission")
         _record_dispatch_stage(issue_number, "issue.dispatch.codex-cloud", f"issue#{issue_number} Codex Cloud dispatch", Outcome.DEFERRED, {"backend": "codex-cloud", "reason": "usage limit"})
         raise
-    except OSError as exc:
-        return [f"Deferred Codex Cloud task for issue #{issue_number}: could not persist submission claim: {exc}"]
     except Exception as exc:
+        if fresh and not entered_fence:
+            reason = f"Deferred Codex Cloud task for issue #{issue_number}: accounting fence refused entry: {exc}"
+            if ordinary_dispatch:
+                raise IssueAccountingDeferred(reason) from exc
+            return [reason]
+        if isinstance(exc, OSError):
+            return [f"Deferred Codex Cloud task for issue #{issue_number}: could not persist submission claim: {exc}"]
         return [f"Deferred Codex Cloud task for issue #{issue_number}: fenced submission failed: {exc}"]
+    assert publication_role is not None
     fence.record_delivery(
         work_identity,
         accepted=submission.outcome is CodexSubmissionOutcome.ACCEPTED,
