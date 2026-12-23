@@ -1322,7 +1322,13 @@ def operator_issue_candidates(repo_name: str, issue_number: int, *, difficult: b
 
     # Legacy remote senders require the exclusive role before invocation.
     role = WorkflowPrBindingRepository(repo_name).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repo_name)
-    return ranked if role.disposition == WorkflowBindingDisposition.NOT_FOUND else private
+    if role.disposition == WorkflowBindingDisposition.NOT_FOUND:
+        return ranked
+    if not private and role.disposition in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+        # A competing role must reach the legacy retry claim and its exact
+        # pre-accounting settlement. Never substitute a different sender.
+        return [name for name in ranked if config.resolve_backend_type(name) == "codex-cloud"][:1]
+    return private
 
 
 def _ordinary_issue_candidates(repo_name: str, cloud_mode: bool = False) -> List[str]:

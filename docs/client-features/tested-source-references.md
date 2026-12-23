@@ -44,6 +44,14 @@ and job readback. Conflicting data is never overwritten. If a create response is
 lost, only exact readback can establish success; absent or unavailable evidence
 remains uncertain.
 
+After a 201 ref creation response, the publisher reads the exact ref immediately.
+Only a 404 on that ref permits another read, after one second and then two
+seconds if still missing. Each wait is logged. No write or source qualification
+is repeated during these checks. A visible ref must point to the created tag
+object with the exact record and direct commit, followed by recorded run and
+job verification. Conflicts and other read errors stop confirmation immediately.
+Three missing reads leave publication uncertain.
+
 To investigate a conflict or unavailable result, inspect the recorded Actions
 run and attempt, both required job conclusions, `git/ref/tags/<name>`, and its
 `git/tags/<object-id>` object through the GitHub API. Do not delete or force-move

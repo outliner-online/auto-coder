@@ -90,6 +90,13 @@ ref requires authenticated recovery. A later result or
 ref from attempt zero cannot authorize another job's publication. An operator
 can see a provider failure even when the handoff succeeded.
 
+When an ordinary legacy Codex Cloud retry encounters an existing publication
+role and no private candidate qualifies, the controller still records the
+retry claim. The publication fence defers the exact unchanged claim as
+`definitely-not-started` before accounting or submission. Concurrent evidence
+keeps an uncertain claim suppressed. The earlier role and delivery remain
+intact. This differs from `provider_unavailable` when no backend qualifies.
+
 A legacy-only remote route requires the exclusive role before submission.
 Overlapping it safely would require an execution-only remote contract with
 an independently addressable task, isolated output ref and a separate

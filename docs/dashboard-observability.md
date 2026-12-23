@@ -2247,6 +2247,9 @@ exact release, `issue.dispatch.codex-cloud` reports `DEFERRED` with
 `provider_started=false` and reason `implementation publication role already owned`.
 The Issue detail diagram shows Codex Cloud dispatch as deferred. This result
 applies only to the rejected invocation and carries no read cooldown.
+An ordinary legacy-only retry reaches this fence even with an earlier
+reservation. An altered claim remains indeterminate. Run
+`bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_retry_publication.py::test_ambiguous_prior_stops_retry_before_accounting tests/test_ordinary_cloud_role_conflict.py::test_changed_retry_claim_cannot_be_settled_as_unsent`.
 Run `tests/test_ordinary_cloud_role_conflict.py::test_lost_submission_then_distinct_unsent_retry`
 to check the engine event and mounted detail after a synthetic lost response.
 

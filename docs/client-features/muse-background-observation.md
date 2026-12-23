@@ -38,6 +38,11 @@ continuation, and is withheld while work or its own result delivery is
 outstanding; failed and cancelled task history is retained for a later turn to
 interpret.
 
+For Issue jobs, a final answer invalidated by newer unresolved session
+activity yields `muse_stale_final`. The failed artifact retains the fixed
+stale-answer explanation. The controller withholds the answer and does
+not infer provider non-delivery or permission to resend.
+
 Runtime support is behavior-earned rather than fingerprint-allowlisted. The
 recorded positive profile is Muse Code `1.4.6-R6000.1` (MSP server `1.4.6`). Its
 dedicated live test starts that exact released binary against a loopback model

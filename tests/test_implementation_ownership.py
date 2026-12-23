@@ -1281,14 +1281,14 @@ def test_tracking_incomplete_cloud_retry_reentry_retains_receipt_and_exact_settl
     engine, github = _ready_engine(tmp_path, monkeypatch, {1: snapshot}, config)
     github.get_issue_comments_strict.return_value = []
     alias = "controlled-cloud"
-    llm_config = LLMBackendConfiguration.load_from_dict({"backends": {alias: {"backend_type": "codex-cloud", "model": "test"}}})
+    llm_config = LLMBackendConfiguration.load_from_dict({"backend": {"order": [alias]}, "backends": {alias: {"backend_type": "codex-cloud", "model": "test"}}})
     client = MagicMock(environment_id="environment-1")
     client.submit_task.return_value = CodexSubmissionResult(
         CodexSubmissionOutcome.ACCEPTED,
         "task-retained",
         "https://example.test/tasks/task-retained",
     )
-    monkeypatch.setattr("auto_coder.issue_processor._ordinary_issue_candidates", lambda _repo: [alias])
+    monkeypatch.setattr("auto_coder.codex_usage_checker.get_codex_weekly_usage", lambda **_kwargs: None)
     monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_kwargs: llm_config)
     monkeypatch.setattr("auto_coder.codex_cloud_client.get_llm_config", lambda **_kwargs: llm_config)
     monkeypatch.setattr("auto_coder.codex_cloud_client.CodexCloudClient", MagicMock(return_value=client))

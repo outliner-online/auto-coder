@@ -14,7 +14,7 @@ from typing import Callable, Optional, Protocol
 
 from loguru import logger
 
-from .exceptions import AutoCoderRetryableBackendError, AutoCoderTimeoutError, AutoCoderUsageLimitError, ProviderLaunchRefused
+from .exceptions import AutoCoderRetryableBackendError, AutoCoderTimeoutError, AutoCoderUsageLimitError, MuseStaleFinal, ProviderLaunchRefused
 from .execution_trace import EventKind, Outcome, current_scope, get_trace_collector, run_with_scope
 from .invocation_admission import InvocationAdmissionGate, InvocationHandle, install_invocation_gate, reset_invocation_gate
 from .local_job_handoff import ContinuationState, InvocationOutcome, LocalJobClaim, LocalJobContinuation, LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore
@@ -506,7 +506,10 @@ class LocalJobRunner:
             except BaseException as exc:
                 if self._pause_interrupted_continuation(claim.record, claim.record.runner_owner, exc, handle):
                     return
-                if claim.record.kind is LocalJobKind.ISSUE_IMPLEMENTATION and isinstance(exc, Exception) and not claim.record.upstream_attempt.isdigit():
+                if claim.record.kind is LocalJobKind.ISSUE_IMPLEMENTATION and isinstance(exc, MuseStaleFinal):
+                    # Keep the controller's fixed explanation without copying provider output.
+                    result = LocalJobExecutionResult(InvocationOutcome.FAILED, f"RuntimeError: {MuseStaleFinal.message}", "muse_stale_final")
+                elif claim.record.kind is LocalJobKind.ISSUE_IMPLEMENTATION and isinstance(exc, Exception) and not claim.record.upstream_attempt.isdigit():
                     # Exception text can contain provider stderr and credentials.
                     reason = "provider_not_started" if isinstance(exc, ProviderLaunchRefused) else "provider_unknown"
                     result = LocalJobExecutionResult(InvocationOutcome.FAILED, reason, reason)

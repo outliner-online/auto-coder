@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn, Optional, Sequence
 
-from .exceptions import AutoCoderTimeoutError, AutoCoderUsageLimitError
+from .exceptions import AutoCoderTimeoutError, AutoCoderUsageLimitError, MuseStaleFinal
 from .execution_trace import EventKind, Outcome, current_scope, get_trace_collector
 from .llm_backend_config import get_llm_config
 from .llm_client_base import LLMClientBase
@@ -1539,7 +1539,7 @@ class MuseClient(LLMClientBase):
             completed_session_id = canonical_id
             observed_output = self._last_background_observation.final_assistant if self._last_background_observation is not None else ""
             if observation_fold is not None and not observed_output:
-                raise RuntimeError("Muse final output became stale while newer session activity remained unresolved")
+                raise MuseStaleFinal()
             final_output = observed_output or answers[-1]
             if job_observer is not None:
                 continuation = job_observer.store.get_continuation(job_observer.job.job_id)

@@ -489,6 +489,11 @@ route or `provider_unavailable`, then `issue.dispatch.local-job` for the
 job ID. Check `issue.local-completion` separately. A completed job can
 still have pending publication while an earlier attempt owns the role.
 
+For a legacy-only retry blocked by another publication, inspect the
+deferred `issue.dispatch.codex-cloud` event and its publication reason.
+A stale Muse answer leaves `issue.local-completion` failed. The job
+diagnostic `muse_stale_final` identifies the invalidated answer.
+
 For mixed ordinary pools, the handoff identifies the selected alias after
 local configuration validation. A rejected alias has no job or receipt.
 Check the operator result for `provider_not_started` on a confirmed hosted

@@ -67,6 +67,15 @@ class AutoCoderTimeoutError(RuntimeError):
     pass
 
 
+class MuseStaleFinal(RuntimeError):
+    """A later observation invalidated the previously completed answer."""
+
+    message = "Muse final output became stale while newer session activity remained unresolved"
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
 class ProviderLaunchRefused(RuntimeError):
     """The supervisor positively observed that the provider executable never started."""
 

@@ -787,6 +787,7 @@ def test_issue_adapter_runner_delivers_gate_controlled_muse_background_result(tm
         assert completed is not None and completed.state.value == "downstream_effects_pending"
         artifact = store.get_result_artifact(completed.result_reference)
         assert artifact is not None and artifact.outcome is InvocationOutcome.FAILED
+        assert completed.diagnostic == "muse_stale_final"
         assert artifact.output == "RuntimeError: Muse final output became stale while newer session activity remained unresolved"
         assert continuation.state is ContinuationState.FAILED
         assert continuation.final_output == ""

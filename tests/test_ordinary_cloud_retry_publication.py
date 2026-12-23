@@ -179,10 +179,14 @@ def test_ambiguous_prior_stops_retry_before_accounting(tmp_path, monkeypatch):
     monkeypatch.setattr("auto_coder.codex_work_fence.production_codex_issue_fence", refuse)
     result = _retry(s)
     assert setup == []
-    assert result.target_outcome.value == "failed" and result.dispatch_result.outcome is DispatchOutcome.FAILED
-    assert result.dispatch_result.diagnostic == "provider_unavailable"
-    assert result.target_reason == "provider_unavailable: no eligible supervised Issue backend for this repository"
-    assert RetryDispatchRepository(PRODUCT).get("managed-retry") is None
+    assert result.target_outcome.value == "deferred" and result.dispatch_result.outcome is DispatchOutcome.DEFERRED
+    assert result.dispatch_result.publication_blocked and result.cloud_submission_not_started
+    assert RetryDispatchRepository(PRODUCT).get("managed-retry").outcome == "definitely-not-started"
+    # The public entry point must also report the blocking publication, not an unavailable provider.
+    monkeypatch.chdir(s.env.p)
+    outcome = s.engine.process_single(PRODUCT, "issue", 17, explicit_only=True, force=True, retry=True)
+    assert outcome["target_outcome"] == "deferred" and prior.publication_attempt in outcome["target_reason"], outcome
+    assert setup == []
     assert roles.pending_implementation_bindings() == (prior,)
     assert s.operations() == operations
     assert CloudRunRepository(PRODUCT).list_for_issue(17) == [run]

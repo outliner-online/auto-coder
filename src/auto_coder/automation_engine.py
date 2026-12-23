@@ -3247,7 +3247,7 @@ class AutomationEngine:
                 result.target_outcome = ExplicitTargetOutcome.FAILED
                 result.target_reason = f"Local implementation {publication.disposition} for issue #{result.number}"
                 if publication.disposition == "failed" and job.provider_entered:
-                    reason = "provider_not_started" if job.diagnostic == "provider_not_started" else "provider_unknown"
+                    reason = job.diagnostic if job.diagnostic in {"provider_not_started", "muse_stale_final"} else "provider_unknown"
                     result.target_reason = f"{reason} ({job.backend_name}) for issue #{result.number}, job {job_id}"
             else:
                 result.target_reason = f"Local implementation publication deferred: {publication.diagnostic}"
