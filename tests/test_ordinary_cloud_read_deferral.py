@@ -15,7 +15,7 @@ from auto_coder.execution_trace import Outcome, get_trace_collector
 from auto_coder.github_request_governor import GitHubRequestDeferred
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
-from auto_coder.llm_backend_config import LLMBackendConfiguration
+from auto_coder.llm_backend_config import LLMBackendConfiguration, active_repo_context
 from auto_coder.specification_repository import SpecificationPairStore
 from auto_coder.util.github_request_outcome import GitHubRequestContext
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -122,7 +122,8 @@ class DispatchScenario:
         engine.local_job_store = getattr(self, "jobs", None)
         engine.implementation_slots = self.slots
         self.routing = engine.issue_stage_routing
-        with get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
+        # The direct replay enters below AutomationEngine._worker_loop.
+        with active_repo_context(PRODUCT), get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
             self.execution_id = execution.scope.execution_id
             return engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(self.env.github.family.issues[17]), 0), self.config, origin="worker", **options)
 
@@ -642,7 +643,13 @@ environment_id = "new"
 """)
     if case == "legacy-only":
         override.write_text(override.read_text().replace('["legacy", "hosted"]', '["legacy"]'))
-    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(override))
+    # Warm the real base cache without either repository-only alias.
+    base = tmp_path / "base.toml"
+    base.write_text('[backend]\norder = ["codex"]\n')
+    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(base))
+    monkeypatch.setattr(llm_backend_config, "_llm_config", None)
+    cached = get_config()
+    assert cached.get_backend_config("hosted") is None
     monkeypatch.delenv("AUTOCODER_CODEX_CLI", raising=False)
 
     task = "task_e_12345678901234567890123456789012"
@@ -671,6 +678,7 @@ environment_id = "new"
     monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(intercept))
     result = s.engine_dispatch()
     receipt = result.dispatch_result
+    assert get_config() is cached and cached.get_backend_config("hosted") is None
     assert calls[0] == ["codex", "cloud", "exec", "--help"]
     assert receipt, result
     (retry,) = s.routing.retry_requests(PRODUCT, 17)
