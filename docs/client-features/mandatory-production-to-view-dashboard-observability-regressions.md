@@ -473,3 +473,9 @@ acquisition only. Look for `issue.dispatch.local-job` for a local handoff
 and subsequent publication and verification events for delivery. The
 [verification inventory](../dashboard-observability.md#replacement-specification-ownership)
 covers the separate automatic and manual origins.
+
+For automatic successors, a skipped `issue.dispatch.codex-cloud` stage
+with a CLI availability reason means the worker stopped before submitting
+that candidate. Check the next handoff for the selected backend. A hosted
+job ID records queue acceptance. Cloud thread observation and the completed
+turn have separate receipts.
