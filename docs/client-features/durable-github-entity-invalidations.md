@@ -137,8 +137,8 @@ refresh restores existing watch history through the normal reopening path.
 Successful PR-local retirement emits `pr.closed-nondelivery` as `COMPLETED` with
 `work_settled=false`; it is not a successful merge-delivery event.
 
-For a closed and merged product PR without retained approval, an exact retained
-implementation revision and dated merge bypass the passive wait for
+For a closed and merged product PR without retained approval, a confirmed role with
+captured adoption evidence and a dated native merge bypass the passive wait for
 [external delivery proof](external-product-delivery.md). If those inputs
 are missing on an otherwise matching PR, the policy returns the typed
 `MISSING_RETAINED_APPROVAL` pending cause. The strict refresh supplies both
@@ -147,9 +147,13 @@ requires a confirmed implementation binding, the adopted repository pair,
 matching base and head identities, full head and merge revisions, eligible work
 and no ambiguous operation. Incomplete evidence keeps ordinary reconciliation.
 
+A merged-PR invalidation uses one reconciliation outcome per claim. If native
+merge evidence changes during the strict refresh, the worker defers the claim
+for a fresh observation. It cannot retry immediately against a different head.
+
 The queue retains the PR watches and a visible pending reason. Its existing
 deferral origin stores a versioned comparison key covering those revisions,
-binding, adoption, work generation and operation. On ordinary wakes and restart
+binding, captured adoption evidence, work generation and operation. On ordinary wakes and restart
 the consumer checks that local evidence and approval absence. Every 300 seconds
 it renews an unchanged wait locally, without another GitHub read or trace result.
 A changed local record, newly retained approval or conflicting strict refresh

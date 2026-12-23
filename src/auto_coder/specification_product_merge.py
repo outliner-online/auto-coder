@@ -12,7 +12,7 @@ from typing import Literal
 
 from .automation_config import AutomationConfig
 from .development_pr_admission import development_merge_observation
-from .external_product_delivery import ExternalDelivery, association, settle_external
+from .external_product_delivery import ExternalDelivery, association, integration_identity, settle_external
 from .issue_context import merge_closing_issue_references
 from .issue_destination import implementation_branch, require_pr_destination
 from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
@@ -291,17 +291,18 @@ class ProductMergePolicy:
                 self.work.retain_implementation_binding(binding)
             if self.work.retained_implementation_binding(repository, number) != binding.binding_id:
                 return None
-            if native is not None and native.get("merged_at") and native.get("updated_at") and association(self, binding, work.adopted, revision):
+            adoption = association(self, binding, work.adopted)
+            if native is not None and native.get("merged_at") and adoption:
                 # The worker must run the proof before it can park this observation.
                 return None
-            facts = (asdict(binding), work.generation, asdict(work.adopted), asdict(operation) if operation else None, revision, result, stamp)
+            facts = (asdict(binding), adoption, work.generation, asdict(work.adopted), asdict(operation) if operation else None, revision, result, stamp)
             digest = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
             return f"external-v1:{revision}:{result}:{stamp}:{digest}"
         except Exception:
             # Incomplete local evidence must return to regular reconciliation.
             return None
 
-    def _reconcile(self, binding: WorkflowPrBinding, *, observe_external: bool = False) -> ProductMergeOutcome:
+    def _reconcile(self, binding: WorkflowPrBinding, *, observe_external: bool = False, observed: Mapping | None = None) -> ProductMergeOutcome:
         assert binding.pr_number is not None
         state = self.work.work(binding.repository, binding.members[0])
         if state.terminal:
@@ -318,9 +319,13 @@ class ProductMergePolicy:
                 return self._delivered(recovered, binding)
             if recovered.state != "released":
                 return ProductMergeOutcome("pending", recovered.reason or "Awaiting attributable native delivery")
+            if observe_external:
+                state = self.work.work(binding.repository, binding.members[0])
         if state.hold:
             return ProductMergeOutcome("pending", "A formal specification change holds this work")
         pr = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
+        if observed is not None and integration_identity(observed) != integration_identity(pr):
+            raise WorkConflict("Native integration changed during closed PR refresh")
         if pr.get("number") != binding.pr_number or pr.get("base", {}).get("repo", {}).get("full_name") != binding.repository:
             raise WorkConflict("Native product PR identity differs from the registered work")
         require_pr_destination(self.github, binding.repository, binding.members[0], binding.pr_number, binding.target_branch, head_ref=binding.head_ref, head_repository=binding.head_repository, observed=pr, guard=self.contracts.dispatch_guard, role=binding)
@@ -332,31 +337,36 @@ class ProductMergePolicy:
             closed_unsent = pr.get("state") == "closed" and pr.get("merged") is False and native_state not in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}
             return ProductMergeOutcome("pending", "The native product PR has no confirmed integration", closed_without_delivery=closed_unsent)
         approval = self.work.merge_approval(binding.repository, binding.pr_number)
-        if approval is None:
-            try:
-                full_sha(pr.get("merge_commit_sha"))
-            except ValueError:
-                return ProductMergeOutcome("pending", "The native product merge revision is unavailable or malformed")
-            key = self.approval_wait_key(binding.repository, binding.pr_number, pr)
-            if observe_external and not key and state.adopted and not state.reservation and native_state not in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}:
-                expected = ExternalDelivery(binding.repository, binding.members[0], binding.pr_number, full_sha(pr["head"]["sha"]), full_sha(pr["merge_commit_sha"]), binding.target_branch, state.generation, state.adopted.commit)
-                return self._delivered(settle_external(self, expected, apply=True), binding)
+        try:
+            result = full_sha(pr.get("merge_commit_sha"))
+        except ValueError:
+            return ProductMergeOutcome("pending", "The native product merge revision is unavailable or malformed")
+        if approval and not observe_external:
+            # Controller-side recovery still verifies its original approval and gates.
+            return self._external(binding, approval, result)
+        if native_state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}:
+            return ProductMergeOutcome("pending", "The controller merge operation requires independent reconciliation")
+        key = self.approval_wait_key(binding.repository, binding.pr_number, pr) if approval is None else None
+        if key or not observe_external:
             cause = ProductMergePendingCause.MISSING_RETAINED_APPROVAL if key else None
             return ProductMergeOutcome("pending", MISSING_APPROVAL_REASON, pending_cause=cause)
-        return self._external(binding, approval, full_sha(pr.get("merge_commit_sha")))
+        if not state.adopted or state.reservation:
+            return ProductMergeOutcome("pending", "No available adopted work for this integration")
+        expected = ExternalDelivery(binding.repository, binding.members[0], binding.pr_number, full_sha(pr["head"]["sha"]), result, binding.target_branch, state.generation, state.adopted.commit)
+        return self._delivered(settle_external(self, expected, apply=True, observed=pr), binding)
 
     def reconcile_finalization(self, final: FinalReservation) -> FinalReservation | TerminalDecision:
         """Resolve a previously ordered finalization before deciding a competing disposition."""
         return self._recover_reservation(final)
 
-    def reconcile(self, repository: str, pr_number: int, *, observe_external: bool = False) -> ProductMergeOutcome:
+    def reconcile(self, repository: str, pr_number: int, *, observe_external: bool = False, observed: Mapping | None = None) -> ProductMergeOutcome:
         """Read native facts and settle only locally attributable product deliveries."""
         try:
             binding = self.contracts.product_role(repository, pr_number)
             if binding is None:
                 return ProductMergeOutcome("unmanaged", "No product workflow binding")
             with development_merge_observation(repository, pr_number, self._operations, allow_unknown=True):
-                return self._reconcile(binding, observe_external=observe_external)
+                return self._reconcile(binding, observe_external=observe_external, observed=observed)
         except WorkConflict as exc:
             return ProductMergeOutcome("conflict", str(exc))
         except Exception as exc:

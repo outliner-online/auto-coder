@@ -449,7 +449,7 @@ def test_external_merge_with_other_uncertainty_keeps_ordinary_retry(tmp_path, mo
     env.consume()
     wait = env.engine.invalidations.get_deferred(env.identity)
     assert (wait.reason, wait.retry_not_before) == ("Awaiting attributable product integration", clock[0] + 60)
-    assert env.native.reads == [31, 31, 31]
+    assert env.native.reads == [31, 31]
     assert env.operations.get(identity) == operation
     assert env.watches() == [(31, 1), (32, 1)]
     env.unchanged_work()
@@ -479,7 +479,7 @@ def test_external_approval_wait_requires_valid_native_merge_revision(tmp_path, m
     wait = env.engine.invalidations.get_deferred(env.identity)
     reason = EXTERNAL_MERGE_APPROVAL_WAIT if retry_seconds == 300 else "Awaiting attributable product integration"
     assert (wait.reason, wait.retry_not_before) == (reason, clock[0] + retry_seconds)
-    assert env.native.reads == [31] * (3 if retry_seconds == 60 else 1)
+    assert env.native.reads == [31] * (2 if retry_seconds == 60 else 1)
     assert env.engine.invalidations.pending_count(PRODUCT) == 1
     assert env.watches() == [(31, 1), (32, 1)]
     assert env.operations.get(MergeOperationIdentity("https://api.github.com", PRODUCT, 31)) is None
@@ -489,7 +489,7 @@ def test_external_approval_wait_requires_valid_native_merge_revision(tmp_path, m
     env.engine = env.restart()
     env.consume()
     # Incomplete revisions retain the ordinary wake, even across restart.
-    assert env.native.reads == [31] * (6 if retry_seconds == 60 else 1)
+    assert env.native.reads == [31] * (4 if retry_seconds == 60 else 1)
     assert env.engine.invalidations.get_deferred(env.identity).retry_not_before == (clock[0] + 60 if retry_seconds == 60 else wait.retry_not_before)
     assert env.engine.invalidations.pending_count(PRODUCT) == 1
     assert env.watches() == [(31, 1), (32, 1)]
@@ -689,7 +689,7 @@ def test_parked_merge_revalidates_changed_evidence(tmp_path, monkeypatch, change
         assert env.native.reads == [31, 31]
         assert wait.reason == EXTERNAL_MERGE_APPROVAL_WAIT and wait.api_origin != previous.api_origin
     else:
-        assert env.native.reads == [31] * (2 if change == "hold" else 4)
+        assert env.native.reads == [31] * (2 if change == "hold" else 3)
         assert (wait.reason, wait.retry_not_before) == ("Awaiting attributable product integration", clock[0] + 60)
     assert env.operations.get(identity) == operation
     assert env.watches() == [(31, 1), (32, 1)]

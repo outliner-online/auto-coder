@@ -713,6 +713,7 @@ class IssueJobFinalizer:
             repository=observed_identity[0],
             target_branch=observed_identity[1],
             head_repository=observed_identity[2],
+            implementation_adoption=record.adopted_specification_id,
             head_ref=observed_identity[3],
         )
         if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:

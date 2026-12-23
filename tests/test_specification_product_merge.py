@@ -171,6 +171,10 @@ def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monk
         assert (request.method, request.url.host, request.url.path) == ("GET", "api.github.com", f"/repos/{PRODUCT}/pulls/31")
         assert request.headers["Authorization"] == "Bearer isolated-fixture-token"
         reads.append(clock[0])
+        # Change the reported head between the strict refresh and the policy read.
+        # A stable final head may legitimately differ from an earlier approval.
+        if signal == "different-head" and len(reads) == 3:
+            env.github.pr["head"]["sha"] = env.base
         return httpx.Response(200, json=env.github.pr, request=request)
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", wire)
@@ -217,18 +221,16 @@ def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monk
     current._schedule_pr_owner_reclamation = lambda *_: None
     if signal == "review":
         assert current.invalidations.invalidate(identity, "review-observed-31", "pull_request_review", "submitted")
-    elif signal == "different-head":
-        env.github.pr["head"]["sha"] = env.base
     consume_invalidations(current, PRODUCT)
     decision = env.work.work(PRODUCT, 17).terminal
     if signal == "different-head":
-        assert reads[1:] == [clock[0]] * 5
+        assert reads[1:] == [clock[0]] * 2
         assert decision is None and settlements == [] and env.sends == []
         assert current.invalidations.get_deferred(identity).retry_not_before == clock[0] + 60
         return
     assert decision.kind == "delivered" and decision.result_sha == result
-    # Strict refresh, policy, product identity, merge routes and managed contract.
-    assert reads[1:] == [clock[0]] * 5
+    # Strict refresh, policy and both product identity reads. No open-PR review replay.
+    assert reads[1:] == [clock[0]] * 4
     assert current.invalidations.pending_count(PRODUCT) == 0
     assert settlements and all(item == decision for item in settlements)
     assert env.sends == [] and env.operations.get(OP) is None
@@ -353,3 +355,45 @@ def test_pending_roles_cannot_fall_back_on_missing_or_case_variant_native_coordi
         obj[key] = saved
     pr["head"]["ref"] = "candidate"
     assert contracts.product_role(repo, 11) is None
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "unsent", "unknown"])
+def test_worker_reconciles_previous_claim_before_external_delivery(tmp_path, monkeypatch, outcome):
+    env = Scenario(tmp_path, monkeypatch)
+    policy = env.policy()
+    scope = policy.capture_approval(PRODUCT, 31, env.head)
+    store = env.operations
+    store.get_or_create(OP, expected_head_sha=env.head, merge_method="squash", approval_credential_role="reviewer", reviewer_identity="reviewer[bot]", needs_approval=False)
+    attempt = store.reserve_attempt(OP, EffectName.MERGE, attempt_scope=scope)
+    assert attempt.granted
+    policy.authorize(OP, attempt.generation, attempt.attempt_id, env.head)
+    approval = env.work.merge_approval(PRODUCT, 31)
+    request = policy._request(OP, attempt.generation, attempt.attempt_id)
+    assert env.work.final(request).state == "possible"
+    finish = {"rejected": store.record_confirmed_rejected, "unsent": store.record_confirmed_unsent, "unknown": store.record_delivery_unknown}[outcome]
+    assert finish(OP, EffectName.MERGE, attempt.attempt_id, attempt.generation)
+    prior = store.get_attempt(OP, EffectName.MERGE, attempt.generation, attempt.attempt_id)
+    env.head = git(env.p, "commit-tree", git(env.p, "rev-parse", env.head + "^{tree}"), "-p", env.head, data="Later revision")
+    env.github.pr["head"]["sha"] = env.head
+    result = env.integrate()
+    env.github.get_pr_details = lambda pr: pr
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "queue.db"))
+    monkeypatch.setattr("auto_coder.specification_product_merge.product_merge_policy", lambda *_args, **_kwargs: env.policy())
+    settlements = []
+    monkeypatch.setattr("auto_coder.managed_work_settlement.reconcile_managed_delivery", lambda _, decision: settlements.append(decision))
+    engine = AutomationEngine(env.github, AutomationConfig())
+    engine._is_pr_author_allowed = lambda _: True
+    engine._process_single_candidate = forbidden
+    engine._schedule_pr_owner_reclamation = lambda *_: None
+    engine.invalidations.invalidate(EntityIdentity(PRODUCT, "pr", 31), "external-after-claim")
+    consume_invalidations(engine, PRODUCT)
+    work = env.work.work(PRODUCT, 17)
+    assert env.work.merge_approval(PRODUCT, 31) == approval and not env.sends
+    assert store.get_attempt(OP, EffectName.MERGE, attempt.generation, attempt.attempt_id) == prior
+    if outcome == "unknown":
+        assert work.reservation == request and work.terminal is None and not settlements
+        assert env.work.final(request).state == "possible"
+    else:
+        assert env.work.final(request).state == "released" and work.reservation is None
+        assert work.terminal and work.terminal.target.sha == env.head and work.terminal.result_sha == result
+        assert settlements == [work.terminal] and work.terminal.request_id.startswith("external-delivery:")

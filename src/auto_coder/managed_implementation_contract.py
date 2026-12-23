@@ -413,7 +413,7 @@ class ManagedImplementationContracts:
         if (binding.repository, binding.target_branch, binding.specification_repository, binding.specification_branch) != (product.canonical_name, implementation_branch(product, issue, guard=self.dispatch_guard, role=binding), pair.specification.canonical_name, pair.specification.target_branch):
             raise ManagedContractUnavailable("The reserved Claude product target differs from the adopted repository pair")
         _object_id(head.get("sha"))
-        confirmed = ledger.confirm(binding.binding_id, pr["number"], repository=base["repo"]["full_name"], target_branch=base["ref"], head_repository=head["repo"]["full_name"], head_ref=head["ref"])
+        confirmed = ledger.confirm(binding.binding_id, pr["number"], repository=base["repo"]["full_name"], target_branch=base["ref"], head_repository=head["repo"]["full_name"], head_ref=head["ref"], implementation_adoption=adoption_id)
         if confirmed.disposition != WorkflowBindingDisposition.CONFIRMED or confirmed.binding is None:
             raise ManagedContractUnavailable(f"The Claude product PR role could not be confirmed: {confirmed.diagnostic}")
         self.work.retain_implementation_binding(confirmed.binding)

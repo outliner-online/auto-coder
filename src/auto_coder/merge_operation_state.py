@@ -487,9 +487,33 @@ class MergeOperationStore:
 
     # -- public API ---------------------------------------------------------
 
+    @staticmethod
+    def _definitely_inactive(connection: sqlite3.Connection, operation: MergeOperation, scope: str) -> bool:
+        """Retry scheduling can clear the slot. Check retained delivery evidence too."""
+        if set(operation.effects) != set(EffectName) or operation.status in {OperationStatus.RUNNING, OperationStatus.MERGE_CONFIRMED}:
+            return False
+        key = operation.identity.key()
+        attempts = {}
+        for name, generation, attempt, head, role, outcome, receipt in connection.execute("SELECT effect_name,generation,attempt_id,expected_head_sha,attempt_scope,outcome,receipt_json FROM merge_operation_effect_attempts WHERE op_key=?", (key,)):
+            if receipt or not attempt or not head or not 0 < generation <= operation.generation or role not in ("", scope) or outcome.removeprefix("stale_") not in ("confirmed_unsent", "confirmed_rejected"):
+                return False
+            if generation == operation.generation:
+                if head != operation.expected_head_sha:
+                    return False
+                attempts[EffectName(name), attempt] = outcome
+        for name, effect in operation.effects.items():
+            if effect.receipt is not None:
+                return False
+            if effect.state is EffectState.NOT_ATTEMPTED or (name is EffectName.APPROVAL and effect.state is EffectState.NOT_NEEDED):
+                if effect.attempt_id or effect.generation not in (0, operation.generation) or bool(effect.generation) != any(n == name for n, _ in attempts):
+                    return False
+            elif effect.generation != operation.generation or attempts.get((name, effect.attempt_id)) != effect.state.value:
+                return False
+        return True
+
     @contextmanager
-    def inspect_external(self, identity: MergeOperationIdentity, *, fence: bool = False):
-        """Exclude a concurrent sender during the short local settlement only."""
+    def inspect_external(self, identity: MergeOperationIdentity, *, fence: bool = False, external_head: str = "", attempt_scope: str = ""):
+        """Fence local settlement and supersede an inactive older head on successful apply."""
         # Two first-time WAL upgrades can collide before SQLite's busy
         # timeout applies. Share the store's initialization lock, releasing
         # it before yielding to the separate work-state transaction.
@@ -505,7 +529,15 @@ class MergeOperationStore:
             return
         with closing(connection):
             connection.execute("BEGIN IMMEDIATE" if fence else "BEGIN")
-            yield self._load_operation(connection, identity)
+            operation = self._load_operation(connection, identity)
+            stale = operation is not None and bool(external_head) and operation.expected_head_sha != external_head
+            if operation and stale and not self._definitely_inactive(connection, operation, attempt_scope):
+                raise MergeOperationPersistenceError("Previous native effects lack definitive non-delivery evidence")
+            yield operation
+            if fence and stale:
+                # Only a successful work CAS reaches here. Keep every attempt and receipt.
+                connection.execute("UPDATE merge_operations SET status=?, updated_at=? WHERE op_key=?", (OperationStatus.SUPERSEDED.value, time.time(), identity.key()))
+                connection.commit()
 
     def get(self, identity: MergeOperationIdentity) -> MergeOperation | None:
         try:

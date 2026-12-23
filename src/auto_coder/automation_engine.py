@@ -5206,7 +5206,10 @@ class AutomationEngine:
                                 if self._invalidation_wake_event is not None:
                                     self._invalidation_wake_event.set()
                                 continue
-                            merge_outcome = await asyncio.to_thread(self._reconcile_closed_product_merge_outcome, repo_name, int(item_number))
+                            # A conflict during this strict refresh must survive until the next claim.
+                            merge_outcome = candidate.refreshed_merge if invalidation_claim is not None else None
+                            if merge_outcome is None:
+                                merge_outcome = await asyncio.to_thread(self._reconcile_closed_product_merge_outcome, repo_name, int(item_number))
                             terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
                             if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
                                 if invalidation_claim is not None:
@@ -8175,14 +8178,14 @@ class AutomationEngine:
             _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
         return result.permitted_to_finalize
 
-    def _reconcile_closed_product_merge_outcome(self, repo_name: str, pr_number: int) -> "ProductMergeOutcome":
+    def _reconcile_closed_product_merge_outcome(self, repo_name: str, pr_number: int, observed: Mapping | None = None) -> "ProductMergeOutcome":
         """Keep affirmative PR non-delivery separate from work settlement permission."""
         from .specification_product_merge import ProductMergeOutcome, product_merge_policy
 
         if self.config.review_without_merge_pr_url:
             return ProductMergeOutcome("pending", "Review without merge does not reconcile product delivery")
 
-        result = product_merge_policy(self.github).reconcile(repo_name, pr_number, observe_external=True)
+        result = product_merge_policy(self.github).reconcile(repo_name, pr_number, observe_external=True, observed=observed)
         if result.permitted_to_finalize:
             if result.decision is not None:
                 from .managed_work_settlement import reconcile_managed_delivery
@@ -9585,6 +9588,7 @@ class AutomationEngine:
                     logger.error(f"PR #{number} not found in {repo_name}")
                     return None
                 approval_wait_key = None
+                refreshed_merge = None
                 if propagate_errors:
                     self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), str(pr_data.get("state") or ""))
                     if pr_data.get("state") == "closed" and pr.get("merged") is True:
@@ -9594,9 +9598,15 @@ class AutomationEngine:
                         from .specification_product_merge import MISSING_APPROVAL_REASON
 
                         _record_pr_stage_result(number, "pr.merge-delivery", f"pr#{number} merge delivery", Outcome.DEFERRED, {"status": "pending", "reason": MISSING_APPROVAL_REASON})
-                    elif not approval_wait_key and pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
-                        self.invalidations.retire_ci_watches(repo_name, number)
-                        self._schedule_pr_owner_reclamation(repo_name, pr_data)
+                    elif not approval_wait_key and pr_data.get("state") == "closed":
+                        if pr.get("merged") is True:
+                            refreshed_merge = self._reconcile_closed_product_merge_outcome(repo_name, number, pr)
+                            settled = refreshed_merge.permitted_to_finalize
+                        else:
+                            settled = self._reconcile_closed_product_merge(repo_name, number)
+                        if settled:
+                            self.invalidations.retire_ci_watches(repo_name, number)
+                            self._schedule_pr_owner_reclamation(repo_name, pr_data)
                     elif pr_data.get("state") == "open":
                         self.invalidations.restore_ci_watches_for_open_lifecycle(
                             repo_name,
@@ -9621,6 +9631,7 @@ class AutomationEngine:
                     branch_name=branch_name,
                     related_issues=related_issues,
                     approval_wait_key=approval_wait_key,
+                    refreshed_merge=refreshed_merge,
                     ready_target=ready_target,
                 )
             elif target_type == "issue":

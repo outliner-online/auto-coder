@@ -63,6 +63,7 @@ class WorkflowPrBinding:
     family_issue: Optional[int] = None
     member_family_issues: tuple[tuple[int, int], ...] = ()
     explicit_destination: bool = False
+    implementation_adoption: str = ""
 
     @property
     def closing_members(self) -> tuple[int, ...]:
@@ -419,7 +420,7 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding reservation failed: {type(exc).__name__}")
 
-    def confirm(self, binding_id: str, pr_number: int, *, repository: str, target_branch: str, head_repository: str, head_ref: str) -> WorkflowBindingResult:
+    def confirm(self, binding_id: str, pr_number: int, *, repository: str, target_branch: str, head_repository: str, head_ref: str, implementation_adoption: str = "") -> WorkflowBindingResult:
         """Attach a reservation to a positively identified GitHub PR."""
         if isinstance(pr_number, bool) or pr_number <= 0:
             raise ValueError("positive PR number is required")
@@ -443,13 +444,16 @@ class WorkflowPrBindingRepository:
                 other = self._binding(other_raw)
                 if other.binding_id != binding_id and other.state == "confirmed" and other.pr_number == pr_number:
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "PR already has a different managed binding"), False
+            if implementation_adoption and (current.purpose != WorkflowPrPurpose.IMPLEMENTATION.value or current.implementation_adoption not in ("", implementation_adoption)):
+                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "Conflicting implementation adoption"), False
+            # Never backfill a historical role from a later observation.
             if current.state == "confirmed":
                 disposition = WorkflowBindingDisposition.CONFIRMED if current.pr_number == pr_number else WorkflowBindingDisposition.CONFLICT
                 return WorkflowBindingResult(disposition, current, "" if disposition is WorkflowBindingDisposition.CONFIRMED else "binding already names a different PR"), False
             if current.state != "reserved":
                 return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "retired binding cannot be reactivated"), False
             revision = int(value["revision"]) + 1
-            confirmed = WorkflowPrBinding(**{**asdict(current), "members": current.members, "state": "confirmed", "pr_number": pr_number, "revision": revision})
+            confirmed = WorkflowPrBinding(**{**asdict(current), "members": current.members, "state": "confirmed", "pr_number": pr_number, "revision": revision, "implementation_adoption": implementation_adoption})
             records[binding_id] = asdict(confirmed)
             value["revision"] = revision
             return WorkflowBindingResult(WorkflowBindingDisposition.CONFIRMED, confirmed), True

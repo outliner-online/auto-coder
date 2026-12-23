@@ -467,7 +467,10 @@ class SpecificationCandidateService:
     def _decision_scope(binding: WorkflowPrBinding, amendment: AmendmentEvidence, identity: CandidateIdentity) -> str:
         # The observation, feedback and head change on publication. The registered
         # destination, immutable source and approved amendment must stay fixed.
-        return _digest((asdict(binding), asdict(amendment), identity.pair_identity, identity.product_sha, identity.members, identity.submitted_issues_digest))
+        # Product-only provenance must not change a planning decision's persisted scope.
+        planning = asdict(binding)
+        planning.pop("implementation_adoption")
+        return _digest((planning, asdict(amendment), identity.pair_identity, identity.product_sha, identity.members, identity.submitted_issues_digest))
 
     @staticmethod
     def _source_digest(sources: tuple[SubmittedIssueText, ...], amendment: tuple[str, str, str] | None) -> str:

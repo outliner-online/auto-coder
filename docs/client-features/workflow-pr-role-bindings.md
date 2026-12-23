@@ -22,6 +22,12 @@ the same attempt are idempotent, while member collisions, an unavailable
 ledger, a failed lookup, or contradictory PR evidence fail closed.  Thus an
 unknown create outcome is reconciled against the retained reservation instead
 of authorizing a second creation or an unrelated workflow binding.
+For managed implementation publication, confirmation also records
+`implementation_adoption` from the admitted provider or job. A replay
+cannot replace that adoption or fill an empty historical role using the
+current adoption. See [external delivery](external-product-delivery.md) for
+the independent provenance checks on older roles.
+
 Member ownership is indexed by qualified implementation repository, Issue, and
 purpose at controller scope, so choosing a different specification PR
 repository cannot create a second active binding for the same work.
