@@ -411,6 +411,7 @@ def test_strong_dispatch_freshness(tmp_path, monkeypatch, boundary):
     assert "INCONCLUSIVE" in reason, reason
     transport.assert_called_once()
     sent = transport.call_args.args[0]
+    assert re.search(r"^contract_identity=S[0-9]{1,9}$", sent, re.M)
     packet = json.loads(sent.split("<strong_ci_data>\n")[1].split("\n</strong_ci_data>")[0])
     if boundary in ("unrelated", "current"):
         _check_merge(packet, base, head)

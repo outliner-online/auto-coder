@@ -794,6 +794,14 @@ pr:
     stage, commit, push, merge, or mutate GitHub. Return the required review
     response with the supplied identity values unchanged.
 
+  standalone_review_identity: |-
+    Identity (copy every value exactly into the JSON response):
+
+  embedded_closure_identity: |-
+    In the nested `closure_assessment` object, echo only `contract_identity`
+    as an exact JSON string. Other identity fields are optional and must
+    match these values if supplied:
+
   strong_inconclusive_reason: |-
     For INCONCLUSIVE only, return empty findings and a top-level `inconclusive_reason`
     with one code: RUNTIME (a necessary check could not run or finish),
@@ -858,7 +866,7 @@ pr:
     or canonical aliases authorize delivery. Missing or invalid optional scope
     must leave the legitimate finding report intact.
 
-    Identity (copy every value exactly into $response_object):
+    $identity_instructions
     round_id=$round_id
     attempt_id=$attempt_id
     head_sha=$head_sha
@@ -866,12 +874,14 @@ pr:
     contract_identity=$contract_identity
     policy_identity=$policy_identity
     finding_set_revision=$finding_set_revision
+    Issue identities: $issue_ids
+
+    Optional metadata (must match exactly if supplied):
     audited_head_sha=$audited_head_sha
     repository=$repository
     pr_number=$pr_number
     open_epoch=$open_epoch
     attempt_sequence=$attempt_sequence
-    Issue identities: $issue_ids
 
     Authoritative Requirements:
     $requirements_text
@@ -936,7 +946,7 @@ pr:
     `finding_id`, `status` (FIXED, INVALID, OPEN, or INCONCLUSIVE), and non-empty
     `evidence`. Include exactly one disposition for every supplied finding.
 
-    Populate $response_object with the identity fields above, `result` (PASS,
+    Populate $response_object with the required identity fields, `result` (PASS,
     FINDINGS, or INCONCLUSIVE), `findings`, and, for ORDINARY_CLOSURE,
     `dispositions`, `scope`, and non-empty `scope_evidence`. PASS is permitted only
     when no finding remains/newly exists. For ORDINARY_CLOSURE, report scope
@@ -975,8 +985,9 @@ pr:
     For both assessments use #<owning Issue number>/REQ-NNN or REQ-NNN
     only if unique in the full bound manifest. Never change the owner. Legacy
     extracted requirements retain their exact generated IDs from the manifest.
-    This illustrative envelope omits ordinary coverage fields for brevity;
-    supply all applicable ordinary fields and one disposition per accepted finding:
+    This example omits identity and ordinary coverage fields for brevity.
+    Include `contract_identity` inside `closure_assessment`, all applicable
+    ordinary fields and one disposition per accepted finding:
     ```json
     {
       "result": "PASS",

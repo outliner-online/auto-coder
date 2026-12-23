@@ -70,6 +70,31 @@ admission and merge decisions are unchanged. The synthetic regression
 `test_strong_inconclusive_wait_reason` checks the rendered prompt, parser,
 returned decision and reloaded wait without a live reviewer.
 
+### Contract identity in the reviewer response
+
+New PR invocations use an exact string of at most ten characters for
+`contract_identity`. Strong uses `S` and the claim's PR transition version.
+Ordinary closure uses `C` and the registered attempt sequence. Both counters
+advance under their controller locks across retries and reopenings. The two
+roles have separate prefixes. Values above 999999999 cannot be presented.
+No digest prefix, response-chosen alias or historical lookup is accepted.
+
+The controller checks the complete contract against the claim or accepted
+round before rendering and retains the immutable invocation through parsing.
+The label only has meaning with that invocation, including its repository,
+PR, head, round and attempt. A changed snapshot, including a different adopted
+revision at the same head, invalidates the binding. Historical inputs issued
+with the full identity still require exact full equality. Pending Strong
+results already contain parsed evidence and require no echo translation.
+Results, correction evidence, publication and final target checks continue
+using the full controller identity. No trace event fields or stages change.
+
+Strong responses must echo `round_id`, `attempt_id`, `head_sha`, `base_sha`,
+`contract_identity`, `policy_identity` and `finding_set_revision`. The controller
+supplies `repository`, `pr_number`, `open_epoch`, `attempt_sequence` and
+`audited_head_sha`. A short-label response may omit these five fields.
+If present, they must match the controller's values and JSON types.
+
 The output parser validates every execution identity and required field. Invalid,
 stale, incomplete, contradictory, or unavailable output becomes an explicit
 non-complete diagnostic, never PASS. Before schema validation, normalization

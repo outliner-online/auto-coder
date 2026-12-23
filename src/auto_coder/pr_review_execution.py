@@ -66,6 +66,32 @@ class ReviewExecutionInput:
     strong_ci: str = ""
     finalize_strong_ci: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
+    # Only newly admitted PR invocations carry a short echo. Historical
+    # invocation inputs retain the original full-ID protocol.
+    admitted_input: Optional[ReviewExecutionInput] = field(default=None, repr=False)
+
+    def bind_contract_echo(self, contract_identity: str) -> ReviewExecutionInput:
+        if self.admitted_input is not None or contract_identity != self.contract.identity:
+            raise ValueError("Conflicting review contract binding")
+        bound = replace(self, admitted_input=self)
+        if not bound.contract_echo:
+            raise ValueError("Unavailable review contract binding")
+        return bound
+
+    @property
+    def contract_echo(self) -> str:
+        if self.admitted_input is None:
+            return self.contract.identity
+        if self.admitted_input != replace(self, admitted_input=None) or not self.repository.strip() or self.pr_number <= 0 or not self.round_id or not self.attempt_id:
+            return ""
+        if self.mode is ReviewMode.STRONG_AUDIT:
+            # The controller assigns epoch:transition_version under the PR lock.
+            match = re.fullmatch(r"(0|[1-9][0-9]*):(0|[1-9][0-9]{0,8})", self.attempt_id)
+            return "S" + match[2] if match and match[1] == str(self.open_epoch) else ""
+        if self.mode is ReviewMode.ORDINARY_CLOSURE and type(self.attempt_sequence) is int and 0 < self.attempt_sequence < 10**9:
+            return f"C{self.attempt_sequence}"
+        return ""
+
 
 @dataclass(frozen=True)
 class FindingDisposition:
@@ -107,7 +133,7 @@ class ReviewExecutionResult:
         return self.is_complete and self.mode is ReviewMode.ORDINARY_CLOSURE and self.verdict == "PASS" and self.scope is ScopeAssessment.BOUNDED
 
 
-def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure: bool = False) -> str:
+def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure: bool = False, finalized_strong_ci: str | None = None) -> str:
     """Render a self-contained role prompt; no provider memory is an input."""
     if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.findings:
         raise ValueError("STRONG_AUDIT cannot preload prior findings")
@@ -115,18 +141,23 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         raise ValueError("ORDINARY_CLOSURE requires the accepted finding bundle")
     if embedded_closure and review_input.mode is not ReviewMode.ORDINARY_CLOSURE:
         raise ValueError("Only ORDINARY_CLOSURE can be embedded in ordinary validation")
+    if not review_input.contract_echo:
+        raise ValueError("Unavailable review contract binding")
+    # A late CI invalidation changes only the evidence shown to the reviewer.
+    packet = review_input.strong_ci if finalized_strong_ci is None else finalized_strong_ci
     findings = json.dumps([_finding_payload(item) for item in review_input.findings], indent=2, sort_keys=True)
     return render_prompt(
         "pr.two_tier_review_execution",
         strong_reason_instruction="\n" + render_prompt("pr.strong_inconclusive_reason", include_header=False) if review_input.mode is ReviewMode.STRONG_AUDIT else "",
         review_permissions=render_prompt("pr.editable_review_permissions" if pr_review_designated() else "pr.read_only_review_permissions", include_header=False),
+        identity_instructions=render_prompt("pr.embedded_closure_identity" if embedded_closure else "pr.standalone_review_identity", include_header=False),
         response_object="the nested `closure_assessment` object" if embedded_closure else "the JSON response",
         mode=review_input.mode.value,
         round_id=review_input.round_id,
         attempt_id=review_input.attempt_id,
         head_sha=review_input.head_sha,
         base_sha=review_input.base_sha,
-        contract_identity=review_input.contract.identity,
+        contract_identity=review_input.contract_echo,
         policy_identity=review_input.policy.identity,
         issue_ids=json.dumps(review_input.contract.issue_ids),
         repository=review_input.repository,
@@ -138,7 +169,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         finding_set_revision=review_input.finding_set_revision,
         findings=findings,
         repository_evidence=review_input.repository_evidence,
-        strong_ci=render_prompt("pr.strong_ci", include_header=False, packet=review_input.strong_ci) if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.strong_ci else "",
+        strong_ci=render_prompt("pr.strong_ci", include_header=False, packet=packet) if review_input.mode is ReviewMode.STRONG_AUDIT and packet else "",
         cumulative_diff=review_input.diff_evidence,
         correction_scope_context=review_input.correction_scope_context,
     )
@@ -157,7 +188,7 @@ def execute_review(
         if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.finalize_strong_ci is not None:
             packet = review_input.finalize_strong_ci()
             if packet != review_input.strong_ci:
-                prompt = build_review_prompt(replace(review_input, strong_ci=packet, finalize_strong_ci=None))
+                prompt = build_review_prompt(review_input, finalized_strong_ci=packet)
         response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
         identity = backend_manager.get_current_backend_identity()
         provenance = "/".join(str(part) for part in identity) if isinstance(identity, tuple) else "unavailable"
@@ -513,17 +544,28 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
         _log_review_parse_failure(presentation_error or "Reviewer output is not an object", response)
         return _diagnostic(expected, reviewer_provenance, presentation_error or "Reviewer output is not an object")
 
-    identities = {
+    if not expected.contract_echo:
+        return _diagnostic(expected, reviewer_provenance, "Unavailable review contract binding")
+    identities: dict[str, object] = {
         "round_id": expected.round_id,
         "attempt_id": expected.attempt_id,
         "head_sha": expected.head_sha,
         "base_sha": expected.base_sha,
-        "contract_identity": expected.contract.identity,
+        "contract_identity": expected.contract_echo,
         "policy_identity": expected.policy.identity,
         "finding_set_revision": expected.finding_set_revision,
     }
+    if expected.admitted_input is not None:
+        optional = {
+            "repository": expected.repository,
+            "pr_number": expected.pr_number,
+            "open_epoch": expected.open_epoch,
+            "attempt_sequence": expected.attempt_sequence,
+            "audited_head_sha": expected.audited_head_sha or expected.head_sha,
+        }
+        identities.update({key: value for key, value in optional.items() if key in raw})
     for key, value in identities.items():
-        if raw.get(key) != value:
+        if type(raw.get(key)) is not type(value) or raw.get(key) != value:
             return _diagnostic(expected, reviewer_provenance, f"Mismatched or missing {key}")
     verdict = raw.get("result")
     if not isinstance(verdict, str) or verdict not in {"PASS", "FINDINGS", "INCONCLUSIVE"}:

@@ -94,7 +94,7 @@ def test_prompt_identity_instructions_produce_parseable_response(mode: ReviewMod
         key, separator, value = line.strip().partition("=")
         if separator:
             payload[key] = int(value) if key == "finding_set_revision" else value
-    assert "mode" not in payload
+    assert set(payload) == set(_identity(expected))
     payload.update(result="PASS", findings=[], inconclusive_reason="OTHER")
     if mode is ReviewMode.ORDINARY_CLOSURE:
         payload.update(
@@ -359,6 +359,13 @@ def test_captured_strong_declaration_retains_canonical_correction_basis():
         audited_head_sha=payload["audited_head_sha"],
     )
     result = parse_review_result(json.dumps(payload), expected, "codex/gpt-6.1-terra")
+    truncated = dict(payload, contract_identity=payload["contract_identity"][:-1])
+    assert parse_review_result(json.dumps(truncated), expected, "codex/gpt-6.1-terra").diagnostic == "Mismatched or missing contract_identity"
+    current = expected.bind_contract_echo(expected.contract.identity)
+    assert "contract_identity=S1\n" in build_review_prompt(current)
+    replay = parse_review_result(json.dumps(dict(payload, contract_identity="S1")), current, "codex/gpt-6.1-terra")
+    assert replay == result
+    assert _review_correction_basis(current, replay) == _review_correction_basis(expected, result)
 
     basis, refusal = _review_correction_basis(expected, result)
 
@@ -416,6 +423,66 @@ def test_strong_audit_blocked_verification_cannot_grant_closure():
     assert result.inconclusive_reason == "UNSPECIFIED"
     assert result.findings == ()
     assert not result.grants_closure_evidence
+
+
+def test_strong_short_echo_is_bound_to_the_admitted_snapshot_and_invocation():
+    original = replace(_input(), repository="example/project", pr_number=6229, round_id="ab12" * 8, attempt_id="0:129", audited_head_sha="")
+    contract = replace(original.contract, adopted_identity="revision-1")
+    original = replace(original, contract=contract)
+    admitted = original.bind_contract_echo(contract.identity)
+    prompt = build_review_prompt(admitted)
+    assert "contract_identity=S129\n" in prompt
+    assert contract.identity not in prompt
+    payload = dict(_identity(original), repository="example/project", pr_number=6229, open_epoch=0, attempt_sequence=0, audited_head_sha=original.head_sha, result="PASS", findings=[])
+    legacy = json.dumps(payload)
+    assert parse_review_result(legacy, original, "codex/model").is_complete
+    assert not parse_review_result(legacy, admitted, "codex/model").is_complete
+    for invalid in (contract.identity[:-1], contract.identity[:10], "S12", "S130", None):
+        bad = json.dumps(dict(payload, contract_identity=invalid))
+        for expected in (admitted, original):
+            assert parse_review_result(bad, expected, "codex/model").diagnostic == "Mismatched or missing contract_identity"
+
+    payload["contract_identity"] = "S129"
+    answer = json.dumps(payload)
+    parsed = parse_review_result(answer, admitted, "codex/model")
+    assert parsed.is_complete and parsed.verdict == "PASS"
+    assert parsed.contract_identity == contract.identity
+    assert parsed.reviewer_provenance == "codex/model"
+    assert not parse_review_result(answer, original, "codex/model").is_complete
+    duplicate = '{"contract_identity":"S129",' + answer[1:]
+    assert not parse_review_result(duplicate, admitted, "codex/model").is_complete
+    for key in ("contract_identity", "round_id", "head_sha", "attempt_id", "policy_identity", "base_sha", "finding_set_revision"):
+        bad_payload = payload.copy()
+        del bad_payload[key]
+        assert parse_review_result(json.dumps(bad_payload), admitted, "codex/model").diagnostic == f"Mismatched or missing {key}"
+        bad_payload[key] = 6230 if key == "pr_number" else "wrong"
+        assert parse_review_result(json.dumps(bad_payload), admitted, "codex/model").diagnostic == f"Mismatched or missing {key}"
+
+    revised = replace(contract, adopted_identity="revision-2")
+    for swapped in (replace(admitted, contract=revised), replace(admitted, pr_number=6230)):
+        assert parse_review_result(answer, swapped, "codex/model").diagnostic == "Unavailable review contract binding"
+        with pytest.raises(ValueError, match="Unavailable"):
+            build_review_prompt(swapped)
+    with pytest.raises(ValueError, match="Conflicting"):
+        original.bind_contract_echo(revised.identity)
+    successor = replace(original, contract=revised, attempt_id="0:999999999", round_id="cd34" * 8).bind_contract_echo(revised.identity)
+    assert "contract_identity=S999999999\n" in build_review_prompt(successor)
+    assert not parse_review_result(answer, successor, "codex/model").is_complete
+    with pytest.raises(ValueError, match="Unavailable"):
+        replace(original, attempt_id="0:1000000000").bind_contract_echo(contract.identity)
+
+
+def test_strong_short_echo_accepts_only_required_fields_and_checks_optional_metadata():
+    original = replace(_input(), repository="example/project", pr_number=6229, round_id="ab12" * 8, attempt_id="2:129", open_epoch=2, audited_head_sha="")
+    admitted = original.bind_contract_echo(original.contract.identity)
+    payload = dict(_identity(original), contract_identity="S129", result="PASS", findings=[])
+    parsed = parse_review_result(json.dumps(payload), admitted, "codex/model")
+    assert parsed.is_complete and parsed.verdict == "PASS"
+    assert (parsed.repository, parsed.pr_number, parsed.open_epoch, parsed.attempt_sequence) == ("example/project", 6229, 2, 0)
+    assert parsed.contract_identity == original.contract.identity
+    for key, value in {"repository": "other/project", "pr_number": 6230, "open_epoch": 1, "attempt_sequence": False, "audited_head_sha": "f" * 40}.items():
+        response = json.dumps({**payload, key: value})
+        assert parse_review_result(response, admitted, "codex/model").diagnostic == f"Mismatched or missing {key}"
 
 
 def test_strong_inconclusive_reason_cannot_replace_identity_failure():

@@ -154,6 +154,8 @@ def _closure_input_unavailable_reason(closure_input: ReviewExecutionInput) -> st
         "cumulative_diff_evidence": closure_input.diff_evidence,
     }
     missing.extend(name for name, value in required_strings.items() if not value.strip())
+    if not closure_input.contract_echo:
+        missing.append("contract_identity")
     if not closure_input.contract.issue_ids:
         missing.append("issue_identities")
     for name, value in {
@@ -3117,7 +3119,7 @@ def parse_adversarial_validation_response(
                             "attempt_id": closure_input.attempt_id,
                             "head_sha": closure_input.head_sha,
                             "base_sha": closure_input.base_sha,
-                            "contract_identity": closure_input.contract.identity,
+                            "contract_identity": closure_input.contract_echo,
                             "policy_identity": closure_input.policy.identity,
                             "finding_set_revision": closure_input.finding_set_revision,
                             "repository": closure_input.repository,
@@ -3127,12 +3129,15 @@ def parse_adversarial_validation_response(
                             "audited_head_sha": closure_input.audited_head_sha,
                         }
                         contradiction = next(
-                            (key for key, value in identities.items() if key in bound_assessment and bound_assessment[key] != value),
+                            (key for key, value in identities.items() if key in bound_assessment and (type(bound_assessment[key]) is not type(value) or bound_assessment[key] != value)),
                             None,
                         )
                         if contradiction is not None:
                             result_object.closure_assessment_diagnostic = f"Closure assessment contradicts controller-owned {contradiction}"
                         else:
+                            # Only the short label must come from the reviewer.
+                            if closure_input.admitted_input is not None:
+                                del identities["contract_identity"]
                             bound_assessment.update(identities)
                             try:
                                 closure_result = parse_review_result(

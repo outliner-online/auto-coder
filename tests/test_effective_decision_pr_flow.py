@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -664,7 +665,7 @@ class Flow:
 
         supplied: list[Any] = []
 
-        def next_response(*_args: object, **_kwargs: object) -> str:
+        def next_response(prompt: str, **_kwargs: object) -> str:
             self.model_calls += 1
             raw = responses.pop(0) if len(responses) > 1 else responses[0]
             if on_review is not None:
@@ -674,7 +675,10 @@ class Flow:
             if closure is None or not supplied:
                 return raw
             payload = json.loads(raw)
+            labels = re.findall(r"^\s*contract_identity=(C[0-9]{1,9})$", prompt, re.MULTILINE)
+            assert len(labels) == 1
             payload["closure_assessment"] = {
+                "contract_identity": labels[0],
                 "result": closure.verdict or ("FINDINGS" if closure.status == "STILL_VALID" else "PASS"),
                 "findings": [],
                 "dispositions": [{"finding_id": name, "status": "OPEN" if closure.status == "STILL_VALID" else closure.status, "evidence": f"Independent exact-finding {closure.status} evidence at {self.head[:8]}"} for name in (closure.finding_id, *closure.additional_finding_ids)],
