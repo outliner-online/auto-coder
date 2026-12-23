@@ -1,6 +1,8 @@
 """Real Issue admission, private Git workspaces and publisher with controlled provider and GitHub transports."""
 
+import json
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from auto_coder.execution_trace import get_trace_collector
 from auto_coder.git_commit import git_push
 from auto_coder.implementation_slots import ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, IssueDispatchGuard
+from auto_coder.issue_job_finalizer import publication_attempt_marker
 from auto_coder.llm_backend_config import LLMBackendConfiguration
 from auto_coder.local_job_handoff import LocalJobState, LocalJobStore
 from auto_coder.util.gh_cache import GitHubClient
@@ -215,6 +218,62 @@ class LocalRoute:
         assert git(self.source, "rev-parse", "HEAD") == self.main
         assert git(self.remote, "rev-parse", "refs/tags/" + TARGET) == self.main
         assert self.engine.config.MAIN_BRANCH == "main"
+
+
+@pytest.mark.parametrize("case", ["local", "hosted", "restart", "missing", "unknown", "mismatch"])
+def test_publication_marker_follows_admitted_provider(tmp_path, monkeypatch, case):
+    route = LocalRoute(tmp_path, monkeypatch)
+    backend = route.llm_config.backends["controlled-local"]
+    local = case == "local"
+    if not local:
+        backend.backend_type = "codex-exec-cloud"
+        backend.environment_id = "synthetic"
+        backend.environment_repository = REPO
+    job = route.run(route.admit(2))
+    assert job.backend_name == "controlled-local"
+    if case == "restart":
+        route.reopen()
+        backend.backend_type = "codex"
+
+    if case in {"missing", "unknown", "mismatch"}:
+        # Fault only the first post-execution lookup. Leave admission and send gates intact.
+        inspect = IssueDispatchGuard.inspect_local_job_authority
+        observed = []
+
+        def transient(guard, identity):
+            dispatch = inspect(guard, identity)
+            if observed:
+                return dispatch
+            observed.append(dispatch)
+            if case == "missing":
+                return None
+            if case == "unknown":
+                return replace(dispatch, provider="unrecognized")
+            return replace(dispatch, provider="codex", claim_incarnation="different")
+
+        monkeypatch.setattr(IssueDispatchGuard, "inspect_local_job_authority", transient)
+
+    marker = "<!-- auto-coder:local-llm -->"
+    legacy = "<!-- auto-coder:local -->"
+    prose = "Discuss codex-exec-cloud and local-llm. <!-- auto-coder:local-note -->"
+    generated = prose + (marker + legacy + marker if case in {"hosted", "unknown", "mismatch"} else "") + " Fixes #1"
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda _: json.dumps({"body": generated}))
+    result = route.finalize(job.job_id)
+    if case in {"missing", "unknown", "mismatch"}:
+        (original,) = observed
+        assert (original.provider, original.backend_name, original.claim_incarnation) == ("codex-exec-cloud", job.backend_name, job.upstream_incarnation)
+    assert result.disposition == "published", result
+    assert route.jobs.get(job.job_id).state is LocalJobState.SETTLED
+    ((owner, repo, payload),) = route.creates
+    assert (f"{owner}/{repo}", payload["head"], payload["base"]) == (REPO, job.work_branch, "main")
+    body = payload["body"]
+    prefix = publication_attempt_marker(job.job_id) + "\n\n"
+    if local:
+        prefix += marker + "\n\n"
+    assert body.startswith(prefix + "Closes #2\n\n" + prose + " Refs #1\n\nSpecification: ")
+    assert "Specification PR: " in body
+    assert body.count(marker) == int(local)
+    assert legacy not in body
 
 
 def test_daemon_jobs_keep_distinct_sources_and_pr_bases_in_reverse_order(tmp_path, monkeypatch):

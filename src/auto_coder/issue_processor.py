@@ -1360,6 +1360,22 @@ def handle_stale_jules_issue_sessions(
     return StaleJulesIssueResult()
 
 
+def _is_local_issue_publication(job: "LocalJobRecord") -> bool:
+    """Require positive local evidence. Backend aliases can change before recovery."""
+    from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+
+    owner, repo = job.repository.split("/", 1)
+    identity = IssueAttemptIdentity(owner, repo, job.target_number, job.upstream_attempt)
+    dispatch = IssueDispatchGuard().inspect_local_job_authority(identity)
+    if dispatch is None or dispatch.admitted or dispatch.identity != identity:
+        return False
+    if (dispatch.claim_incarnation, dispatch.backend_name) != (job.upstream_incarnation, job.backend_name) or dispatch.provider_reference not in {"", job.job_id}:
+        return False
+    # Hosted execution shares the local job queue, including same-thread follow-ups.
+    provider = dispatch.provider.casefold()
+    return not job.cloud_predecessor and not job.cloud_hosted_check and provider in OrdinaryIssueAdapterComposition._LOCAL_TYPES and provider != "codex-exec-cloud"
+
+
 def _create_pr_for_issue(
     repo_name: str,
     issue_data: Dict[str, Any],
@@ -1446,6 +1462,12 @@ def _create_pr_for_issue(
                 pr_body_parts.append(llm_summary[:1000])
             pr_body = "\n\n".join(pr_body_parts)
 
+        local_marker = "<!-- auto-coder:local-llm -->"
+        local = publication_job is None or _is_local_issue_publication(publication_job)
+        if not local:
+            # Remove only recognized origin comments before normalizing closing directives.
+            pr_body = pr_body.replace(local_marker, "").replace("<!-- auto-coder:local -->", "")
+
         # Generated prose is not closure authority. Render every generated
         # closing directive as a non-closing reference, then add the sole
         # implementation owner at the outgoing publication boundary.
@@ -1453,9 +1475,7 @@ def _create_pr_for_issue(
         if managed_contract is not None:
             pr_body = f"{pr_body}\n\n{managed_contract.navigation()}"
 
-        # Inject local LLM marker so PR is unambiguously recognized as local LLM PR
-        local_marker = "<!-- auto-coder:local-llm -->"
-        if local_marker not in pr_body:
+        if local and local_marker not in pr_body:
             pr_body = f"{local_marker}\n\n{pr_body}"
         if publication_attempt:
             pr_body = f"{publication_attempt_marker(publication_attempt)}\n\n{pr_body}"
