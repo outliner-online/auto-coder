@@ -84,7 +84,12 @@ Auto-Coder supports repository-scoped partial overrides for both `llm_config.tom
 - **backend_cloud**: Cloud backend configuration for standard (non-difficult) tasks
     [backends.codex-cloud-luna]
   - Purpose: Automatically delegates difficult issues to high-scoring cloud coding agents (like Claude Routine or Jules)
-  - Trigger: When an issue has the `difficult` label, the system skips Jules mode and delegates directly to `backend_with_high_score_cloud`
+  - Trigger: When an automatically scheduled issue has the `difficult` label, the system skips Jules mode and delegates directly to `backend_with_high_score_cloud`
+  - Independent difficult operator retries require a selected and enabled
+    `codex-exec-cloud` backend with its own repository-scoped `environment_id`.
+    A configured high-score Cloud assignment limits the eligible aliases.
+    Ordinary local fallback is unavailable for difficult retries.
+    See [explicit implementation retry](explicit-implementation-retry-production-activation.md).
   - Configuration section: `[backend_with_high_score_cloud]` in the TOML config file
   - Example:
     ```toml

@@ -10,13 +10,13 @@ import time
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, Optional
 
 import click
 
 from .automation_config import AutomationConfig
 from .backend_manager import BackendManager
-from .llm_backend_config import get_llm_config
+from .llm_backend_config import BACKEND_DEFINITIONS, LLMBackendConfiguration, get_llm_config
 
 # Backend client modules are imported lazily inside their factory functions.
 # Importing them eagerly pulls in heavy optional dependencies (e.g. aider and
@@ -306,52 +306,13 @@ def check_backend_prerequisites(backends: list[str]) -> None:
                 raise click.ClickException(f"Unsupported backend specified: {backend_name}. " f"Either use a known backend type (codex, antigravity, qwen, auggie, claude, claude-routine, codex-cloud, codex-exec-cloud, muse, aider, opencode) " f"or configure backend_type in llm_config.toml")
 
 
-def build_backend_manager(
-    selected_backends: list[str],
-    primary_backend: str,
-    models: dict[str, str],
-    use_noedit_options: bool = False,
-    capture_codex_final_message: bool = False,
-    automatic_session_resume: bool = True,
-) -> BackendManager:
-    # Handle legacy "gemini" backend name translation
-    selected_backends = ["antigravity" if b == "gemini" else b for b in selected_backends]
-    if primary_backend == "gemini":
-        primary_backend = "antigravity"
+@dataclass(frozen=True)
+class _ClientFactories:
+    config: LLMBackendConfiguration
+    use_noedit_options: bool
+    capture_codex_final_message: bool
 
-    """Construct BackendManager with per-backend model selection.
-
-    models: mapping backend -> model_name (all backends respect this configuration).
-    use_noedit_options: If True, use options_for_noedit instead of options for clients.
-    capture_codex_final_message: Use Codex's dedicated final-message output for
-        structured review responses in either execution mode.
-    automatic_session_resume: Continue the last implementation session when the
-        same backend is used consecutively.
-    """
-    config = get_llm_config()
-
-    # Get API keys and base URLs from configuration
-    gemini_config = config.get_backend_config("antigravity")
-
-    effective_gemini_api_key = gemini_config.api_key if gemini_config else None
-
-    def _gm() -> str:
-        return models.get("antigravity", "gemini-2.5-pro")
-
-    def _qm() -> str:
-        return models.get("qwen", "qwen3-coder-plus")
-
-    def _am() -> str:
-        return models.get("auggie", "GPT-5")
-
-    def _cm() -> str:
-        return models.get("claude", "sonnet")
-
-    def _aiderm() -> str:
-        return models.get("aider", "aider")
-
-    # Create factory functions that support both direct backend names and aliases
-    def _create_qwen_client(backend_name: str):
+    def qwen(self, backend_name: str):
         """Create a QwenClient with options from config."""
         from .qwen_client import QwenClient
 
@@ -361,13 +322,13 @@ def build_backend_manager(
             preserve_existing_env=False,
         )
 
-    def _create_gemini_client(backend_name: str):
+    def gemini(self, backend_name: str):
         """Create a GeminiClient."""
         from .gemini_client import GeminiClient
 
         return GeminiClient(backend_name=backend_name)
 
-    def _create_claude_client(backend_name: str):
+    def claude(self, backend_name: str):
         """Create a ClaudeClient with optional configuration for aliases."""
         from .claude_client import ClaudeClient
 
@@ -375,31 +336,31 @@ def build_backend_manager(
             backend_name=backend_name,
         )
 
-    def _create_auggie_client(backend_name: str):
+    def auggie(self, backend_name: str):
         """Create an AuggieClient."""
         from .auggie_client import AuggieClient
 
         return AuggieClient(backend_name=backend_name)
 
-    def _create_muse_client(backend_name: str, use_noedit_options: bool = use_noedit_options):
+    def muse(self, backend_name: str):
         """Create a MuseClient lazily."""
         from .muse_client import MuseClient
 
-        return MuseClient(backend_name=backend_name, use_noedit_options=use_noedit_options)
+        return MuseClient(backend_name=backend_name, use_noedit_options=self.use_noedit_options)
 
-    def _create_codex_client(backend_name: str):
+    def codex(self, backend_name: str):
         """Create a CodexClient with optional configuration for aliases."""
         from .codex_client import CodexClient
 
-        backend_config = config.get_backend_config(backend_name)
-        if capture_codex_final_message:
+        backend_config = self.config.get_backend_config(backend_name)
+        if self.capture_codex_final_message:
             return CodexClient(
                 backend_name=backend_name,
                 api_key=backend_config.api_key if backend_config else None,
                 base_url=backend_config.base_url if backend_config else None,
                 openai_api_key=backend_config.openai_api_key if backend_config else None,
                 openai_base_url=backend_config.openai_base_url if backend_config else None,
-                use_noedit_options=use_noedit_options,
+                use_noedit_options=self.use_noedit_options,
                 capture_final_message=True,
             )
         return CodexClient(
@@ -408,90 +369,92 @@ def build_backend_manager(
             base_url=backend_config.base_url if backend_config else None,
             openai_api_key=backend_config.openai_api_key if backend_config else None,
             openai_base_url=backend_config.openai_base_url if backend_config else None,
-            use_noedit_options=use_noedit_options,
+            use_noedit_options=self.use_noedit_options,
         )
 
-    def _create_codex_exec_cloud_client(backend_name: str):
+    def codex_exec_cloud(self, backend_name: str):
         from .codex_exec_cloud_client import CodexExecCloudClient
 
-        return CodexExecCloudClient(backend_name=backend_name, use_noedit_options=use_noedit_options)
+        return CodexExecCloudClient(backend_name=backend_name, use_noedit_options=self.use_noedit_options)
 
-    def _create_codex_mcp_client(backend_name: str):
+    def codex_mcp(self, backend_name: str):
         """Create a CodexMCPClient."""
         from .codex_mcp_client import CodexMCPClient
 
         return CodexMCPClient(backend_name=backend_name)
 
-    def _create_aider_client(backend_name: str):
+    def aider(self, backend_name: str):
         """Create an AiderClient."""
         from .aider_client import AiderClient
 
-        backend_config = config.get_backend_config(backend_name)
+        backend_config = self.config.get_backend_config(backend_name)
         return AiderClient(
             backend_name=backend_name,
             api_key=backend_config.api_key if backend_config else None,
             base_url=backend_config.base_url if backend_config else None,
             openai_api_key=backend_config.openai_api_key if backend_config else None,
             openai_base_url=backend_config.openai_base_url if backend_config else None,
-            use_noedit_options=use_noedit_options,
+            use_noedit_options=self.use_noedit_options,
         )
 
-    def _create_opencode_client(backend_name: str, use_noedit_options: bool = use_noedit_options):
+    def opencode(self, backend_name: str):
         """Create an OpenCodeClient lazily."""
         from .opencode_client import OpenCodeClient
 
-        return OpenCodeClient(backend_name=backend_name, use_noedit_options=use_noedit_options)
+        return OpenCodeClient(backend_name=backend_name, use_noedit_options=self.use_noedit_options)
 
-    def _create_claude_routine_client(backend_name: str, use_noedit_options: bool = False) -> Any:
+    def claude_routine(self, backend_name: str) -> Any:
         """Create a ClaudeRoutineClient."""
         from .claude_routine_client import ClaudeRoutineClient
 
         return ClaudeRoutineClient(backend_name=backend_name)
 
-    def _create_codex_cloud_client(backend_name: str, use_noedit_options: bool = False) -> Any:
+    def codex_cloud(self, backend_name: str) -> Any:
         """Create a CodexCloudClient."""
         from .codex_cloud_client import CodexCloudClient
 
         return CodexCloudClient(backend_name=backend_name)
 
-    # Mapping of backend types to factory functions
-    backend_type_factories: Dict[str, Callable[..., Any]] = {
-        "qwen": _create_qwen_client,
-        "antigravity": _create_gemini_client,
-        "claude": _create_claude_client,
-        "auggie": _create_auggie_client,
-        "muse": _create_muse_client,
-        "codex": _create_codex_client,
-        "codex-exec-cloud": _create_codex_exec_cloud_client,
-        "codex-mcp": _create_codex_mcp_client,
-        "aider": _create_aider_client,
-        "claude-routine": _create_claude_routine_client,
-        "codex-cloud": _create_codex_cloud_client,
-        "opencode": _create_opencode_client,
-    }
 
-    # Build factory dictionary with support for aliases
+def build_backend_manager(
+    selected_backends: list[str],
+    primary_backend: str,
+    models: dict[str, str],
+    use_noedit_options: bool = False,
+    capture_codex_final_message: bool = False,
+    automatic_session_resume: bool = True,
+) -> BackendManager:
+    """Construct BackendManager with per-backend model selection.
+
+    models: mapping backend -> model_name (all backends respect this configuration).
+    use_noedit_options: If True, use options_for_noedit instead of options for clients.
+    capture_codex_final_message: Use Codex's dedicated final-message output for
+        structured review responses in either execution mode.
+    automatic_session_resume: Continue the last implementation session when the
+        same backend is used consecutively.
+    """
+    # Handle legacy "gemini" backend name translation
+    selected_backends = ["antigravity" if b == "gemini" else b for b in selected_backends]
+    if primary_backend == "gemini":
+        primary_backend = "antigravity"
+
+    config = get_llm_config()
+
+    clients = _ClientFactories(config, use_noedit_options, capture_codex_final_message)
     selected_factories: Dict[str, Callable[[], Any]] = {}
     for backend_name in selected_backends:
-        if backend_name in backend_type_factories:
-            selected_factories[backend_name] = cast(Callable[[], Any], partial(backend_type_factories[backend_name], backend_name))
-        else:
+        definition = BACKEND_DEFINITIONS.get(backend_name)
+        if definition is None:
             backend_config = config.get_backend_config(backend_name)
-            if backend_config:
-                backend_type = backend_config.backend_type
-                if not backend_type:
-                    raise click.ClickException(f"Backend '{backend_name}' does not have a 'backend_type' specified in configuration")
-
-                # Check if the backend type has a factory
-                if backend_type not in backend_type_factories:
-                    raise click.ClickException(f"Backend type '{backend_type}' (for alias '{backend_name}') is not supported")
-
-                # Create factory for this alias
-                factory_func = backend_type_factories[backend_type]
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(factory_func, backend_name))
-            else:
-                # Fallback or error if config missing?
+            if not backend_config:
                 raise click.ClickException(f"Backend '{backend_name}' not found in configuration")
+            backend_type = backend_config.backend_type
+            if not backend_type:
+                raise click.ClickException(f"Backend '{backend_name}' does not have a 'backend_type' specified in configuration")
+            definition = BACKEND_DEFINITIONS.get(backend_type)
+            if definition is None:
+                raise click.ClickException(f"Backend type '{backend_type}' (for alias '{backend_name}') is not supported")
+        selected_factories[backend_name] = partial(definition.factory, clients, backend_name)
 
     # Create default client
     if primary_backend not in selected_factories:

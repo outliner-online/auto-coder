@@ -482,3 +482,16 @@ with a CLI availability reason means the worker stopped before submitting
 that candidate. Check the next handoff for the selected backend. A hosted
 job ID records queue acceptance. Cloud thread observation and the completed
 turn have separate receipts.
+
+For ordinary and difficult operator retries, follow `issue.manual-retry`
+by request and attempt. Inspect `issue.dispatch-route` for the operator
+route or `provider_unavailable`, then `issue.dispatch.local-job` for the
+job ID. Check `issue.local-completion` separately. A completed job can
+still have pending publication while an earlier attempt owns the role.
+
+For mixed ordinary pools, the handoff identifies the selected alias after
+local configuration validation. A rejected alias has no job or receipt.
+Check the operator result for `provider_not_started` on a confirmed hosted
+launch refusal or `provider_unknown` when the provider effect is unresolved.
+The failed completion stage describes the operator invocation.
+Do not interpret missing Cloud thread evidence as permission to resend.

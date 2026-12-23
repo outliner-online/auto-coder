@@ -23,12 +23,12 @@ from .implementation_ownership import (
     evaluate_implementation_start,
 )
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, SuccessorGuard
-from .issue_dispatch import DispatchOutcome
+from .issue_dispatch import DispatchOutcome, IssueAttemptIdentity
 from .issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposition, IssueRetryOrigin
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore, RetryRequestConflict
 from .local_job_handoff import LocalJobRecord, LocalJobStore
 from .logger_config import get_logger
-from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts, bind_execution_adoption
+from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts, SupervisedRetry, bind_execution_adoption
 
 logger = get_logger(__name__)
 
@@ -106,7 +106,18 @@ class IssueImplementationService:
             already_owned = False
 
             predecessor = None
-            if request.adoption_id and not inherited_execution:
+            # A new supervised operator job owns a private checkout. Keep cross-generation
+            # replacement and stopped-thread continuation on their existing protocols.
+            from .stale_jules_recovery import is_recovery_request_id
+
+            key = request.retry_request_id
+            if request.manual_retry and key and (key.startswith("specification-successor-") or is_recovery_request_id(key)):
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.actions = ["Automatic request cannot authorize a manual retry"]
+                return result
+            operator = bool(request.manual_retry and request.explicit_only and request.adoption_id and key and not key.startswith("cloud-followup-") and self._local_jobs is not None and not inherited_execution)
+            independent = operator and self._slots.implementation_generation(owner) == generation
+            if request.adoption_id and not inherited_execution and not independent:
                 try:
                     contracts = ManagedImplementationContracts(ports.reconciliation_client or ports.github_client)
                     if len(contracts.work.history(request.repository, owner.number)) > 1:
@@ -139,6 +150,7 @@ class IssueImplementationService:
                         IssueRetryOrigin.MANUAL,
                         github_client=ports.github_client,
                         bypass_capacity=request.explicit_only,
+                        independent=independent,
                     )
                     if admission.disposition is IssueRetryDisposition.FAILED:
                         result.error = f"Cannot acquire durable Issue retry authority: {admission.reason}"
@@ -188,6 +200,16 @@ class IssueImplementationService:
                 finished_retry = retry_authority is not None and execution_id not in self._slots.active_execution_ids(owner)
                 try:
                     contracts = ManagedImplementationContracts(ports.reconciliation_client or ports.github_client)
+                    if independent and retry_authority and self._local_jobs:
+                        repo_owner, repo_short_name = request.repository.split("/", 1)
+                        identity = IssueAttemptIdentity(repo_owner, repo_short_name, owner.number, retry_authority.attempt_id)
+                        transfer = contracts.dispatch_guard.inspect_local_job_authority(identity)
+                        if transfer and not transfer.admitted:
+                            # Replay does not own cleanup of the transferred execution.
+                            finished_retry = True
+                            result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                            result.actions = [f"Retry {retry_authority.request_id} already transferred to a durable local job"]
+                            return result
                     if finished_retry:
                         assert retry_authority is not None
                         receipt = contracts.retained_retry(retry_authority)
@@ -217,7 +239,12 @@ class IssueImplementationService:
                     result.cloud_submission_not_started = not finished_retry
                     result.refill_retry_required = True
                     return result
-                with bind_execution_adoption(adopted):
+                scope = None
+                if predecessor and retry_authority and not request.manual_retry:
+                    scope = SupervisedRetry(retry_authority, self._routing)
+                elif operator and not predecessor and retry_authority and retry_authority.request_id == key and adopted.adoption_id == request.adoption_id:
+                    scope = SupervisedRetry(retry_authority, self._routing, manual=True)
+                with bind_execution_adoption(adopted, supervised_retry=scope):
                     result = ports.dispatch(retry_authority)
                 if retry_authority is not None:
                     result.actions.insert(0, f"Retry accepted for issue #{request.target_number}: request={retry_authority.request_id} attempt={retry_authority.attempt_id} phase=owned")
@@ -234,7 +261,7 @@ class IssueImplementationService:
                     self._slots.finish_execution(owner, execution_id)
                 # A rejected retry proves nothing about its predecessor's generation.
                 blocked_retry = retry_authority is not None and result.dispatch_result is not None and result.dispatch_result.publication_blocked
-                if result.cloud_submission_not_started is True and not blocked_retry:
+                if result.cloud_submission_not_started is True and not blocked_retry and not independent:
                     self._routing.record_implementation_not_started(request.repository, request.target_number, generation, result.error or "all dispatch candidates confirmed not started", successor=retry_authority if predecessor else None)
                     if ports.record_not_started is not None:
                         ports.record_not_started(generation, result.error)

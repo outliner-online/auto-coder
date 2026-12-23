@@ -1152,6 +1152,8 @@ def _process_issue_high_score_cloud(
     manual_retry: bool = False,
     retry_authority: Optional[ImplementationRetryRequest] = None,
     dispatch_observer: Optional[Callable[[IssueDispatchExecution], None]] = None,
+    local_job_store: Optional["LocalJobStore"] = None,
+    implementation_execution_id: str = "",
 ) -> List[str]:
     """Process an issue using the backend_with_high_score_cloud configuration with failover support.
 
@@ -1183,7 +1185,6 @@ def _process_issue_high_score_cloud(
     if candidates:
         from .quota_selector import rank_high_score_backends_by_quota
 
-        candidates = [name for name in candidates if llm_config.resolve_backend_type(name) in {"codex-cloud", "claude-routine"}]
         candidates = rank_high_score_backends_by_quota(candidates, llm_config)
         if not candidates:
             raise CloudSubmissionNotStartedError("No configured high-score Cloud backend is eligible to submit work")
@@ -1197,6 +1198,9 @@ def _process_issue_high_score_cloud(
             candidates,
             label_context=label_context,
             implementation_slots=implementation_slots,
+            local_job_store=local_job_store,
+            implementation_execution_id=implementation_execution_id,
+            require_supervised=True,
             retry_authority=retry_authority,
         )
         if dispatch_observer is not None:
@@ -1284,6 +1288,43 @@ def _process_issue_high_score_cloud(
     )
 
 
+def operator_issue_candidates(repo_name: str, issue_number: int, *, difficult: bool) -> List[str]:
+    """Use only configured capacity. A difficult retry needs a scoped Cloud worker."""
+    from .llm_backend_config import get_llm_config
+    from .quota_selector import rank_high_score_backends_by_quota
+
+    config = get_llm_config(repo_name=repo_name)
+    assignment = config.get_backend_with_high_score_cloud() if difficult else None
+    if difficult and config.backend_with_high_score_cloud_order:
+        groups = [[name] for name in config.backend_with_high_score_cloud_order]
+    elif assignment:
+        groups = [[assignment.name]]
+    else:
+        groups = config.get_ordinary_priority_groups()
+    ranked = rank_high_score_backends_by_quota(groups, config)
+    private = []
+    has_hosted = False
+    for name in ranked:
+        provider = config.resolve_backend_type(name)
+        backend = config.get_backend_config(name)
+        if not backend or not backend.enabled:
+            continue
+        if provider == "codex-exec-cloud":
+            has_hosted = True
+            # Refuse locally before offering any job. Once offered, even a
+            # missing thread receipt cannot prove it is safe to switch.
+            if backend.supports_cloud_exec_options() and backend.environment_repository == repo_name and isinstance(backend.environment_id, str) and backend.environment_id and backend.environment_id.strip() == backend.environment_id:
+                private.append(name)
+        elif not difficult and provider in OrdinaryIssueAdapterComposition._LOCAL_TYPES:
+            private.append(name)
+    if difficult or has_hosted:
+        return private[:1]
+
+    # Legacy remote senders require the exclusive role before invocation.
+    role = WorkflowPrBindingRepository(repo_name).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repo_name)
+    return ranked if role.disposition == WorkflowBindingDisposition.NOT_FOUND else private
+
+
 def _ordinary_issue_candidates(repo_name: str, cloud_mode: bool = False) -> List[str]:
     """Return the repository-scoped unified ordinary selector in ranked order.
 
@@ -1332,6 +1373,7 @@ def _dispatch_issue_candidates(
     retry_authority: Optional[ImplementationRetryRequest] = None,
     local_job_store: Optional["LocalJobStore"] = None,
     implementation_execution_id: str = "",
+    require_supervised: bool = False,
 ) -> IssueDispatchExecution:
     """Dispatch one ranked ordinary sequence through the adapter composition."""
     from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
@@ -1342,7 +1384,10 @@ def _dispatch_issue_candidates(
     authorize_new_attempt = False
     if retry_authority is not None:
         try:
-            retry_authority = _durable_retry_authority(repo_name, issue_number, retry_authority)
+            retained_retry = _durable_retry_authority(repo_name, issue_number, retry_authority)
+            if require_supervised and retained_retry != retry_authority:
+                raise ValueError("Supplied retry differs from the durable request")
+            retry_authority = retained_retry
         except ValueError as exc:
             diagnostic = f"Deferred retry dispatch for issue #{issue_number}: {exc}"
             return IssueDispatchExecution(
@@ -1408,6 +1453,7 @@ def _dispatch_issue_candidates(
             retry_authority=retry_authority,
             local_job_store=local_job_store,
             implementation_execution_id=implementation_execution_id,
+            require_supervised=require_supervised,
             specification_pair=specification_pair,
         )
     )

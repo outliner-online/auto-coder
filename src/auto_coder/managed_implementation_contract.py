@@ -27,7 +27,16 @@ class ManagedContractUnavailable(ValueError):
     """Managed implementation work must wait for its complete, attributable specification."""
 
 
-_execution_adoption: ContextVar[AdoptedRevision | None] = ContextVar("implementation_execution_adoption", default=None)
+@dataclass(frozen=True)
+class SupervisedRetry:
+    """Request scoped to a validated automatic successor or explicit operator dispatch."""
+
+    authority: ImplementationRetryRequest
+    routing: IssueStageRoutingStore
+    manual: bool = False
+
+
+_execution_adoption: ContextVar[tuple[AdoptedRevision | None, SupervisedRetry | None]] = ContextVar("implementation_execution_adoption", default=(None, None))
 _verified_artifacts: ContextVar[dict[tuple[int, AdoptedRevision], tuple[object, SpecificationArtifactSuccess]] | None] = ContextVar("ordinary_verified_implementation_artifacts", default=None)
 
 
@@ -46,13 +55,34 @@ def reuse_verified_implementation_artifacts() -> Iterator[None]:
 
 
 @contextmanager
-def bind_execution_adoption(adopted: AdoptedRevision | None) -> Iterator[None]:
+def bind_execution_adoption(adopted: AdoptedRevision | None, *, supervised_retry: SupervisedRetry | None = None) -> Iterator[None]:
     """Fence nested provider admissions against the actual enclosing execution's durable decision."""
-    token = _execution_adoption.set(adopted)
+    token = _execution_adoption.set((adopted, supervised_retry))
     try:
         yield
     finally:
         _execution_adoption.reset(token)
+
+
+def is_operator_dispatch(retry: ImplementationRetryRequest | None) -> bool:
+    """Only the enclosing implementation service can designate an operator retry."""
+    _, scope = _execution_adoption.get()
+    return scope is not None and scope.manual and scope.authority == retry
+
+
+def owns_supervised_retry(adoption: AdoptedRevision, retry: ImplementationRetryRequest | None, slots: ImplementationSlotRepository | None, execution_id: str) -> bool:
+    """Match the enclosing service decision and the still-active retry lease."""
+    admitted, scope = _execution_adoption.get()
+    if retry is None:
+        return scope is None
+    if admitted != adoption or scope is None or scope.authority != retry or not slots:
+        return False
+    if retry.repository != adoption.repository or retry.target_number != adoption.issue_number or not execution_id:
+        return False
+    if retry.status != "owned" or retry.confirmed_unstarted or retry.ownership_reference != execution_id or scope.routing.retry_request(retry.request_id) != retry:
+        return False
+    owner = ImplementationOwner("issue", adoption.issue_number)
+    return slots.repo_name == adoption.repository and slots.current_execution_id(owner) == execution_id and slots.retry_acquisition_reference(owner, retry.request_id, retry.attempt_id, retry.generation) == execution_id
 
 
 @contextmanager
@@ -358,7 +388,7 @@ class ManagedImplementationContracts:
     ) -> ManagedImplementationContract:
         """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
         self._require_family(repository, issue_number, adoption=expected_adoption_id, recovery=recovery)
-        admitted = _execution_adoption.get()
+        admitted, _ = _execution_adoption.get()
         if admitted:
             if (admitted.repository.casefold(), admitted.issue_number) != (repository.casefold(), issue_number) or expected_adoption_id not in (None, admitted.adoption_id):
                 raise ManagedContractUnavailable("The provider attempt does not match the enclosing work's admitted specification")

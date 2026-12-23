@@ -33,6 +33,20 @@ timeout = 1800
 # model = "..."                     # Optional model supported by Cloud
 ```
 
+For fresh managed Issues labeled `difficult`, list the alias in the
+high-score Cloud pool. This selection is independent of the ordinary order.
+
+```toml
+[backend_with_high_score_cloud]
+order = ["hosted"]
+```
+
+The alias needs an enabled backend and an explicit environment in the
+repository override below. Quota ranking still applies. Without an eligible
+candidate, the configured pool defers before submission. A selected native
+alias uses the supervised Issue job and its active execution. Queue acceptance
+alone does not establish a Cloud start. This selection grants no retry authority.
+
 For Issue implementations, the worker re-reads the durable job after the
 provider-entry checkpoint. Only the entry flag may differ from the authorized
 workspace record. The Cloud client checks the resulting job, execution owner,
@@ -75,6 +89,13 @@ leaves that candidate unsubmitted. The existing dispatch guard can then
 try the next eligible configuration for the same logical attempt. With
 only the unsupported legacy route, work defers. Configure
 `codex-exec-cloud` and its repository environment for the hosted route.
+
+For a difficult Issue, the automatic replacement uses the configured
+high-score pool. The implementation service checks the settled predecessor
+and binds the owned successor request to the new adoption. The supervised
+adapter rechecks the durable request and exact active execution before
+transferring the job. A manual request or a matching request name alone
+cannot authorize this transfer.
 
 A new hosted job starts in its own workspace and requests a fresh thread.
 The old result stays bound to its original adoption. A failed help check
@@ -277,6 +298,12 @@ edit tree. Patch sessions can alternate read-only and editable turns under the s
 retained session checks. Dedicated sandboxed-review eligibility remains unchanged.
 
 ## Early thread receipts
+
+For an [explicit Issue retry](explicit-implementation-retry-production-activation.md#reading-the-operator-result),
+a confirmed prelaunch refusal requires separate supervisor evidence.
+An unobserved receipt alone leaves the remote effect unknown. A wrapper
+exit code cannot establish remote rejection. The worker preserves any
+observed thread identity even when the command fails.
 
 A complete `thread.started` JSONL line on the actual CLI stdout is observed
 while the child is still running. A canonical nonzero UUID is durably recorded

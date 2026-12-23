@@ -67,6 +67,10 @@ class AutoCoderTimeoutError(RuntimeError):
     pass
 
 
+class ProviderLaunchRefused(RuntimeError):
+    """The supervisor positively observed that the provider executable never started."""
+
+
 class LocalWriterSettlementError(RuntimeError):
     """A local turn ended without definitive settlement of its owned writers."""
 

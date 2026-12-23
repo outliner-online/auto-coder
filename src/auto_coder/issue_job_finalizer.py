@@ -29,7 +29,7 @@ from .local_job_handoff import (
     default_local_job_db_path,
 )
 from .specification_repository import SpecificationPairStore, specification_pair_identity
-from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 if TYPE_CHECKING:
     from .managed_implementation_contract import ManagedImplementationContract
@@ -483,65 +483,8 @@ class IssueJobFinalizer:
             return self._publish_branch(claim, workspace, commit_sha, manifest, managed_contract, owner)
         return self._associate_pr(claim, manifest, managed_contract, owner, recovered_pr, recovery)
 
-    def _publish_branch(self, claim: LocalJobClaim, workspace: Path, commit_sha: str, manifest: Mapping[str, object], managed_contract: Optional[ManagedImplementationContract], owner: ImplementationOwner) -> IssuePublicationResult:
+    def _reserve_publication(self, claim: LocalJobClaim) -> WorkflowBindingResult | IssuePublicationResult:
         record = claim.record
-        job_id = record.job_id
-        if record.explicit_destination:
-            parents = self._git(workspace, "show", "-s", "--format=%P", commit_sha)
-            if parents.returncode or parents.stdout.strip() != record.source_commit:
-                return self._pending(claim, "publication_head", "Work head is not the direct child of the retained Issue source", "indeterminate")
-        remote = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
-        remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.strip() else ""
-        if remote.returncode != 0:
-            return self._pending(claim, "publication_head", remote.stderr or "remote branch lookup unavailable", "indeterminate")
-        if remote_sha and remote_sha != commit_sha:
-            return self._head_conflict(claim)
-        if remote_sha != commit_sha:
-            if record.explicit_destination:
-                # A PR can outlive its deleted work ref. Recreating it would
-                # attach this job's changes to an unverified publication.
-                try:
-                    existing = self._lookup_pr(record.repository, record.work_branch)
-                except Exception as exc:
-                    return self._pending(claim, "publication_head", f"PR lookup unavailable before push: {exc}", "indeterminate")
-                if existing is not None:
-                    reason = self._base_diagnostic(existing, record) or "Existing PR owns the missing work branch"
-                    return self._pending(claim, "publication_head", reason, "indeterminate")
-            if self._followup_source_changed(record):
-                return IssuePublicationResult(job_id, "pending", diagnostic="Cloud follow-up source changed or unavailable")
-            IssueJobWorkspaceProducer.require_live_target(record)
-            if not self._store.record_effect(claim, "push", "pending", commit_sha):
-                return IssuePublicationResult(job_id, "pending", diagnostic="Cannot checkpoint a new push for the missing work branch")
-            # An all-zero lease requires the work ref to remain absent. Even an
-            # ancestor appearing after ls-remote cannot be extended by this job.
-            pushed = git_push(cwd=str(workspace), remote="origin", branch=record.work_branch, commit_message=f"Auto-Coder: Address issue #{record.target_number}", expected_remote_sha="0" * len(commit_sha) if record.explicit_destination else None, recover_on_failure=False)
-            if not pushed.success:
-                observed = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
-                if observed.returncode == 0 and observed.stdout.strip() and observed.stdout.split()[0] != commit_sha:
-                    return self._head_conflict(claim)
-                return self._pending(claim, "push", pushed.stderr or "push failed", "indeterminate")
-            confirmed = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
-            confirmed_sha = confirmed.stdout.split()[0] if confirmed.returncode == 0 and confirmed.stdout.strip() else ""
-            if confirmed.returncode != 0 or confirmed_sha != commit_sha:
-                return self._pending(claim, "push", "push could not be authoritatively confirmed", "indeterminate")
-        if not self._store.record_effect(claim, "push", "completed", commit_sha):
-            return IssuePublicationResult(job_id, "pending", diagnostic="push checkpoint failed")
-
-        return self._associate_pr(claim, manifest, managed_contract, owner)
-
-    def _head_conflict(self, claim: LocalJobClaim) -> IssuePublicationResult:
-        diagnostic = "Remote work branch has a different exact head; explicit authenticated recovery is required"
-        self._store.record_effect(claim, "publication_head", "indeterminate", diagnostic)
-        return IssuePublicationResult(claim.record.job_id, "pending", diagnostic=diagnostic, pending_reason=PublicationPendingReason.REMOTE_HEAD_CONFLICT)
-
-    def _associate_pr(
-        self, claim: LocalJobClaim, manifest: Mapping[str, object], managed_contract: Optional[ManagedImplementationContract], owner: ImplementationOwner, recovered_pr: Optional[Mapping[str, object]] = None, recovery: Optional[IssuePublicationRecovery] = None
-    ) -> IssuePublicationResult:
-        from .managed_implementation_handoff import retain_product_role
-
-        record = claim.record
-        job_id = record.job_id
-
         # Reserve the role before the GitHub effect.  The job identity is the
         # immutable publication attempt, so replay and concurrent finalizers
         # converge on this same reservation rather than creating another PR.
@@ -571,6 +514,90 @@ class IssueJobFinalizer:
             return self._pending(claim, "pr_binding", str(exc), "indeterminate")
         if reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or reservation.binding is None:
             return self._pending(claim, "pr_binding", reservation.diagnostic or "implementation PR role could not be reserved", "indeterminate")
+
+        return reservation
+
+    def _publish_branch(self, claim: LocalJobClaim, workspace: Path, commit_sha: str, manifest: Mapping[str, object], managed_contract: Optional[ManagedImplementationContract], owner: ImplementationOwner) -> IssuePublicationResult:
+        record = claim.record
+        job_id = record.job_id
+        private_retry = bool(re.fullmatch(r"[0-9a-f]{32}", record.upstream_attempt) and not record.cloud_predecessor)
+        reserved_binding = None
+        if private_retry:
+            if record.work_branch != f"issue-{record.target_number}-attempt-{record.upstream_attempt}" or record.work_branch == record.implementation_target_branch:
+                return self._head_conflict(claim)
+            reservation = self._reserve_publication(claim)
+            if isinstance(reservation, IssuePublicationResult):
+                return reservation
+            reserved_binding = reservation.binding
+        if record.explicit_destination:
+            parents = self._git(workspace, "show", "-s", "--format=%P", commit_sha)
+            if parents.returncode or parents.stdout.strip() != record.source_commit:
+                return self._pending(claim, "publication_head", "Work head is not the direct child of the retained Issue source", "indeterminate")
+        remote = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
+        remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.strip() else ""
+        if remote.returncode != 0:
+            return self._pending(claim, "publication_head", remote.stderr or "remote branch lookup unavailable", "indeterminate")
+        if private_retry and remote_sha:
+            push = self._store.get_effect_strict(job_id, record.execution_incarnation, "push")
+            if not push or push.evidence != commit_sha or push.state not in {"pending", "completed", "indeterminate"}:
+                return self._head_conflict(claim)
+        if remote_sha and remote_sha != commit_sha:
+            return self._head_conflict(claim)
+        if remote_sha != commit_sha:
+            if record.explicit_destination or private_retry:
+                # A PR can outlive its deleted work ref. Recreating it would
+                # attach this job's changes to an unverified publication.
+                try:
+                    existing = self._lookup_pr(record.repository, record.work_branch)
+                except Exception as exc:
+                    return self._pending(claim, "publication_head", f"PR lookup unavailable before push: {exc}", "indeterminate")
+                if existing is not None:
+                    reason = self._base_diagnostic(existing, record) or "Existing PR owns the missing work branch"
+                    return self._pending(claim, "publication_head", reason, "indeterminate")
+            if self._followup_source_changed(record):
+                return IssuePublicationResult(job_id, "pending", diagnostic="Cloud follow-up source changed or unavailable")
+            IssueJobWorkspaceProducer.require_live_target(record)
+            if private_retry:
+                current = self._binding_store(record.repository).get_active(record.target_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=record.repository)
+                if current.disposition != WorkflowBindingDisposition.RESERVED or current.binding != reserved_binding:
+                    return self._pending(claim, "pr_binding", "Publication ownership changed before branch creation")
+            if not self._store.record_effect(claim, "push", "pending", commit_sha):
+                return IssuePublicationResult(job_id, "pending", diagnostic="Cannot checkpoint a new push for the missing work branch")
+            # An all-zero lease requires the work ref to remain absent. Even an
+            # ancestor appearing after ls-remote cannot be extended by this job.
+            pushed = git_push(cwd=str(workspace), remote="origin", branch=record.work_branch, commit_message=f"Auto-Coder: Address issue #{record.target_number}", expected_remote_sha="0" * len(commit_sha) if record.explicit_destination or private_retry else None, recover_on_failure=False)
+            if not pushed.success:
+                observed = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
+                if observed.returncode == 0 and observed.stdout.strip() and observed.stdout.split()[0] != commit_sha:
+                    return self._head_conflict(claim)
+                return self._pending(claim, "push", pushed.stderr or "push failed", "indeterminate")
+            confirmed = self._git(workspace, "ls-remote", "--heads", "origin", f"refs/heads/{record.work_branch}")
+            confirmed_sha = confirmed.stdout.split()[0] if confirmed.returncode == 0 and confirmed.stdout.strip() else ""
+            if confirmed.returncode != 0 or confirmed_sha != commit_sha:
+                return self._pending(claim, "push", "push could not be authoritatively confirmed", "indeterminate")
+        if not self._store.record_effect(claim, "push", "completed", commit_sha):
+            return IssuePublicationResult(job_id, "pending", diagnostic="push checkpoint failed")
+
+        return self._associate_pr(claim, manifest, managed_contract, owner)
+
+    def _head_conflict(self, claim: LocalJobClaim) -> IssuePublicationResult:
+        diagnostic = "Remote work branch has a different exact head; explicit authenticated recovery is required"
+        self._store.record_effect(claim, "publication_head", "indeterminate", diagnostic)
+        return IssuePublicationResult(claim.record.job_id, "pending", diagnostic=diagnostic, pending_reason=PublicationPendingReason.REMOTE_HEAD_CONFLICT)
+
+    def _associate_pr(
+        self, claim: LocalJobClaim, manifest: Mapping[str, object], managed_contract: Optional[ManagedImplementationContract], owner: ImplementationOwner, recovered_pr: Optional[Mapping[str, object]] = None, recovery: Optional[IssuePublicationRecovery] = None
+    ) -> IssuePublicationResult:
+        from .managed_implementation_handoff import retain_product_role
+
+        record = claim.record
+        job_id = record.job_id
+
+        binding_store = self._binding_store(record.repository)
+        reservation = self._reserve_publication(claim)
+        if isinstance(reservation, IssuePublicationResult):
+            return reservation
+        assert reservation.binding is not None
 
         try:
             existing = recovered_pr if recovery is not None else self._lookup_pr(record.repository, record.work_branch)

@@ -179,8 +179,10 @@ def test_ambiguous_prior_stops_retry_before_accounting(tmp_path, monkeypatch):
     monkeypatch.setattr("auto_coder.codex_work_fence.production_codex_issue_fence", refuse)
     result = _retry(s)
     assert setup == []
-    assert result.dispatch_result.publication_blocked and result.cloud_submission_not_started
-    assert RetryDispatchRepository(PRODUCT).get("managed-retry").outcome == "definitely-not-started"
+    assert result.target_outcome.value == "failed" and result.dispatch_result.outcome is DispatchOutcome.FAILED
+    assert result.dispatch_result.diagnostic == "provider_unavailable"
+    assert result.target_reason == "provider_unavailable: no eligible supervised Issue backend for this repository"
+    assert RetryDispatchRepository(PRODUCT).get("managed-retry") is None
     assert roles.pending_implementation_bindings() == (prior,)
     assert s.operations() == operations
     assert CloudRunRepository(PRODUCT).list_for_issue(17) == [run]

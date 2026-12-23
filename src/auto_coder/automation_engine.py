@@ -3246,6 +3246,9 @@ class AutomationEngine:
             elif publication.disposition in {"cannot_fix", "failed", "interrupted"}:
                 result.target_outcome = ExplicitTargetOutcome.FAILED
                 result.target_reason = f"Local implementation {publication.disposition} for issue #{result.number}"
+                if publication.disposition == "failed" and job.provider_entered:
+                    reason = "provider_not_started" if job.diagnostic == "provider_not_started" else "provider_unknown"
+                    result.target_reason = f"{reason} ({job.backend_name}) for issue #{result.number}, job {job_id}"
             else:
                 result.target_reason = f"Local implementation publication deferred: {publication.diagnostic}"
         result.actions.append(result.target_reason)
@@ -7723,6 +7726,10 @@ class AutomationEngine:
             _record_pr_stage_result(number, "pr.implementation-admission", f"pr#{number} implementation admission", Outcome.COMPLETED, {"owner": pr_owner.key, "capacity_class": "slotless-dependabot", "feature_slot_reserved": False})
             return self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, force_adversarial_validation=explicit_only and force, advance_issue_attempt=advance_issue_attempt)
 
+    @staticmethod
+    def _is_difficult_issue(candidate: Candidate) -> bool:
+        return any(str(label.get("name") if isinstance(label, dict) else label).strip().lower() == "difficult" for label in candidate.data.get("labels") or [])
+
     def _process_single_candidate_reserved(
         self,
         repo_name: str,
@@ -7863,19 +7870,33 @@ class AutomationEngine:
                     return result
 
                 if item_type == "issue":
-                    # Check if issue has difficult label
-                    is_difficult = False
-                    if candidate.data:
-                        raw_labels = candidate.data.get("labels", [])
-                        for label in raw_labels:
-                            lname = label.get("name", "") if isinstance(label, dict) else str(label)
-                            if lname.strip().lower() == "difficult":
-                                is_difficult = True
-                                break
-
+                    is_difficult = self._is_difficult_issue(candidate)
                     if config.cloud_followup and (is_difficult or not manual_retry or retry_authority is None or retry_authority.request_id != config.cloud_followup.request_id):
                         raise ValueError("Cloud follow-up requires the exact ordinary retry authority")
-                    if is_difficult:
+                    from .managed_implementation_contract import is_operator_dispatch
+
+                    operator = explicit_only and manual_retry and not config.cloud_followup and is_operator_dispatch(retry_authority)
+                    operator_candidates = None
+                    if operator:
+                        from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
+                        from .issue_processor import operator_issue_candidates
+
+                        assert retry_authority is not None
+                        try:
+                            operator_candidates = operator_issue_candidates(repo_name, item_number, difficult=is_difficult)
+                        except (ValueError, OSError):
+                            operator_candidates = []
+                        if not operator_candidates:
+                            repo_owner, repo_short_name = repo_name.split("/", 1)
+                            identity = IssueAttemptIdentity(repo_owner, repo_short_name, item_number, retry_authority.attempt_id)
+                            result.target_outcome = ExplicitTargetOutcome.FAILED
+                            result.outcome = PRProcessingOutcome.FAILED
+                            result.error = result.target_reason = "provider_unavailable: no eligible supervised Issue backend for this repository"
+                            result.dispatch_result = DispatchResult(identity, DispatchOutcome.FAILED, diagnostic="provider_unavailable")
+                            result.actions = [result.error]
+                            _record_issue_stage_result(item_number, "issue.dispatch-route", f"issue#{item_number} dispatch route", Outcome.FAILED, {"route": "operator", "reason": "provider_unavailable"})
+                            return result
+                    if is_difficult and not operator:
                         # For difficult issues, bypass Jules and delegate to backend_with_high_score_cloud directly
                         logger.info(f"Issue #{item_number} has 'difficult' label. Delegating to backend_with_high_score_cloud.")
                         get_trace_logger().log("Dispatch", f"Dispatching issue #{item_number} to High Score Cloud Backend (difficult label)", item_type="issue", item_number=item_number, details={"mode": "high_score_cloud"})
@@ -7889,13 +7910,16 @@ class AutomationEngine:
                             self.github,
                             label_context=should_process,
                             implementation_slots=implementation_slots,
+                            local_job_store=(self._get_local_job_store() if explicit_only or self.local_job_store is not None else None),
+                            implementation_execution_id=implementation_slots.current_execution_id(ImplementationOwner("issue", item_number)) or "",
                             dispatch_observer=lambda dispatch: setattr(result, "dispatch_result", dispatch.result),
                             **({"manual_retry": True} if manual_retry else {}),  # type: ignore[arg-type]
                             **({"retry_authority": retry_authority} if retry_authority is not None else {}),  # type: ignore[arg-type]
                         )
                     else:
-                        get_trace_logger().log("Dispatch", f"Dispatching issue #{item_number} through the ordinary backend pool", item_type="issue", item_number=item_number, details={"mode": "ordinary"})
-                        _record_issue_stage_result(item_number, "issue.dispatch-route", f"issue#{item_number} dispatch route", Outcome.COMPLETED, {"route": "ordinary"})
+                        route = "operator" if operator else "ordinary"
+                        get_trace_logger().log("Dispatch", f"Dispatching issue #{item_number} through the {route} backend pool", item_type="issue", item_number=item_number, details={"mode": route})
+                        _record_issue_stage_result(item_number, "issue.dispatch-route", f"issue#{item_number} dispatch route", Outcome.COMPLETED, {"route": route})
                         from .issue_processor import _dispatch_issue_candidates, _ordinary_issue_candidates
 
                         dispatch = _dispatch_issue_candidates(
@@ -7903,7 +7927,8 @@ class AutomationEngine:
                             candidate.data,
                             config,
                             self.github,
-                            _ordinary_issue_candidates(repo_name),
+                            operator_candidates if operator_candidates is not None else _ordinary_issue_candidates(repo_name),
+                            require_supervised=manual_retry and not config.cloud_followup,
                             label_context=should_process,
                             implementation_slots=implementation_slots,
                             retry_authority=retry_authority,
@@ -7938,8 +7963,10 @@ class AutomationEngine:
                             result.actions = [result.dispatch_result.diagnostic]
                         return result
 
-                    binding = CloudManager(repo_name).get_binding(item_number)
-                    if manual_retry and (is_difficult or (result.dispatch_result is not None and result.dispatch_result.outcome is DispatchOutcome.REMOTE_ACCEPTED)):
+                    remote_accepted = result.dispatch_result is not None and result.dispatch_result.outcome is DispatchOutcome.REMOTE_ACCEPTED
+                    # An older CSV pointer is not a supervised job's receipt.
+                    binding = CloudManager(repo_name).get_binding(item_number) if not operator or remote_accepted else None
+                    if manual_retry and ((is_difficult and not operator) or remote_accepted):
                         # Codex retries are classified from their exact durable
                         # receipt, never from action wording or whether an
                         # arbitrary CSV pointer happened to change.

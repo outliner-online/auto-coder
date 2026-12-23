@@ -62,7 +62,7 @@ class IssueRetryAdmissionService:
         self._slots = slots
         self._local_jobs = local_jobs
 
-    def _stopped_predecessors(self, repository: str, target_number: int) -> tuple[tuple[tuple[LocalJobRecord, LocalJobContinuation], ...], Optional[str]]:
+    def _stopped_predecessors(self, repository: str, target_number: int, *, independent: bool) -> tuple[tuple[tuple[LocalJobRecord, LocalJobContinuation], ...], Optional[str]]:
         """Inspect exact transferred executions before accepting retry authority."""
         owner = ImplementationOwner("issue", target_number)
         executions = self._slots.active_execution_ids(owner)
@@ -76,12 +76,16 @@ class IssueRetryAdmissionService:
             if len(matching) > 1:
                 raise ImplementationSlotUnavailable("Multiple local jobs claim the same implementation execution")
         unmatched = set(executions) - {job.implementation_execution_id for job in jobs}
-        if unmatched:
+        if unmatched and not independent:
             self._slots.reclaim_stale_executions()
             if unmatched.intersection(self._slots.active_execution_ids(owner)):
                 return (), f"implementation ownership already exists ({owner.key})"
         predecessors = []
         for job in jobs:
+            # Adopted jobs have attempt-scoped workspaces and publication
+            # evidence. Never supersede one to make room for another writer.
+            if independent and job.adopted_specification_id and job.specification_pair_identity and job.upstream_attempt and job.upstream_incarnation:
+                continue
             if not job.owner_generation or job.owner_incarnation != self._slots.owner_incarnation(owner) or job.owner_generation != self._slots.implementation_generation(owner):
                 return (), f"retained local job {job.job_id} has inconsistent implementation ownership"
             if job.state is LocalJobState.SETTLED:
@@ -131,6 +135,7 @@ class IssueRetryAdmissionService:
         *,
         github_client: object | None = None,
         bypass_capacity: bool = False,
+        independent: bool = False,
     ) -> IssueRetryAdmission:
         """Acquire one existing request without performing provider submission."""
         retained_issue = None
@@ -145,7 +150,7 @@ class IssueRetryAdmissionService:
                 )
             if origin is IssueRetryOrigin.MANUAL:
                 blockers = tuple(request for request in self._routing.retry_requests(repository, target_number) if request.status == "pending" and request.request_id != request_id and not is_recovery_request_id(request.request_id))
-                if blockers:
+                if blockers and not independent:
                     blocker = blockers[0]
                     return IssueRetryAdmission(
                         IssueRetryDisposition.DEFERRED,
@@ -163,11 +168,11 @@ class IssueRetryAdmissionService:
                         if retained_issue.owner_generation != generation or not self._slots.matches_retained_issue(retained_issue):
                             return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, None, "Stopped Cloud Issue ownership changed or competing work exists")
                     if authority is None or authority.status == "pending":
-                        predecessors, reason = ((), None) if retained_issue else self._stopped_predecessors(repository, target_number)
+                        predecessors, reason = ((), None) if retained_issue else self._stopped_predecessors(repository, target_number, independent=independent)
                         if reason is not None:
                             return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, reason)
                         authority = self._routing.accept_retry_request(request_id, repository, target_number, generation)
-                        reason = self._retire_stopped_predecessors(predecessors, authority)
+                        reason = self._retire_stopped_predecessors(predecessors, authority) if predecessors or not independent else None
                         if reason is not None:
                             return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, reason)
             assert authority is not None
@@ -181,6 +186,7 @@ class IssueRetryAdmissionService:
                 github_client=github_client,
                 bypass_capacity=bypass_capacity if origin is IssueRetryOrigin.MANUAL else False,
                 retained_issue=retained_issue,
+                independent=independent,
             )
         except (ImplementationHierarchyConflict, ImplementationHierarchyUnavailable, ImplementationSlotUnavailable):
             # These classifications are part of the engine's ownership-boundary

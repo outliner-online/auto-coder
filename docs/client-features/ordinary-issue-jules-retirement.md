@@ -7,11 +7,19 @@ default. Valid selectors retain the configured order and priority-group boundari
 of supported local, Codex Cloud, and Claude Routine candidates.
 
 The ordinary adapter also rejects a directly supplied retired provider candidate
-before any provider effect is called. The difficult/high-score cloud route admits
-only Codex Cloud and Claude Routine candidates.
+before any provider effect is called. The difficult route ranks only the configured
+`backend_with_high_score_cloud` candidates. It uses the same Issue adapters
+as ordinary dispatch. Synchronous candidates need a supervised job and
+execution owner. Unsupported or retired entries cannot launch work.
+A configured pool that runs out of candidates defers. Only an absent
+selector can reach the existing fallback after contract and destination checks.
 
-Cloud startup is derived from the supported remote providers in the effective
-ordinary selector, not from Jules configuration. The legacy
+Cloud startup follows the enabled ordinary selector, including aliases for
+remote tasks and synchronous `codex-exec-cloud`. Backends present only in
+the difficult pool do not enable ordinary Cloud mode. Each registered
+factory declares local, hosted synchronous or remote task execution.
+Both hosted modes enable Cloud, while only remote tasks are excluded
+from synchronous managers. The legacy
 `--jules-mode`/`--no-jules-mode` CLI selector is no longer available.
 Retired speculative parallelism settings do not participate in supported
 startup configuration.
