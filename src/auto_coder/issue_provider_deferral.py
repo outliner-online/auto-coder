@@ -23,6 +23,19 @@ class IssueProviderReadDeferral:
             raise ValueError("Incomplete ordinary Issue pre-submission read deferral")
 
 
+class IssueAccountingDeferred(Exception):
+    """Fenced entry did not occur, but accounting cannot authorize release."""
+
+
+class IssuePublicationBlocked(Exception):
+    """Exact pre-send publication refusal with no remaining launch claim."""
+
+    def __init__(self, incarnation: str, reason: str, *, accounting_refused: bool = False) -> None:
+        self.incarnation = incarnation
+        self.accounting_refused = accounting_refused
+        super().__init__(reason)
+
+
 class IssueProviderNotStarted(Exception):
     """The effect owner proved non-entry and completed exact local settlement."""
 

@@ -77,7 +77,7 @@ class OrdinaryIssueAdapterComposition:
         from .cloud_run import CloudRunRepository
         from .exceptions import AutoCoderUsageLimitError, CloudSubmissionNotStartedError
         from .execution_trace import EventKind, Outcome
-        from .issue_provider_deferral import IssueProviderNotStarted
+        from .issue_provider_deferral import IssueAccountingDeferred, IssueProviderNotStarted, IssuePublicationBlocked
         from .llm_backend_config import get_llm_config
         from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
         from .managed_implementation_handoff import implementation_prompt
@@ -151,9 +151,10 @@ class OrdinaryIssueAdapterComposition:
             candidates.append(CandidateHandoff(name, provider, request.local_job_store is not None and provider.lower() in self._LOCAL_TYPES))
 
         actions: List[str] = []
+        publication_reason = "implementation publication role already owned"
 
         def invoke(candidate: CandidateHandoff) -> AdapterOutcome:
-            nonlocal actions
+            nonlocal actions, publication_reason
             active = self._dispatch_guard.inspect(request.identity)
             try:
                 managed_contract = ManagedImplementationContracts(request.github_client, dispatch_guard=self._dispatch_guard).resolve_attempt(
@@ -232,11 +233,23 @@ class OrdinaryIssueAdapterComposition:
             )
             try:
                 if backend_type == "codex-cloud":
+                    # Check PATH before creating a legacy retry journal or entering
+                    # the provider. Never infer non-delivery from a send's output.
+                    retry = request.retry_authority
+                    if retry and retry.request_id.startswith("specification-successor-") and RetryDispatchRepository(request.repo_name).get(retry.request_id) is None:
+                        from .utils import CommandExecutor
+
+                        probe = CommandExecutor.run_command(["codex", "cloud", "exec", "--help"], timeout=10, stream_output=False)
+                        if not probe.success:
+                            reason = "Legacy codex cloud exec unavailable before successor submission"
+                            request.effects.record_dispatch_stage(issue_number, "issue.dispatch.codex-cloud", f"issue#{issue_number} {reason}", Outcome.SKIPPED, {"backend_name": candidate.backend_name, "reason": reason})
+                            return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=reason)
                     actions = request.effects.process_codex_cloud(
                         request.repo_name,
                         request.issue_data,
                         request.config,
                         request.github_client,
+                        ordinary_dispatch=True,
                         **({"destination": destination} if destination and destination.explicit else {}),
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
@@ -334,6 +347,23 @@ class OrdinaryIssueAdapterComposition:
                 provider_label = "Codex Cloud" if backend_type == "codex-cloud" else "Claude Routine"
                 request.effects.record_dispatch_stage(issue_number, f"issue.dispatch.{backend_type}", f"issue#{issue_number} {provider_label} dispatch", Outcome.DEFERRED, {"backend": backend_type, "reason": str(exc)})
                 return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic=reason)
+            except IssueAccountingDeferred as exc:
+                actions = [str(exc)]
+                request.effects.record_dispatch_stage(
+                    issue_number,
+                    "issue.dispatch.codex-cloud",
+                    f"issue#{issue_number} Codex Cloud dispatch",
+                    Outcome.DEFERRED,
+                    {"backend": "codex-cloud", "reason": "accounting refused before fenced entry", "provider_started": False},
+                )
+                return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic=str(exc), tracking_complete=False)
+            except IssuePublicationBlocked as exc:
+                if backend_type != "codex-cloud" or active is None or active.claim_incarnation != exc.incarnation:
+                    return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="Unattributable publication conflict")
+                actions = [str(exc)]
+                if exc.accounting_refused:
+                    publication_reason = "accounting refused before fenced entry"
+                return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=str(exc), publication_blocked=True)
             except IssueProviderNotStarted as exc:
                 evidence = exc.evidence
                 if (
@@ -363,6 +393,14 @@ class OrdinaryIssueAdapterComposition:
             return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="remote adapter returned without durable provider acceptance evidence")
 
         result = self._dispatch_guard.dispatch_candidates(request.identity, candidates, invoke, authorize_new_attempt=request.authorize_new_attempt)
+        if result.publication_blocked:
+            request.effects.record_dispatch_stage(
+                issue_number,
+                "issue.dispatch.codex-cloud",
+                f"issue#{issue_number} Codex Cloud dispatch",
+                Outcome.DEFERRED,
+                {"backend": "codex-cloud", "reason": publication_reason, "provider_started": False},
+            )
         if result.read_deferral is not None:
             evidence = result.read_deferral
             request.effects.record_dispatch_stage(

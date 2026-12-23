@@ -53,6 +53,23 @@ without erasing findings or approving a merge. Regressions:
 also drives the production reentry: a renewed PASS at the same repair head admits
 exact closure of retained findings without dispatching another implementation.
 
+For a valid Strong Audit `INCONCLUSIVE` with empty findings, the reviewer
+reports one top-level `inconclusive_reason` code. The existing waiting reason
+shows, for example, `strong reviewer returned INCONCLUSIVE (READ_EVIDENCE)`.
+`READ_EVIDENCE` means necessary evidence could not be obtained, `RUNTIME`
+means a necessary check could not run or finish, `CONTRACT` means a missing
+or ambiguous requirement prevented a decision, and `OTHER` covers remaining
+limits. Missing, unknown or malformed values become `UNSPECIFIED`. The
+controller never infers a category from surrounding output or copies free
+text into this reason. Earlier uncategorized responses cannot establish why
+verification stopped.
+
+The claim is released and the audit stays pending with the same retry policy.
+Only the text in the existing wait changes. Trace events, dashboard fields,
+admission and merge decisions are unchanged. The synthetic regression
+`test_strong_inconclusive_wait_reason` checks the rendered prompt, parser,
+returned decision and reloaded wait without a live reviewer.
+
 ### Contract identity in the reviewer response
 
 New PR invocations use an exact string of at most ten characters for
@@ -255,3 +272,95 @@ GitHub, usage and reviewer transports and time/fault barriers are substituted.
 These regressions change no processing origin, trace event, routing or dashboard
 schema; existing `pr.strong-audit` and `pr.two-tier-review-effect` emissions and
 redacted diagnostics remain the production observability contract.
+
+## Independent CI input
+
+For a new Strong invocation, including renewal, the controller opens a private
+read phase after admission and Git preparation. It observes checks and workflows
+for the pinned repository, PR and head. It uses the
+[native job collector](adversarial-ci-job-evidence.md) with the existing read
+credentials and archive limits, without publishing files or previews. This adds
+one paginated observation and at most two run reads, four job pages and one
+attempt archive plus redirect per observed run. An ineligible first run read
+ends collection for that run before the catalog. No archive is needed without
+an eligible job. Reaccepting a retained candidate performs no such collection.
+
+The private observation stays active through workspace capture, final
+automation admission, head verification and prompt rendering. At the local
+handoff to the backend manager, the controller checks the original observation
+and retires the private phase under the existing CI delivery barrier. A matching
+accepted delivery or local fence replaces the selected packet with explicit
+unavailable evidence and an empty job list. The controller renders that prompt
+again without fetching CI or invoking another reviewer. It releases the
+barrier before rendering again or calling the provider. Later events cannot
+recall a dispatched prompt. Final review and merge checks remain independent.
+
+Early exits also retire the private phase. A local fence leaves an outer
+ordinary observation intact. Accepted deliveries still revoke all matching
+active observations, including an outer one. Unrelated deliveries preserve
+both. The regression `test_strong_dispatch_freshness` in
+`tests/test_strong_ci_evidence.py` exercises durable acceptance, the production
+review entry and backend manager with a synthetic client. Live normal E2E is
+exempt for this correction and was not run.
+
+The collector selects successful same-repository pull-request runs confirmed
+on both reads. Each successful job needs a complete attributable log and a
+verified first checkout. A standalone checkout must identify the pinned head.
+For a synthetic checkout the native checkout action must show this PR's merge
+ref, a unique merge message for the reviewed head and the logged parent,
+and the actual Git SHA. The controller keeps two separate base coordinates.
+
+* `reviewed_base_sha` remains the admitted base. Both native run reads must
+  associate the PR with that base and the same branch. Strict open PR reads
+  must confirm the repository, PR, head, recorded base and branch.
+* `canonical_base_sha` is the current base branch tip. It must equal the
+  logged parent. The [canonical checkout proof](reviewer-requested-ci-repetitions.md)
+  checks the strict merge SHA and canonical head, base and PR merge refs
+  before and after reading the commit using existing read credentials.
+  Its SHA must equal the checkout and its only parents must be the canonical
+  base followed by the admitted head.
+
+A difference between these coordinates is permitted only for supporting
+merge context. It never updates the reviewed diff, retargets review or proves
+execution on the recorded base/head pair. The Strong packet carries both
+coordinates and the ordered parents in `native_merge_proof`.
+
+This costs at most two strict PR reads, six ref reads and one commit read
+across the collection, before final run and observation checks. Missing
+authority, multiple candidate merge SHAs or failed proof withholds merge
+evidence. Supersession discards the packet. Independent verified jobs can
+survive unrelated missing evidence. Review continues on unavailable evidence.
+
+The prompt distinguishes `standalone_head` from
+`synthetic_merge_supporting_only` and includes the tested `checkout_sha`.
+It contains at most eight jobs and 16,000 JSON characters. Jobs with more
+than 64 steps are omitted. Locate a job using the restricted workflow path,
+run, attempt, native job ID and optional identifier-shaped job label. Each
+step includes its native number, SHA-256 of the exact UTF-8 display name,
+native conclusion and sorted search terms drawn from Requirement hints and
+fixed test categories. Step overlap helps prioritize relevant later jobs
+before the cap. The terms and job labels are untrusted search aids. Look up
+the literal step in the workflow and any called workflow at the tested SHA.
+No raw step names, commands, log lines, provider diagnostics, ordinary
+assessments or approval enter the packet. Later steps may replace source.
+A successful step alone proves neither named assertions nor coverage.
+
+### Regression evidence and limits
+
+The operator verified a PR where the strict PR and run association recorded
+an older base while the current merge commit had the canonical base and
+admitted head as its ordered parents. The native job log and versioned
+workflow identified a successful regression step. Those observations alone
+cannot establish complete archive delivery.
+
+`tests/test_strong_ci_evidence.py` uses fictional coordinates, job labels,
+log lines and ZIP members. The production Strong entry test uses temporary
+Git commits and a synthetic reviewer transport. Separate archive tests
+require one complete, uniquely attributable job root from the exact attempt.
+A step file, duplicate root, mismatched job head, attempt or repository
+cannot supply proof. The actual attempt ZIP, complete catalog, size limits
+and final prompt delivery for the historical run remain unverified.
+
+This input changes no gate, execution permission, outcome, retry or trace
+schema. The existing Strong stage still reports the independent review
+result. No CI state is written back to the gate.

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -646,7 +647,7 @@ class Flow:
         client.get_pr_comments_strict = client.get_pr_comments
         client.get_pr_reviews_strict.return_value = []
         client.get_pull_request_head_sha_strict.side_effect = lambda *_a, **_k: self.live_head or self.head
-        client.get_pull_request.side_effect = lambda *_a, **_k: {"head": {"sha": self.live_head or self.head}, "base": {"sha": self.current_base}}
+        client.get_pull_request.side_effect = lambda *_a, **_k: {"head": {**self.pr_data()["head"], "sha": self.live_head or self.head}, "base": {"sha": self.current_base}}
 
         def current_state(*_a: object, **_k: object) -> ClaimedReviewThreadGateState:
             if self.production_thread_collection:
@@ -664,7 +665,7 @@ class Flow:
 
         supplied: list[Any] = []
 
-        def next_response(*_args: object, **_kwargs: object) -> str:
+        def next_response(prompt: str, **_kwargs: object) -> str:
             self.model_calls += 1
             raw = responses.pop(0) if len(responses) > 1 else responses[0]
             if on_review is not None:
@@ -674,7 +675,10 @@ class Flow:
             if closure is None or not supplied:
                 return raw
             payload = json.loads(raw)
+            labels = re.findall(r"^\s*contract_identity=(C[0-9]{1,9})$", prompt, re.MULTILINE)
+            assert len(labels) == 1
             payload["closure_assessment"] = {
+                "contract_identity": labels[0],
                 "result": closure.verdict or ("FINDINGS" if closure.status == "STILL_VALID" else "PASS"),
                 "findings": [],
                 "dispositions": [{"finding_id": name, "status": "OPEN" if closure.status == "STILL_VALID" else closure.status, "evidence": f"Independent exact-finding {closure.status} evidence at {self.head[:8]}"} for name in (closure.finding_id, *closure.additional_finding_ids)],
@@ -917,7 +921,7 @@ class Flow:
         def observe(_client: object, _repo: object, pr_data: Any, *_a: object, **_k: object) -> TwoTierGateInputs:
             if not script.observable:
                 raise ConnectionError("authoritative target is unavailable")
-            return TwoTierGateInputs(self.gate_inputs.gate, CONTRACT, POLICY, pr_data["head"]["sha"], pr_data["base"]["sha"], resolution=self.specifications.resolve(self.client, REPO, pr_data))
+            return TwoTierGateInputs(self.gate_inputs.gate, CONTRACT, POLICY, pr_data["head"]["sha"], pr_data["base"]["sha"], head_repository=pr_data["head"]["repo"]["full_name"], head_ref=pr_data["head"]["ref"], resolution=self.specifications.resolve(self.client, REPO, pr_data))
 
         return [
             patch("auto_coder.pr_processor._two_tier_gate_inputs", side_effect=observe),
@@ -1610,8 +1614,19 @@ def test_ledger_ahead_reconciliation_resumes_independent_closure_without_approva
     assert not any(call.args[1] == "pr.merge-completion" for call in stages.call_args_list)
 
 
-def test_new_exact_head_strong_findings_dispatch_while_historical_closure_is_pending(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("adoption", ["current", "missing", "changed"])
+def test_new_exact_head_strong_findings_dispatch_while_historical_closure_is_pending(flow_env: Env, monkeypatch: pytest.MonkeyPatch, adoption: str) -> None:
+    from auto_coder.adversarial_validator import managed_requirement_manifest_identity
+    from auto_coder.issue_context import managed_review_context
+
     flow = make_flow(flow_env, monkeypatch, 7104, "local", saved_status="BLOCKED")
+    resolution = flow.specifications.revisions[REPO, flow.pr]
+    managed = resolution.managed_contract
+    assert managed is not None
+    # Bind both accepted rounds and the closure observation to the same pinned artifact.
+    contract = replace(CONTRACT, adopted_identity=resolution.adopted_identity, adopted_context=managed_review_context(managed))
+    monkeypatch.setattr("tests.test_accepted_finding_bridge.CONTRACT", contract)
+    monkeypatch.setattr("tests.test_effective_decision_pr_flow.CONTRACT", contract)
     flow.accept_finding(finding_id="historical-gap")
     snapshot = flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
     h2 = _repair_to(flow, "new-audit-head")
@@ -1631,12 +1646,34 @@ def test_new_exact_head_strong_findings_dispatch_while_historical_closure_is_pen
     flow.thread_id = "PRRT_current_finding"
     flow.accept_finding(gap=False, finding_id="current-defect")
 
+    current = managed
+    if adoption == "missing":
+        current = None
+    elif adoption == "changed":
+        flow.specifications.adopt(REPO, flow.pr, 2401, "## Requirements\nREQ-001: Preserve revised findings.\n")
+        current = flow.specifications.revisions[REPO, flow.pr].managed_contract
+        assert current is not None and current != managed
+
+    def verified_target(self, repo, number, **kwargs):
+        assert (repo, number) == (REPO, flow.pr)
+        return current, {**flow.pr_data(), "state": "open"} if current else None
+
+    monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts.resolve_pr_with_target", verified_target)
+    flow.client.get_pull_request_metadata_strict.reset_mock()
     actions = flow.run(closure=ClosureScript())
+    flow.client.get_pull_request_metadata_strict.assert_not_called()
+    if adoption != "current":
+        assert any("The reviewed Strong repair adoption is unavailable or changed" in action for action in actions), actions
+        assert flow.handoffs == flow.model_calls == flow.merge.call_count == 0 and flow.reviews == []
+        assert {finding.finding_id for finding in flow_env.cycle.snapshot(flow.pr).open_findings} == {"historical-gap", "current-defect"}
+        return
 
     assert flow.handoffs == 1 and flow.model_calls == 0, actions
     retained = flow.retained()
     assert retained is not None and retained.status == "NEEDS_FIX"
     assert len(retained.source_identities) == 1 and retained.source_identities[0].endswith(":current-defect")
+    assert flow.local_executions[0].adopted_specification_id == managed.adoption.adoption_id
+    assert f"Requirement Manifest Revision: `{managed_requirement_manifest_identity(resolution)}`" in flow.handoff_text()
     assert "current-defect" in flow.handoff_text()
     assert "historical-gap" not in flow.handoff_text()
     assert {finding.finding_id for finding in flow_env.cycle.snapshot(flow.pr).open_findings} == {"historical-gap", "current-defect"}

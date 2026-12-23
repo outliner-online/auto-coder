@@ -245,6 +245,7 @@ class TestDifficultIssueHandling:
             config,
             ANY,
             backend_name="codex-cloud",
+            ordinary_dispatch=True,
             label_context=None,
             specification_pair=ANY,
             managed_contract=ANY,

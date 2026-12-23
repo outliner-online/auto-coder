@@ -136,6 +136,18 @@ class Scenario:
         return claim.claim_incarnation
 
 
+def test_managed_correction_reuses_the_role_verification_read(tmp_path):
+    from unittest.mock import patch
+
+    scenario = Scenario(tmp_path)
+    binding = scenario.publish(scenario.reserve_product())
+    with patch.object(scenario.github, "get_pull_request_metadata_strict", wraps=scenario.github.get_pull_request_metadata_strict) as read:
+        contract, target = scenario.contracts().resolve_pr_with_target(PRODUCT, 31)
+    read.assert_called_once_with(PRODUCT, 31)
+    assert contract is not None and contract.binding == binding
+    assert target is scenario.github.product_pr
+
+
 def test_prepublication_and_bound_pr_share_full_immutable_artifact_and_adoption(tmp_path):
     s = Scenario(tmp_path)
     identity = IssueAttemptIdentity(*PRODUCT.split("/"), 17, "first-invocation")

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from auto_coder import codex_work_fence
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.cloud_run import CloudRun, CloudRunEvent, CloudRunRepository
 from auto_coder.cloud_run_policies import MANUAL_RETRY_REASON, CodexCloudRunPolicy
@@ -23,6 +24,7 @@ from auto_coder.implementation_slots import ImplementationOwner, ImplementationS
 from auto_coder.issue_processor import _process_issue_codex_cloud_mode
 from auto_coder.issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from auto_coder.retry_dispatch import RetryDispatchRepository
+from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.issue_execution_support import invoke_adopted
 
 
@@ -252,6 +254,92 @@ class TestCodexCloudDispatchDuplicateProtection:
         assert run.backend_name == "codex-cloud-luna"
         assert run.environment_id == "env-production"
         assert any("Started Codex Cloud" in result[0] for result in results)
+
+    @pytest.mark.parametrize("retry", [False, True])
+    @pytest.mark.parametrize("refusal", ["setup", "publication"])
+    @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    def test_direct_pre_send_refusal_returns_actions(self, mock_client_type, refusal, retry, monkeypatch):
+        roles = WorkflowPrBindingRepository("owner/repo")
+        authority = None
+        if retry:
+            routing = IssueStageRoutingStore(Path.home() / ".auto-coder" / "issue-stage-routing.sqlite3")
+            routing.accept_retry_request("direct-retry", "owner/repo", 100, "generation-1")
+            routing.capture_retry_predecessor("direct-retry", None, None, None)
+            authority = routing.mark_retry_owned("direct-retry", "execution-1")
+
+        def refuse(*args, **kwargs):
+            raise RuntimeError("setup refused")
+
+        if refusal == "setup":
+            monkeypatch.setattr(codex_work_fence, "production_codex_issue_fence", refuse)
+        else:
+            rival = roles.reserve(target_branch="main", head_repository="owner/repo", head_ref="older", members=(100,), purpose=WorkflowPrPurpose.IMPLEMENTATION, publication_attempt="prior", specification_repository="owner/specifications", specification_branch="main")
+            assert rival.binding is not None
+        with (
+            patch("auto_coder.issue_processor.get_current_attempt", return_value=0),
+            patch("auto_coder.issue_processor.increment_attempt", return_value=1),
+        ):
+            actions = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "named", implementation_slots=self.slots, retry_authority=authority)
+        if refusal == "setup":
+            assert actions == ["Deferred Codex Cloud task for issue #100: retirement accounting is unavailable: setup refused"]
+            assert roles.pending_implementation_bindings() == ()
+        else:
+            assert actions == [f"Codex Cloud attempt {int(retry)} not submitted for issue #100: implementation role {rival.binding.binding_id} is reserved for prior"]
+            assert roles.pending_implementation_bindings() == (rival.binding,)
+        mock_client_type.return_value.submit_task.assert_not_called()
+        assert CloudRunRepository("owner/repo").list_all() == []
+        if retry:
+            assert RetryDispatchRepository("owner/repo").get("direct-retry").outcome == "definitely-not-started"
+
+    @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    def test_direct_failure_after_entry_cannot_prove_non_delivery(self, mock_client_type):
+        client = mock_client_type.return_value
+        client.submit_task.side_effect = RuntimeError("Codex reconstruction receipt is stale")
+        with patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
+            first, replay = [invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "named", implementation_slots=self.slots) for _ in range(2)]
+        client.submit_task.assert_called_once()
+        assert first == ["Deferred Codex Cloud task for issue #100: fenced submission failed: Codex reconstruction receipt is stale"]
+        assert "operator attention" in replay[0]
+        (run,) = CloudRunRepository("owner/repo").list_all()
+        assert run.submission_outcome == "indeterminate" and not run.task_id
+        (role,) = WorkflowPrBindingRepository("owner/repo").pending_implementation_bindings()
+        assert role.publication_attempt == run.product_publication_attempt
+
+    @pytest.mark.parametrize("lost", [False, True])
+    @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    def test_direct_stale_registration_preserves_winning_submission(self, mock_client_type, monkeypatch, lost):
+        """Let a competitor finish after reconstruction but before registration."""
+        client = mock_client_type.return_value
+        client.environment_id = "env-production"
+        outcome = CodexSubmissionOutcome.INDETERMINATE if lost else CodexSubmissionOutcome.ACCEPTED
+        client.submit_task.return_value = CodexSubmissionResult(outcome, task_id="" if lost else "winner")
+        prepare = codex_work_fence.production_codex_issue_fence
+        winners = []
+
+        def dispatch():
+            return invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "named", implementation_slots=self.slots)
+
+        def interleave(*args, **kwargs):
+            prepared = prepare(*args, **kwargs)
+            monkeypatch.setattr(codex_work_fence, "production_codex_issue_fence", prepare)
+            dispatch()
+            winners.append(CloudRunRepository("owner/repo").get(100, 0))
+            return prepared
+
+        monkeypatch.setattr(codex_work_fence, "production_codex_issue_fence", interleave)
+        with patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
+            loser = dispatch()
+            replay = dispatch()
+
+        assert loser == ["Deferred Codex Cloud task for issue #100: accounting fence refused entry: Codex reconstruction receipt is stale"]
+        client.submit_task.assert_called_once()
+        (winner,) = winners
+        assert CloudRunRepository("owner/repo").list_all() == [winner]
+        assert winner.submission_outcome == outcome.value
+        assert winner.task_id == ("" if lost else "winner")
+        (role,) = WorkflowPrBindingRepository("owner/repo").pending_implementation_bindings()
+        assert role.publication_attempt == winner.product_publication_attempt
+        assert ("operator attention" if lost else "skipped duplicate dispatch") in replay[0]
 
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
     def test_indeterminate_submission_survives_restart_and_suppresses_retry(self, mock_client_type, tmp_path, monkeypatch):

@@ -15,7 +15,7 @@ from auto_coder.execution_trace import Outcome, get_trace_collector
 from auto_coder.github_request_governor import GitHubRequestDeferred
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
-from auto_coder.llm_backend_config import LLMBackendConfiguration
+from auto_coder.llm_backend_config import LLMBackendConfiguration, active_repo_context
 from auto_coder.specification_repository import SpecificationPairStore
 from auto_coder.util.github_request_outcome import GitHubRequestContext
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -122,7 +122,8 @@ class DispatchScenario:
         engine.local_job_store = getattr(self, "jobs", None)
         engine.implementation_slots = self.slots
         self.routing = engine.issue_stage_routing
-        with get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
+        # The direct replay enters below AutomationEngine._worker_loop.
+        with active_repo_context(PRODUCT), get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
             self.execution_id = execution.scope.execution_id
             return engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(self.env.github.family.issues[17]), 0), self.config, origin="worker", **options)
 
@@ -326,13 +327,13 @@ def test_adopted_revision_change_during_wait_cannot_retarget_the_attempt(tmp_pat
     assert s.provider.calls == []
 
 
-def _local_attempt(tmp_path, monkeypatch, fault=""):
+def _local_attempt(tmp_path, monkeypatch, fault="", *, backend="codex"):
     from auto_coder.local_job_handoff import LocalJobStore
     from tests.test_specification_product_verification import ProductScenario
 
     s = DispatchScenario(tmp_path, monkeypatch, ProductScenario)
     s.jobs = LocalJobStore()
-    config = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex"]}, "backends": {"codex": {"backend_type": "codex"}}})
+    config = LLMBackendConfiguration.load_from_dict({"backend": {"order": [backend]}, "backends": {backend: {"backend_type": backend}}})
     monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_: config)
     monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_: None)
     options = dict(explicit_only=True, force=True, retry=True, retry_request_id="original-retry") if fault == "explicit" else {}
@@ -605,3 +606,170 @@ def test_successor_restart_before_handoff(tmp_path, monkeypatch, case):
     assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
     assert len(s.jobs.issue_job_evidence(PRODUCT, 17)) == 2
     assert s.provider.calls == []
+
+
+@pytest.mark.parametrize("case", ["unsupported", "hosted-timeout", "legacy-only", "timeout", "accepted", "missing", "late-error"])
+def test_successor_cli(tmp_path, monkeypatch, case):
+    from pathlib import Path
+
+    from auto_coder import cli_helpers, codex_cloud_client, llm_backend_config
+    from auto_coder.local_job_handoff import LocalJobStore
+    from auto_coder.retry_dispatch import RetryDispatchRepository
+    from auto_coder.utils import CommandExecutor, CommandResult
+    from tests.test_codex_exec_cloud_client import DONE, START, THREAD, _message, _result, _stream_results
+
+    # Restore production selection, manager and both clients after the
+    # fixture seeds the stopped predecessor. Keep the isolated GitHub ports.
+    get_config = llm_backend_config.get_llm_config
+    client = codex_cloud_client.CodexCloudClient
+    build = cli_helpers.build_backend_manager
+    s = _local_attempt(tmp_path, monkeypatch, backend="codex-exec-cloud")
+    (old,) = s.jobs.issue_job_evidence(PRODUCT, 17)
+    _replace(s)
+    monkeypatch.setattr(cli_helpers, "build_backend_manager", build)
+    monkeypatch.setattr(codex_cloud_client, "CodexCloudClient", client)
+    monkeypatch.setattr(codex_cloud_client, "codex_cloud_quota_allows_task", lambda **_: True)
+    monkeypatch.setattr(llm_backend_config, "get_llm_config", get_config)
+    override = Path.home() / ".auto-coder" / PRODUCT / "llm_config.toml"
+    override.parent.mkdir(parents=True, exist_ok=True)
+    override.write_text("""[backend]
+order = ["legacy", "hosted"]
+[backends.legacy]
+backend_type = "codex-cloud"
+environment_id = "old"
+[backends.hosted]
+backend_type = "codex-exec-cloud"
+environment_id = "new"
+""")
+    if case == "legacy-only":
+        override.write_text(override.read_text().replace('["legacy", "hosted"]', '["legacy"]'))
+    # Warm the real base cache without either repository-only alias.
+    base = tmp_path / "base.toml"
+    base.write_text('[backend]\norder = ["codex"]\n')
+    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(base))
+    monkeypatch.setattr(llm_backend_config, "_llm_config", None)
+    cached = get_config()
+    assert cached.get_backend_config("hosted") is None
+    monkeypatch.delenv("AUTOCODER_CODEX_CLI", raising=False)
+
+    task = "task_e_12345678901234567890123456789012"
+    hosted = case in {"unsupported", "hosted-timeout"}
+    calls = []
+    starts = []
+    run = CommandExecutor.run_command
+
+    def intercept(cmd, *args, **kwargs):
+        if cmd[0] != "codex":
+            return run(cmd, *args, **kwargs)
+        calls.append(cmd)
+        if cmd[1] == "exec":
+            starts.append((kwargs["stdout_observer"].identity, kwargs["stdin_text"]))
+            if case == "hosted-timeout":
+                return CommandResult(False, "", "Timed out after provider entry", 124, direct_process_complete=False)
+            return _stream_results(_result(THREAD, START, _message("CANNOT_FIX"), DONE))(**kwargs)
+        if hosted or case == "legacy-only" or (case == "late-error" and cmd[-1] != "--help"):
+            return CommandResult(False, "", "error: unrecognized subcommand 'cloud'\n\nUsage: codex [OPTIONS] [PROMPT]", 2)
+        if cmd[-1] == "--help":
+            return CommandResult(True, "Usage: codex cloud exec [OPTIONS] [QUERY]", "", 0)
+        if case == "timeout":
+            raise TimeoutError("lost after send")
+        return CommandResult(True, f"https://chatgpt.com/remote/{task}" if case == "accepted" else "", "", 0)
+
+    monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(intercept))
+    result = s.engine_dispatch()
+    receipt = result.dispatch_result
+    assert get_config() is cached and cached.get_backend_config("hosted") is None
+    assert calls[0] == ["codex", "cloud", "exec", "--help"]
+    assert receipt, result
+    (retry,) = s.routing.retry_requests(PRODUCT, 17)
+    assert receipt.identity.implementation_attempt_id == retry.attempt_id != old.job.upstream_attempt
+    handoff = RetryDispatchRepository(PRODUCT).get(retry.request_id)
+    s.jobs = LocalJobStore()
+    assert s.jobs.issue_job_evidence(PRODUCT, 17)[0] == old
+    if case == "legacy-only":
+        assert receipt.outcome is DispatchOutcome.DEFERRED and result.cloud_submission_not_started
+        assert retry.confirmed_unstarted and handoff is None and len(calls) == 1
+        return
+    assert not retry.confirmed_unstarted
+    if not hosted:
+        assert len(calls) == 2 and calls[1][:-1] == ["codex", "cloud", "exec", "--env", "old", "--branch", "main"]
+        assert "amended requirement" in calls[1][-1]
+        assert handoff.numeric_attempt == 1 and handoff.backend_name == "legacy"
+        if case == "accepted":
+            assert receipt.outcome is DispatchOutcome.REMOTE_ACCEPTED
+            assert handoff.outcome == "accepted" and handoff.external_id == receipt.provider_reference == task
+        else:
+            assert receipt.outcome is DispatchOutcome.INDETERMINATE
+            assert handoff.outcome == "indeterminate" and not handoff.external_id
+            from auto_coder.implementation_retirement import RetirementStatus, evaluate_retirement_predicate
+            from auto_coder.implementation_retirement_observer import collect_retirement_observation
+
+            observed = collect_retirement_observation(s.owner, s.slots, s.env.github)
+            assert f"retry-dispatch:{retry.request_id}" in {reason.boundary for reason in observed.collection_reasons}
+            assert evaluate_retirement_predicate(observed).status is RetirementStatus.RETAINED_UNKNOWN
+        # Even changing to a supported selector cannot supersede retained delivery.
+        override.write_text(override.read_text().replace('["legacy", "hosted"]', '["hosted"]'))
+        assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.DEFERRED
+        assert RetryDispatchRepository(PRODUCT).get(retry.request_id) == handoff
+        assert len(calls) == 2 and s.jobs.issue_job_evidence(PRODUCT, 17) == (old,)
+        return
+    assert receipt.outcome is DispatchOutcome.LOCAL_ACCEPTED and receipt.backend_name == "hosted"
+    assert receipt.provider == "codex-exec-cloud" and handoff is None
+    events = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=17).events
+    assert [(e.stage_id, e.outcome) for e in events if e.execution_id == s.execution_id and e.stage_id in {"issue.dispatch.codex-cloud", "issue.dispatch.local-job"}] == [("issue.dispatch.codex-cloud", Outcome.SKIPPED.value), ("issue.dispatch.local-job", Outcome.ACCEPTED_HANDOFF.value)]
+    from unittest.mock import patch
+
+    from tests.test_dashboard_observability import _mounted_detail
+
+    with patch("auto_coder.dashboard.ui") as ui:
+        diagram = _mounted_detail(ui, "issue", 17, PRODUCT)
+    assert diagram.index("Legacy codex cloud exec unavailable") < diagram.index("local implementation handoff")
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert len(calls) == 1
+
+    _run_hosted_successor(s, tmp_path, monkeypatch, receipt, old, retry, calls, starts, case)
+
+
+def _run_hosted_successor(s, tmp_path, monkeypatch, receipt, old, retry, calls, starts, case):
+    from auto_coder.codex_exec_cloud_progress import CloudProgressStore
+    from auto_coder.invocation_admission import InvocationAdmissionGate
+    from auto_coder.issue_local_job import IssueJobAuthorizationPorts, IssueLocalJobAdapter
+    from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobStore
+    from auto_coder.local_job_runner import LocalJobRunner
+    from auto_coder.managed_family_admission import managed_family_gate
+    from tests.test_codex_exec_cloud_client import THREAD_ID
+    from tests.test_specification_candidate_publication import git
+
+    remote = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(s.env.p), str(remote))
+    git(s.env.p, "remote", "set-url", "origin", str(remote))
+    monkeypatch.setattr("auto_coder.codex_exec_cloud_push._origin", lambda *_: str(remote))
+    monkeypatch.setenv("AUTO_CODER_DEFER_LOCAL_TESTS", "1")
+    ports = IssueJobAuthorizationPorts(s.env.github, "main", lambda _: True, lambda repo, issue, snapshot: snapshot, lambda repo, snapshot, _: managed_family_gate(s.env.github, repo, 17, work=s.env.work).generation)
+    adapter = IssueLocalJobAdapter(ports, PRODUCT, s.jobs, s.slots, s.env.p)
+    runner = LocalJobRunner(s.jobs, InvocationAdmissionGate(), repository=PRODUCT, capacity=1, adapters={LocalJobKind.ISSUE_IMPLEMENTATION: adapter})
+    try:
+        assert runner.poll() == 1
+    finally:
+        runner.close(wait=True)
+    job = LocalJobStore().get(receipt.provider_reference)
+    assert job.provider_entered and job.workspace_path != old.job.workspace_path and not job.cloud_predecessor, job.diagnostic
+    assert job.upstream_incarnation == receipt.claim_incarnation and job.implementation_execution_id == retry.ownership_reference
+    assert not adapter.authorize_provider_entry(old.job)
+    assert s.jobs.issue_job_evidence(PRODUCT, 17)[0] == old
+    assert calls[1:] == [["codex", "exec", "--cloud", "--json", "--env", "new", "-"]]
+    ((identity, prompt),) = starts
+    assert "amended requirement" in prompt
+    assert identity.job_id == job.job_id and identity.execution_incarnation == job.execution_incarnation
+    start = CloudProgressStore().read(identity.execution_id)
+    assert not identity.requested_thread
+    assert not s.jobs.claim(job.job_id, "duplicate").acquired
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert len(calls) == 2
+    if case == "hosted-timeout":
+        assert job.invocation_outcome is InvocationOutcome.FAILED, job.diagnostic
+        assert start.status == "unobserved" and not start.thread_id
+        return
+    assert job.invocation_outcome is InvocationOutcome.CANNOT_FIX
+    assert s.jobs.get_result_artifact(job.result_reference).output == "CANNOT_FIX"
+    assert (start.identity, start.status, start.thread_id) == (identity, "observed", THREAD_ID)

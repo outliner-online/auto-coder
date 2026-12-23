@@ -16,7 +16,6 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator, cast
-from urllib.parse import quote
 
 from httpx import HTTPStatusError, RequestError
 
@@ -27,7 +26,7 @@ from .github_request_governor import GitHubRequestGovernor
 from .logger_config import get_logger
 from .pr_review_execution import _reject_duplicate_object
 from .prompt_loader import render_prompt
-from .reviewer_ci_profiles import DIRECT_RUNNER_OS, JOB_NAME, SCENARIO, actual_checkout, direct_runner_os_evidence, official_job_log
+from .reviewer_ci_profiles import DIRECT_RUNNER_OS, JOB_NAME, SCENARIO, actual_checkout, direct_runner_os_evidence, official_job_log, verify_current_checkout
 from .util.github_request_outcome import GitHubRequestError, boundary_hooks
 
 logger = get_logger(__name__)
@@ -416,64 +415,12 @@ class ReviewerCIRepeat:
             raise ValueError("Native attempt changed during discovery")
         native = self._native_job(api, binding, binding.original_attempt, check_original=False)
         checkout = actual_checkout(native, official_job_log(api, self.repository, native["id"]))
-        base = self._verify_checkout(checkout)
+        base = verify_current_checkout(self.client, self.repository, self.pr_number, self.head_sha, checkout, subsystem="reviewer-ci-repeat")
         binding = replace(binding, original_job_id=native["id"], checkout_sha=checkout, base_sha=base)
         if not self._live() or self._run(api, binding)["run_attempt"] != binding.original_attempt:
             raise ValueError("Head/attempt changed during binding")
         db.execute("INSERT INTO bindings VALUES (?, ?, ?)", (key, fingerprint, json.dumps(asdict(binding))))
         return binding
-
-    def _verify_checkout(self, checkout: str) -> str:
-        """Authenticate checkout ancestry against the strict current PR identity."""
-        api = self.client.api_for(self.repository, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"}, subsystem="reviewer-ci-repeat")  # type: ignore[attr-defined]
-
-        def ref_sha(ref: str) -> str:
-            result = _object(api(f"/repos/{self.repository}/git/ref/{quote(ref, safe='/')}", verb="GET"))
-            obj = _object(result.get("object"))
-            sha = obj.get("sha")
-            if result.get("ref") != f"refs/{ref}" or obj.get("type") != "commit" or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-                raise ValueError("Canonical native ref identity/type/SHA unavailable")
-            return sha
-
-        def target() -> tuple[str, str, str, str]:
-            pr = _object(self.client.get_pull_request_metadata_strict(self.repository, self.pr_number))  # type: ignore[attr-defined]
-            head, base = _object(pr.get("head")), _object(pr.get("base"))
-            branch = base.get("ref")
-            if (
-                pr.get("number") != self.pr_number
-                or pr.get("state") != "open"
-                or head.get("sha") != self.head_sha
-                or _object(head.get("repo")).get("full_name") != self.repository
-                or _object(base.get("repo")).get("full_name") != self.repository
-                or not isinstance(branch, str)
-                or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", branch)
-                or ".." in branch
-                or any(not part or part.startswith(".") or part.endswith((".", ".lock")) for part in branch.split("/"))
-            ):
-                raise ValueError("Strict PR head/base/repository identity unavailable")
-            actual_base = ref_sha(f"heads/{branch}")
-            if ref_sha(f"pull/{self.pr_number}/head") != self.head_sha:
-                raise ValueError("Canonical PR head ref does not match strict PR head")
-            merge = ""
-            if checkout != self.head_sha:
-                merge = ref_sha(f"pull/{self.pr_number}/merge")
-                if merge != checkout or pr.get("merge_commit_sha") != merge:
-                    raise ValueError("Canonical merge ref and strict PR merge identity do not match checkout")
-            # base.sha in /pulls can be cached behind the actual branch tip.
-            return head["sha"], branch, actual_base, merge
-
-        identity = target()
-        head, _branch, base, _merge = identity
-        commit = _object(api(f"/repos/{self.repository}/git/commits/{checkout}", verb="GET"))
-        if commit.get("sha") != checkout:
-            raise ValueError("Native checkout commit identity mismatch")
-        if checkout != head:
-            parents = commit.get("parents")
-            if not isinstance(parents, list) or len(parents) != 2 or [_object(parent).get("sha") for parent in parents] != [base, head]:
-                raise ValueError("Checkout is neither exact PR head nor native synthetic merge of current base and head")
-        if target() != identity:
-            raise ValueError("Canonical PR refs changed during checkout verification")
-        return base
 
     @staticmethod
     def _complete_attempt_catalog(api: Callable, path: str) -> list[dict]:

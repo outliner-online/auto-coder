@@ -13,6 +13,7 @@ import re
 import zipfile
 from datetime import datetime, timedelta
 from typing import Callable
+from urllib.parse import quote
 
 DIRECT_RUNNER_OS = "outliner-direct-runner-os-v1"
 JOB_NAME = "CI infrastructure / Verify bounded direct-runner OS acquisition"
@@ -161,20 +162,85 @@ def _first_checkout(native: dict[str, object], log: str, repository: str, *, all
         return None
 
 
+def verify_current_checkout(client: object, repository: str, pr_number: int, head_sha: str, checkout: str, *, subsystem: str, review_base: str | None = None, review_branch: str | None = None) -> str:
+    """Authenticate checkout ancestry against the strict current PR identity."""
+    api = client.api_for(repository, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"}, subsystem=subsystem)  # type: ignore[attr-defined]
+
+    def ref_sha(ref: str) -> str:
+        result = _object(api(f"/repos/{repository}/git/ref/{quote(ref, safe='/')}", verb="GET"))
+        obj = _object(result.get("object"))
+        sha = obj.get("sha")
+        if result.get("ref") != f"refs/{ref}" or obj.get("type") != "commit" or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("Canonical native ref identity/type/SHA unavailable")
+        return sha
+
+    def target() -> tuple[str, str, str, str]:
+        pr = _object(client.get_pull_request_metadata_strict(repository, pr_number))  # type: ignore[attr-defined]
+        head, base = _object(pr.get("head")), _object(pr.get("base"))
+        branch = base.get("ref")
+        if (
+            pr.get("number") != pr_number
+            or pr.get("state") != "open"
+            or head.get("sha") != head_sha
+            or (review_base is not None and (base.get("sha") != review_base or branch != review_branch))
+            or _object(head.get("repo")).get("full_name") != repository
+            or _object(base.get("repo")).get("full_name") != repository
+            or not isinstance(branch, str)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", branch)
+            or ".." in branch
+            or any(not part or part.startswith(".") or part.endswith((".", ".lock")) for part in branch.split("/"))
+        ):
+            raise ValueError("Strict PR head/base/repository identity unavailable")
+        actual_base = ref_sha(f"heads/{branch}")
+        if ref_sha(f"pull/{pr_number}/head") != head_sha:
+            raise ValueError("Canonical PR head ref does not match strict PR head")
+        merge = ""
+        if checkout != head_sha:
+            merge = ref_sha(f"pull/{pr_number}/merge")
+            if merge != checkout or pr.get("merge_commit_sha") != merge:
+                raise ValueError("Canonical merge ref and strict PR merge identity do not match checkout")
+        # base.sha in /pulls can be cached behind the actual branch tip.
+        return head["sha"], branch, actual_base, merge
+
+    identity = target()
+    head, _branch, base, _merge = identity
+    commit = _object(api(f"/repos/{repository}/git/commits/{checkout}", verb="GET"))
+    if commit.get("sha") != checkout:
+        raise ValueError("Native checkout commit identity mismatch")
+    if checkout != head:
+        parents = commit.get("parents")
+        if not isinstance(parents, list) or len(parents) != 2 or [_object(parent).get("sha") for parent in parents] != [base, head]:
+            raise ValueError("Checkout is neither exact PR head nor native synthetic merge of current base and head")
+    if target() != identity:
+        raise ValueError("Canonical PR refs changed during checkout verification")
+    return base
+
+
 def ordinary_checkout(native: dict[str, object], log: str, repository: str, head: str, merge_sha: object, pr_number: int) -> tuple[str, str]:
-    """Require the first runner action, before any candidate shell step."""
-    unknown = ("unknown", "")
+    kind, sha, _ = checkout_evidence(native, log, repository, head, merge_sha, pr_number)
+    return kind, sha
+
+
+def checkout_evidence(native: dict[str, object], log: str, repository: str, head: str, merge_sha: object, pr_number: int, *, strong: bool = False) -> tuple[str, str, str]:
+    """The logged parent is a candidate only, never canonical ref authority."""
+    unknown = ("unknown", "", "")
     evidence = _first_checkout(native, log, repository, allow_container=True)
     if evidence is None:
         return unknown
     sha, lines = evidence
-    if sha == head:
-        return "standalone_head", sha
     checkout_ref = re.search(rf"^\[command\][^\n]*[/ ]git checkout .*refs/remotes/pull/{pr_number}/merge$", lines, re.M)
-    merge = re.search(rf"^HEAD is now at ([0-9a-f]{{7,40}}) Merge {head} into [0-9a-f]{{40}}$", lines, re.M)
-    if sha == merge_sha or (checkout_ref and merge and sha.startswith(merge[1])):
-        return "synthetic_merge", sha
-    return "other", sha
+    merge = re.search(rf"^HEAD is now at ([0-9a-f]{{7,40}}) Merge {head} into ([0-9a-f]{{40}})$", lines, re.M)
+    if strong and len(re.findall(r"^HEAD is now at .* Merge ", lines, re.M)) > 1:
+        return unknown
+    if sha == head:
+        if strong and (checkout_ref or merge):
+            return unknown
+        return "standalone_head", sha, ""
+    if checkout_ref and merge and sha.startswith(merge[1]):
+        return "synthetic_merge", sha, merge[2]
+    if not strong and sha == merge_sha:
+        return "synthetic_merge", sha, ""
+    return "other", sha, ""
 
 
 def _scenario(text: str) -> dict:

@@ -445,3 +445,18 @@ def test_ranked_candidates_deduplicate_and_report_exhaustion(tmp_path):
     assert result.outcome is DispatchOutcome.DEFERRED
     assert result.backend_name == ""
     assert result.diagnostic == "all ranked candidates were confirmed not started"
+
+
+def test_publication_conflict_releases_only_current_claim_and_stops_ranking(tmp_path):
+    guard = _guard(tmp_path)
+    calls = []
+
+    def invoke(candidate):
+        calls.append(candidate.backend_name)
+        return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic="occupied role", publication_blocked=True)
+
+    result = guard.dispatch_candidates(_identity(), [CandidateHandoff("first", "codex-cloud"), CandidateHandoff("second", "local")], invoke)
+    assert calls == ["first"]
+    assert result.outcome is DispatchOutcome.DEFERRED and result.publication_blocked
+    assert result.diagnostic == "occupied role" and not result.claim_incarnation
+    assert guard.inspect(_identity(), import_legacy=False) is None

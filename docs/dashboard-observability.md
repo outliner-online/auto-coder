@@ -2220,6 +2220,27 @@ event schema, entity execution or dashboard projection is introduced.
 
 ## Codex quota transport
 
+Fresh ordinary accounting setup or registration refusal before callback entry
+reports `issue.dispatch.codex-cloud` / `DEFERRED` with `provider_started=false`
+and reason `accounting refused before fenced entry`. The dispatch guard remains
+suppressing because accounting is incomplete. Run
+`tests/test_ordinary_cloud_role_conflict.py::test_fresh_accounting_refusal_precedes_publication`
+for both refusal boundaries.
+
+A managed explicit retry whose own unpublished role is withdrawn after
+accounting setup refusal emits the same deferred accounting reason after exact
+settlement. Only the rejected retry is released. Run
+`tests/test_ordinary_cloud_retry_publication.py::test_nonconflicting_retry_setup_refusal`
+with no predecessor and with a previously withdrawn role.
+
+A distinct active implementation role can block ordinary submission. After
+exact release, `issue.dispatch.codex-cloud` reports `DEFERRED` with
+`provider_started=false` and reason `implementation publication role already owned`.
+The Issue detail diagram shows Codex Cloud dispatch as deferred. This result
+applies only to the rejected invocation and carries no read cooldown.
+Run `tests/test_ordinary_cloud_role_conflict.py::test_lost_submission_then_distinct_unsent_retry`
+to check the engine event and mounted detail after a synthetic lost response.
+
 Ordinary managed Codex Cloud Issue read cooldowns proven to precede submission
 emit `issue.dispatch.codex-cloud` / `DEFERRED`, with reason
 `github read deferred before submission`, `phase=provider-entry` or
@@ -6331,6 +6352,12 @@ publication or CI and review success.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_ordinary_amendment tests/test_ordinary_cloud_read_deferral.py::test_amendment_refuses_unresolved_ownership tests/test_ordinary_cloud_read_deferral.py::test_overlapping_amendment_after_restart tests/test_ordinary_cloud_read_deferral.py::test_successor_restart_before_handoff`
 to check the worker trace and durable ownership.
+
+For a legacy CLI capability failure, `issue.dispatch.codex-cloud` records
+a skipped candidate and the reason before submission. A subsequent
+`issue.dispatch.local-job` identifies the accepted backend alias and job.
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_successor_cli`
+to verify stage order, reopened receipts and unknown delivery retention.
 
 ### Registered Issue processing (#3375)
 

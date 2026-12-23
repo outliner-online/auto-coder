@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Mapping, Optional, Sequence, Tuple
+from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 from .backend_manager import BackendManager, run_llm_prompt
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged
@@ -63,6 +63,8 @@ class ReviewExecutionInput:
     findings: Tuple[Finding, ...] = field(default_factory=tuple)
     correction_scope_context: str = ""
     audited_head_sha: str = ""
+    strong_ci: str = ""
+    finalize_strong_ci: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     # Only newly admitted PR invocations carry a short echo. Historical
     # invocation inputs retain the original full-ID protocol.
@@ -120,6 +122,7 @@ class ReviewExecutionResult:
     open_epoch: int = 0
     attempt_sequence: int = 0
     audited_head_sha: str = ""
+    inconclusive_reason: str = ""
 
     @property
     def is_complete(self) -> bool:
@@ -130,7 +133,7 @@ class ReviewExecutionResult:
         return self.is_complete and self.mode is ReviewMode.ORDINARY_CLOSURE and self.verdict == "PASS" and self.scope is ScopeAssessment.BOUNDED
 
 
-def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure: bool = False) -> str:
+def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure: bool = False, finalized_strong_ci: str | None = None) -> str:
     """Render a self-contained role prompt; no provider memory is an input."""
     if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.findings:
         raise ValueError("STRONG_AUDIT cannot preload prior findings")
@@ -140,9 +143,12 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         raise ValueError("Only ORDINARY_CLOSURE can be embedded in ordinary validation")
     if not review_input.contract_echo:
         raise ValueError("Unavailable review contract binding")
+    # A late CI invalidation changes only the evidence shown to the reviewer.
+    packet = review_input.strong_ci if finalized_strong_ci is None else finalized_strong_ci
     findings = json.dumps([_finding_payload(item) for item in review_input.findings], indent=2, sort_keys=True)
     return render_prompt(
         "pr.two_tier_review_execution",
+        strong_reason_instruction="\n" + render_prompt("pr.strong_inconclusive_reason", include_header=False) if review_input.mode is ReviewMode.STRONG_AUDIT else "",
         review_permissions=render_prompt("pr.editable_review_permissions" if pr_review_designated() else "pr.read_only_review_permissions", include_header=False),
         identity_instructions=render_prompt("pr.embedded_closure_identity" if embedded_closure else "pr.standalone_review_identity", include_header=False),
         response_object="the nested `closure_assessment` object" if embedded_closure else "the JSON response",
@@ -163,6 +169,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         finding_set_revision=review_input.finding_set_revision,
         findings=findings,
         repository_evidence=review_input.repository_evidence,
+        strong_ci=render_prompt("pr.strong_ci", include_header=False, packet=packet) if review_input.mode is ReviewMode.STRONG_AUDIT and packet else "",
         cumulative_diff=review_input.diff_evidence,
         correction_scope_context=review_input.correction_scope_context,
     )
@@ -177,7 +184,12 @@ def execute_review(
     execution_token = bind_command_execution_cwd(execution_cwd)
     try:
         _verify_head(execution_cwd, review_input.head_sha)
-        response = run_llm_prompt(build_review_prompt(review_input), backend_manager=backend_manager, is_noedit=not pr_review_designated())
+        prompt = build_review_prompt(review_input)
+        if review_input.mode is ReviewMode.STRONG_AUDIT and review_input.finalize_strong_ci is not None:
+            packet = review_input.finalize_strong_ci()
+            if packet != review_input.strong_ci:
+                prompt = build_review_prompt(review_input, finalized_strong_ci=packet)
+        response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
         identity = backend_manager.get_current_backend_identity()
         provenance = "/".join(str(part) for part in identity) if isinstance(identity, tuple) else "unavailable"
         result = parse_review_result(response, review_input, provenance)
@@ -563,7 +575,12 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
         findings = _parse_findings(raw.get("findings"), expected, allow_scope=True)
         if findings is None or (verdict == "FINDINGS") != bool(findings) or (verdict == "PASS" and findings):
             return _diagnostic(expected, reviewer_provenance, "Strong finding bundle is incomplete or contradicts verdict")
-        return _result(expected, reviewer_provenance, str(verdict), findings=findings)
+        if verdict == "INCONCLUSIVE":
+            reason = raw.get("inconclusive_reason")
+            if not isinstance(reason, str) or reason not in {"RUNTIME", "READ_EVIDENCE", "CONTRACT", "OTHER"}:
+                reason = "UNSPECIFIED"
+            return _result(expected, reviewer_provenance, verdict, inconclusive_reason=reason)
+        return _result(expected, reviewer_provenance, verdict, findings=findings)
 
     dispositions = _parse_dispositions(raw.get("dispositions"))
     expected_ids = {item.finding_id for item in expected.findings}
@@ -701,6 +718,7 @@ def _result(
     scope: Optional[ScopeAssessment] = None,
     scope_evidence: str = "",
     diagnostic: str = "",
+    inconclusive_reason: str = "",
 ) -> ReviewExecutionResult:
     return ReviewExecutionResult(
         mode=expected.mode,
@@ -718,6 +736,7 @@ def _result(
         scope=scope,
         scope_evidence=scope_evidence,
         diagnostic=diagnostic,
+        inconclusive_reason=inconclusive_reason,
         repository=expected.repository,
         pr_number=expected.pr_number,
         open_epoch=expected.open_epoch,

@@ -65,6 +65,23 @@ Do not copy legacy task IDs, best-of-N attempts or local sandbox flags into
 the new configuration. The CLI uses its saved ChatGPT credentials. Raw CLI
 option lists and multiple attempts are rejected.
 
+## Replacement specifications
+
+After a settled implementation and a new adoption, the ordinary worker uses
+the current repository's ranked backends. For a fresh automatic successor
+that reaches the legacy backend, the worker first runs
+`codex cloud exec --help` on PATH without a prompt. A failed help command
+leaves that candidate unsubmitted. The existing dispatch guard can then
+try the next eligible configuration for the same logical attempt. With
+only the unsupported legacy route, work defers. Configure
+`codex-exec-cloud` and its repository environment for the hosted route.
+
+A new hosted job starts in its own workspace and requests a fresh thread.
+The old result stays bound to its original adoption. A failed help check
+today cannot establish whether a previous submission reached Cloud.
+Missing task IDs after a send and unresolved provider entries continue
+to suppress replacement work.
+
 ## Results and limits
 
 The CLI receives the prompt on stdin. Normally a successful exit, a thread identity,
@@ -541,6 +558,17 @@ check before merge approval. This local lookup adds no GitHub reads, wake,
 event or dashboard state. It uses the existing hosted pending and pass paths.
 
 ## Ordinary PR corrections on the implementation thread
+
+When creating an implementation PR, the controller checks the retained Issue
+dispatch for the job’s backend and attempt incarnation. For `codex-exec-cloud`
+it omits the local marker and removes exact `<!-- auto-coder:local-llm -->`
+and `<!-- auto-coder:local -->` comments from generated text. This also applies
+when a follow-up or restarted controller creates the PR through the same path.
+A transferred job needs a matching dispatch from a known local provider
+to carry a local marker. If that evidence is unavailable or contradictory,
+the controller removes both comments without assigning a provider or
+changing publication eligibility. Direct local publication without a job
+keeps its default marker. Existing PRs are unchanged.
 
 After a successful synchronous Issue push and controller publication, the
 confirmed implementation role locates the original Issue job. Auto-Coder

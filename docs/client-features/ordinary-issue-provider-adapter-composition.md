@@ -14,6 +14,48 @@ acceptance, local completion, and indeterminate entry stop candidate selection.
 Remote acceptance still comes from the provider observer, matching cloud
 binding, or matching accepted Codex run rather than action text.
 
+## Ordinary Codex Cloud publication conflicts
+
+Direct Codex Cloud callers can also supply a managed attempt and incarnation.
+They receive a list of actions on accounting or publication refusal, including
+when a concurrent submission makes a reconstruction receipt stale. The ordinary
+adapter explicitly opts into typed refusals with `ordinary_dispatch=True`.
+Only the invocation refused before entry is deferred. The winning submission
+retains its publication role and delivery evidence even if its response is lost.
+
+A reserved implementation role excludes competing publishers before submission.
+Only a confirmed binding identifies a native PR. Provider delivery has separate
+evidence in the submission journal. A missing task ID cannot rule out delivery.
+
+For fresh managed launches without retry authority, capacity, accounting setup
+and operation registration precede role acquisition. The first step inside the
+owner-locked callback reserves the role. Final contract and destination checks
+still run with that role in place. A refusal before callback entry creates no
+role and reports a deferred dispatch with incomplete accounting. The dispatch
+guard continues to suppress fallback and automatic re-entry.
+
+A distinct active implementation owner stops submission. A fresh launch
+settles its newly registered operation as undelivered under the fence. Retry
+launches still check publication ownership before accounting reconstruction
+so a blocked retry claim cannot be imported as outstanding work.
+An explicit retry records `definitely-not-started` against its unchanged creation
+claim. The guard releases only the rejected incarnation and ends the candidate
+sequence without fallback. The retry cannot reopen the earlier generation,
+release its slot or retire its role. A changed claim or failed settlement keeps
+dispatch suppressed. Existing records require no migration.
+
+If a managed explicit retry wins a new role and production accounting fence
+setup raises before execution, the controller can withdraw only that exact
+unpublished reservation. It compares the current handoff under a SQLite write
+transaction and verifies the binding and member claim under their ledger locks.
+Only confirmed withdrawal allows the unsent result to commit. A reused role,
+recovered member claim, changed handoff, observed PR or uncertain write keeps
+dispatch suppressed. Existing accounting and publication history are retained.
+This rule does not cover exceptions from fence execution or provider submission.
+
+The dashboard shows a deferred Codex Cloud dispatch for this refusal. See
+[dashboard observability](../dashboard-observability.md#codex-quota-transport).
+
 ## Ordinary Codex Cloud read deferrals
 
 For a fresh ordinary managed Codex Cloud attempt, an exact typed retryable

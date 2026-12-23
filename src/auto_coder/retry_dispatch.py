@@ -18,7 +18,7 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
 
 from .issue_stage_routing import ImplementationRetryRequest
 
@@ -284,7 +284,11 @@ class RetryDispatchRepository:
         diagnostic: Optional[str] = None,
         tracking_complete: bool = False,
         environment_id: Optional[str] = None,
+        expected_claim: Optional[RetryHandoff] = None,
+        withdraw_unsubmitted: Optional[Callable[[], None]] = None,
     ) -> RetryHandoff:
+        if withdraw_unsubmitted is not None and (expected_claim is None or outcome != "definitely-not-started"):
+            raise ValueError("Withdrawal requires an exact unsent retry claim")
         if outcome not in {"definitely-not-started", "accepted", "indeterminate", "completed"}:
             raise ValueError("invalid retry dispatch outcome")
         if outcome in {"accepted", "completed"} and not external_id:
@@ -292,7 +296,11 @@ class RetryDispatchRepository:
         coordination = self._coordination_lock() if outcome in {"accepted", "completed"} else None
         try:
             with self._lock, self._connection:
+                if expected_claim is not None:
+                    self._connection.execute("BEGIN IMMEDIATE")
                 current = self._require_locked(request_id)
+                if expected_claim is not None and (current != expected_claim or current.outcome != "claimed"):
+                    raise RetryDispatchConflict("retry creation claim changed before settlement")
                 if current.outcome in {"accepted", "completed"}:
                     if (current.external_id, current.external_url) != (external_id or current.external_id, external_url or current.external_url):
                         raise RetryDispatchConflict("accepted retry receipt is immutable")
@@ -302,6 +310,10 @@ class RetryDispatchRepository:
                     "UPDATE retry_handoffs SET outcome=?,external_id=COALESCE(?,external_id),external_url=COALESCE(?,external_url),environment_id=COALESCE(?,environment_id),diagnostic=?,tracking_complete=?,updated_at=? WHERE request_id=?",
                     (outcome, external_id, external_url, environment_id, diagnostic, int(tracking_complete), time.time(), request_id),
                 )
+                if withdraw_unsubmitted is not None:
+                    # Keep creation suppressed until both role ledgers acknowledge
+                    # withdrawal. A failed withdrawal rolls back the SQL update.
+                    withdraw_unsubmitted()
                 return self._require_locked(request_id)
         finally:
             if coordination is not None:

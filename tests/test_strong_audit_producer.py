@@ -1006,3 +1006,48 @@ def test_final_target_failure_reopens_only_current_strong_result(tmp_path, monke
         if case == "findings":
             assert [item.finding_id for item in final.open_findings] == ["missing-audit"]
             assert final.completion is None
+
+
+@pytest.mark.parametrize(
+    "extra, category",
+    [
+        ({}, "UNSPECIFIED"),
+        ({"inconclusive_reason": "RUNTIME"}, "RUNTIME"),
+        ({"inconclusive_reason": "READ_EVIDENCE"}, "READ_EVIDENCE"),
+        ({"inconclusive_reason": "CONTRACT"}, "CONTRACT"),
+        ({"inconclusive_reason": "OTHER"}, "OTHER"),
+        ({"inconclusive_reason": "RUNTIME\nprivate text", "diagnostic": "private text"}, "UNSPECIFIED"),
+        ({"inconclusive_reason": ["CONTRACT"]}, "UNSPECIFIED"),
+    ],
+)
+def test_strong_inconclusive_wait_reason(tmp_path, monkeypatch, extra, category):
+    repository, base, head = _repository(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    inputs = _inputs(tmp_path, base, head)
+    inputs.gate.ordinary_pass(12, head, base, inputs.contract)
+
+    def respond(prompt, **kwargs):
+        assert "`inconclusive_reason`" in prompt
+        for code in ("RUNTIME", "READ_EVIDENCE", "CONTRACT", "OTHER"):
+            assert code in prompt
+        block = prompt.split("Identity (copy every value exactly into the JSON response):\n", 1)[1].split("Issue identities:", 1)[0]
+        identity = dict(line.strip().split("=", 1) for line in block.splitlines() if line.strip())
+        assert identity["head_sha"] == head
+        return json.dumps({**identity, "finding_set_revision": int(identity["finding_set_revision"]), "result": "INCONCLUSIVE", "findings": [], **extra})
+
+    with (
+        patch("auto_coder.pr_processor.isolated_pr_head_worktree", return_value=contextlib.nullcontext(str(repository))),
+        patch("auto_coder.cli_helpers.resolve_adversarial_validation_availability", return_value=AdversarialValidationAvailability(backend_manager=MagicMock())),
+        patch("auto_coder.pr_review_execution.run_llm_prompt", side_effect=respond) as transport,
+    ):
+        outcome = _execute_pending_strong_audit("owner/repo", 12, inputs)
+
+    expected = f"strong reviewer returned INCONCLUSIVE ({category})"
+    assert outcome == (False, expected)
+    transport.assert_called_once()
+    snapshot = _inputs(tmp_path, base, head).gate.state.snapshot(12)
+    assert snapshot.phase == "STRONG_PENDING"
+    assert snapshot.waiting_reason == expected
+    assert snapshot.retry_not_before == 0.0
+    assert snapshot.active_claim is None
+    assert snapshot.accepted_strong_round is None
