@@ -9,6 +9,7 @@ from .issue_destination import IssueDestination, Selection
 from .issue_dispatch import AdapterOutcome, CandidateHandoff, DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 from .issue_stage_routing import ImplementationRetryRequest
 from .label_manager import LabelManagerContext
+from .llm_backend_config import BACKEND_DEFINITIONS, TASK_ONLY_BACKEND_TYPES, BackendExecution
 from .util.gh_cache import GitHubClient
 
 if TYPE_CHECKING:
@@ -53,13 +54,13 @@ class OrdinaryIssueAdapterInput:
     local_job_store: Optional["LocalJobStore"] = None
     implementation_execution_id: str = ""
     specification_pair: Optional["ResolvedSpecificationPair"] = None
+    require_supervised: bool = False
 
 
 class OrdinaryIssueAdapterComposition:
     """Resolve candidates and invoke the existing provider effect owners."""
 
-    _REMOTE_TYPES = {"codex-cloud", "claude-routine"}
-    _LOCAL_TYPES = {"codex", "codex-exec-cloud", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "opencode"}
+    _LOCAL_TYPES = BACKEND_DEFINITIONS.keys() - TASK_ONLY_BACKEND_TYPES
 
     def __init__(self, dispatch_guard: Optional[IssueDispatchGuard] = None) -> None:
         self._dispatch_guard = dispatch_guard or IssueDispatchGuard()
@@ -79,7 +80,7 @@ class OrdinaryIssueAdapterComposition:
         from .execution_trace import EventKind, Outcome
         from .issue_provider_deferral import IssueAccountingDeferred, IssueProviderNotStarted, IssuePublicationBlocked
         from .llm_backend_config import get_llm_config
-        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts, is_operator_dispatch, owns_supervised_retry
         from .managed_implementation_handoff import implementation_prompt
         from .retry_dispatch import RetryDispatchRepository
         from .worktree_utils import LocalPreparationNotStartedError
@@ -139,19 +140,43 @@ class OrdinaryIssueAdapterComposition:
             if old.owner_generation != request.retry_authority.generation or old.adopted_specification_id != baseline.adoption_id or old.backend_name not in names or llm_config.resolve_backend_type(old.backend_name) != "codex-exec-cloud":
                 raise ValueError("Cloud follow-up contract or backend has changed")
             names = [old.backend_name]
+        retry = request.retry_authority
+        supervised = request.require_supervised or is_operator_dispatch(retry)
         for name in names:
             backend_config = llm_config.get_backend_config(name)
             provider = (backend_config.backend_type if backend_config is not None else None) or name
-            if destination and destination.explicit and provider.lower() not in self._REMOTE_TYPES and (request.local_job_store is None or provider.lower() not in self._LOCAL_TYPES):
+            backend_type = provider.lower()
+            definition = BACKEND_DEFINITIONS.get(backend_type)
+            task_only = definition is not None and definition.task_only
+            transfer = request.local_job_store is not None and definition is not None and not task_only
+            if supervised and not task_only:
+                # Both automatic successors and operator jobs need a live scoped lease.
+                if definition is None or not transfer or not request.implementation_execution_id:
+                    continue
+                if not owns_supervised_retry(baseline, retry, request.implementation_slots, request.implementation_execution_id):
+                    continue
+                if definition.execution is BackendExecution.HOSTED:
+                    if not backend_config or not backend_config.enabled or backend_config.environment_repository != request.repo_name:
+                        continue
+                    if backend_type == "codex-exec-cloud" and is_operator_dispatch(retry) and not backend_config.supports_cloud_exec_options():
+                        continue
+                    environment = backend_config.environment_id
+                    if not isinstance(environment, str) or not environment or environment != environment.strip():
+                        continue
+            if destination and destination.explicit and not task_only and not transfer:
                 # Preserve ranking. Neither this route nor unverified fallback
                 # may convert a bound target into default-branch work.
                 if not candidates:
                     return self._targeted_dispatch(request, destination)
                 break
-            candidates.append(CandidateHandoff(name, provider, request.local_job_store is not None and provider.lower() in self._LOCAL_TYPES))
+            candidates.append(CandidateHandoff(name, provider, transfer))
 
         actions: List[str] = []
         publication_reason = "implementation publication role already owned"
+
+        # Legacy remote submission needs exclusive publication ownership up
+        # front. A supervised job can execute privately before publication.
+        private_fallback = bool(is_operator_dispatch(retry) and request.local_job_store and any(item.provider.lower() in self._LOCAL_TYPES for item in candidates))
 
         def invoke(candidate: CandidateHandoff) -> AdapterOutcome:
             nonlocal actions, publication_reason
@@ -168,6 +193,8 @@ class OrdinaryIssueAdapterComposition:
             except ManagedContractUnavailable as exc:
                 return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"Adopted implementation contract unavailable: {exc}")
             backend_type = candidate.provider.lower()
+            definition = BACKEND_DEFINITIONS.get(backend_type)
+            task_only = definition is not None and definition.task_only
             observed_acceptance: List[AdapterOutcome] = []
 
             def accepted_evidence(diagnostic: str = "") -> Optional[AdapterOutcome]:
@@ -215,7 +242,7 @@ class OrdinaryIssueAdapterComposition:
                 f"issue#{issue_number} dispatch candidate selected",
                 Outcome.UNKNOWN,
                 {
-                    "candidate_pool": "cloud" if backend_type in self._REMOTE_TYPES else "local",
+                    "candidate_pool": "cloud" if task_only else "local",
                     "backend_type": backend_type,
                     "backend_name": candidate.backend_name,
                     **(
@@ -235,13 +262,20 @@ class OrdinaryIssueAdapterComposition:
                 if backend_type == "codex-cloud":
                     # Check PATH before creating a legacy retry journal or entering
                     # the provider. Never infer non-delivery from a send's output.
-                    retry = request.retry_authority
-                    if retry and retry.request_id.startswith("specification-successor-") and RetryDispatchRepository(request.repo_name).get(retry.request_id) is None:
+                    if retry and (private_fallback or retry.request_id.startswith("specification-successor-")) and RetryDispatchRepository(request.repo_name).get(retry.request_id) is None:
                         from .utils import CommandExecutor
 
                         probe = CommandExecutor.run_command(["codex", "cloud", "exec", "--help"], timeout=10, stream_output=False)
+                        reason = ""
                         if not probe.success:
-                            reason = "Legacy codex cloud exec unavailable before successor submission"
+                            reason = "Legacy codex cloud exec unavailable before retry submission" if private_fallback else "Legacy codex cloud exec unavailable before successor submission"
+                        elif private_fallback:
+                            from .workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+
+                            role = WorkflowPrBindingRepository(request.repo_name).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=request.repo_name)
+                            if role.binding:
+                                reason = "Legacy submission requires exclusive publication ownership"
+                        if reason:
                             request.effects.record_dispatch_stage(issue_number, "issue.dispatch.codex-cloud", f"issue#{issue_number} {reason}", Outcome.SKIPPED, {"backend_name": candidate.backend_name, "reason": reason})
                             return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=reason)
                     actions = request.effects.process_codex_cloud(
@@ -276,7 +310,7 @@ class OrdinaryIssueAdapterComposition:
                         implementation_incarnation=active.claim_incarnation if active else "",
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
-                elif backend_type in self._LOCAL_TYPES:
+                elif definition is not None and not task_only:
                     model = llm_config.get_model_for_backend(candidate.backend_name) or ""
                     manager = build_backend_manager(
                         selected_backends=[candidate.backend_name],
@@ -290,6 +324,8 @@ class OrdinaryIssueAdapterComposition:
                         prompt = implementation_prompt(managed_contract, destination=destination)
                         if followup:
                             prompt = followup.render(prompt)
+                        if supervised and not owns_supervised_retry(managed_contract.adoption, retry, request.implementation_slots, request.implementation_execution_id):
+                            return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic="Replacement execution lost retry ownership before handoff")
                         accepted = request.local_job_store.offer_issue(
                             LocalJobOffer(
                                 LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -389,7 +425,7 @@ class OrdinaryIssueAdapterComposition:
             retained = accepted_evidence()
             if retained is not None:
                 return retained
-            assert backend_type in self._REMOTE_TYPES
+            assert task_only
             return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="remote adapter returned without durable provider acceptance evidence")
 
         result = self._dispatch_guard.dispatch_candidates(request.identity, candidates, invoke, authorize_new_attempt=request.authorize_new_attempt)

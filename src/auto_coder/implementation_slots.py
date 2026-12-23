@@ -853,9 +853,8 @@ class ImplementationSlotRepository:
                 successor_guard.check_adoption()
             executions.append(execution)
             if retry_request_id is not None:
-                # The duplicate-execution check above proves there is no live
-                # local mutation. Retained remote/PR membership is historical
-                # association, not a local-execution conflict.
+                # This projection names the latest request. Concurrent private
+                # jobs retain their own identities on the execution rows.
                 record["retry_request_id"] = retry_request_id
                 record["implementation_attempt_id"] = implementation_attempt_id
             if "incarnation" not in record or not record["incarnation"]:
@@ -894,7 +893,7 @@ class ImplementationSlotRepository:
             record = self._read().get(owner.key)
         if record is None:
             return None
-        if record.get("retry_request_id") != request_id or record.get("implementation_attempt_id") != attempt_id or record.get("implementation_generation") != generation:
+        if record.get("implementation_generation") != generation:
             return None
         executions = record.get("executions", [])
         if not isinstance(executions, list) or any(not isinstance(value, dict) or not isinstance(value.get("id"), str) for value in executions):

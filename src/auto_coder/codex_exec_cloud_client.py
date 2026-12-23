@@ -16,7 +16,7 @@ from uuid import uuid4
 from .codex_exec_cloud_edits import apply_cloud_edit
 from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, CloudStartObserver, CloudStartReceipt, cloud_disconnect, thread_uuid
 from .codex_exec_cloud_push import CloudDelivery
-from .exceptions import LocalWriterSettlementError
+from .exceptions import LocalWriterSettlementError, ProviderLaunchRefused
 from .git_info import parse_github_repo_from_url
 from .llm_backend_config import get_llm_config
 from .llm_client_base import LLMClientBase
@@ -172,7 +172,7 @@ class CodexExecCloudClient(LLMClientBase):
         if not noedit and binding is None:
             raise RuntimeError("Codex Cloud edits require an isolated Auto-Coder Git workspace")
         config = self.config_backend
-        if self.consume_extra_args() or (config and (config.options or config.options_for_noedit or config.options_for_resume or config.attempts != 1)):
+        if self.consume_extra_args() or (config and not config.supports_cloud_exec_options()):
             raise ValueError("codex-exec-cloud supports environment_id, model and timeout, not extra CLI options or multiple attempts")
         managed = current_muse_job_observation()
         transport = state.edit_transport if state else managed.job.cloud_edit_transport if managed else "patch"
@@ -284,6 +284,29 @@ class CodexExecCloudClient(LLMClientBase):
         if receipt is None or observer.error:
             receipt = CloudStartReceipt(identity, status="unavailable")
         logger.info("Codex Cloud start observation for execution {}: {}", identity.execution_id, receipt.conclusion())
+        # A wrapper exit or missing thread cannot establish non-delivery.
+        # Use only consistent prelaunch facts for this exact managed Issue turn.
+        observation = result.process_observation
+        if (
+            managed
+            and managed.job.kind == LocalJobKind.ISSUE_IMPLEMENTATION
+            and not managed.job.upstream_attempt.isdigit()
+            and not session_id
+            and observation is not None
+            and observation.started is False
+            and observation.completed is False
+            and observation.outcome == "not_started"
+            and observation.returncode is None
+            and result.returncode == -1
+            and not result.success
+            and not result.direct_process_complete
+            and not result.stdout
+            and receipt.identity == identity
+            and receipt.status == "unobserved"
+            and not receipt.thread_id
+            and not observer.buffer
+        ):
+            raise ProviderLaunchRefused("Supervised Cloud executable did not start")
         if origin and not result.success and result.direct_process_complete is True and "Cloud stream ended" in result.stderr and receipt.identity == identity and receipt.status == "observed" and receipt.thread_id == session_id and not observer.error and not observer.invalid:
             assert managed
             confirm_turn(store, identity, history, payload, None, managed.job.cloud_hosted_check or "none")

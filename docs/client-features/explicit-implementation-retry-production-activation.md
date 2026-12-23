@@ -14,14 +14,98 @@ processing, `--only`, and `--only --force` remain suppressed after a completed
 start. The same request and attempt are passed to the local or cloud handoff
 journal, so adapter replay cannot allocate another attempt or creation.
 
-The [stopped Cloud follow-up](codex-exec-cloud.md#operator-follow-up-for-a-stopped-managed-issue) binds one retry to its original job and refuses a second invocation. For ordinary retries a different CLI invocation has a new request identity even when its text is
-identical. A still-pending request whose creation outcome is not known blocks a
-second grant and is named in the diagnostic. Command diagnostics distinguish
-that deferral from historical-generation suppression, and the existing
-`issue.manual-retry` and dispatch-route traces describe accepted production
-processing without introducing a parallel dashboard schema.
+The [stopped Cloud follow-up](codex-exec-cloud.md#operator-follow-up-for-a-stopped-managed-issue) binds one retry to its original job and refuses a second invocation. For independent retries a different CLI invocation has a new request identity even when its text is
+identical.
 
-An explicit retry also recovers a predecessor local Issue job stranded in
+For ordinary and difficult managed work on the same active generation, each new operator
+request can start a separate job while earlier requests are pending, running
+or of unknown delivery. The original generation remains owned for automatic
+scheduling and force alone. Replaying a transferred request leaves its job
+in charge of its execution. The operator can inspect that job for its result.
+
+For independent ordinary retries, the worker considers supervised candidates
+in the repository's configured priority and quota order. Before offering a job,
+it checks the same option restrictions as the hosted client. A hosted alias
+requires one attempt, no CLI option lists, and a nonblank, trimmed
+`environment_id` for that alias in the repository override. A locally rejected
+alias cannot have sent work. The next enabled, quota-eligible supervised
+candidate in that pool can therefore receive the job. A local worker requires
+its own normal installation, login, workspace, approval and entry checks.
+No backend is added to the selector.
+
+Difficult retries require `codex-exec-cloud`. An assigned high-score Cloud
+order or single backend bounds this choice. Only when no such assignment
+exists can an ordinary hosted alias qualify. Automatic difficult scheduling
+is unchanged. See [worker setup](codex-exec-cloud.md#setup) for the CLI,
+login, repository access and environment requirements.
+
+### Continuing after an unsent selection
+
+If the controller acquired a request but definitively deferred before any
+provider handoff, its finished execution cannot be reused. Verify that the
+request has no transferred job, live execution or uncertain submission.
+Keep its request and the original job, start receipt and generation ownership
+intact. A missing thread ID alone cannot establish non-delivery.
+
+With explicit authorization for one new attempt and corrected repository
+configuration, invoke the normal persisted controller once, using
+`auto-coder --force process-issues --repo OWNER/REPO --only https://github.com/OWNER/REPO/issues/NUMBER --retry`.
+The public engine entry point is
+`AutomationEngine.process_single(repository, "issue", number, explicit_only=True, force=True, retry=True)`.
+Each invocation creates a distinct request. Do not invoke both or replay
+the finished request. The service binds the new authority to this dispatch
+only. Candidate selection and job transfer both check the current adoption,
+durable request and active execution. A stale lease prevents transfer.
+
+### Reading the operator result
+
+- `provider_unavailable` means the selector found no eligible backend.
+  Check the assignment, repository environment, options and quota.
+- `provider_not_started` means the supervised hosted command was refused
+  before executable entry. The executor positively recorded no launch and
+  no completion, with no process exit or output contradicting that record
+  and a matching unobserved Cloud receipt. Check the worker's executable
+  installation and supervision prerequisites before authorizing a new retry.
+- `provider_unknown` means the worker could not establish the provider
+  outcome. This includes a nonzero wrapper exit, timeout, missing or invalid
+  lifecycle evidence and a thread start followed by failure. Inspect the
+  job and any recorded Cloud thread before authorizing another request.
+
+The last two results identify the job and backend without provider stderr.
+A failed command ends this operator invocation. Remote effects can still be
+unknown. Only the pre-offer configuration and eligibility checks above allow
+another candidate. After handoff the job owns the request, execution and
+workspace. Even a confirmed executable launch refusal is terminal for that
+request. Constructor exceptions and CLI rejection text alone do not prove
+non-delivery. Replaying a request cannot send it again.
+
+Each private job uses its own checkout, `issue-<number>-attempt-<opaque ID>`
+branch, execution and result. The shared numeric comment counter and the
+synchronous checkout branch do not identify these jobs. Hosted staging uses
+the job and execution identity. The finalizer requires the exact branch,
+job publication marker and exclusive implementation role. The controller
+reserves that role before creating the product work ref with an absent-ref
+lease. A competing role leaves a completed result pending. An unexpected
+ref requires authenticated recovery. A later result or
+ref from attempt zero cannot authorize another job's publication. An operator
+can see a provider failure even when the handoff succeeded.
+
+When an ordinary legacy Codex Cloud retry encounters an existing publication
+role and no private candidate qualifies, the controller still records the
+retry claim. The publication fence defers the exact unchanged claim as
+`definitely-not-started` before accounting or submission. Concurrent evidence
+keeps an uncertain claim suppressed. The earlier role and delivery remain
+intact. This differs from `provider_unavailable` when no backend qualifies.
+
+A legacy-only remote route requires the exclusive role before submission.
+Overlapping it safely would require an execution-only remote contract with
+an independently addressable task, isolated output ref and a separate
+controller grant for publication. Configure a supported supervised backend
+to run privately under an existing reservation. Changing generations and
+stopped Cloud follow-ups retain their separate admission checks.
+
+For older jobs without an adopted specification and repository pair,
+an explicit retry recovers a predecessor local Issue job stranded in
 `running` or `paused` after its runner and provider writer process group have
 both positively stopped. Recovery occurs after the current Issue admission
 gates and durable retry authorization, before acquiring the new execution.

@@ -189,6 +189,7 @@ def acquire_explicit_retry(
     *,
     github_client: object | None = None,
     bypass_capacity: bool = False,
+    independent: bool = False,
     retained_issue: Optional[LocalJobRecord] = None,
 ) -> ImplementationRetryRequest:
     """Consume one accepted request at the real local-execution boundary.
@@ -198,7 +199,7 @@ def acquire_explicit_retry(
     the slot rather than starting another execution.
     """
     with slots.serialize(ImplementationOwner("issue", target_number)):
-        return acquire_serialized_retry(routing, slots, repository, target_number, generation, request_id, github_client=github_client, bypass_capacity=bypass_capacity, retained_issue=retained_issue)
+        return acquire_serialized_retry(routing, slots, repository, target_number, generation, request_id, github_client=github_client, bypass_capacity=bypass_capacity, retained_issue=retained_issue, independent=independent)
 
 
 def acquire_serialized_retry(
@@ -212,6 +213,7 @@ def acquire_serialized_retry(
     github_client: object | None,
     bypass_capacity: bool,
     retained_issue: LocalJobRecord | None = None,
+    independent: bool = False,
     successor_guard: SuccessorGuard | None = None,
 ) -> ImplementationRetryRequest:
     """Acquire while holding the same owner lock as predecessor validation."""
@@ -242,6 +244,7 @@ def acquire_serialized_retry(
         bypass_capacity=bypass_capacity,
         github_client=github_client,
         generation=generation,
+        bypass_active_execution=independent,
         retry_request_id=request.request_id,
         implementation_attempt_id=request.attempt_id,
         retained_issue=retained_issue,

@@ -288,3 +288,44 @@ def test_ordinary_dispatch_reaches_candidate_when_binding_is_attributed_to_anoth
     assert still_accepted is not None
     assert still_accepted.outcome == DispatchOutcome.REMOTE_ACCEPTED
     assert still_accepted.provider_reference == "old-task"
+
+
+@pytest.mark.parametrize(
+    "selector, expected",
+    [
+        ({"order": ["codex-exec-cloud"]}, True),
+        ({"order": ["hosted"]}, True),
+        ({"priority_groups": [["codex", "routine"]]}, True),
+        ({"order": ["legacy"]}, True),
+        ({"order": ["codex"]}, False),
+        ({"order": ["codex", "off"]}, False),
+        ({"order": []}, False),
+    ],
+)
+def test_cloud_mode_uses_effective_ordinary_pool(selector, expected):
+    from auto_coder import llm_backend_config
+
+    config = LLMBackendConfiguration.load_from_dict(
+        {
+            "backend": selector,
+            "backend_with_high_score_cloud": {"order": ["hosted"]},
+            "backends": {
+                "hosted": {"backend_type": "codex-exec-cloud"},
+                "off": {"backend_type": "codex-exec-cloud", "enabled": False},
+                "legacy": {"backend_type": "codex-cloud"},
+                "routine": {"backend_type": "claude-routine"},
+                "retired": {"backend_type": "jules"},
+            },
+        }
+    )
+    with patch.object(llm_backend_config, "get_llm_config", return_value=config) as load:
+        assert llm_backend_config.is_cloud_mode_enabled("owner/repo") is expected
+    load.assert_called_once_with(repo_name="owner/repo")
+
+
+def test_cloud_mode_rejects_retired_only_selector(tmp_path, monkeypatch):
+    from auto_coder import llm_backend_config
+
+    _write_config(tmp_path, '[backend]\norder = ["retired"]\n[backends.retired]\nbackend_type = "jules"\n', monkeypatch)
+    with pytest.raises(ValueError, match="resolvable|cyclic"):
+        llm_backend_config.is_cloud_mode_enabled("owner/repo")

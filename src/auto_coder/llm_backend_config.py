@@ -8,8 +8,9 @@ import os
 import tomllib
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
 import tomli_w
@@ -18,32 +19,52 @@ from .logger_config import get_logger
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .cli_helpers import _ClientFactories
     from .validation_runners import ValidationRunnerProfile
     from .verification_probes import VerificationProbeConfiguration
 
-# Define implementation-required options for each backend type. Codex execution
-# policies are validated by mode in ``BackendConfig.validate_required_options``
-# and must never be injected as defaults.
-REQUIRED_OPTIONS_BY_BACKEND = {
-    "codex": [],
-    "codex-exec-cloud": [],
-    "claude": ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
-    "antigravity": ["--dangerously-skip-permissions"],
-    "auggie": ["--print"],
-    "muse": [],
-    "qwen": ["-y"],
-    "codex-mcp": [],  # MCP-based, options flexible
-    "aider": [],  # Aider-based, options flexible
-    "opencode": [],  # Local CLI; the required "provider/model" value is validated by OpenCodeClient
+
+class BackendExecution(Enum):
+    LOCAL = "local"
+    HOSTED = "hosted"
+    REMOTE_TASK = "remote-task"
+
+
+@dataclass(frozen=True)
+class BackendDefinition:
+    factory: Callable[["_ClientFactories", str], Any]
+    execution: BackendExecution = BackendExecution.LOCAL
+    required_options: tuple[str, ...] = ()
+
+    @property
+    def task_only(self) -> bool:
+        return self.execution is BackendExecution.REMOTE_TASK
+
+    @property
+    def cloud(self) -> bool:
+        return self.task_only or self.execution is BackendExecution.HOSTED
+
+
+# Registration must not import clients or load credentials. Only the selected
+# factory is called, with the configured alias and the manager's execution mode.
+BACKEND_DEFINITIONS = {
+    "codex": BackendDefinition(lambda clients, name: clients.codex(name)),
+    "codex-exec-cloud": BackendDefinition(lambda clients, name: clients.codex_exec_cloud(name), BackendExecution.HOSTED),
+    "claude": BackendDefinition(lambda clients, name: clients.claude(name), required_options=("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")),
+    "antigravity": BackendDefinition(lambda clients, name: clients.gemini(name), required_options=("--dangerously-skip-permissions",)),
+    "auggie": BackendDefinition(lambda clients, name: clients.auggie(name), required_options=("--print",)),
+    "muse": BackendDefinition(lambda clients, name: clients.muse(name)),
+    "qwen": BackendDefinition(lambda clients, name: clients.qwen(name), required_options=("-y",)),
+    "codex-mcp": BackendDefinition(lambda clients, name: clients.codex_mcp(name)),
+    "aider": BackendDefinition(lambda clients, name: clients.aider(name)),
+    "opencode": BackendDefinition(lambda clients, name: clients.opencode(name)),
+    "codex-cloud": BackendDefinition(lambda clients, name: clients.codex_cloud(name), BackendExecution.REMOTE_TASK),
+    "claude-routine": BackendDefinition(lambda clients, name: clients.claude_routine(name), BackendExecution.REMOTE_TASK),
 }
 
-# Resolved implementation types that are task-only remote backends: they accept
-# an Issue/PR submission and return asynchronously (a session or cloud task),
-# never a synchronous prompt response. Ordinary selection may pick one of these
-# as the dispatched candidate, but any synchronous manager (general LLM prompts,
-# no-edit/message generation, review) must exclude them from its own candidate
-# pool rather than try to use them as a synchronous client.
-TASK_ONLY_BACKEND_TYPES = {"codex-cloud", "claude-routine"}
+TASK_ONLY_BACKEND_TYPES = frozenset(name for name, definition in BACKEND_DEFINITIONS.items() if definition.task_only)
+# Codex execution policies are validated by mode and never injected as defaults.
+REQUIRED_OPTIONS_BY_BACKEND = {name: list(definition.required_options) for name, definition in BACKEND_DEFINITIONS.items() if name not in TASK_ONLY_BACKEND_TYPES}
 
 
 def resolve_config_path(config_path: Optional[str] = None) -> str:
@@ -302,6 +323,10 @@ class BackendConfig:
     # Flags to track if options were explicitly set in configuration
     options_explicitly_set: bool = False
     options_for_noedit_explicitly_set: bool = False
+
+    def supports_cloud_exec_options(self) -> bool:
+        """The hosted exec adapter accepts one attempt and no CLI option lists."""
+        return not (self.options or self.options_for_noedit or self.options_for_resume) and self.attempts == 1
 
     @property
     def environment(self) -> Optional[str]:
@@ -640,7 +665,7 @@ class LLMBackendConfiguration:
             # Built-in names select their own factory. Do not let the ordinary
             # provider route disagree with it during migration to exec --cloud.
             declared_type = config_data.get("backend_type") or name
-            if name != declared_type and "codex-exec-cloud" in (name, declared_type) and (name in REQUIRED_OPTIONS_BY_BACKEND or name in TASK_ONLY_BACKEND_TYPES):
+            if name != declared_type and "codex-exec-cloud" in (name, declared_type) and name in BACKEND_DEFINITIONS:
                 raise ValueError(f"Built-in backend '{name}' cannot select backend_type '{declared_type}'. Configure a separate alias instead.")
 
             options_explicitly_set = "options" in config_data
@@ -1549,7 +1574,7 @@ class LLMBackendConfiguration:
                 raise ValueError(f"backend_for_failed_pr references unresolvable backend '{name}'")
             if not backend.enabled:
                 continue
-            if self.resolve_backend_type(name) in TASK_ONLY_BACKEND_TYPES:
+            if BACKEND_DEFINITIONS[self.resolve_backend_type(name)].task_only:
                 if explicit:
                     raise ValueError(f"backend_for_failed_pr requires a local backend; '{name}' is task-only")
                 continue
@@ -1559,10 +1584,9 @@ class LLMBackendConfiguration:
 
     def resolve_backend_type(self, backend_name: str) -> str:
         """Resolve an alias to a supported executable implementation type."""
-        supported = set(REQUIRED_OPTIONS_BY_BACKEND) | {"codex-cloud", "claude-routine"}
         current = backend_name
         visited = set()
-        while current not in supported:
+        while current not in BACKEND_DEFINITIONS:
             if current in visited:
                 raise ValueError(f"backend '{backend_name}' has a cyclic backend_type chain")
             visited.add(current)
@@ -1582,7 +1606,7 @@ class LLMBackendConfiguration:
             candidates = self.backend_for_noedit_order or ([self.backend_for_noedit_default] if self.backend_for_noedit_default else [])
         else:
             candidates = [name for group in self.get_ordinary_priority_groups() for name in group]
-        return [name for name in candidates if self.backends.get(name, BackendConfig(name=name)).enabled and self.resolve_backend_type(name) not in TASK_ONLY_BACKEND_TYPES]
+        return [name for name in candidates if self.backends.get(name, BackendConfig(name=name)).enabled and not BACKEND_DEFINITIONS[self.resolve_backend_type(name)].task_only]
 
     # Deprecated alias for backward compatibility
     def get_active_message_backends(self) -> List[str]:
@@ -2163,11 +2187,7 @@ def is_jules_mode_enabled(repo_name: Optional[str] = None) -> bool:
 def is_cloud_mode_enabled(repo_name: Optional[str] = None) -> bool:
     """Return whether ordinary Issue policy contains a supported cloud backend."""
     llm_config = get_llm_config(repo_name=repo_name)
-    # Retain diagnostic compatibility for the already-rejected legacy section;
-    # load_from_dict/load_from_file still reject backend_cloud before this point.
-    if llm_config.backend_cloud_order or llm_config.backend_cloud_priority_groups or llm_config.backend_cloud:
-        return True
-    return any(llm_config.resolve_backend_type(name) in {"codex-cloud", "claude-routine"} for group in llm_config.get_ordinary_priority_groups() for name in group)
+    return any(BACKEND_DEFINITIONS[llm_config.resolve_backend_type(name)].cloud for group in llm_config.get_ordinary_priority_groups() for name in group)
 
 
 def get_jules_wait_timeout_hours_from_config(

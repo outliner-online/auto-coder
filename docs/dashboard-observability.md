@@ -921,6 +921,15 @@ the alias, invocation and phase in the mounted detail view. The legacy
 `bash scripts/test.sh tests/test_codex_exec_cloud_routing.py tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
 to exercise the dispatch and detail-view boundaries.
 
+For #3438 a fresh difficult Issue keeps `issue.dispatch-route` with
+`route=high-score-cloud`. When the selected alias resolves to
+`codex-exec-cloud`, the same selection and local-job events above link it
+to the supervised job. A pre-selection rejection produces no job. Check
+the invocation's durable start receipt separately for a thread identity.
+Other supported synchronous candidates use the same local-job event.
+The startup Cloud indicator follows the enabled ordinary pool independently
+of this route. Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_registered_hosted_adapter tests/test_ordinary_cloud_read_deferral.py::test_difficult_cloud_entry tests/test_ordinary_cloud_read_deferral.py::test_difficult_configured_pool tests/test_unified_ordinary_backend_selector.py::test_cloud_mode_uses_effective_ordinary_pool`.
+
 For #3266 the existing explicit retry path emits `issue.dispatch.local-job`
 with the new job ID, `cloud_predecessor` and `hosted_check_pending`. Only
 the ordinary finalizer reports PR publication. The CLI start, native turn
@@ -2238,6 +2247,9 @@ exact release, `issue.dispatch.codex-cloud` reports `DEFERRED` with
 `provider_started=false` and reason `implementation publication role already owned`.
 The Issue detail diagram shows Codex Cloud dispatch as deferred. This result
 applies only to the rejected invocation and carries no read cooldown.
+An ordinary legacy-only retry reaches this fence even with an earlier
+reservation. An altered claim remains indeterminate. Run
+`bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_retry_publication.py::test_ambiguous_prior_stops_retry_before_accounting tests/test_ordinary_cloud_role_conflict.py::test_changed_retry_claim_cannot_be_settled_as_unsent`.
 Run `tests/test_ordinary_cloud_role_conflict.py::test_lost_submission_then_distinct_unsent_retry`
 to check the engine event and mounted detail after a synthetic lost response.
 
@@ -6363,6 +6375,12 @@ publication or CI and review success.
 Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_ordinary_amendment tests/test_ordinary_cloud_read_deferral.py::test_amendment_refuses_unresolved_ownership tests/test_ordinary_cloud_read_deferral.py::test_overlapping_amendment_after_restart tests/test_ordinary_cloud_read_deferral.py::test_successor_restart_before_handoff`
 to check the worker trace and durable ownership.
 
+For a difficult automatic replacement, the same successor event precedes
+the high-score route and supervised handoff. The new job ID and thread
+receipt belong to the new attempt. A manual retry event cannot substitute
+for successor admission. Run
+`bash scripts/test.sh --ci-tests-only 'tests/test_ordinary_cloud_read_deferral.py::test_difficult_cloud_entry[successor]' tests/test_ordinary_cloud_read_deferral.py::test_difficult_successor_refusal`.
+
 For a legacy CLI capability failure, `issue.dispatch.codex-cloud` records
 a skipped candidate and the reason before submission. A subsequent
 `issue.dispatch.local-job` identifies the accepted backend alias and job.
@@ -6432,3 +6450,27 @@ a `pr.review-thread-closure` event. The manual child test above checks the
 initial result and restart after publication. Run
 `bash scripts/test.sh --ci-tests-only tests/test_local_review_validation.py::test_scoped_thread_resolution_requires_eligible_ordinary_claim`
 to check that ordinary eligible claims still reach the closure stage.
+
+## Independent operator retries
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_operator_retry_unknown_submission tests/test_ordinary_cloud_read_deferral.py::test_difficult_operator_needs_repository_environment tests/test_ordinary_cloud_read_deferral.py::test_difficult_operator_completed_job_publication`.
+The mounted detail shows `issue.manual-retry` authorization before the
+`issue.dispatch.local-job` handoff for both labels. The operator route
+emits `issue.dispatch-route` with `provider_unavailable` if no backend
+qualifies. Inspect the job and Cloud start receipt for actual entry.
+Check `issue.local-completion` for failure or deferred publication.
+A retained role can prevent branch creation after successful execution.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_operator_mixed_selection`
+to compare the selected job and intercepted command with the operator result.
+A locally incompatible alias can yield to a ranked private worker before
+handoff. Inspect `issue.dispatch-route` for `provider_unavailable` and
+`issue.local-completion` for the result after handoff. A failed or unconfirmed
+command has one job and no second provider entry.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ordinary_cloud_read_deferral.py::test_operator_executable_receipt`
+for the offline executable cases. A failed `issue.local-completion` after a
+job handoff does not establish remote failure. Correlate the operator result
+with the exact job and Cloud receipt. Only confirmed prelaunch refusal gives
+`provider_not_started`. Nonzero exit, timeout, empty or malformed output and
+an observed thread followed by failure give `provider_unknown`.
