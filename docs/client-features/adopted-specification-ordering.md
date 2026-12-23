@@ -54,11 +54,11 @@ been sent, the work remains reserved until its qualified outcome can be read
 back. Restarting the controller or choosing another merge method uses the same
 ordering and verification rules.
 
-A retained approval still uses its original gate and base checks. For the
-missing-approval case, #3347 extends #3268 to recognize an independently
-completed integration through [external delivery proof](external-product-delivery.md).
-An incomplete association remains pending. No external receipt authorizes
-a merge, approval or test result.
+Controller recovery of an approved merge still checks the original gates
+and base. The closed-PR worker independently recognizes [external delivery](external-product-delivery.md)
+from the registered adoption and native integration. An earlier approval
+remains attached to its original revision. An incomplete association remains
+pending. No external receipt authorizes a merge, approval or test result.
 
 The [terminal specification cleanup](terminal-specification-cleanup.md) records the separate planning PR and its integration after delivery or cancellation.
 

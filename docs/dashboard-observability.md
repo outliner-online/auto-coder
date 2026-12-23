@@ -6306,7 +6306,17 @@ stage's projected facts and absence of a merge-delivery completion.
 
 Issue #3268 extends the #3209 missing-approval wait. The strict refresh in
 `_create_candidate_from_single` emits one `pr.merge-delivery` result with
-`Outcome.DEFERRED` and the existing pending reason for an exact external merge.
+`Outcome.DEFERRED` and the existing pending reason for an external merge lacking attribution.
+A confirmed publication adoption or retained verification inputs can establish
+ownership even after a head change. A successful external receipt records
+delivery without producing an Auto-Coder approval or CI result.
+`test_changed_external_head_without_final_review` in
+`tests/test_external_product_delivery.py` exercises worker delivery, downstream
+cleanup preparation, direct dependent eligibility and replay.
+In the same file, `test_prior_native_operation` checks that an older unsent
+or rejected operation can retire after external delivery. Unresolved effects
+still take the existing deferred path. Superseding a retry emits no controller
+merge success, approval or CI result.
 The worker rechecks local evidence before persisting the wait. Local renewals
 at the 300-second deadline emit no additional results. Other reconciliation
 outcomes still use `_reconcile_closed_product_merge_outcome`. The generic

@@ -2094,6 +2094,7 @@ def _apply_issue_actions_directly(
                                 repository=repo_name,
                                 target_branch=pr_base_branch,
                                 head_repository=repo_name,
+                                implementation_adoption=managed_contract.adoption.adoption_id if managed_contract else "",
                                 head_ref=target_branch,
                             )
                             if managed_contract is not None and confirmed_role.disposition is WorkflowBindingDisposition.CONFIRMED:

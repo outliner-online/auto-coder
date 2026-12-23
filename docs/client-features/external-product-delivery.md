@@ -1,20 +1,62 @@
 # External product delivery and exact recovery
 
-An ordinary closed-PR refresh can settle a matching external merge without
-a retained approval. The implementation role, retained work association,
-latest product verification inputs (including exact head and adopted artifact),
-native PR and target branch must agree. The verdict is never promoted to PASS.
-Missing revision evidence retains the bounded #3268 wait. A conflicting
-approval, unresolved send, hold, reservation or different terminal decision
-prevents this recovery. All open-PR review, CI and send checks still apply.
+On a closed-PR refresh the worker records delivery when GitHub confirms that
+the registered implementation PR merged into its work's target branch. The
+merger may be a person or another integration. A closed, unmerged PR does
+not deliver the work. The webhook wakes the worker, which reads native
+evidence and the durable work records again.
 
-The result must be on the target and integrate the recorded head. A merge
-commit must have that second parent. A linear squash needs the same tree.
-For a divergent squash the two native comparisons must have complete matching
-path, status and object identities below GitHub's 300-file limit. Later PR
-activity or inconclusive evidence requires investigation. The terminal
-receipt uses an `external-delivery:` evidence reference in the existing
-verification ID field. It has no associated controller send or test verdict.
+The repository-qualified PR must have one confirmed implementation role
+and one unambiguous active owner. The role, retained association, adopted
+specification and repository pair must agree. Managed publishers capture the
+adoption when confirming the role. For older roles, retained verification
+inputs can identify the adoption, artifact and binding even if the last
+reviewed head differs. A matching retained approval can also identify the
+work. Missing provenance leaves work unresolved. A conflicting adoption,
+hold, reservation, uncertain send or competing terminal decision stops
+recovery. An Issue link, branch name or current PR description cannot
+establish ownership.
+
+GitHub's strict PR read must identify the registered repository, PR,
+destination and source refs, final head, closed and merged state, merge time
+and result commit. That result identifies the integration for merge commits,
+squashes and rebases, including a rebase of several commits. The destination
+ref must point to the result or a descendant. For an advanced destination,
+the native result-to-tip comparison must report the tip ahead with the result
+as merge base. Missing or inconsistent evidence leaves the work unresolved.
+A changed destination tip during verification requires a fresh observation.
+
+The original PR head need not be an ancestor of the destination. A rebase
+rewrites commits, and a squash can combine independent edits to the same file.
+The external path therefore uses neither parent counts nor file or tree
+equality to infer a merge strategy.
+
+The worker rechecks the PR and local authority before recording the result.
+Changes to the description or update time are immaterial. The receipt
+uses an `external-delivery:` reference and the actual integrated head. It
+does not grant a review verdict, claim CI success or authorize a controller
+send. Existing approvals and correction history remain intact. Open-PR
+checks and controller merge authorization still apply to Auto-Coder actions.
+
+A previous controller operation can name an older head. Both effect slots
+must be present. A pristine unused slot has generation zero. Once attempted,
+each retained attempt must have definitive unsent or rejected evidence and
+no receipt. A deferred slot can look unused, so its retained outcome matters.
+An active sender, ambiguous deferral, incompatible scope, missing attempt or
+confirmed old effect prevents external settlement. The normal worker can
+release a matching work reservation after definitive non-delivery. An earlier
+approval from that released reservation remains historical and requires
+independent adoption evidence. CLI recovery requires the current unreserved
+work generation.
+
+Apply rechecks the operation while excluding new claims. After the work
+decision succeeds, the old operation becomes `superseded` before the lock is
+released. Its target, effects and attempts remain intact. Dry-run never
+retires a retry. A sender that wins the claim first requires reconciliation.
+
+The terminal decision releases eligible dependents and lets ordinary
+settlement resume cleanup and Issue projection. Replay reuses the same
+decision. Remote follow-up can remain pending after delivery.
 
 Concurrent recoveries in one worker serialize the first opening of the merge
 operation database. Each recovery still checks the current operation under

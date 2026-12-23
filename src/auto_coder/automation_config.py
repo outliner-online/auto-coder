@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
     from .ci_ready import ReadyTarget
     from .cloud_issue_followup import CloudFollowup
+    from .specification_product_merge import ProductMergeOutcome
     from .validation_runners import ValidationRunnerProfile
     from .verification_probes import VerificationProbeConfiguration
 
@@ -958,6 +959,7 @@ class Candidate:
     implementation_generation: Optional[str] = None
     approval_wait_key: Optional[str] = None
     ready_target: Optional["ReadyTarget"] = None
+    refreshed_merge: Optional["ProductMergeOutcome"] = None
 
 
 class ExplicitTargetOutcome(str, Enum):

@@ -213,6 +213,7 @@ def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Pa
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").evidence == "91"  # type: ignore[union-attr]
     retained_binding = IssueJobFinalizer(LocalJobStore(store.path), slots, lookup, create)._binding_store("owner/repo").get_by_pr(91)
     assert retained_binding.binding is not None
+    assert retained_binding.binding.implementation_adoption == store.get(checkpoint.job_id).adopted_specification_id != ""
     assert (
         retained_binding.binding.implementation_repository,
         retained_binding.binding.specification_repository,

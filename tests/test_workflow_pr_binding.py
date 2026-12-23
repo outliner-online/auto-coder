@@ -438,6 +438,7 @@ def test_cloud_publication_reconciles_role_before_attribution(tmp_path, monkeypa
     role = WorkflowPrBindingRepository("owner/repo").get_by_pr(91)
     assert role.disposition is WorkflowBindingDisposition.CONFIRMED
     assert role.binding is not None
+    assert role.binding.implementation_adoption == run.adoption_id != ""
     assert (role.binding.purpose, role.binding.members, role.binding.closing_members) == ("implementation", (10,), (10,))
 
 
@@ -508,3 +509,20 @@ def test_cloud_reconciliation_rejects_retargeted_pr_and_recovers_after_restart(t
     )
     assert recovered.disposition is AttributionDisposition.VERIFIED
     assert WorkflowPrBindingRepository("owner/repo").get_by_pr(92).disposition is WorkflowBindingDisposition.CONFIRMED
+
+
+@pytest.mark.parametrize("adoption", ["", "original"])
+def test_confirmation_preserves_publication_adoption_across_restart(tmp_path, adoption):
+    path = tmp_path / "roles.json"
+    ledger = WorkflowPrBindingRepository("owner/repo", path)
+    role = _reserve(ledger, "launch").binding
+    coordinates = dict(repository=role.repository, target_branch=role.target_branch, head_repository=role.head_repository, head_ref=role.head_ref)
+    result = ledger.confirm(role.binding_id, 91, **coordinates, implementation_adoption=adoption)
+    assert result.disposition is WorkflowBindingDisposition.CONFIRMED
+    assert result.binding.implementation_adoption == adoption
+    before = path.read_bytes()
+    restarted = WorkflowPrBindingRepository("owner/repo", path)
+    assert restarted.get_by_pr(91) == result
+    replay = restarted.confirm(role.binding_id, 91, **coordinates, implementation_adoption="later")
+    assert replay.disposition is (WorkflowBindingDisposition.CONFLICT if adoption else WorkflowBindingDisposition.CONFIRMED)
+    assert path.read_bytes() == before

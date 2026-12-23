@@ -336,6 +336,7 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
             repository=observed_base_repository,
             target_branch=observed_base_ref,
             head_repository=head_repo,
+            implementation_adoption=run.adoption_id,
             head_ref=head_ref,
         )
         if confirmed_role.disposition is WorkflowBindingDisposition.UNAVAILABLE:

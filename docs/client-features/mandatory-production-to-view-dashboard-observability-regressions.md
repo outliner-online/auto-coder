@@ -444,11 +444,14 @@ and normal result checks succeed. The supervised patch cases in
 `tests/test_codex_exec_cloud_history.py` check both outcomes and the single
 invocation identity. No extra provider dispatch is represented.
 
-An externally merged product PR awaiting retained approval emits one deferred
+An externally merged product PR in the passive evidence wait emits one deferred
 `pr.merge-delivery` result at strict refresh. The generic evidence table retains
 the pending reason. Unchanged local checks add no duplicate results.
 `test_external_merge_passive_reads_are_bounded_across_restart` exercises this
 projection and excludes completed delivery and closed-unmerged retirement.
+For an older operation, the existing deferred reason remains visible when
+delivery is uncertain. Superseding an unused or rejected retry does not
+indicate a successful controller send.
 
 Explicit Issue branch selection uses the existing provider dispatch stages.
 `tests/test_cloud_issue_destination.py` checks the selected branch and the

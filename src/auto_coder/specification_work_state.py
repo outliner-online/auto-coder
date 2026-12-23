@@ -883,7 +883,7 @@ class WorkStateStore:
             data["target"] = FinalTarget(**data["target"])
             return ProductMergeApproval(**data)
 
-    def record_external_delivery(self, expected: WorkState, target: FinalTarget, result: str, *, apply: bool) -> TerminalDecision:
+    def record_external_delivery(self, expected: WorkState, target: FinalTarget, result: str, *, apply: bool, approval: ProductMergeApproval | None = None) -> TerminalDecision:
         """Compare-and-set an observed integration, without a finalization or approval."""
         adopted = expected.adopted
         key = _key(expected.repository, expected.issue_number)
@@ -892,7 +892,7 @@ class WorkStateStore:
         request = f"external-delivery:{target.binding_id}:{expected.generation}:{result}"
         if target.verification_id != request:
             raise WorkConflict("Incorrect external evidence reference")
-        decision = TerminalDecision(*key, "delivered", request, adopted.adoption_id, target, result, "Externally merged product verified without Auto-Coder merge approval")
+        decision = TerminalDecision(*key, "delivered", request, adopted.adoption_id, target, result, "Confirmed external integration on the managed product target")
         with self._transaction(write=apply) as db:
             work = self._work(db, *key)
             if work.terminal == decision:
@@ -903,8 +903,13 @@ class WorkStateStore:
             pr_key = _key(target.repository, target.pr_number)
             if not db.execute("SELECT 1 FROM implementation_contract_prs WHERE repo=? AND pr=? AND binding=? AND issue=?", (*pr_key, target.binding_id, expected.issue_number)).fetchone():
                 raise WorkConflict("Missing retained implementation association")
-            if db.execute("SELECT 1 FROM product_merge_approvals WHERE repo=? AND pr=?", pr_key).fetchone():
-                raise WorkConflict("A retained approval requires ordinary reconciliation")
+            row = db.execute("SELECT approval FROM product_merge_approvals WHERE repo=? AND pr=?", pr_key).fetchone()
+            if (row["approval"] if row else None) != (_encoded(asdict(approval)) if approval else None):
+                raise WorkConflict("Retained approval changed during external reconciliation")
+            if approval and approval.generation != work.generation:
+                released = db.execute("SELECT 1 FROM finalizations WHERE repo=? AND issue=? AND adoption=? AND target=? AND state='released'", (*key, approval.adoption, _encoded(asdict(approval.target)))).fetchone()
+                if not released:
+                    raise WorkConflict("No released reservation for the earlier approval")
             if apply:
                 self._insert_delivery(db, decision)
             return decision
