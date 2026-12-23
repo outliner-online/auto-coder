@@ -232,7 +232,9 @@ class IssueImplementationService:
                     self._slots.finish_execution(owner, execution_id, release_unused_reservation=True)
                 else:
                     self._slots.finish_execution(owner, execution_id)
-                if result.cloud_submission_not_started is True:
+                # A rejected retry proves nothing about its predecessor's generation.
+                blocked_retry = retry_authority is not None and result.dispatch_result is not None and result.dispatch_result.publication_blocked
+                if result.cloud_submission_not_started is True and not blocked_retry:
                     self._routing.record_implementation_not_started(request.repository, request.target_number, generation, result.error or "all dispatch candidates confirmed not started", successor=retry_authority if predecessor else None)
                     if ports.record_not_started is not None:
                         ports.record_not_started(generation, result.error)

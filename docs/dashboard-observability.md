@@ -2220,6 +2220,27 @@ event schema, entity execution or dashboard projection is introduced.
 
 ## Codex quota transport
 
+Fresh ordinary accounting setup or registration refusal before callback entry
+reports `issue.dispatch.codex-cloud` / `DEFERRED` with `provider_started=false`
+and reason `accounting refused before fenced entry`. The dispatch guard remains
+suppressing because accounting is incomplete. Run
+`tests/test_ordinary_cloud_role_conflict.py::test_fresh_accounting_refusal_precedes_publication`
+for both refusal boundaries.
+
+A managed explicit retry whose own unpublished role is withdrawn after
+accounting setup refusal emits the same deferred accounting reason after exact
+settlement. Only the rejected retry is released. Run
+`tests/test_ordinary_cloud_retry_publication.py::test_nonconflicting_retry_setup_refusal`
+with no predecessor and with a previously withdrawn role.
+
+A distinct active implementation role can block ordinary submission. After
+exact release, `issue.dispatch.codex-cloud` reports `DEFERRED` with
+`provider_started=false` and reason `implementation publication role already owned`.
+The Issue detail diagram shows Codex Cloud dispatch as deferred. This result
+applies only to the rejected invocation and carries no read cooldown.
+Run `tests/test_ordinary_cloud_role_conflict.py::test_lost_submission_then_distinct_unsent_retry`
+to check the engine event and mounted detail after a synthetic lost response.
+
 Ordinary managed Codex Cloud Issue read cooldowns proven to precede submission
 emit `issue.dispatch.codex-cloud` / `DEFERRED`, with reason
 `github read deferred before submission`, `phase=provider-entry` or
