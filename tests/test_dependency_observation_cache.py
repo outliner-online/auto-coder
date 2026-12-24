@@ -92,7 +92,7 @@ def engine_with_claim(tmp_path):
 
 
 @pytest.mark.parametrize("observation", ["cold", "open", "closed", "other-repository", "conflict", "expired"])
-def test_only_verified_sibling_delivery_can_release_waiting_implementation(tmp_path, monkeypatch, _use_real_commands, observation):
+def test_only_current_native_closure_can_release_waiting_implementation(tmp_path, monkeypatch, _use_real_commands, observation):
     from auto_coder.automation_config import Candidate, CandidateProcessingResult
     from tests.test_managed_family_admission import PRODUCT, Scenario
 
@@ -119,10 +119,10 @@ def test_only_verified_sibling_delivery_can_release_waiting_implementation(tmp_p
         return engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(family.github.issues[13]), 0), engine.config)
 
     assert not process().success
-    family.deliver(11, "pr")
+    family.github.issues[11]["state"] = "closed"
     assert not process().success
     dispatch.assert_not_called()
-    family.deliver(12, "no_change")
+    family.github.issues[12]["state"] = "closed"
     assert process().success
     dispatch.assert_called_once()
 

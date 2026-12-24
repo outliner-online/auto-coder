@@ -650,8 +650,7 @@ async def test_queued_intent_cannot_project_a_replaced_adopted_generation(tmp_pa
     scenario = Scenario(tmp_path, monkeypatch)
     first = scenario.adopt((13,))
     scenario.adopt((11, 12))
-    scenario.deliver(11)
-    scenario.deliver(12)
+    scenario.github.issues[11]["state"] = scenario.github.issues[12]["state"] = "closed"
     config = AutomationConfig(repo_name=PRODUCT)
     env = SimpleNamespace(github=scenario.github, config=config, engine=AutomationEngine(scenario.github, config))
     native = NativeLabels(env, monkeypatch)

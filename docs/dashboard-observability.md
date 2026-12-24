@@ -2537,7 +2537,12 @@ A tracking plan requires fresh GitHub agreement before drafting. The
 readback, retry and specification publication through this intake.
 
 For a managed family, the same sibling gate checks the child’s adopted specification
-and its prerequisites’ verified product results. Tracking parents emit
+and the current GitHub closure of each declared prerequisite. An open
+prerequisite yields a waiting admission with the Issue number. A closed
+prerequisite supplies no product-delivery verdict. See
+`tests/test_managed_family_routing_observation.py::test_later_adoption_closure_and_fresh_worker_fence`
+and `tests/test_managed_family_routing_observation.py::test_registered_routing_preserves_intake_trace_and_mounted_detail`.
+Tracking parents emit
 `issue.container-parent-completion` separately. The execution detail includes the
 decision, reason and available plan ID. A completed sibling gate permits dispatch.
 

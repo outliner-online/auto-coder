@@ -91,9 +91,13 @@ revision in that cycle without another webhook or label change. If slots are
 full, eligible work stays queued. Once the worker records ownership of that
 generation, later maintenance cycles skip it.
 
-Independent children can use available slots concurrently. An integrated
-product PR or verified no-change delivery satisfies a direct prerequisite.
-Specification cleanup can continue while a dependent starts. The tracking
+Independent children can use available slots concurrently. Each direct
+prerequisite in the submitted plan must be a closed GitHub Issue with its
+registered repository, number and native ID. Any close reason qualifies,
+including `not_planned`. An open or reopened Issue blocks the dependent even
+after product delivery. Missing, unreadable or contradictory evidence and
+pull requests cannot authorize a start. Closure grants no delivery receipt
+and leaves predecessor jobs, reservations and cleanup unchanged. The tracking
 Issue completes after every intended child has successful product delivery
 and its specification cleanup has settled. A cancelled child keeps that family
 pending for owner disposition.
@@ -238,7 +242,7 @@ controller's current adopted generation after all implementation prerequisites
 are satisfied. It does not authorize a submission, reserve a slot, record a start,
 publish a PR or establish delivery. Eligible standalone Issues and executable
 children receive it even when every implementation slot is occupied. Tracking
-parents, unadopted groups and children awaiting prerequisite delivery do not.
+parents, unadopted groups and children awaiting prerequisite closure do not.
 Owner-applied submission labels still enter ordinary native intake and require
 specification adoption. Legacy readiness gates and independently admitted PRs
 retain their own rules.
@@ -369,8 +373,9 @@ change the contract. Missing, conflicting or unreadable adoption evidence keeps
 affected work pending or blocked. Issue text cannot replace the artifact.
 
 For ordinary Issue processing, intake checks the current plan, adoption group,
-reservation, terminal decision and required product delivery receipts locally.
-A waiting child triggers no parent, sibling, sub-Issue or dependency reads.
+reservation and terminal decision locally. Only after those checks pass does
+it read the declared prerequisites through fresh strict Issue snapshots.
+A verified full family observation already contains these states.
 Maintenance checks open state and priority for eligible lanes. An individual
 child event refreshes that child without projecting its siblings. Queue entries
 do not authorize execution. A cancellation or replacement during a native read
@@ -379,7 +384,7 @@ prevents that generation from entering the queue.
 At dispatch the controller checks the target Issue identity, state, author,
 exact ownership and adoption. When the registered member requires prerequisites,
 it checks that member's native blocked-by links against the registered IDs.
-Loss of a required link or missing delivery prevents dispatch. The separate
+Loss of a required link or a prerequisite reopening prevents dispatch. The separate
 [ownership check](durable-direct-parent-child-implementation-exclusion.md)
 still reads the target's direct relationships under the slot lock to exclude
 simultaneous parent and child execution. A failed read of
@@ -389,18 +394,19 @@ tracking-parent completion retain their own validation. Native invalidations
 remain available to their normal consumer.
 
 For a retained provider task, publication attribution and reminders check the
-open native Issue ID against the registered owner. Each such check needs one
-target read and no parent, sibling or dependency enumeration. Ordinary Codex
+open native Issue ID against the registered owner. Each such check reads the
+target and any declared prerequisites without enumerating the family.
+Ordinary Codex
 implementation-thread PR corrections use their controller publication receipts.
 
 The isolated tests in `tests/test_managed_family_routing_observation.py` count
 strict adapter calls and exercise the GitHub client with an HTTP test transport.
 For the five waiting children, five independent classifications perform zero
 native reads. Refreshing five stale lane rows makes five target reads. In the
-two-prerequisite fixture a missing delivery makes zero HTTP requests at the
-dispatch gate. With both deliveries recorded, that gate makes one Issue request
-and one blocked-by request. These counts exclude separate implementation,
-publication and presentation operations.
+two-prerequisite fixture the dispatch gate reads both prerequisite Issues.
+When both are closed it also reads the target and its blocked-by links.
+These counts exclude separate implementation, publication and presentation
+operations.
 
 ## Closure before publication
 
@@ -463,7 +469,7 @@ database, publication evidence, active claim, or product work prevents recovery.
 
 The controller retains the original request, plan and group history. It
 replaces the empty root work entry with tracking authority and starts ordinary
-specification processing for the children. Adoption and delivery prerequisites
+specification processing for the children. Adoption and prerequisite closure
 still control implementation. After acceptance, repeat the exact command to
 resume interrupted publication. If acceptance never completed, check the
 current plan before using a new request ID. Automatic intake and ordinary

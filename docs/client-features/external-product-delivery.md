@@ -54,9 +54,11 @@ decision succeeds, the old operation becomes `superseded` before the lock is
 released. Its target, effects and attempts remain intact. Dry-run never
 retires a retry. A sender that wins the claim first requires reconciliation.
 
-The terminal decision releases eligible dependents and lets ordinary
-settlement resume cleanup and Issue projection. Replay reuses the same
-decision. Remote follow-up can remain pending after delivery.
+The terminal decision lets ordinary settlement resume cleanup and Issue
+projection. A dependent can start once its declared prerequisite Issues are
+closed and its own admission checks pass, independently of this receipt.
+Replay reuses the same decision. Remote follow-up can remain pending
+after delivery.
 
 Concurrent recoveries in one worker serialize the first opening of the merge
 operation database. Each recovery still checks the current operation under

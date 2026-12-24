@@ -48,9 +48,10 @@ parent reads do not receive this exception.
 
 Valid open direct or transitive prerequisites defer implementation while
 allowing specification review. In a
-[submitted specification family](managed-family-submission.md), a prerequisite
-is satisfied by its verified product integration or verified no-change outcome.
-Its specification cleanup is independently tracked.
+[submitted specification family](managed-family-submission.md), each declared
+direct prerequisite must currently be closed on GitHub. Reopening it blocks
+new starts. Tracking-parent completion still requires verified product delivery
+and settled specification cleanup for all children.
 
 The earlier Issue-body workflow used native closure as dependency evidence.
 Its final dispatch check reported `issue.sibling-dependency-gate` as completed
