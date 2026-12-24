@@ -144,6 +144,7 @@ from .ordinary_correction_references import build_correction_reference_context
 from .ordinary_repair_provenance import OrdinaryRepairRequest, capture_ordinary_request
 from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
 from .pr_blocker_closure import _BLOCKER_ID_RE, _GAP_ID_RE
+from .pr_correction_job import SettledCorrection
 from .pr_processing_evidence import FinalGateEvidence
 from .pr_progress_policy import CIEvidenceState, ProgressPhase, ProgressRoute, PRProgressInputs, PRProgressScope, select_pr_progress
 from .pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
@@ -2070,12 +2071,20 @@ def _repair_strong_findings_before_validation(
             "review_disposition": (ReviewDisposition.CORRECTIVE_HANDOFF if handoff == HANDOFF_DISPATCHED else ReviewDisposition.CORRECTION_WAITING).value,
         }
         outcome = Outcome.ACCEPTED_HANDOFF if handoff == HANDOFF_DISPATCHED else Outcome.DEFERRED
+        if getattr(result, "settlement", None) is SettledCorrection.INDETERMINATE:
+            outcome = Outcome.BLOCKED
+            facts["reason"] = result[0]
     except Exception as exc:
         facts = {"effect": "strong-findings-before-validation", "examined_head": inputs.head_sha, "reason": str(exc), "ordinary_reviewer_admitted": False, "review_disposition": ReviewDisposition.CORRECTION_WAITING.value}
         outcome = Outcome.DEFERRED
         actions.append(f"Strong finding correction for PR #{pr_number} is deferred: {exc}")
     actions.append(f"Strong audit findings for PR #{pr_number} require completed correction before adversarial validation")
     _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", outcome, facts)
+    if outcome is Outcome.BLOCKED:
+        if processing_status is not None:
+            processing_status.outcome = PRProcessingOutcome.BLOCKED
+            processing_status.target_reason = result[0]
+        return True
     actions.quota_deferred = True  # type: ignore[attr-defined]
     actions.retry_not_before = retry_not_before  # type: ignore[attr-defined]
     if processing_status is not None:
@@ -3165,6 +3174,7 @@ class CloudReviewRepairResult(list[str]):
         settled_no_actionable_feedback: bool = False,
         no_pending_feedback: bool = False,
         cross_route_confirmed: int = 0,
+        settlement: Optional[SettledCorrection] = None,
     ) -> None:
         super().__init__(values)
         self.diagnostic_reason = diagnostic_reason
@@ -3173,6 +3183,7 @@ class CloudReviewRepairResult(list[str]):
         self.settled_no_actionable_feedback = settled_no_actionable_feedback
         self.no_pending_feedback = no_pending_feedback
         self.cross_route_confirmed = cross_route_confirmed
+        self.settlement = settlement
         self.wait_reason = wait_reason
         self.delivered = delivered
         self.deferred = deferred
@@ -13399,7 +13410,7 @@ def _delegate_cloud_review_thread_repair(
         route = _revalidate_local_review_repair_route(route, repo_name, pr_data, github_client)
         if route.synchronous and config is not None:
             from .local_review_repair import LocalRepairValidationRequired, LocalReviewRepairRequest, admit_local_repair_allowance, select_local_review_repair_candidates
-            from .pr_correction_job import offer_pr_correction_job
+            from .pr_correction_job import classify_settled_correction, offer_pr_correction_job
 
             evidence = route.evidence
             if evidence is None:
@@ -13552,6 +13563,21 @@ def _delegate_cloud_review_thread_repair(
                         )
                 except Exception as exc:
                     logger.warning("Retained review publication unavailable for {}: {}", job.job_id, type(exc).__name__)
+            if job.state is LocalJobState.SETTLED:
+                try:
+                    settlement = classify_settled_correction(job, request, candidates[0], allowance_authority)
+                except Exception as exc:
+                    logger.warning("Cannot verify settled correction {}: {}", job.job_id, type(exc).__name__)
+                    settlement = SettledCorrection.UNVERIFIED
+                detail = "backend failed with an indeterminate outcome" if settlement is SettledCorrection.INDETERMINATE else "correction evidence requires reconciliation"
+                return CloudReviewRepairResult(
+                    [f"Local review correction for PR #{pr_number}: durable job {job.job_id} settled, {detail}. Do not resend."],
+                    deferred=True,
+                    route_disposition=route.disposition.value if route.recovered_origin else "LOCAL_EXECUTION",
+                    local_phase=settlement.value,
+                    wait_reason=WAIT_INDETERMINATE,
+                    settlement=settlement,
+                )
             return CloudReviewRepairResult(
                 [f"Local review correction for PR #{pr_number} is pending: durable job {job.job_id} was accepted"],
                 deferred=True,

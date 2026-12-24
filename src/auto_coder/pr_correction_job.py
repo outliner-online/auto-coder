@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from contextvars import ContextVar
 from dataclasses import asdict
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
-from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore
+from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobResultArtifact, LocalJobState, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult
 from .local_review_repair import (
     LocalRepairAllowanceAuthority,
@@ -405,6 +407,71 @@ class PRCorrectionJobAdapter:
         return LocalJobExecutionResult(result, json.dumps(asdict(outcome), sort_keys=True), outcome.reason)
 
 
+def _failed_execution_artifact(jobs: LocalJobStore, job: LocalJobRecord) -> LocalJobResultArtifact | None:
+    artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
+    if not artifact or artifact.outcome is not InvocationOutcome.FAILED or artifact.artifact_id != job.result_reference:
+        return None
+    material = json.dumps([job.job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":"))
+    if hashlib.sha256(material.encode()).hexdigest() != artifact.artifact_id:
+        return None
+    return artifact
+
+
+class SettledCorrection(str, Enum):
+    INDETERMINATE = "settled_indeterminate"
+    UNVERIFIED = "settled_unverified"
+
+
+def classify_settled_correction(job: LocalJobRecord, request: LocalReviewRepairRequest, backend: str, authority: LocalRepairAllowanceAuthority) -> SettledCorrection:
+    """Only a matching entered backend failure can retire the Strong retry timer."""
+    if job.state is not LocalJobState.SETTLED or job.invocation_outcome is not InvocationOutcome.FAILED or not job.provider_entered or not job.execution_incarnation:
+        return SettledCorrection.UNVERIFIED
+    jobs = LocalJobStore()
+    repairs = LocalReviewRepairStore(local_review_repair_db_path(request.repository))
+    row = repairs.get(request)
+    offer = LocalJobOffer(LocalJobKind.PR_REVIEW_CORRECTION, request.repository, request.pr_number, request.attempt_id, backend, job.invocation_input, adopted_specification_id=request.adopted_specification_id)
+    if (
+        row is None
+        or row.phase != "indeterminate"
+        or not row.invocation_entered
+        or not row.reason
+        or row.result_sha
+        or row.publication_started
+        or row.publication_send_state != "not_entered"
+        or row.pre_push_evidence_json
+        or row.workspace_path != job.workspace_path
+        or row.expected_push_url != request.expected_push_url
+        or row.local_job_id != job.job_id
+        or (row.head_sha, row.head_ref, row.feedback_identities) != (request.head_sha, request.head_ref, request.feedback_identities)
+        or (job.kind, job.repository, job.target_number, job.upstream_attempt, job.backend_name) != (offer.kind, offer.repository, offer.target_number, offer.upstream_attempt, backend)
+        or (job.job_id, job.input_identity, job.adopted_specification_id) != (offer.job_id, offer.input_identity, request.adopted_specification_id)
+        or (job.source_commit, job.source_ref) != (request.head_sha, request.head_ref)
+        or job.owner_generation != authority.generation_id
+        or job.owner_incarnation != job.upstream_incarnation
+        or job.owner_incarnation != f"{row.incarnation}:{authority.generation_id}"
+        or PRCorrectionJobAdapter._request(job) != request
+    ):
+        return SettledCorrection.UNVERIFIED
+    artifact = _failed_execution_artifact(jobs, job)
+    result = json.loads(artifact.output) if artifact else None
+    if not isinstance(result, dict) or result.get("executed") is not True or result.get("published") is not False or result != asdict(LocalReviewRepairOutcome("indeterminate", f"local backend outcome is indeterminate: {row.reason}", executed=True)):
+        return SettledCorrection.UNVERIFIED
+    snapshot = authority.ledger.get_snapshot("https://api.github.com", request.repository, request.pr_number)
+    generation = snapshot.get_outstanding_generation()
+    if (
+        snapshot.epoch != authority.epoch
+        or generation is None
+        or generation.generation_id != job.owner_generation
+        or generation.lifecycle_state != GenerationLifecycleState.CONFIRMED_DELIVERED
+        or generation.bundle_reference != request.attempt_id
+        or jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation) != artifact
+        or jobs.get(job.job_id) != job
+        or repairs.get(request) != row
+    ):
+        return SettledCorrection.UNVERIFIED
+    return SettledCorrection.INDETERMINATE
+
+
 def recover_disconnected_review(repository: str, number: int, github, pending: PendingCorrection) -> LocalReviewRepairOutcome | None:
     """Serialize both first recovery and receipt consumption across restarts."""
     from .runtime_locks import ensure_lock_directory, file_lock, lock_path
@@ -417,7 +484,6 @@ def recover_disconnected_review(repository: str, number: int, github, pending: P
 
 
 def _consume_disconnected_review(jobs: LocalJobStore, repository: str, number: int, github, pending: PendingCorrection) -> LocalReviewRepairOutcome | None:
-    import hashlib
 
     from .cloud_pr_followup import PendingCorrection, correction_authorized, recover_correction
     from .codex_exec_cloud_edits import apply_cloud_edit
@@ -450,8 +516,8 @@ def _consume_disconnected_review(jobs: LocalJobStore, repository: str, number: i
         repository,
     ):
         return None
-    artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
-    if not artifact or artifact.outcome != InvocationOutcome.FAILED or artifact.artifact_id != job.result_reference or hashlib.sha256(json.dumps([job.job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":")).encode()).hexdigest() != artifact.artifact_id:
+    artifact = _failed_execution_artifact(jobs, job)
+    if artifact is None:
         return None
     result = json.loads(artifact.output)
     repairs = LocalReviewRepairStore(local_review_repair_db_path(repository))
