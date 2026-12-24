@@ -23,7 +23,7 @@ async def wait_for(predicate):
     raise AssertionError("worker did not reach its expected checkpoint")
 
 
-@pytest.mark.parametrize("kind", ["skipped", "deferred", "evaluated"])
+@pytest.mark.parametrize("kind", ["skipped", "deferred", "evaluated", "blocked"])
 def test_worker_classifies_pr_evaluation_without_claiming_effects(tmp_path, monkeypatch, kind):
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "queue.db"))
     engine = AutomationEngine(MagicMock(), AutomationConfig())
@@ -32,6 +32,16 @@ def test_worker_classifies_pr_evaluation_without_claiming_effects(tmp_path, monk
 
     def process(_repo, candidate, **_kwargs):
         seen.append(candidate.data["number"])
+        if kind == "blocked":
+            return CandidateProcessingResult(
+                type="pr",
+                number=6010,
+                success=True,
+                target_outcome=ExplicitTargetOutcome.BLOCKED,
+                outcome=PRProcessingOutcome.BLOCKED,
+                target_reason="Review correction settled with an indeterminate outcome. Do not resend.",
+                actions=["Review correction blocked"],
+            )
         return CandidateProcessingResult(
             type="pr",
             number=6010,
@@ -59,10 +69,19 @@ def test_worker_classifies_pr_evaluation_without_claiming_effects(tmp_path, monk
     event = events[-1]
     assert "successfully processed" not in event["message"]
     assert event["details"]["outcome"] == kind
-    assert event["details"]["actions"] == ["CI observation checked"]
+    assert event["details"]["actions"] == (["Review correction blocked"] if kind == "blocked" else ["CI observation checked"])
     row = prepare_log_rows([event])[0]
     assert row["message"] == event["message"]
     assert kind in row["details"]
+    if kind == "blocked":
+        assert event["details"]["requires_external_intervention"] is True
+        assert "Do not resend" in row["details"]
+        assert seen == [6010]
+        reopened = DurableInvalidationQueue(tmp_path / "queue.db")
+        reopened.recover(REPO)
+        assert reopened.pending_count(REPO) == 0
+        assert reopened.invalidate(EntityIdentity(REPO, "pr", 6010), delivery_id="review-change")
+        assert reopened.pending_count(REPO) == 1
     if kind == "skipped":
         assert event["details"]["reason"] == "dependency-bot PR CI is not passing"
 

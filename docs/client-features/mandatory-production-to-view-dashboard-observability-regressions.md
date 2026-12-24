@@ -1,5 +1,11 @@
 # Mandatory production-to-view dashboard observability regressions
 
+A [settled correction](nonblocking-explicit-local-pr-corrections.md#settled-correction-on-ordinary-reevaluation)
+with a verified indeterminate backend failure shows a blocked Strong repair
+delegation and a worker intervention reason. The finding remains open.
+Unverified settlement shows `settled_unverified` and retains the retry.
+The existing stage details and worker log rows carry these results.
+
 A [recovered Cloud PR correction](codex-exec-cloud.md#ordinary-pr-corrections-on-the-implementation-thread)
 uses the existing review delegation stage and generic detail fields.
 After a review disconnect, ordinary processing reports the result even when

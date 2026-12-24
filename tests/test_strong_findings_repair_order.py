@@ -132,6 +132,10 @@ def test_unpublished_strong_findings_defer_before_review_and_repair(flow_env: En
     "case", ["current", "missing", "changed", "wrong_pr", "stale_base", "missing_resolution", "empty_manifest", "scope_unavailable", "stale_head", "recovered", "route_base_sha", "route_base_ref", "route_missing_base", "route_head_ref", "unwitnessed", "pending", "publication_failed"]
 )
 def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
+    _exercise_managed_offer(flow_env, monkeypatch, case)
+
+
+def _exercise_managed_offer(flow_env, monkeypatch, case, *, gap=False):
     import json
     from dataclasses import replace
 
@@ -165,7 +169,7 @@ def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
         if case == "publication_failed":
             flow.router.review_failure = RuntimeError("Publication unavailable")
     else:
-        flow.accept_finding(gap=False)
+        flow.accept_finding(gap=gap)
     inputs = replace(flow.gate_inputs, head_repository=REPO, head_ref="feature-branch", resolution=None if case == "missing_resolution" else resolution)
     monkeypatch.setattr("auto_coder.pr_processor._two_tier_gate_inputs", lambda *_args: inputs)
     live = {**flow.pr_data(), "state": "open"}
@@ -274,3 +278,75 @@ def test_managed_strong_local_job_manifest(flow_env, monkeypatch, case):
         assert ReviewEffectRepository(REPO).confirmed_strong_publications(flow.pr, before.round_id) == receipts
     assert [item.job_id for item in offered] == [job.job_id, job.job_id]
     assert jobs.get(job.job_id).invocation_input == job.invocation_input
+    if case == "recovered":
+        assert flow.status.retry_not_before is not None
+        assert any("is pending: durable job" in action for action in actions)
+    return flow, jobs, job
+
+
+def test_settled_strong_correction_reentry(flow_env, monkeypatch):
+    import json
+    from dataclasses import replace
+
+    from auto_coder.effective_decision_application import HANDOFF_WAITING, WAIT_INDETERMINATE
+    from auto_coder.execution_trace import get_trace_collector
+    from auto_coder.local_job_handoff import InvocationOutcome, LocalJobState, LocalJobStore
+    from auto_coder.local_review_repair import LocalReviewRepairClaim, LocalReviewRepairStore, admit_local_repair_allowance, local_review_repair_db_path
+    from auto_coder.pr_correction_job import PRCorrectionJobAdapter, SettledCorrection, classify_settled_correction
+
+    flow, jobs, job = _exercise_managed_offer(flow_env, monkeypatch, "recovered", gap=True)
+    monkeypatch.setattr("auto_coder.local_job_handoff.default_local_job_db_path", lambda: jobs.path)
+    request = PRCorrectionJobAdapter._request(job)
+    repairs = LocalReviewRepairStore(local_review_repair_db_path(REPO))
+    authority, _ = admit_local_repair_allowance(request)
+    assert authority is not None
+    claim = jobs.claim(job.job_id, "test-runner")
+    assert claim and claim.acquired
+    workspace = flow.env.tmp / "correction"
+    workspace.mkdir()
+    assert jobs.bind_workspace(claim, workspace_path=workspace, source_commit=request.head_sha, source_ref=request.head_ref, work_branch=request.head_ref, publication_remote="origin", owner_incarnation=job.upstream_incarnation, owner_generation=job.owner_generation)
+    assert jobs.mark_provider_entered(claim)
+    owner = LocalReviewRepairClaim(True, "executing", request.attempt_id, repairs.get(request).incarnation)
+    assert repairs.mark_invocation_entered(request, owner, local_job_id=job.job_id)
+    authority.mark_invocation()
+    reason = "Cannot verify a unique matching native turn; check authentication, history bounds and thread activity. Do not resend."
+    assert repairs.transition(request, owner, "indeterminate", reason=reason, workspace_path=str(workspace))
+    output = json.dumps({"executed": True, "phase": "indeterminate", "published": False, "reason": f"local backend outcome is indeterminate: {reason}"})
+    artifact = jobs.persist_result_artifact(claim, InvocationOutcome.FAILED, output)
+    assert artifact and jobs.record_result(claim, InvocationOutcome.FAILED, artifact.artifact_id)
+    assert jobs.mark_downstream_pending(claim) and jobs.settle(claim, "PR validation wake scheduled")
+    settled = jobs.get(job.job_id)
+    assert settled.state is LocalJobState.SETTLED
+    before = repairs.get(request)
+    for changed in (replace(request, base_sha="a" * 40), replace(request, feedback_identities=("other",)), replace(request, adopted_specification_id="other")):
+        assert classify_settled_correction(settled, changed, job.backend_name, authority) is SettledCorrection.UNVERIFIED
+    for contested in (replace(settled, owner_generation="other"), replace(settled, provider_entered=False), replace(settled, invocation_outcome=InvocationOutcome.COMPLETED)):
+        assert classify_settled_correction(contested, request, job.backend_name, authority) is SettledCorrection.UNVERIFIED
+
+    # Read failures and a substituted output cannot retire the ordinary retry.
+    for unavailable in (None, replace(artifact, output=output + " ")):
+        with patch.object(LocalJobStore, "get_execution_result_artifact", return_value=unavailable):
+            retry = flow.run(public_origin=True)
+        assert flow.status.outcome is PRProcessingOutcome.DEFERRED and flow.status.retry_not_before is not None, retry
+        assert any("requires reconciliation" in action for action in retry)
+        assert flow.retained().wait_reason == WAIT_INDETERMINATE
+
+    collector = get_trace_collector()
+    collector.clear()
+    with collector.start_execution(repository=REPO, item_type="pr", item_number=flow.pr, origin="durable-invalidation-worker"):
+        replay = flow.run(public_origin=True)
+    events = collector.get_snapshot(repository=REPO, item_type="pr", item_number=flow.pr).events
+    assert flow.status.outcome is PRProcessingOutcome.BLOCKED, replay
+    assert flow.status.retry_not_before is None and flow.status.error is None
+    assert flow.retained().handoff == HANDOFF_WAITING and flow.retained().wait_reason == WAIT_INDETERMINATE
+    assert any(job.job_id in action and "Do not resend" in action for action in replay)
+    assert not any("is pending" in action for action in replay)
+    assert [(event.outcome, event.facts["local_phase"], event.facts["ordinary_reviewer_admitted"]) for event in events if event.stage_id == "pr.repair-delegation"] == [("blocked", "settled_indeterminate", False)]
+    assert jobs.get(job.job_id) == settled and jobs.discover_unsettled() == ()
+    assert flow.model_calls == flow.merge.call_count == 0
+    # Reopening the stores must reach the same decision on explicit evaluation.
+    replay = flow.run(public_origin=True, force=True)
+    assert flow.status.outcome is PRProcessingOutcome.BLOCKED and flow.status.retry_not_before is None, replay
+    assert repairs.get(request) == before
+    assert jobs.get_execution_result_artifact(job.job_id, settled.execution_incarnation) == artifact
+    assert flow.model_calls == flow.merge.call_count == len(flow.reviews) == 0

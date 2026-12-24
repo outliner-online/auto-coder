@@ -66,3 +66,46 @@ the candidate before entering the single leased push. An interrupted
 reservation requires reconciliation. The original failure artifact remains
 unchanged. Successful publication leaves the allowance pending independent
 validation. Fresh CI and review still govern the new head.
+
+## Settled correction on ordinary reevaluation
+
+An offer can return an existing job when the repair owner refuses a duplicate.
+After the existing publication and disconnected-turn recovery paths have had
+their opportunity, a settled job cannot stand for fresh acceptance. An entered,
+failed invocation with an authenticated indeterminate backend result and no
+publication keeps its finding open. The controller compares the current
+request, backend, repair owner, allowance generation, execution and result
+digest. The retained diagnostic must agree with the result. Missing or
+conflicting evidence stays eligible for reconciliation. Completed publication
+still requires independent validation.
+
+For the verified failure, the Strong findings route reports a blocked evaluation
+and leaves the handoff waiting for reconciliation. It omits the 60-second
+retry that would repeat strict PR refresh, CI, review, contract and repair
+routing work. The worker can acknowledge this invalidation. New deliveries,
+explicit evaluation, startup recovery and the ordinary 300-second CI watch
+remain independent. Without a comparison baseline, that watch can still
+cause a full evaluation. CI alone cannot establish unchanged review evidence.
+No job result grants clearance, starts a replacement invocation or resolves a
+thread.
+
+### Bounded development verification
+
+Use the public processor entry in
+`tests/test_strong_findings_repair_order.py::test_settled_strong_correction_reentry`
+as the offline replay boundary. Its synthetic fixture checks scheduling and
+ownership. For an affected-target check, independently capture strict PR
+metadata, base and head, CI attempts, native review and unresolved discussion,
+accepted Strong round, adopted scope and routing evidence. Record observation
+times and complete page counts. Recheck the target after capture and stop on
+drift or incomplete evidence.
+
+Use isolated development stores and a snapshot-only GitHub reader. Supply
+sanitized copies of the accepted request, repair row, allowance and job with
+the exact execution result bytes and reference. Preserve all identity and
+digest bindings. If sanitization breaks a binding, report the verification gap.
+Do not mint replacement evidence. Disable outbound writes and provider entry.
+Compare one ordinary pass and one reopened-store pass. Check the blocked
+trace, unchanged job and allowance, open finding, absent retry deadline and
+zero sends, reviews, pushes or merges. Separately withhold the artifact to
+check conservative deferral. A snapshot replay cannot verify a native turn.

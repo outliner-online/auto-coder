@@ -1,5 +1,12 @@
 # Dashboard observability verification
 
+For settled review corrections, run
+`bash scripts/test.sh --ci-tests-only tests/test_strong_findings_repair_order.py::test_settled_strong_correction_reentry tests/test_pr_worker_observation_status.py::test_worker_classifies_pr_evaluation_without_claiming_effects`.
+The public processor emits a blocked `pr.repair-delegation` event with
+`local_phase=settled_indeterminate` and no ordinary reviewer admission.
+The worker test checks the blocked reason in dashboard log rows, durable
+acknowledgement across restart and acceptance of a fresh invalidation.
+
 Collection excludes unverified bot authors before shared-branch cleanup.
 A durable worker encountering the same refusal projects the existing
 `pr.origin-validation` stage as `DEFERRED`, including when metadata changes
