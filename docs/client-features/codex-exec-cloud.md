@@ -324,6 +324,11 @@ and thread UUID remain the same. Reusing an execution ID refuses a new writer;
 a mismatched identity or stale managed owner cannot change another receipt.
 This readback does not restore a provider session or authorize continuation.
 
+The [Issue dispatch notice](local-issue-implementation-start-comments.md) uses
+the exact durable start observation after the native stream has drained.
+The URL uses `?hostId=durable` to open the observed Cloud thread in the Codex
+app. It can be present even when the Issue implementation ends in `CANNOT_FIX`.
+
 `observed` means only **thread created or attached**. It does not prove
 TurnStart, input acceptance, edits, completion, delivery or publication. A
 failure retains that receipt and its original failure class. `unobserved` means

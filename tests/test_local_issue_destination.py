@@ -39,7 +39,7 @@ def isolated_issue_traces():
 
 
 class LocalRoute:
-    def __init__(self, tmp_path, monkeypatch):
+    def __init__(self, tmp_path, monkeypatch, *, issue_numbers=(1, 2)):
         self.monkeypatch = monkeypatch
         self.source, self.main = repository(tmp_path)
         self.remote = tmp_path / "origin.git"
@@ -60,12 +60,13 @@ class LocalRoute:
         config.MAX_CONCURRENT_IMPLEMENTATIONS = 3
         config.issue_specification_validation = True
         config.issue_decomposition_validation = False
-        self.snapshots = {n: _standalone_snapshot(n, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()) for n in (1, 2)}
+        self.snapshots = {n: _standalone_snapshot(n, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()) for n in issue_numbers}
         self.engine, self.github = _ready_engine(tmp_path, monkeypatch, self.snapshots, config)
         self.engine.implementation_slots = ImplementationSlotRepository(REPO, 3, self.engine.implementation_slots.storage_path)
         self.slots = self.engine.implementation_slots
         self.engine.local_job_store = self.jobs = LocalJobStore()
-        self.snapshots[1]["body"] += "\n## Context\nTarget-Branch: release/R\n"
+        if 1 in self.snapshots:
+            self.snapshots[1]["body"] += "\n## Context\nTarget-Branch: release/R\n"
         self.github.get_repository.side_effect = lambda name: {"id": 1 if name == REPO else 2, "full_name": name, "default_branch": "main"}
         self.github.get_repository_branch.side_effect = lambda repo, branch: {"name": branch, "commit": {"sha": git(self.remote, "rev-parse", "refs/heads/" + branch)}}
         self.github.mock_add_spec(GitHubClient)

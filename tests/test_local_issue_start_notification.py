@@ -145,11 +145,13 @@ def test_actual_editing_boundary_posts_truthful_comment_before_client_returns(tm
         reset_local_llm_start_callback(token)
 
     body = github.comments[0]["body"]
-    assert "Backend: `codex-fast`" in body
-    assert "Model: `gpt-local`" in body
-    assert "Implementation attempt: `stable-attempt-id`" in body
-    assert notification_marker("stable-attempt-id") in body
-    assert "passing tests" in body and "published pull request" in body
+    assert body == (
+        "Auto-Coder started a local Issue implementation client dispatch.\n\n"
+        "- Backend: `codex-fast`\n"
+        "- Model: `gpt-local`\n"
+        "- Implementation attempt: `stable-attempt-id`\n\n"
+        "This reports dispatch only; it does not indicate completed edits, passing tests, or a published pull request.\n\n" + notification_marker("stable-attempt-id")
+    )
     assert extract_attempt_number(body) is None
 
 

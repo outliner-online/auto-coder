@@ -316,7 +316,7 @@ class IssueLocalJobAdapter:
             # runner threads can enter separate private repositories without
             # mutating or serializing on the process-wide working directory.
             token = bind_command_execution_cwd(str(workspace))
-            notification_token = bind_local_llm_start_callback(lambda start: self._start_notifier.observe_and_publish(job, backend=start.backend, model=start.model))
+            notification_token = bind_local_llm_start_callback(lambda start: self._start_notifier.observe_and_publish(entered_job, backend=start.backend, model=start.model, cloud_thread=start.cloud_thread))
             try:
                 if job.cloud_predecessor and manager.get_current_backend_identity()[:2] != (job.backend_name, "codex-exec-cloud"):
                     raise RuntimeError("Refusing a different Cloud follow-up backend")
