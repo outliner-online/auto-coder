@@ -189,7 +189,7 @@ def test_strict_gate_on_recovery_and_normal_worker_uses_real_slot_and_suppresses
         run(n)
     assert sorted(calls) == [11, 12]
     assert engine._authorize_issue_dispatch(PRODUCT, 11, s.github.issues[11])["id"] == 10011
-    with pytest.raises(ManagedContractUnavailable, match="family"):
+    with pytest.raises(ManagedContractUnavailable, match="No active controller ownership"):
         ManagedImplementationContracts(s.github).resolve_attempt(PRODUCT, 13, "force", incarnation="stale")
     s.github.issues[11]["state"] = s.github.issues[12]["state"] = "closed"
     run(13)

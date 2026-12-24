@@ -25,7 +25,7 @@ from .test_issue_job_workspace import git, repository
 
 
 @pytest.fixture
-def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
+def retained_result(tmp_path: Path, monkeypatch, _use_real_commands, request):
     monkeypatch.setenv("HOME", str(tmp_path))
     git(tmp_path, "config", "--global", "user.email", "test@example.com")
     git(tmp_path, "config", "--global", "user.name", "Test")
@@ -33,7 +33,20 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
     from tests.issue_execution_support import adopt_issue
 
-    admitted = adopt_issue("owner/repo", 61)
+    dependent = getattr(request, "param", None) == "dependent"
+    if dependent:
+        from auto_coder.managed_family import ManagedFamilyAuthority
+        from tests.test_managed_family import FamilyNative
+
+        pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/repo", 1, "main"), ResolvedRepositoryIdentity("owner/specifications", 2, "main"), "owner/specifications")
+        family = FamilyNative(pair, 59, (60, 61), {61: (60,)})
+        ManagedFamilyAuthority(family).submit("owner/repo", 59, "submit", pair=pair, groups=((60,), (61,)), capture_submission=True)
+        family.issues[60]["state"] = "closed"
+        admitted = adopt_issue("owner/repo", 61)
+        family.api_for = admitted.github.api_for
+        admitted.github = family
+    else:
+        admitted = adopt_issue("owner/repo", 61)
     github = MagicMock()
     snapshot.update(admitted.github.issues[61])
     admitted.github.issues[61] = snapshot
@@ -96,7 +109,11 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
         (workspace / "value.txt").write_text("implemented\n")
         return "ACTION_SUMMARY: implemented and verified"
 
+    if dependent:
+        assert store.mark_provider_entered(claim)
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(claim, IssueJobSource("owner/repo", source, "main", "issue-61"), implement)
+    if dependent:
+        return engine, slots, store, store.get(checkpoint.job_id), family
     # Model an accepted create whose response was lost.  The later strict
     # lookup is reconciliation evidence, not attribution from metadata alone.
     current = store.get(checkpoint.job_id)
@@ -170,3 +187,64 @@ def test_unreadable_job_authority_does_not_reclaim_execution(retained_result, mo
     monkeypatch.setattr(LocalJobStore, "retained_execution_ids", unavailable)
     with pytest.raises(ImplementationSlotUnavailable, match="Cannot verify durable local execution responsibility"):
         slots.reclaim_stale_executions()
+
+
+@pytest.mark.parametrize("retained_result", ["dependent"], indirect=True)
+@pytest.mark.parametrize("fault", ["reopened", "unavailable"])
+def test_prerequisite_change_after_output_does_not_block_exact_publication(retained_result, tmp_path, fault):
+    from dataclasses import replace
+
+    from auto_coder.issue_job_finalizer import PrCreationDefinitelyUnsent
+    from auto_coder.issue_local_job import IssueLocalJobAdapter
+    from auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+    from auto_coder.managed_implementation_handoff import current_job_contract, revalidate_issue_provider
+
+    engine, slots, store, job, native = retained_result
+    repo = job.repository
+    assert 60 in native.reads
+    if fault == "reopened":
+        native.issues[60]["state"] = "open"
+    else:
+        native.offline.add(60)
+    adapter = IssueLocalJobAdapter(engine._issue_job_authorization_ports(), repo, store, slots, tmp_path)
+    native.reads.clear()
+    assert not adapter.authorize_provider_entry(job)
+    assert native.reads[-1] == 60
+    contracts = ManagedImplementationContracts(native)
+    identity = IssueAttemptIdentity("owner", "repo", 61, "another")
+    claim = IssueDispatchGuard().reserve(identity, CandidateHandoff("codex", "local"), authorize_new_attempt=True)
+    assert claim.admitted
+    native.reads.clear()
+    with pytest.raises(ManagedContractUnavailable, match="family"):
+        contracts.resolve_attempt(repo, 61, "another", incarnation=claim.claim_incarnation)
+    assert native.reads == [60]
+    native.reads.clear()
+    with pytest.raises(ManagedContractUnavailable):
+        contracts.resolve_attempt(repo, 61, "another", incarnation=claim.claim_incarnation, for_start=False)
+    with pytest.raises(ManagedContractUnavailable):
+        current_job_contract(native, replace(job, upstream_incarnation="other"))
+    assert adapter.authorize_recovery(job)
+    contract = current_job_contract(native, job)
+    assert set(native.reads) == {61}
+    native.reads.clear()
+    with pytest.raises(ManagedContractUnavailable, match="family"):
+        revalidate_issue_provider(native, repo, 61, contract, job.upstream_attempt, job.upstream_incarnation)
+    assert native.reads == [60]
+    native.reads.clear()
+    assert contracts.admitted_baseline(repo, 61, cloud_owner=True) == contract.adoption
+    offered = []
+
+    def create(record, summary):
+        assert current_job_contract(native, record) == contract
+        assert revalidate_issue_provider(native, repo, 61, contract, record.upstream_attempt, record.upstream_incarnation, publication=True) == contract
+        offered.append(record.job_id)
+        raise PrCreationDefinitelyUnsent("stop before external publication")
+
+    finalizer = IssueJobFinalizer(store, slots, lambda *_: None, create, specification_repository="owner/specifications", specification_branch="main", github=native)
+    result = finalizer.finalize(job.job_id)
+    assert result.disposition == "pending"
+    assert offered == [job.job_id], result.diagnostic
+    native.issues[61]["state"] = "closed"
+    with pytest.raises(ManagedContractUnavailable, match="no longer open"):
+        current_job_contract(native, job)
+    assert set(native.reads) == {61}

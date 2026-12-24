@@ -1550,7 +1550,7 @@ def _create_pr_for_issue(
     create_request_entered = False
 
     def publication_authority():
-        contract = revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
+        contract = revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots, publication=True)
         adopted = contract.adoption
         role = (publication_ledger or WorkflowPrBindingRepository(repo_name)).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repo_name).binding
         expected = (base_branch, repo_name, work_branch, (issue_number,), publication_attempt or implementation_attempt, adopted.specification_repository, adopted.pair.specification.target_branch)
@@ -1959,7 +1959,7 @@ def _apply_issue_actions_directly(
 
                     # Commit any changes made
                     with ProgressStage("Committing changes"):
-                        revalidate_issue_provider(github_client, repo_name, int(issue_number), managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
+                        revalidate_issue_provider(github_client, repo_name, int(issue_number), managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots, publication=True)
                         commit_action = commit_and_push_changes(
                             {"summary": f"Auto-Coder: Address issue #{issue_data['number']}"},
                             repo_name=repo_name,

@@ -202,14 +202,14 @@ class ManagedImplementationContracts:
             self._github = GitHubClient.get_instance()
         return self._github
 
-    def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None, recovery: bool = False, dispatch: bool = False) -> int | None:
+    def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None, recovery: bool = False, dispatch: bool = False, check_open: bool = False) -> int | None:
         from .managed_family_admission import registered_issue_gate
         from .recovered_family_validation import recovered_family_gate
 
         if recovery:
             gate = recovered_family_gate(self._github, repository, number, work=self.work)
         else:
-            gate = registered_issue_gate(self._github, repository, number, work=self.work, check_open=dispatch, check_dependencies=dispatch)
+            gate = registered_issue_gate(self._github, repository, number, work=self.work, check_open=dispatch or check_open, check_dependencies=dispatch, for_start=dispatch)
         if gate is None:
             raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
         if not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption:
@@ -384,7 +384,7 @@ class ManagedImplementationContracts:
 
     @_checked()
     def resolve_attempt(
-        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None, recovery: bool = False
+        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None, recovery: bool = False, for_start: bool | None = None
     ) -> ManagedImplementationContract:
         """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
         self._require_family(repository, issue_number, adoption=expected_adoption_id, recovery=recovery)
@@ -412,8 +412,11 @@ class ManagedImplementationContracts:
         admitted_phase = authority()
         if admitted_phase is None:
             raise ManagedContractUnavailable("Implementation attempt ownership changed while reading its specification")
-        self._require_family(repository, issue_number, adoption=contract.adoption.adoption_id, recovery=recovery, dispatch=True)
-        self.work.pin_implementation_attempt(contract.adoption, attempt_id, incarnation, require_existing=admitted_phase == "retained")
+        # Direct local output can still have an invoking claim until publication returns.
+        # Conversely a queued handoff is retained before its provider has started.
+        dispatch = admitted_phase == "entry" if for_start is None else for_start
+        self._require_family(repository, issue_number, adoption=contract.adoption.adoption_id, recovery=recovery, dispatch=dispatch, check_open=True)
+        self.work.pin_implementation_attempt(contract.adoption, attempt_id, incarnation, require_existing=not dispatch or admitted_phase == "retained" or recovery)
         return contract
 
     def resolve_repair(self, repository: str, pr_number: int, captured_id: str) -> ManagedImplementationContract | None:

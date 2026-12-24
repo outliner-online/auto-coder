@@ -393,10 +393,15 @@ publication and adoption, label writes, explicit publication recovery and
 tracking-parent completion retain their own validation. Native invalidations
 remain available to their normal consumer.
 
-For a retained provider task, publication attribution and reminders check the
-open native Issue ID against the registered owner. Each such check reads the
-target and any declared prerequisites without enumerating the family.
-Ordinary Codex
+New provider entry rechecks prerequisite closure even after routing or a
+queued local handoff. This includes a new invocation in a resumed session.
+Once an exact execution is pinned, recovering its result, restoring its slot,
+committing its output and publishing its PR do not repeat that start check.
+They still require the current adopted contract, matching execution and open
+target Issue. Retained Cloud attribution and reminders also verify the open
+native target against its registered owner. These operations do not fetch
+prerequisite Issues. Explicit recovery that already validates the whole family
+still verifies that graph independently of the start decision. Ordinary Codex
 implementation-thread PR corrections use their controller publication receipts.
 
 The isolated tests in `tests/test_managed_family_routing_observation.py` count

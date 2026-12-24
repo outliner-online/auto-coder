@@ -2789,6 +2789,7 @@ class AutomationEngine:
             author_allowed=self._is_issue_author_allowed,
             authorize_dispatch=self._authorize_issue_dispatch,
             implementation_generation=self._compute_implementation_generation,
+            retained_generation=self._retained_issue_generation,
         )
 
     def _get_issue_job_runtime(self, repo_name: str, slots: ImplementationSlotRepository) -> IssueJobRuntime:
@@ -3022,7 +3023,7 @@ class AutomationEngine:
                     from .managed_implementation_handoff import current_job_contract
 
                     current_job_contract(self.github, job)
-                    generation = self._compute_implementation_generation(repo_name, snapshot, None)
+                    generation = self._retained_issue_generation(repo_name, job.target_number, snapshot)
                     if slots.restore_local_issue_execution(job, generation):
                         restored_jobs.add(job.job_id)
             except Exception as exc:
@@ -4053,6 +4054,15 @@ class AutomationEngine:
         if not isinstance(snapshot, dict) or snapshot.get("number") != number or snapshot.get("id") != admission.native_id or "pull_request" in snapshot or not self._is_open_issue(snapshot) or (check_author and not self._is_issue_author_allowed(snapshot)):
             return None
         return snapshot
+
+    def _retained_issue_generation(self, repo_name: str, number: int, snapshot: Dict[str, Any]) -> str:
+        """Validate an exact job after current_job_contract, without authorizing provider entry."""
+        from .managed_family_admission import registered_issue_gate
+
+        gate = registered_issue_gate(self.github, repo_name, number, check_open=True, for_start=False)
+        if gate is None or not gate.eligible or snapshot.get("number") != number or snapshot.get("id") != gate.native_id or "pull_request" in snapshot or snapshot.get("state") != "open" or not self._is_issue_author_allowed(snapshot):
+            raise ParentOperationalError("The retained job no longer owns an open, authorized Issue")
+        return gate.generation
 
     def _compute_implementation_generation(
         self,
