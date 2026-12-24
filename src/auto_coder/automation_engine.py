@@ -7414,14 +7414,21 @@ class AutomationEngine:
             )
             return result
         if execution_id is None:
-            reason = "active execution already exists" if slots.active_execution_ids(owner) else "logical implementation limit is occupied"
+            # Classify once: the execution may finish before we persist the wait.
+            owner_busy = bool(slots.active_execution_ids(owner))
+            reason = "active execution already exists" if owner_busy else "logical implementation limit is occupied"
             if candidate.type == "pr":
                 result.outcome = PRProcessingOutcome.DEFERRED
-                _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.DEFERRED, {"owner": owner.key, "reason": reason})
+                admission_facts: dict[str, object] = {"owner": owner.key, "reason": reason}
+                if automatic_pr and owner_busy:
+                    result.target_reason = reason
+                    result.retry_not_before = time.time() + 60
+                    admission_facts["retry_not_before"] = result.retry_not_before
+                _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.DEFERRED, admission_facts)
             result.target_outcome = ExplicitTargetOutcome.DEFERRED
             if not result.actions:
                 result.actions = [f"Deferred - {reason} ({owner.key})"]
-            result.capacity_deferred = not bool(slots.active_execution_ids(owner))
+            result.capacity_deferred = not owner_busy
             return result
 
         if candidate.type == "pr":

@@ -6,6 +6,18 @@ commit history head must agree, and the same native metadata and publication
 checks apply. A list or queue snapshot cannot substitute for that response.
 Dependency readiness and reserved dispatch retain their independent refreshes.
 
+When an active execution on the same logical owner prevents ordinary PR
+admission, the worker retains the PR invalidation with a 60-second retry
+deadline. The deadline survives restart and respects longer existing bounds.
+At expiry the scheduler sends the PR through fresh ordinary admission, including
+current HEAD, CI and review checks. A still-active execution defers it again.
+Finishing the execution requires no new webhook to resume evaluation.
+
+This wait uses the existing timed PR processing path. Free global capacity
+cannot lift it. An owner record or provider membership alone does not trigger
+it. See [capacity waits](durable-pr-capacity-waits.md) for the separate case
+where the implementation limit prevents admission.
+
 A typed GitHub failure while verifying a PR closing directive or Issue-bearing
 branch during startup ownership discovery is retained unchanged under the
 repository's `startup-reconciliation` pending-work identity. The daemon remains

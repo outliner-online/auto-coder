@@ -2565,6 +2565,14 @@ and is deferred. The `pr.implementation-admission` result reports the resolved
 of this stage means admission passed, not that the PR merged. Both cases assert
 unchanged occupancy independently of the rendered outcome.
 
+For an ordinary PR blocked by an active execution on its owner,
+`pr.implementation-admission` records `deferred`, the owner, the reason
+`active execution already exists` and the requested `retry_not_before`.
+The deadline describes the admission decision. The worker persists the wait
+separately and may preserve a later bound. Free capacity alone cannot release
+this wait. `tests/test_pr_owner_contention.py::test_linked_owner_wait` checks
+the dashboard evidence row, SQLite disposition and subsequent ordinary admission.
+
 Actual `dependabot[bot]` PRs use the same `pr.implementation-admission` stage
 under per-PR serialization, with `capacity_class=slotless-dependabot` and
 `feature_slot_reserved=false` on admission. Contention or retained execution
