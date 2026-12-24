@@ -44,6 +44,7 @@ DELIVERY_RETIRED = "RETIRED"
 PUBLICATION_PENDING = "PENDING"
 PUBLICATION_ACKNOWLEDGED = "ACKNOWLEDGED"
 
+CHECKOUT_CONFIG_READ_FAILURE = "Cannot read checkout-owned PR validation Git configuration"
 VERDICT_PASS = "PASS"
 VERDICT_FINDINGS = "FINDINGS"
 
@@ -211,6 +212,7 @@ class PendingStrongResult:
     verdict: str
     reviewer_provenance: str
     findings: Tuple[Finding, ...]
+    inconclusive_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -278,9 +280,44 @@ class PrReviewCycleSnapshot:
     wait_policy_identity: str
     pending_effect: str
     requires_new_strong_round: bool
+    strong_inconclusive: bool = False
     strong_rounds: Tuple[StrongAuditRound, ...] = field(default_factory=tuple)
     closures: Tuple[ClosureCertification, ...] = field(default_factory=tuple)
     wait_history: Tuple[SupersededWait, ...] = field(default_factory=tuple)
+
+
+def _inconclusive_wait(raw: dict) -> bool:
+    if "strong_inconclusive" in raw:
+        return raw["strong_inconclusive"] is True
+    # Existing #3413 records have only the controller's bounded wait code.
+    reason = raw.get("attempt_error_reason")
+    if reason in {f"strong reviewer returned INCONCLUSIVE ({code})" for code in ("READ_EVIDENCE", "RUNTIME", "CONTRACT", "OTHER", "UNSPECIFIED")}:
+        return True
+
+    # A legacy automatic recheck could replace the wait before even opening
+    # the checkout. Only recognize an uninterrupted initial RUNTIME loop
+    # ending at that exact pre-dispatch failure. History has no per-entry
+    # policy, so only the current wait's policy can fence this deferral.
+    if reason != CHECKOUT_CONFIG_READ_FAILURE or raw.get("retry_not_before") != 0 or not raw.get("wait_policy_identity"):
+        return False
+    if raw.get("open_epoch") != 0 or raw.get("strong_round_sequence") != 0 or any(raw.get(key) for key in ("closed", "active_claim", "pending_strong_result", "completion", "strong_rounds", "findings", "closures", "requires_new_strong_round")):
+        return False
+    ordinary = raw.get("ordinary_pass")
+    if not isinstance(ordinary, dict) or ordinary.get("open_epoch") != 0 or not str(ordinary.get("opening_token", "")).startswith("created:"):
+        return False
+    history = raw.get("wait_history")
+    if not isinstance(history, list) or len(history) < 2:
+        return False
+    runtime = "strong reviewer returned INCONCLUSIVE (RUNTIME)"
+    return all(
+        isinstance(item, dict)
+        and item.keys() == {"reason", "retry_not_before", "superseded_at", "superseded_by", "superseding_observation"}
+        and item.get("superseded_by") == "automatic-due-recheck"
+        and item.get("retry_not_before") == 0
+        and item.get("reason") == runtime
+        and item.get("superseding_observation") == (reason if index == len(history) - 1 else runtime)
+        for index, item in enumerate(history)
+    )
 
 
 class PrReviewCycleRepository:
@@ -572,6 +609,7 @@ class PrReviewCycleRepository:
             wait_policy_identity=str(raw_pr.get("wait_policy_identity", "")),
             pending_effect=pending_effect,
             requires_new_strong_round=requires_new_strong_round,
+            strong_inconclusive=_inconclusive_wait(raw_pr),
             strong_rounds=tuple(all_rounds),
             closures=tuple(self._closure_from_raw(raw) for raw in raw_pr.get("closures", []) or [] if isinstance(raw, dict)),
             wait_history=tuple(
@@ -707,12 +745,17 @@ class PrReviewCycleRepository:
             if pr_state.get("pending_strong_result") and isinstance(previous, dict) and (previous.get("head_sha"), previous.get("base_sha"), previous.get("contract_identity"), previous.get("opening_token")) == (provenance.head_sha, provenance.base_sha, contract.identity, opening_token):
                 return self._snapshot_from_raw(pr_state)
             changed = not isinstance(previous, dict) or (previous.get("head_sha"), previous.get("base_sha"), previous.get("contract_identity")) != (provenance.head_sha, provenance.base_sha, contract.identity)
+            inconclusive = _inconclusive_wait(pr_state)
+            if inconclusive and isinstance(previous, dict):
+                changed = changed or previous.get("opening_token", "") != opening_token
+                if not changed:
+                    pr_state["strong_inconclusive"] = True
             if changed:
                 pr_state["completion"] = None
                 pr_state["accepted_closure_id"] = ""
                 retained_deadline = float(pr_state.get("retry_not_before", 0.0))
                 retained_reason = str(pr_state.get("attempt_error_reason", ""))
-                if isinstance(previous, dict) and (retained_deadline > 0.0 or retained_reason):
+                if (isinstance(previous, dict) or inconclusive) and (retained_deadline > 0.0 or retained_reason):
                     history = pr_state.setdefault("wait_history", [])
                     if isinstance(history, list):
                         history.append(
@@ -726,6 +769,7 @@ class PrReviewCycleRepository:
                         )
                     pr_state["retry_not_before"] = 0.0
                     pr_state["attempt_error_reason"] = ""
+                    pr_state["strong_inconclusive"] = False
                     pr_state["wait_policy_identity"] = ""
                 active = pr_state.get("active_claim")
                 if isinstance(active, dict) and (active.get("head_sha"), active.get("base_sha"), active.get("contract_identity")) != (provenance.head_sha, provenance.base_sha, contract.identity):
@@ -758,7 +802,7 @@ class PrReviewCycleRepository:
             prior = self._active_claim_from_raw(payload["claim"])
             if prior is None or (prior.head_sha, prior.base_sha, prior.contract_identity, prior.policy_identity, prior.open_epoch) != (target.head_sha, target.base_sha, target.contract_identity, target.policy_identity, target.open_epoch):
                 return None
-            candidate = PendingStrongResult(payload["verdict"], payload["reviewer_provenance"], tuple(self._finding_from_raw(item) for item in payload["findings"]))
+            candidate = PendingStrongResult(payload["verdict"], payload["reviewer_provenance"], tuple(self._finding_from_raw(item) for item in payload["findings"]), payload.get("inconclusive_reason", ""))
             return replace(prior, owner_id=self.controller_id, candidate=candidate)
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
@@ -796,7 +840,15 @@ class PrReviewCycleRepository:
             if retained_deadline > now and not allow_retry_override:
                 raise NotApplicableError("Strong-audit retry is deferred")
             retained_reason = str(pr_state.get("attempt_error_reason", ""))
+            inconclusive = _inconclusive_wait(pr_state)
+            if inconclusive and pr_state.get("wait_policy_identity") == policy.identity and not allow_retry_override:
+                if retained_reason == CHECKOUT_CONFIG_READ_FAILURE:
+                    raise NotApplicableError(f"Prior Strong INCONCLUSIVE remains unresolved. Subsequent checkout failed. {retained_reason}. Awaiting target change or explicit revalidation")
+                raise NotApplicableError(f"Saved {retained_reason}. Awaiting target change or explicit revalidation")
             if retained_deadline > 0.0 or retained_reason:
+                superseded_by = "current-target-change" if inconclusive else "automatic-due-recheck"
+                if allow_retry_override and (retained_deadline > now or inconclusive):
+                    superseded_by = "explicit-operator-recheck"
                 history = pr_state.setdefault("wait_history", [])
                 if isinstance(history, list):
                     history.append(
@@ -804,7 +856,8 @@ class PrReviewCycleRepository:
                             "reason": retained_reason,
                             "retry_not_before": retained_deadline,
                             "superseded_at": now,
-                            "superseded_by": "explicit-operator-recheck" if allow_retry_override and retained_deadline > now else "automatic-due-recheck",
+                            "superseded_by": superseded_by,
+                            **({"strong_inconclusive": True} if inconclusive else {}),
                             "superseding_observation": "",
                         }
                     )
@@ -884,13 +937,14 @@ class PrReviewCycleRepository:
             pr_state["completion"] = None
             pr_state["retry_not_before"] = 0.0
             pr_state["attempt_error_reason"] = ""
+            pr_state["strong_inconclusive"] = False
             self._bump(pr_state)
             self._write(state)
             return claim
 
     def defer_strong_result(self, pr_number: int, claim: ActiveClaim, opening: str, candidate: PendingStrongResult) -> None:
         """Relinquish execution and checkpoint only the unaccepted response."""
-        if not opening or not candidate.reviewer_provenance.strip() or candidate.verdict not in (VERDICT_PASS, VERDICT_FINDINGS) or bool(candidate.findings) != (candidate.verdict == VERDICT_FINDINGS):
+        if not opening or not candidate.reviewer_provenance.strip() or candidate.verdict not in (VERDICT_PASS, VERDICT_FINDINGS, "INCONCLUSIVE") or bool(candidate.findings) != (candidate.verdict == VERDICT_FINDINGS):
             raise ValueError("Incomplete Strong response")
         if len({item.finding_id for item in candidate.findings}) != len(candidate.findings):
             raise ValueError("Duplicate Strong finding")
@@ -923,6 +977,8 @@ class PrReviewCycleRepository:
         claim_id: str,
         reason: str = "",
         retry_not_before: float = 0.0,
+        *,
+        inconclusive: bool = False,
     ) -> None:
         """Release a claim (deferred/errored attempt) without accepting a result."""
         with self.serialized_transition(), self._locked():
@@ -934,8 +990,13 @@ class PrReviewCycleRepository:
                 return
             active_claim = pr_state.get("active_claim")
             if isinstance(active_claim, dict) and active_claim.get("claim_id") == claim_id and ("resumed_version" not in active_claim or active_claim.get("owner_id") == self.controller_id):
+                if reason == CHECKOUT_CONFIG_READ_FAILURE and active_claim.get("policy_identity") == pr_state.get("wait_policy_identity"):
+                    history = pr_state.get("wait_history")
+                    if isinstance(history, list) and history and isinstance(history[-1], dict) and history[-1].get("strong_inconclusive") is True and not history[-1].get("superseding_observation"):
+                        inconclusive = True
                 self._record_superseding_observation(pr_state, reason)
                 pr_state["active_claim"] = None
+                pr_state["strong_inconclusive"] = inconclusive
                 pr_state["attempt_error_reason"] = reason
                 pr_state["retry_not_before"] = retry_not_before
                 pr_state["wait_policy_identity"] = str(active_claim.get("policy_identity", ""))
@@ -962,6 +1023,7 @@ class PrReviewCycleRepository:
             history = pr_state.get("wait_history", [])
             if isinstance(history, list) and history and isinstance(history[-1], dict) and not history[-1].get("superseding_observation"):
                 selected_wait = history.pop()
+                pr_state["strong_inconclusive"] = selected_wait.get("strong_inconclusive", False)
                 pr_state["attempt_error_reason"] = str(selected_wait.get("reason", ""))
                 pr_state["retry_not_before"] = float(selected_wait.get("retry_not_before", 0.0))
             else:

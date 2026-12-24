@@ -922,7 +922,7 @@ def test_strong_input_builder_refuses_malformed_explicit_contract(build_strong_i
         build_strong_inputs(f"## Requirements\n{requirements}\n")
 
 
-@pytest.mark.parametrize("case", ["resume", "findings", "changed", "changed_head", "changed_policy", "superseded", "corrupt", "incomplete", "retry"])
+@pytest.mark.parametrize("case", ["resume", "findings", "inconclusive", "changed", "changed_head", "changed_policy", "superseded", "corrupt", "incomplete", "retry"])
 def test_final_target_failure_reopens_only_current_strong_result(tmp_path, monkeypatch, case):
     repository, base, head = _repository(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -949,7 +949,8 @@ def test_final_target_failure_reopens_only_current_strong_result(tmp_path, monke
             reviewer_provenance="strong/test",
             repository=request.repository,
             pr_number=request.pr_number,
-            verdict="FINDINGS" if findings else "PASS",
+            verdict="INCONCLUSIVE" if case == "inconclusive" else "FINDINGS" if findings else "PASS",
+            inconclusive_reason="RUNTIME" if case == "inconclusive" else "",
             findings=findings,
             diagnostic="incomplete" if case == "incomplete" and len(produced) == 1 else "",
         )
@@ -985,7 +986,7 @@ def test_final_target_failure_reopens_only_current_strong_result(tmp_path, monke
             rival.gate.state.abandon_claim(12, claimed.claim_id)
         reopened.gate.ordinary_pass(12, head, base, reopened.contract, opening_token="opening")
         current = MagicMock(return_value=(reopened, "opening"))
-        if case == "retry":
+        if case in {"retry", "inconclusive"}:
             failure = MagicMock(side_effect=[(reopened, "opening"), RuntimeError("GitHub HTTP 503")])
             assert not _execute_pending_strong_audit("owner/repo", 12, reopened, current_target=failure, expected_lifecycle_token="opening")[0]
             assert not state.snapshot(12).strong_rounds
@@ -999,6 +1000,11 @@ def test_final_target_failure_reopens_only_current_strong_result(tmp_path, monke
         final = _inputs(tmp_path, base, head).gate.state.snapshot(12)
         if case.startswith("changed"):
             assert not accepted and not final.strong_rounds and not final.pending_effect and len(produced) == 1
+            return
+        if case == "inconclusive":
+            assert not accepted and reason == "strong reviewer returned INCONCLUSIVE (RUNTIME)"
+            assert final.strong_inconclusive and not final.pending_effect and not final.strong_rounds
+            assert len(produced) == 1
             return
         assert accepted and len(final.strong_rounds) == 1 and final.pending_effect, reason
         assert final.accepted_strong_round.claim_id == produced[-1]
@@ -1051,3 +1057,110 @@ def test_strong_inconclusive_wait_reason(tmp_path, monkeypatch, extra, category)
     assert snapshot.retry_not_before == 0.0
     assert snapshot.active_claim is None
     assert snapshot.accepted_strong_round is None
+
+
+@pytest.fixture
+def legacy_runtime_wait(tmp_path, monkeypatch):
+    """Synthetic #3413 history. No production contract or worker state is included."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    inputs = _inputs(tmp_path, "b" * 40, "a" * 40)
+    opening = "created:2026-12-24T02:29:20Z"
+    inputs.gate.ordinary_pass(12, inputs.head_sha, inputs.base_sha, inputs.contract, opening_token=opening)
+    state = inputs.gate.state
+    raw = json.loads(state.storage_path.read_text())
+    record = raw["prs"]["12"]
+    runtime = "strong reviewer returned INCONCLUSIVE (RUNTIME)"
+    checkout = "Cannot read checkout-owned PR validation Git configuration"
+    record.update(attempt_error_reason=checkout, wait_policy_identity=inputs.policy.identity, retry_not_before=0.0)
+    record["wait_history"] = [{"reason": runtime, "retry_not_before": 0.0, "superseded_at": float(i), "superseded_by": "automatic-due-recheck", "superseding_observation": runtime if i < 9 else checkout} for i in range(1, 10)]
+    assert "strong_inconclusive" not in record
+    return inputs, opening, raw
+
+
+@pytest.mark.parametrize("change", ["head", "base", "contract", "policy", "opening"])
+@pytest.mark.parametrize("checkout_failed", [False, True], ids=["historical-current-runtime", "later-checkout-error"])
+def test_recorded_runtime_wait_replay(legacy_runtime_wait, change, checkout_failed):
+    from dataclasses import replace
+
+    inputs, opening, raw = legacy_runtime_wait
+    record = raw["prs"]["12"]
+    if not checkout_failed:
+        record["attempt_error_reason"] = record["wait_history"].pop()["reason"]
+    state = inputs.gate.state
+    state.storage_path.write_text(json.dumps(raw))
+    head, base = inputs.head_sha, inputs.base_sha
+    for _ in range(2):
+        inputs = replace(inputs, gate=TwoTierPrGate("owner/repo"))
+        inputs.gate.ordinary_pass(12, head, base, inputs.contract, opening_token=opening)
+        with patch("auto_coder.pr_processor.isolated_pr_head_worktree") as worktree:
+            accepted, reason = _execute_pending_strong_audit("owner/repo", 12, inputs, current_target=lambda: (inputs, opening), expected_lifecycle_token=opening)
+            worktree.assert_not_called()
+        assert not accepted and "INCONCLUSIVE" in reason and record["attempt_error_reason"] in reason
+        assert not inputs.gate.authorize_merge(12, current_head_sha=head, current_base_sha=base, current_contract=inputs.contract, current_policy=inputs.policy)
+        assert json.loads(state.storage_path.read_text())["prs"]["12"]["wait_history"] == record["wait_history"]
+
+    selected = state.claim_strong_audit(12, RoundProvenance(head, base), inputs.contract, inputs.policy, allow_retry_override=True, expected_opening_token=opening)
+    state.reject_stale_claim(12, selected.claim_id)
+    restored = inputs.gate.state.snapshot(12)
+    assert restored.strong_inconclusive and len(restored.wait_history) == len(record["wait_history"])
+    assert restored.waiting_reason == record["attempt_error_reason"]
+
+    provenance = RoundProvenance("c" * 40 if change == "head" else head, "d" * 40 if change == "base" else base)
+    contract = replace(inputs.contract, requirements_text="REQ-001: Revised audit.") if change == "contract" else inputs.contract
+    policy = replace(inputs.policy, protocol_version="v2") if change == "policy" else inputs.policy
+    opening = "reopened:12" if change == "opening" else opening
+    inputs.gate.ordinary_pass(12, provenance.head_sha, provenance.base_sha, contract, opening_token=opening)
+    claim = inputs.gate.state.claim_strong_audit(12, provenance, contract, policy, expected_opening_token=opening)
+    snapshot = inputs.gate.state.snapshot(12)
+    assert snapshot.active_claim == claim and not snapshot.strong_inconclusive
+    assert snapshot.wait_history[-1].superseded_by == "current-target-change"
+
+
+@pytest.mark.parametrize("case", ["first", "target-change", "operator", "quota", "typed", "other-error", "reopened", "broken-chain", "different-history-format"])
+def test_historical_runtime_does_not_suppress_independent_work(legacy_runtime_wait, case):
+    inputs, opening, raw = legacy_runtime_wait
+    record = raw["prs"]["12"]
+    history = record["wait_history"]
+    if case == "first":
+        history.clear()
+    elif case == "target-change":
+        history[-2]["superseded_by"] = "current-target-change"
+    elif case == "operator":
+        history[-1]["superseded_by"] = "explicit-operator-recheck"
+    elif case == "quota":
+        record["retry_not_before"] = 1.0
+    elif case == "typed":
+        record["strong_inconclusive"] = False
+    elif case == "other-error":
+        record["attempt_error_reason"] = history[-1]["superseding_observation"] = "unavailable"
+    elif case == "reopened":
+        record["ordinary_pass"]["opening_token"] = opening = "reopened:2"
+    elif case == "different-history-format":
+        history[-1]["policy_identity"] = "another-policy"
+    elif case == "broken-chain":
+        history[-2]["superseding_observation"] = "accepted PASS"
+    state = inputs.gate.state
+    state.storage_path.write_text(json.dumps(raw))
+    assert not state.snapshot(12).strong_inconclusive
+    claim = state.claim_strong_audit(12, RoundProvenance(inputs.head_sha, inputs.base_sha), inputs.contract, inputs.policy, expected_opening_token=opening)
+    assert state.snapshot(12).active_claim == claim
+
+
+@pytest.mark.parametrize("changed_policy", [False, True])
+def test_checkout_failure_cannot_grant_repeat_after_forced_revalidation(legacy_runtime_wait, changed_policy):
+    from dataclasses import replace
+
+    inputs, opening, raw = legacy_runtime_wait
+    inputs.gate.state.storage_path.write_text(json.dumps(raw))
+    inputs.gate.ordinary_pass(12, inputs.head_sha, inputs.base_sha, inputs.contract, opening_token=opening)
+    if changed_policy:
+        inputs = replace(inputs, policy=replace(inputs.policy, protocol_version="v2"))
+    error = "Cannot read checkout-owned PR validation Git configuration"
+    with patch("auto_coder.pr_processor.isolated_pr_head_worktree", side_effect=RuntimeError(error)) as checkout:
+        for force in (True, False):
+            accepted, reason = _execute_pending_strong_audit("owner/repo", 12, inputs, allow_retry_override=force, current_target=lambda: (inputs, opening), expected_lifecycle_token=opening)
+            assert not accepted and error in reason
+        assert checkout.call_count == (2 if changed_policy else 1)
+    snapshot = inputs.gate.state.snapshot(12)
+    assert snapshot.strong_inconclusive is (not changed_policy)
+    assert snapshot.completion is snapshot.active_claim is None

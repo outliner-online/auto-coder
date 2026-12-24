@@ -163,7 +163,7 @@ from .pr_repair_guard import (
     check_pr_repair_exhaustion,
     publish_exhaustion_comment_deduped,
 )
-from .pr_review_cycle import EFFECT_STRONG_PUBLICATION, PHASE_ORDINARY_CLOSURE, PHASE_STRONG_PENDING, PUBLICATION_ACKNOWLEDGED
+from .pr_review_cycle import CHECKOUT_CONFIG_READ_FAILURE, EFFECT_STRONG_PUBLICATION, PHASE_ORDINARY_CLOSURE, PHASE_STRONG_PENDING, PUBLICATION_ACKNOWLEDGED
 from .pr_review_cycle import PUBLICATION_PENDING as STRONG_PUBLICATION_PENDING
 from .pr_review_cycle import VERDICT_FINDINGS, VERDICT_PASS, ClaimContendedError, ContractSnapshot, Finding
 from .pr_review_cycle import FindingDisposition as DurableFindingDisposition
@@ -533,8 +533,11 @@ def _execute_pending_strong_audit(
             inputs.gate.state.reject_stale_claim(pr_number, claim.claim_id)
             return False, "strong-audit target changed before result acceptance"
         if diagnostic or candidate.verdict not in {VERDICT_PASS, VERDICT_FINDINGS}:
+            inconclusive = reusable and candidate.verdict == "INCONCLUSIVE" and not diagnostic
             reason = diagnostic or f"strong reviewer returned {candidate.verdict}"
-            inputs.gate.state.abandon_claim(pr_number, claim.claim_id, reason)
+            if inconclusive:
+                reason += f" ({candidate.inconclusive_reason or 'UNSPECIFIED'})"
+            inputs.gate.state.abandon_claim(pr_number, claim.claim_id, reason, inconclusive=inconclusive)
             return False, reason
         inputs.gate.state.record_strong_result(pr_number, claim.claim_id, candidate.verdict, candidate.reviewer_provenance, list(candidate.findings))
         return True, f"accepted {candidate.verdict} from {candidate.reviewer_provenance}; publication remains pending"
@@ -627,10 +630,7 @@ def _execute_pending_strong_audit(
             and result.pr_number == pr_number
             and (result.head_sha, result.base_sha, result.contract_identity, result.policy_identity) == expected_identity[:4]
         )
-        diagnostic = result.diagnostic
-        if not diagnostic and result.verdict == "INCONCLUSIVE":
-            diagnostic = f"strong reviewer returned INCONCLUSIVE ({result.inconclusive_reason or 'UNSPECIFIED'})"
-        return finish(PendingStrongResult(result.verdict, result.reviewer_provenance, result.findings), reusable, diagnostic)
+        return finish(PendingStrongResult(result.verdict, result.reviewer_provenance, result.findings, result.inconclusive_reason), reusable, result.diagnostic)
     except PRAutomationRefused:
         inputs.gate.state.reject_stale_claim(pr_number, claim.claim_id)
         raise
@@ -670,7 +670,7 @@ def _outstanding_strong_round(inputs: TwoTierGateInputs, pr_number: int) -> Tupl
     return strong_round, ""
 
 
-def _renew_stale_strong_round(github_client: Any, repo_name: str, pr_number: int, inputs: TwoTierGateInputs, result: AdversarialValidationResult, actions: List[str], processing_status: Optional[ProcessedPRResult] = None) -> bool:
+def _renew_stale_strong_round(github_client: Any, repo_name: str, pr_number: int, inputs: TwoTierGateInputs, result: AdversarialValidationResult, actions: List[str], processing_status: Optional[ProcessedPRResult] = None, *, allow_retry_override: bool = False) -> bool:
     """Renew stale audit authority after ordinary convergence without closing retained findings."""
     snapshot = inputs.gate.state.snapshot(pr_number)
     previous = snapshot.accepted_strong_round
@@ -697,6 +697,7 @@ def _renew_stale_strong_round(github_client: Any, repo_name: str, pr_number: int
         inputs,
         github_client=github_client,
         current_target=current_target,
+        allow_retry_override=allow_retry_override,
         admit_review=lambda: _require_pr_automation(github_client, repo_name, pr_number),
     )
     published, publication_reason = _consume_pending_two_tier_publication(repo_name, pr_number, inputs, observer, github_client=github_client)
@@ -6491,7 +6492,7 @@ def _pr_validation_repository_cwd(repo_name: str) -> str:
     def owned_config(*arguments: str) -> str:
         result = cmd.run_command(["git", "config", *arguments], cwd=repository_cwd)
         if not result.success and result.returncode != 1:
-            raise RuntimeError("Cannot read checkout-owned PR validation Git configuration")
+            raise RuntimeError(CHECKOUT_CONFIG_READ_FAILURE)
         return result.stdout.strip() if result.success else ""
 
     origins = owned_config("--local", "--no-includes", "--get-all", "remote.origin.url").splitlines()
@@ -9263,7 +9264,7 @@ def _coordinate_pr_review(
                 # here (it needs the ordinary session's coverage, not an effective
                 # PASS) and is fenced against newer attempts at its own acceptance.
                 raw_val_result = val_result
-                if closure_input is None and closure_inputs is not None and _renew_stale_strong_round(github_client, repo_name, pr_number, closure_inputs, val_result, actions, processing_status):
+                if closure_input is None and closure_inputs is not None and _renew_stale_strong_round(github_client, repo_name, pr_number, closure_inputs, val_result, actions, processing_status, allow_retry_override=force_adversarial_validation):
                     return actions
                 closure_outcome: Optional[OrdinaryClosureOutcome] = None
                 if closure_input is not None and closure_gate is not None:
@@ -10236,15 +10237,19 @@ def _coordinate_pr_review(
                     current_policy=two_tier_inputs.policy,
                 )
             ):
-                # Retain an authoritative due wake for the daemon. A
-                # quota deadline is preserved exactly; contention and
-                # pending effects receive a bounded retry so progress
-                # does not require a new webhook, commit, or restart.
-                actions.quota_deferred = True
+                # A saved inconclusive review waits for revalidation. Keep
+                # quota deadlines and bounded operational wakes independent.
                 current_pending_snapshot = two_tier_inputs.gate.state.snapshot(pr_number)
                 retained_deadline = current_pending_snapshot.retry_not_before
-                deadline_applies = bool(current_pending_snapshot.wait_policy_identity) and current_pending_snapshot.wait_policy_identity == two_tier_inputs.policy.identity
-                actions.retry_not_before = retained_deadline if retained_deadline and deadline_applies else (time.time() + 60.0)
+                policy_matches = bool(current_pending_snapshot.wait_policy_identity) and current_pending_snapshot.wait_policy_identity == two_tier_inputs.policy.identity
+                if current_pending_snapshot.strong_inconclusive and policy_matches and not current_pending_snapshot.pending_effect and current_pending_snapshot.phase == PHASE_STRONG_PENDING:
+                    actions.record_disposition(ReviewDisposition.RECONCILIATION_WAIT)
+                    actions.saved_validation_wait = True
+                    if processing_status is not None:
+                        processing_status.outcome = PRProcessingOutcome.DEFERRED
+                    return actions
+                actions.quota_deferred = True
+                actions.retry_not_before = retained_deadline if retained_deadline and policy_matches else (time.time() + 60.0)
                 if processing_status is not None:
                     processing_status.outcome = PRProcessingOutcome.DEFERRED
                     processing_status.retry_not_before = actions.retry_not_before

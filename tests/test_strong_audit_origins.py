@@ -1021,3 +1021,48 @@ def test_overlapping_automatic_dispatches_cannot_duplicate_strong_execution(scen
     s.dispatch(second)
     assert len(s.reviews) == 1
     assert s.snapshot().accepted_strong_round is not None
+
+
+def test_automatic_inconclusive_wait_survives_restart_until_explicit_revalidation(scenario, monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from auto_coder.pr_processor import _record_pr_stage
+
+    stages = Mock(wraps=_record_pr_stage)
+    monkeypatch.setattr("auto_coder.pr_processor._record_pr_stage", stages)
+    s = scenario
+    s.configure("burst")
+
+    def inconclusive(request, manager, cwd):
+        return replace(s.review(request, manager, cwd), repository=request.repository, pr_number=request.pr_number, verdict="INCONCLUSIVE", inconclusive_reason="RUNTIME")
+
+    monkeypatch.setattr("auto_coder.pr_processor.execute_review", inconclusive)
+    identity = EntityIdentity("owner/repo", "pr", 100)
+    for attempt in range(8):
+        engine = s.engine()
+        s.dispatch(engine, invalidate=True)
+        snapshot = s.snapshot()
+        assert len(s.reviews) == len(s.native_reviews) == 1
+        events = [call.args for call in stages.call_args_list if call.args[1] == "pr.strong-audit"]
+        assert len(events) == attempt + 1
+        assert events[-1][3].value == "deferred"
+        facts = events[-1][4]
+        assert facts["latest_outcome"] == "strong reviewer returned INCONCLUSIVE (RUNTIME)"
+        assert facts["reason"] == ("Saved strong reviewer returned INCONCLUSIVE (RUNTIME). Awaiting target change or explicit revalidation" if attempt else facts["latest_outcome"])
+        assert snapshot.strong_inconclusive
+        assert snapshot.phase == "STRONG_PENDING"
+        assert snapshot.waiting_reason == "strong reviewer returned INCONCLUSIVE (RUNTIME)"
+        assert snapshot.active_claim is snapshot.completion is snapshot.accepted_strong_round is None
+        assert not snapshot.pending_effect and not snapshot.open_findings and not snapshot.wait_history
+        assert engine.invalidations.get_deferred(identity) is None
+        if attempt == 0:
+            initial_usage = list(s.observations)
+        assert s.observations == initial_usage
+        s.clock += 1200
+
+    s.explicit(force=True)
+    assert len(s.reviews) == 2
+    assert s.reviews[0].round_id != s.reviews[1].round_id
+    assert s.snapshot().strong_inconclusive
+    assert [item.superseded_by for item in s.snapshot().wait_history] == ["explicit-operator-recheck"]
