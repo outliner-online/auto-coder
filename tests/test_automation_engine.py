@@ -340,7 +340,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
 
         mock_create_feature_issues.assert_called_once()
 
-    # Note: Legacy _process_issues and _process_issues_jules_mode functions have been removed
+    # Note: Legacy _process_issues and _process_issues_cloud_mode functions have been removed
     # These tests are covered by test_automation_engine.py and other integration tests
 
     # Note: _resolve_merge_conflicts_with_gemini is now in conflict_resolver.py
@@ -361,8 +361,8 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         engine._create_candidate_from_single = Mock(return_value=candidate)
         engine._process_single_candidate_unified = Mock(return_value=processing_result)
 
-        with patch("auto_coder.llm_backend_config.is_jules_mode_enabled", return_value=True) as cloud_mode_enabled:
-            result = engine.process_single("owner/repo", "issue", 1591, jules_mode=True)
+        with patch("auto_coder.llm_backend_config.is_cloud_mode_enabled", return_value=True) as cloud_mode_enabled:
+            result = engine.process_single("owner/repo", "issue", 1591, cloud_mode=True)
 
         cloud_mode_enabled.assert_called_once_with(repo_name="owner/repo")
         engine._process_single_candidate_unified.assert_called_once_with(
@@ -385,7 +385,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         engine._preflight_explicit_issue_relationships = Mock(return_value=dict(candidate.data))
         engine._process_single_candidate_unified = Mock(return_value=processing_result)
 
-        with patch("auto_coder.llm_backend_config.is_jules_mode_enabled", return_value=False):
+        with patch("auto_coder.llm_backend_config.is_cloud_mode_enabled", return_value=False):
             result = engine.process_single("owner/repo", "issue", 100, explicit_only=True, force=True, retry=retry)
 
         expected_kwargs = {
@@ -408,7 +408,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         engine._check_and_handle_closed_branch = Mock(return_value=True)
         engine._create_candidate_from_single = Mock(return_value=None)
 
-        with patch("auto_coder.llm_backend_config.is_jules_mode_enabled", return_value=False):
+        with patch("auto_coder.llm_backend_config.is_cloud_mode_enabled", return_value=False):
             result = engine.process_single("owner/repo", "auto", 404, explicit_only=True)
 
         assert result["target_number"] == 404
@@ -430,7 +430,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         deferred = GitHubRequestDeferred(context, "governor_state_unavailable", 1800000060.0)
         getattr(mock_github_client, lookup).side_effect = deferred
         engine._process_single_candidate_unified = Mock()
-        with patch("auto_coder.llm_backend_config.is_jules_mode_enabled", return_value=False):
+        with patch("auto_coder.llm_backend_config.is_cloud_mode_enabled", return_value=False):
             result = engine.process_single("owner/repo", target_type, 2047, explicit_only=True)
         assert result["target_outcome"] == "deferred"
         assert result["target_reason"] == str(deferred)
@@ -472,7 +472,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         slots.resolve_owner = Mock(return_value=owner)  # type: ignore[method-assign]
 
         with (
-            patch("auto_coder.llm_backend_config.is_jules_mode_enabled", return_value=False),
+            patch("auto_coder.llm_backend_config.is_cloud_mode_enabled", return_value=False),
             patch(
                 "auto_coder.pr_processor._reject_unsafe_codex_cloud_pr",
                 return_value=MagicMock(closed=False, metadata_error=None, authoritative_pr_data=None),
@@ -516,7 +516,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             patch("auto_coder.issue_processor.increment_attempt") as increment,
             patch("auto_coder.cloud_run.CloudRunRepository") as cloud_runs,
         ):
-            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
+            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, cloud_mode=True)
 
         assert result.success is False
         assert result.target_outcome == ExplicitTargetOutcome.BLOCKED
@@ -612,7 +612,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         assert slots.reserve(ImplementationOwner("issue", 200)) is True
 
     @pytest.mark.parametrize(
-        ("jules_mode", "explicit_only", "force"),
+        ("cloud_mode", "explicit_only", "force"),
         [
             (False, False, False),
             (True, False, False),
@@ -620,7 +620,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             (True, True, True),
         ],
     )
-    def test_current_readiness_label_gates_every_issue_dispatch_before_ownership(self, tmp_path, jules_mode, explicit_only, force):
+    def test_current_readiness_label_gates_every_issue_dispatch_before_ownership(self, tmp_path, cloud_mode, explicit_only, force):
         """Cached labels, cloud routing, --only, and --force cannot bypass readiness."""
         github = MagicMock()
         github.get_issue_dispatch_snapshot_strict.return_value = {
@@ -648,7 +648,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             "owner/repo",
             candidate,
             engine.config,
-            jules_mode=jules_mode,
+            cloud_mode=cloud_mode,
             explicit_only=explicit_only,
             force=force,
         )
@@ -806,44 +806,6 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         assert json.loads((tmp_path / "slots.json").read_text(encoding="utf-8"))["issue:100"]["implementation_prs"] == [108]
         assert slots.reserve(ImplementationOwner("issue", 200)) is False
 
-    def test_source_less_recurrent_jules_pr_is_fenced_with_provider_owner_retained(self, tmp_path):
-        github = MagicMock()
-        install_pr_history(github, "a" * 40)
-        engine = AutomationEngine(github, config=AutomationConfig())
-        slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        recurrent_owner = ImplementationOwner("recurrent", 12345)
-        assert slots.reserve_new(recurrent_owner) is True
-        assert slots.record_provider_session(recurrent_owner, "session-abc") is True
-        engine.implementation_slots = slots
-        candidate = Candidate(
-            type="pr",
-            data={
-                "number": 123,
-                "title": "Recurrent implementation",
-                "body": "Created by https://jules.google.com/session/session-abc",
-            },
-            priority=0,
-        )
-
-        def process_reserved(*_args):
-            assert slots.active_owners() == (recurrent_owner,)
-            assert slots.reserve(ImplementationOwner("issue", 200)) is False
-            return CandidateProcessingResult(type="pr", number=123, title="Recurrent implementation", success=True)
-
-        engine._process_single_candidate_reserved = Mock(side_effect=process_reserved)
-
-        result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-
-        # Continuation ownership does not prove that this Jules PR was unrelated
-        # to retired competitions whose original publication history is missing.
-        assert result.success is False
-        assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-        assert "Speculative Jules unknown artifact fenced" in result.actions[0]
-        engine._process_single_candidate_reserved.assert_not_called()
-        assert slots.resolve_owner("pr", candidate.data, github) == recurrent_owner
-        assert slots.active_owners() == (recurrent_owner,)
-        assert slots.active_execution_ids(recurrent_owner) == ()
-
     def test_startup_discovers_branch_linked_pr_before_reconciliation(self, tmp_path):
         """Restart discovery must protect an unrecorded branch-linked PR."""
 
@@ -951,7 +913,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             patch("auto_coder.issue_processor.increment_attempt") as increment,
             patch("auto_coder.cloud_run.CloudRunRepository") as cloud_runs,
         ):
-            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
+            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, cloud_mode=True)
 
         assert result.success is False
         assert result.target_outcome == ExplicitTargetOutcome.DEFERRED and result.target_reason
@@ -1015,7 +977,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             patch("auto_coder.issue_processor.increment_attempt") as increment,
             patch("auto_coder.cloud_run.CloudRunRepository") as cloud_runs,
         ):
-            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
+            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, cloud_mode=True)
 
         assert result.success is False
         assert result.target_outcome == ExplicitTargetOutcome.BLOCKED

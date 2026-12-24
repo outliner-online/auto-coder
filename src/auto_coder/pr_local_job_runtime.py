@@ -65,7 +65,6 @@ def build_pr_local_job_adapters(
     from .pr_processor import (
         ReviewRepairRouteDisposition,
         _has_local_implementation_origin,
-        _has_retired_provider_bot_origin,
         _is_codex_or_claude_pr,
         _is_dependabot_pr,
         _is_dependency_bot_login,
@@ -117,7 +116,7 @@ def build_pr_local_job_adapters(
         account_id = user.get("id")
         if type(account_id) is not int or account_id <= 0 or _is_dependency_bot_login(login):
             return False
-        if not _has_local_implementation_origin(metadata) or _has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata):
+        if not _has_local_implementation_origin(metadata) or _is_codex_or_claude_pr(metadata):
             return False
         identity = github_client.get_authenticated_controller_identity(job.repository)
         if identity is None or not identity.login or identity.account_id is None:
@@ -126,7 +125,7 @@ def build_pr_local_job_adapters(
 
     def conflict_route(job: Any, metadata: dict[str, Any]) -> bool:
         participating = participating_dependabot(job, metadata)
-        return participating or not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
+        return participating or not (_is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
 
     def conflict_authority(job: Any, _metadata: dict[str, Any]) -> bool:
         """Refresh every revocable execution-time conflict authority."""

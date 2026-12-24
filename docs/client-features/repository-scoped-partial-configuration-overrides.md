@@ -26,11 +26,9 @@ Auto-Coder supports repository-scoped partial overrides for both `llm_config.tom
   - **`config.toml` Example**:
     Base `~/.auto-coder/config.toml`:
     ```toml
-    [jules]
-    enabled = true
-    wait_timeout_hours = 2
-
     [github_action]
+    max_log_length = 50000
+    ```
 
   - Example:
     ```toml
@@ -83,8 +81,8 @@ Auto-Coder supports repository-scoped partial overrides for both `llm_config.tom
   - Configuration file: "~/.auto-coder/llm_config.toml"
 - **backend_cloud**: Cloud backend configuration for standard (non-difficult) tasks
     [backends.codex-cloud-luna]
-  - Purpose: Automatically delegates difficult issues to high-scoring cloud coding agents (like Claude Routine or Jules)
-  - Trigger: When an automatically scheduled issue has the `difficult` label, the system skips Jules mode and delegates directly to `backend_with_high_score_cloud`
+  - Purpose: Automatically delegates difficult issues to high-scoring cloud coding agents (like Claude Routine or Codex Cloud)
+  - Trigger: When an automatically scheduled issue has the `difficult` label, the system delegates directly to `backend_with_high_score_cloud`
   - Independent difficult operator retries require a selected and enabled
     `codex-exec-cloud` backend with its own repository-scoped `environment_id`.
     A configured high-score Cloud assignment limits the eligible aliases.
@@ -122,10 +120,10 @@ Auto-Coder supports repository-scoped partial overrides for both `llm_config.tom
       cannot promote a later candidate or group across an earlier priority
       boundary.
     - "Explicit Issue restart: `auto-coder process-issues --only <issue> --force --retry` authorizes a new implementation using current repository backend configuration even when provider sessions are retained. `--retry` requires both other flags and rejects PR targets. Readiness, specification, hierarchy, dependencies, and live local dispatch serialization still apply. The accepted session replaces cloud.csv tracking and is added to the same Issue slot; previous session membership remains because retry does not cancel remote work. Failed submission preserves the previous binding. Codex Cloud uses a new durable attempt and retains earlier CloudRuns. Ordinary runs and --force without --retry retain duplicate protection. The process-local issue.manual-retry stage records authorization, not successful implementation."
-    - Single-item processing (`process-issues --only`) honors the repository's cloud/Jules mode configuration, just like continuous issue processing.
+    - Single-item processing (`process-issues --only`) honors the repository's cloud mode configuration, just like continuous issue processing.
     - When `backend_type = "codex-cloud"` is used, the system invokes `codex cloud exec --env <environment_id> --branch <base_branch>` and records the returned task ID.
     - Before creating a Codex Cloud task, weekly usage is read through `codex app-server` using `initialize`, `initialized`, and `account/rateLimits/read` over stdio. Codex manages authentication and refresh using its own configuration and `CODEX_HOME`; Auto-Coder does not read OAuth tokens or call the usage HTTP endpoint directly. Surplus admission requires remaining percentage of at least `(days_until_reset + 1) * 5`; burst requires nonzero remaining weekly quota. Missing CLI/authentication, RPC errors, timeouts, and malformed responses leave quota unavailable and prevent Cloud submission. No LLM turn is started and no reset credit is consumed.
-    - Codex Cloud supports `continue_if_paused()` via the internal WHAM backend API (`POST https://chatgpt.com/backend-api/wham/tasks`). When CI checks fail on a Codex Cloud-created PR, auto-coder resolves the latest assistant turn ID via WHAM turn APIs and sends a follow-up continuation prompt using Codex OAuth credentials (never the OpenAI API key), allowing Codex to resume and fix the PR without spawning new tasks. This cloud routing is preserved when label checks are disabled (including `--only` and WIP resumption) and when the local checkout already matches the PR branch; Auto-Coder does not check out or repair the cloud PR locally. A failed continuation delivery is reported as retryable and is never described as successfully handled, while local repair remains disabled. Repeated resumptions do not post duplicate informational PR comments; Jules fix-request notifications use the same deduplication rule.
+    - Codex Cloud supports `continue_if_paused()` via the internal WHAM backend API (`POST https://chatgpt.com/backend-api/wham/tasks`). When CI checks fail on a Codex Cloud-created PR, auto-coder resolves the latest assistant turn ID via WHAM turn APIs and sends a follow-up continuation prompt using Codex OAuth credentials (never the OpenAI API key), allowing Codex to resume and fix the PR without spawning new tasks. This cloud routing is preserved when label checks are disabled (including `--only` and WIP resumption) and when the local checkout already matches the PR branch; Auto-Coder does not check out or repair the cloud PR locally. A failed continuation delivery is reported as retryable and is never described as successfully handled, while local repair remains disabled. Repeated resumptions do not post duplicate informational PR comments.
     - Cloud clients may independently implement `send_followup()` for assigning new work to an existing task after it has created a PR; this capability is distinct from paused-task continuation. When a Codex Cloud or Claude cloud PR is still conflicting, Auto-Coder sends the existing session a repair instruction using the PR's actual head and base branches before local resolution. A provider-confirmed delivery adds a task-, PR-, purpose-, and head-specific action and an idempotent informational PR comment; comment publication is retried independently and can never cause the non-idempotent provider request to be resent. Successful delivery stops that processing pass, while failed or unsupported delivery retains the prior fallback. Durable deduplication keys include repository/PR identity plus head and base states, with explicit pending and confirmed states: unchanged confirmed work is not resent, an unconfirmed reservation is deferred without being falsely reported as delegated, and changed heads or bases may be delegated again. Delivery never marks the PR mergeable or bypasses normal CI, review-thread, adversarial-validation, or mergeability gates.
     - Codex Cloud pull requests whose remote head is exactly `work` are closed before diff, CI, merge, or checkout processing because that shared branch is not a safe task identity. The existing cloud task is instructed to preserve its implementation and publish a replacement PR from a unique issue/task branch without reusing or force-pushing `work`. Successful delivery keeps the linked issue in its current cloud flow; failed resolution or delivery releases it through the normal attempt/retry policy.
     - Codex Cloud selects its model server-side. If `model` is configured, Auto-Coder warns that user-selected models are unsupported, ignores the value, and starts the task without a model CLI override.

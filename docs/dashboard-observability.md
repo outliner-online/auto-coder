@@ -1,5 +1,14 @@
 # Dashboard observability verification
 
+Collection excludes unverified bot authors before shared-branch cleanup.
+A durable worker encountering the same refusal projects the existing
+`pr.origin-validation` stage as `DEFERRED`, including when metadata changes
+at reserved dispatch. The event schema and author and dependency policy stages
+are unchanged. Verify both unattended entry points with
+`bash scripts/test.sh --ci-tests-only tests/test_codex_cloud_unsafe_branch.py tests/test_dependabot_slotless_admission.py::test_worker_rechecks_bot_before_reserved_cleanup`.
+Verify collection priority with
+`bash scripts/test.sh --ci-tests-only tests/test_adversarial_review_blocked_priority.py::TestAdversarialReviewBlockedPriorityIntegration::test_controller_local_pr_keeps_ordinary_blocked_priority_without_widening_bots tests/test_automation_engine.py::TestGetCandidates::test_get_candidates_keeps_unattributed_dependency_bots_fenced_when_ignore_disabled`.
+
 Ordinary same-thread Cloud correction recovery uses the existing
 `pr.repair-delegation` producer and stage-detail projection. Run
 `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py::test_disconnected_review`
@@ -976,28 +985,6 @@ multi-attempt and backend-conflicting bindings, and restart durability);
 drives the same fix through `_dispatch_issue_candidates`, the real production
 ordinary-dispatch boundary.
 
-Issue #2286 lets a stale-Jules-PR closure (`_close_stale_jules_pr`) durably
-record an automatic recovery identity and, once the predecessor is retired,
-cross ordinary admission's owned-start tombstone for exactly one successor
-attempt (`docs/client-features/automatic-stale-jules-pr-recovery-successor-dispatch.md`).
-This introduces no new processing origin, execution-trace stage, structured
-event field, or dashboard projection: it reuses the existing
-`issue.manual-retry` stage id and `_dispatch_issue_candidates`/
-`issue.dispatch.selection`/`issue.dispatch-route` emissions exactly as the
-operator-issued `--only --force --retry` path already produces them, through
-the same `retry_authority`-carrying call into
-`_process_single_candidate_reserved`. The only observable difference is that
-`issue.manual-retry`'s existing `reason` field now also records "automatic
-stale-Jules recovery" as one of its values, alongside the pre-existing
-"explicit --only --force --retry"; no new value is added to `DispatchOutcome`,
-`ExplicitTargetOutcome`, or any dashboard-facing enum. The admission-boundary
-regressions in `tests/test_implementation_ownership.py`
-(`test_automatic_stale_jules_recovery_defers_until_predecessor_retires`,
-`::test_automatic_stale_jules_recovery_acquires_once_predecessor_is_free`,
-`::test_automatic_stale_jules_recovery_invalidated_on_generation_change`) and
-`tests/test_pr_processor_jules_timeout_close.py::TestCloseStaleJulesPrAutomaticRecovery`
-are this feature's production-to-view oracle; the existing dashboard suites
-remain authoritative for the reused emissions themselves.
 
 Issue #2002 mounts the read-only repository dependency-rescan projection at
 `/dashboard/jobs/dependency-rescan`. It consumes only the shared
@@ -1035,15 +1022,6 @@ tests/test_pr_adversarial_review_audit.py` and, with Chromium installed,
 Review rows are historical evidence,
 not approval, publication, implementation, or merge authorization.
 
-Production fan-out records a `Jules Competition` trace after the fixed candidate
-set is submitted. Its details expose the durable generation identity and the
-requested, accepted, unknown, and exhausted counts; the action is dispatch
-status and never reports session submission as completed Issue implementation.
-Candidate quarantine, selection, cleanup, and merge-authority events retain the
-existing production-to-view boundaries described below.
-Retired speculative maintenance keeps historical records inspectable without
-provider refresh, adoption, failure delivery, or cleanup sends.
-
 A retryable managed Codex source Issue read at PR ingress emits
 `pr.codex-origin-revalidation` with outcome `deferred` and facts `reason`,
 `http_status` and `retry_not_before`. The trace shows the requested retry
@@ -1058,29 +1036,13 @@ rendered in dashboard detail evidence, then resumes the same PR with current
 source authority.
 The same file's `test_native_worker_revalidation_without_retired_history`
 drives the strict native Issue reader, governor, real author allowlist and durable
-worker on an installation without initialized Jules stores. Temporary reads
+worker on a fresh installation. Temporary reads
 emit the same deferred status/deadline facts, with no acknowledgement until
-recovery. It preserves the plain 401/403, conflicting/unaccepted launch and
-retained Jules controls.
+recovery. It preserves the plain 401/403, and conflicting/unaccepted launch controls.
 The same file's `test_second_processor_source_read_retains_durable_pr_wake`
 covers a 503 after healthy ingress. It checks that the processor preserves the
 diagnostic and deadline through the worker's durable deferral before projection,
 empty-diff closure, and label handling.
-
-Issue #2073 adds the fail-closed `pr.speculative-jules-authority` admission event.
-The retired-provider fence now emits the same classification at candidate
-collection, common PR dispatch, resumed reserved dispatch, and direct PR ingress,
-before draft readiness, closure, retry, or ordinary repair effects. `UNKNOWN`
-identifies missing/conflicting ownership evidence; `BLOCKED` distinguishes a known
-selected candidate whose acceptance is stale. Deferred events carry the
-classification and cleanup-pending flag and claim no remote cancellation or
-cleanup success. No dashboard projection/schema change is needed.
-The runnable production-origin tests are
-`tests/test_speculative_jules_lifecycle.py::test_missing_history_after_restart_fences_ambiguous_pr_at_production_boundaries`
-and
-`tests/test_speculative_jules_lifecycle.py::test_fresh_runtime_receipt_does_not_authorize_existing_repository_prs`.
-They exercise collection, dispatch, and final merge while observing zero forbidden
-GitHub mutations and a separately proven ordinary positive control.
 
 Issues #2101 and #2210 add the read-only `STRONG_AUDIT` and `ORDINARY_CLOSURE`
 reviewer execution boundary consumed by the existing two-tier lifecycle. Production
@@ -1510,8 +1472,7 @@ worker migration (#2055) that will later drain the Implementation lane
 directly. This is an admission-gate and durable-resumption change, not a new
 processing origin, outcome, provider route, or structured event: the real
 admission boundary in `AutomationEngine._process_single_candidate_unified`
-(and the stale-Jules-provider-recovery boundary in
-`issue_processor.handle_stale_jules_issue_sessions`) already reported
+already reported
 `ExplicitTargetOutcome.SKIPPED`/`DEFERRED` for every other admission refusal
 before this change; a generation already durably owned now reports the same
 existing `SKIPPED` outcome with the action text "Skipped - Implementation
@@ -2519,7 +2480,7 @@ The broader outcome matrix is kept by the production suites above plus
 Claude Routine and Codex Cloud backend types; corrective work accepted without a
 repair claim), the durable resumption suites, and `tests/test_dashboard_detail_logic.py`.
 Together they cover admission without dispatch; disabled/queued/blocked validation;
-local, Jules, Claude Routine, and Codex Cloud routing (ordinary and high-score);
+local, Claude Routine, and Codex Cloud routing (ordinary and high-score);
 handoff without publication; known, known-empty, partial, unavailable, throttled,
 and superseded CI evidence; corrective acceptance without a repair claim; ambiguous
 merge delivery and idempotent resumption; pinned retention; recorder failure;
@@ -2824,7 +2785,7 @@ invocation boundaries: the shared `BackendManager._execute_backend_with_provider
 call (covering `run_llm_prompt`/`run_llm_noedit_prompt`/`run_prompt`, explicit
 and automatic session continuation, and every backend/provider rotation
 retry), the `SpecificationValidationLifecycle`/`DecompositionValidationLifecycle`
-decision checkpoints, the Jules recurrent-task remote-handoff receipt, and the
+decision checkpoints, and the
 `AutomationEngine` daemon lifetime (one gate per lifetime, installed alongside
 the existing `install_admission_check` in `_run_local_critical`, closed on
 `request_graceful_shutdown`, forced on `request_force_stop`).
@@ -2870,10 +2831,9 @@ transport seam: per-attempt admission across backend rotation, a deferred
 checkpoint that stays protected until the caller's own durable write confirms
 it, a checkpoint write failure that leaves the invocation unsettled and
 retriable without a second paid call, admission refusal while draining (no
-provider call at all), the Jules remote-handoff receipt settling the
-invocation without waiting on the remote task, and the `AutomationEngine`
+provider call at all), and the `AutomationEngine`
 gate's installation/close/force lifecycle. Run
-`bash scripts/test.sh tests/test_invocation_admission_wiring.py tests/test_invocation_admission.py tests/test_specification_validation_lifecycle.py tests/test_decomposition_validation_lifecycle.py tests/test_jules_engine.py`.
+`bash scripts/test.sh tests/test_invocation_admission_wiring.py tests/test_invocation_admission.py tests/test_specification_validation_lifecycle.py tests/test_decomposition_validation_lifecycle.py`.
 
 # Repository-scoped internal job trace interface
 
@@ -3032,19 +2992,6 @@ strong audit, unconfirmed publication, open finding, active newer attempt, or st
 head/base/contract/policy identity must be rendered as waiting or blocked, never as
 a successful review or merge authorization.
 
-# Crash-safe Jules candidate submission (inactive adapter)
-
-Issue #2071 adds a durable candidate submission/reconciliation adapter, but
-does not connect it to public fan-out, singleton Jules dispatch, worker
-admission, provider routing, or dashboard projection. Consequently there is
-no new production processing origin, admission outcome, structured event, or
-durable-resumption path visible to the dashboard in this stage; adding a
-dashboard trace before the final integration would falsely imply that the
-adapter is reachable. Existing `issue.dispatch.jules` events and their
-dashboard coverage remain unchanged. The production-boundary tests in
-`tests/test_jules_candidate_submission.py` establish that the inactive
-adapter preserves its durable claims and exact reconciliation state without
-substituting dashboard diagnostics for provider/session ownership.
 # Individual evidence transport and retained authority
 
 Individual specification-review evidence interning changes only the reversible
@@ -3124,25 +3071,13 @@ Focused service regressions live in `tests/test_local_ci_repair_execution.py`,
 and public-entry coverage remains in
 `tests/test_ci_repair_focused_verification.py`.
 
-CI-triggered Codex Cloud and Jules repair delegation now emits the existing
+CI-triggered Codex Cloud repair delegation now emits the existing
 `pr.repair-delegation` stage only after a fresh exact-head admission at the
 provider boundary. Refused admissions remain failed/deferred actions with the
 specific current-evidence reason and do not emit an accepted-handoff outcome or
 a provider receipt. Initiation logs include the bound PR head and qualifying
 failure identities; no structured event schema or dashboard field changed.
 
-For the Jules CI sender, this distinction is enforced at the same invocation
-that reaches `JulesClient.send_message`. Its `pr.repair-delegation` event retains
-the existing stage but now includes `backend="jules"`, `disposition`, `reason`
-and `attempt_started`. Pre-send drain, strict-head/CI and durable outbound
-admission refusals emit `DEFERRED` (or `BLOCKED` for a definitive refusal),
-with `attempt_started=false`; they never render as `accepted_handoff`.
-Invoked provider calls, including an uncertain response or failed post-call
-notice, retain `ACCEPTED_HANDOFF` and `attempt_started=true` without a delivery
-receipt, finished-repair claim or merge event. Production-path regression tests
-in `tests/test_pr_lifecycle_contract.py` exercise ordinary and forced PR entry,
-while `tests/test_dashboard_observability.py` asserts the trace-to-detail
-projection. No dashboard renderer or stored event schema migration is required.
 
 Codex-associated repairs additionally revalidate the durable PR publication
 origin immediately before provider transport. Attribution failures remain
@@ -3151,15 +3086,6 @@ confirmed deliveries continue to identify the admitted provider and task. This
 is observability-neutral for the dashboard schema: no event or field was added,
 and URL annotation remains outside the delivery oracle. The runnable routing and
 zero-send regressions are in `tests/test_verified_codex_pr_repair_routing.py`.
-
-# Jules candidate selection and final merge fencing
-
-Speculative candidate evaluation is intentionally represented by existing CI,
-adversarial-validation, and speculative-authority stages rather than by a synthetic
-"winner" success. The final sender emits `pr.speculative-jules-merge-authority`
-with the current classification and denial reason when an artifact loses authority
-after admission. This stage is blocking and never reports Issue completion;
-confirmed merge delivery remains the sole completion trace.
 
 # Issue Implementation worker lane
 
@@ -3201,7 +3127,7 @@ and `test_unrecognized_conflict_retains_accepted_receipt_as_incomplete`. A later
 controller integration may add a production origin and must add its own
 production-to-view scenario then.
 Durable-authority revalidation, accepted-CloudRun receipt recovery, and the
-shared Jules/Claude/Codex promotion fence retain those existing dispatch event
+shared Claude/Codex promotion fence retain those existing dispatch event
 schemas and outcomes; they change whether a provider call or pointer projection
 is authorized, not the dashboard representation. Their production-boundary
 checks are additionally covered by
@@ -3275,14 +3201,14 @@ durable attribution registry until a dedicated operator surface is introduced.
 
 Issue #3105 preserves native head/base repository names in PR detail normalization
 so strict invalidation observations reach that existing attribution boundary
-intact. The ingress fence still emits `pr.speculative-jules-authority` with
-`DEFERRED` for UNKNOWN artifacts, while verified unrelated publication can pass
+intact. The ingress fence still emits `pr.origin-validation` with
+`DEFERRED` on unverified managed publication, while verified publication can pass
 the same fence. This repairs evidence transport without changing trace schemas,
 processing origins, provider delivery emissions or the generic dashboard renderer;
 verification is not task completion. The strict-fetch/actual-formatter/ingress
 regressions verify durable attribution, missing/deleted/conflicting coordinates
 and exactly one PR read. Run
-`bash scripts/test.sh --ci-tests-only tests/test_managed_codex_app_pr_attribution.py tests/test_github_client.py tests/test_github_author_allowlist.py::TestGitHubClientAuthorIdExtraction tests/test_retired_jules_pr_noninterference.py tests/test_retired_competition_fence_regression.py`.
+`bash scripts/test.sh --ci-tests-only tests/test_managed_codex_app_pr_attribution.py tests/test_github_client.py tests/test_github_author_allowlist.py::TestGitHubClientAuthorIdExtraction`.
 
 ## Ordinary synchronous Cloud corrections
 
@@ -3328,7 +3254,7 @@ linked-Issue handoff. The same `UNAVAILABLE` result covers a changed or disabled
 backend alias and an unresolved local publication key after job-store loss.
 The restart regression runs ordinary processing in a fresh interpreter with
 the store absent or recreated empty. A corrupt database can instead defer at
-`pr.speculative-jules-authority` before review. Independent provider publication
+`pr.origin-validation` before review. Independent provider publication
 roles continue to use their own evidence in each case.
 A transient workflow ownership error reports `UNAVAILABLE` and a conflicting
 read reports `CONFLICT`. A confirmed absence permits direct PR attribution
@@ -4115,24 +4041,39 @@ tests/test_issue_job_finalizer.py tests/test_git_commit.py`.
 Ordinary ingress now corroborates the settled operator receipt independently of
 product-role discovery. It emits no provider creation, publication or review
 completion claim. Missing/stale/conflicting recovery authority retains DEFERRED
-at `pr.speculative-jules-authority`, with the actual classifier/provenance reason;
+at `pr.origin-validation`, with the publication failure reason;
 valid recovery lets normal subsequent PR stages decide their own outcomes.
 `tests/test_issue_publication_recovery_ingress.py::test_cli_settled_recovery_reaches_real_empty_history_ingress`
 drives automatic deferral, the production operator CLI, persisted/reopened stores,
-the production provenance resolver and actual empty-history classifier. Its
-pre-association stage reaches the mounted PR detail; successful ingress adds no
+the production provenance resolver and current publication validation. Its
+moved-head deferral reaches the mounted PR detail; successful ingress adds no
 false gate completion. The same file tests stale/missing/supplied-only evidence,
-confirmed historical retired ownership and native continuation-head validation.
+including native continuation-head validation.
 Run `bash scripts/test.sh --ci-tests-only
 tests/test_issue_publication_recovery_ingress.py
-tests/test_retired_jules_pr_noninterference.py
-tests/test_retired_competition_fence_regression.py`.
+tests/test_cloud_pr_followup.py::test_controller_publication_ordinary_review_ingress`.
+
+References to accepted historical tasks for the same Issue reach ordinary
+review without a false `pr.origin-validation` deferral when only the body
+suggests a conflict. This includes a single URL pointing to a known different
+head. Competing exact publication heads still defer. The worker checks author
+admission at candidate creation and again after adjudication refresh.
+`tests/test_managed_codex_app_pr_attribution.py::test_unattributed_candidate_rechecks_author_after_ingress`
+exercises both gates without the async queue.
+Unavailable optional launch, linked Issue or unbound job history alone also
+produces no deferral for an unrelated human PR. A managed task with a
+second reference or missing authority remains deferred before review.
+The #6270 replay checks the final origin gate before the allowance read.
+Run `bash scripts/test.sh --ci-tests-only
+tests/test_codex_pr_attribution.py::test_task_links_at_ordinary_ingress_and_merge_preflight
+tests/test_managed_codex_app_pr_attribution.py::test_managed_task_with_secondary_reference_defers_at_ingress
+tests/test_managed_codex_app_pr_attribution.py::test_managed_ingress_requires_current_evidence`.
 
 Recovered-origin family coalescing is trace-neutral: it changes repeated reads
 inside one provenance proof, with independent closing native validation, but
 creates no origin, outcome or provider/review completion event. The unchanged
-`pr.speculative-jules-authority` stage still emits the actual deferred reason
-on quota exhaustion, stale evidence or retired ownership. The public processor
+`pr.origin-validation` stage still emits the actual deferred reason
+on quota exhaustion, stale evidence or conflicting ownership. The public processor
 regression `tests/test_recovered_pr_family_validation.py` drives real automatic
 finalization, operator CLI recovery, reopened stores and ordinary processing to
 the actual CI/review-routing gate (controlled pending CI). Its 300-GET primary
@@ -5096,7 +5037,7 @@ are scoped to their PR. Completed PR workers wake the existing scheduler to
 recompute its first watch deadline. No new origin or provider-state read is
 added. `tests/test_codex_cloud_pr_review_flow.py` exercises a held POST on a
 second PR, a Claude acceptance interrupted before later receipt promotion,
-Jules non-enrollment, and the ordinary scheduler/worker loops starting with zero
+and the ordinary scheduler/worker loops starting with zero
 watches and reaching all three checkpoints using only existing timer deadlines.
 The mounted-detail checkpoint regression now uses Claude Routine.
 
@@ -5122,13 +5063,7 @@ schema or processing origin changes: the existing indeterminate-delivery wait
 remains the observable outcome, without another provider call.
 
 The unknown-outcome retention policy applies only to the checkpoint capability
-set (Codex Cloud and Claude Routine). Excluded Jules keeps the legacy ordinary
-repair failure/retry path: False or exception cleanup releases exactly its own
-reserved identities while preserving peer claims.
-`tests/test_codex_cloud_pr_review_flow.py::test_legacy_jules_false_and_exception_remain_retryable_without_enrollment`
-verifies both cases without a recovery series. Existing ordinary repair-result
-events report failure followed by a normal accepted retry; no new checkpoint
-event, event schema or processing origin is introduced for Jules.
+set (Codex Cloud and Claude Routine).
 
 Ordinary Codex review repair preserves the native journal's definite rejection
 outcome: a positive current-send rejection receipt must match the exact task and
@@ -5138,12 +5073,12 @@ exact entries report indeterminate. Journal absence cannot prove rejection.
 The existing repair result distinguishes rejection from unconfirmed delivery;
 this restores transport outcome reporting without a new event schema or stage.
 The bootstrap-policy retry regression and review-flow unknown-receipt regression
-exercise these outcomes; Claude uncertainty and excluded Jules handling are unchanged.
+exercise these outcomes; Claude uncertainty is unchanged.
 
 The native-journal regression exercises definite refusal, indeterminate delivery,
 a lost-key peer write, a malformed exact entry and mixed identities through the
 ordinary review producer. This hardens existing outcome reporting; it adds no
-processing origin or event schema and leaves Jules unchanged.
+processing origin or event schema.
 
 ## Mixed Codex review delivery evidence
 
@@ -5529,20 +5464,6 @@ evaluation without a repair or failure-backoff timer. The existing generic detai
 renderer displays these facts. `tests/test_pr_automation_guard.py::test_worker_acknowledges_stop_without_retry_and_dashboard_shows_intervention`
 drives the actual worker/history guard through the log projection. Related
 behavior is documented in [PR automation intervention stops](client-features/pr-automation-intervention-stop.md).
-
-# Retired Jules PR non-interference
-
-Issue #2898 removes the Jules-specific PR waiting, timeout recovery, body-link,
-CI-feedback, conflict fallback, draft-promotion, and post-merge cleanup paths.
-Those paths no longer emit `pr.provider-ownership-wait`,
-`pr.stale-jules-recovery`, or Jules `pr.repair-delegation` observations. No
-replacement stage is introduced: Codex Cloud, Claude Routine, local,
-dependency-bot, CI, review, and merge observations retain their existing
-schemas. The independent historical artifact fence remains observable through
-`pr.speculative-jules-authority` at ingress and
-`pr.speculative-jules-merge-authority` immediately before merge. Focused
-coverage is in `tests/test_retired_jules_pr_noninterference.py` and the final
-boundary coverage in `tests/test_speculative_jules_lifecycle.py`.
 
 ## Cancelled jobs with a proven GitHub deadline
 

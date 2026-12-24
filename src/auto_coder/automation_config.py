@@ -92,7 +92,7 @@ class AutomationConfig:
     SPECIFICATION_TARGET_BRANCH: Optional[str] = None
     SPECIFICATION_REPOSITORY_CONFLICT: Optional[str] = None
     SPECIFICATION_REPOSITORY_ASSIGNMENTS: tuple[tuple[str, str], ...] = ()
-    jules_mode: Optional[bool] = None
+    cloud_mode: Optional[bool] = None
     CI_CANCELLATION_RECOVERY: "tuple[RecoveryPolicy, ...]" = ()
     VALIDATION_RUNNER_PROFILES: "tuple[ValidationRunnerProfile, ...] | None" = None
     VALIDATION_RUNNER_CONFIGURATION_ERROR: Optional[str] = None
@@ -208,7 +208,7 @@ class AutomationConfig:
         enable_adversarial_validation: Optional[bool] = None,
         pr_review_thread_gate: Optional[bool] = None,
         automatic_test_fix: Optional[bool] = None,
-        jules_mode: Optional[bool] = None,
+        cloud_mode: Optional[bool] = None,
     ):
         """Initialize AutomationConfig with optional environment variable overrides.
 
@@ -248,7 +248,7 @@ class AutomationConfig:
         object.__setattr__(self, "ENABLE_MERGEABILITY_REMEDIATION", True)
         object.__setattr__(self, "IGNORE_DEPENDABOT_PRS", False)
 
-        # Load Jules and other settings from config with repo scoping
+        # Load settings from config with repo scoping
         from .llm_backend_config import (
             FEATURE_SWITCH_NAMES,
             get_active_repo_name,
@@ -259,9 +259,6 @@ class AutomationConfig:
             get_github_action_log_max_length_from_config,
             get_isolate_single_test_on_failure_from_config,
             get_issue_allowlist_from_config,
-            get_jules_issue_pr_timeout_hours_from_config,
-            get_jules_pr_ci_timeout_hours_from_config,
-            get_jules_wait_timeout_hours_from_config,
             get_max_concurrent_implementations_from_config,
             get_pr_allowlist_from_config,
             get_pr_repair_max_failed_corrections,
@@ -300,9 +297,6 @@ class AutomationConfig:
             object.__setattr__(self, "VERIFICATION_PROBE_CONFIGURATION", VerificationProbeConfiguration(enabled=False))
             object.__setattr__(self, "VERIFICATION_PROBE_CONFIGURATION_ERROR", str(exc))
 
-        object.__setattr__(self, "JULES_WAIT_TIMEOUT_HOURS", get_jules_wait_timeout_hours_from_config(repo_name=effective_repo))
-        object.__setattr__(self, "JULES_PR_CI_TIMEOUT_HOURS", get_jules_pr_ci_timeout_hours_from_config(repo_name=effective_repo))
-        object.__setattr__(self, "JULES_ISSUE_PR_TIMEOUT_HOURS", get_jules_issue_pr_timeout_hours_from_config(repo_name=effective_repo))
         object.__setattr__(self, "GITHUB_ACTION_LOG_MAX_LENGTH", get_github_action_log_max_length_from_config(repo_name=effective_repo))
         implementation_limit = get_max_concurrent_implementations_from_config(repo_name=effective_repo)
         object.__setattr__(self, "MAX_CONCURRENT_IMPLEMENTATIONS", implementation_limit)
@@ -357,7 +351,7 @@ class AutomationConfig:
             object.__setattr__(self, "automatic_test_fix", automatic_test_fix)
         object.__setattr__(self, "PR_LABEL_COPYING_ENABLED", True)
         object.__setattr__(self, "PR_LABEL_MAX_COUNT", 3)
-        object.__setattr__(self, "jules_mode", jules_mode)
+        object.__setattr__(self, "cloud_mode", cloud_mode)
         object.__setattr__(
             self,
             "PR_LABEL_PRIORITIES",
@@ -728,20 +722,6 @@ class AutomationConfig:
     # This provides a way to completely ignore dependency updates.
     IGNORE_DEPENDABOT_PRS: bool = False
 
-    # Jules wait timeout in hours (default: 2)
-    # Configurable via [jules].wait_timeout_hours in config.toml
-    JULES_WAIT_TIMEOUT_HOURS: int = 2
-
-    # Maximum time a Jules PR may stay open without passing CI (default: 12 hours)
-    # After this timeout the PR is closed and the linked issue attempt is incremented.
-    # Configurable via [jules].pr_ci_timeout_hours in config.toml
-    JULES_PR_CI_TIMEOUT_HOURS: int = 12
-
-    # Maximum time a Jules session may work on an issue without opening a PR (default: 12 hours)
-    # After this timeout the session is stopped and the issue is implemented by the
-    # backend_with_high_score backend instead.
-    # Configurable via [jules].issue_pr_timeout_hours in config.toml
-    JULES_ISSUE_PR_TIMEOUT_HOURS: int = 12
     # GitHub Action log max length (default: 50000)
     # Configurable via [github_action].max_log_length in config.toml
     GITHUB_ACTION_LOG_MAX_LENGTH: int = 50000
@@ -1010,21 +990,6 @@ class PRProcessingOutcome(str, Enum):
 
 
 @dataclass
-class StaleJulesPRResult:
-    """Result of the stale Jules PR check.
-
-    Attributes:
-        closed: True when the PR was closed because Jules could not get CI green in time
-        actions: Human-readable actions taken
-        issue_numbers: Issues that were unlocked and need to be re-processed
-    """
-
-    closed: bool = False
-    actions: List[str] = field(default_factory=list)
-    issue_numbers: List[int] = field(default_factory=list)
-
-
-@dataclass
 class EmptyPRResult:
     """Result of the empty PR check.
 
@@ -1035,20 +1000,6 @@ class EmptyPRResult:
     """
 
     closed: bool = False
-    actions: List[str] = field(default_factory=list)
-    issue_numbers: List[int] = field(default_factory=list)
-
-
-@dataclass
-class StaleJulesIssueResult:
-    """Result of the stale Jules issue-session check.
-
-    Attributes:
-        actions: Human-readable actions taken
-        issue_numbers: Issues that were taken away from Jules and implemented by the
-            backend_with_high_score backend
-    """
-
     actions: List[str] = field(default_factory=list)
     issue_numbers: List[int] = field(default_factory=list)
 

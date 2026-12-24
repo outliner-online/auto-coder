@@ -102,7 +102,7 @@ class BackendConfig:
     def resolve_backend_type(self, name):
         current = name
         visited = set()
-        while current not in {"codex", "antigravity", "codex-cloud", "jules"}:
+        while current not in {"codex", "antigravity", "codex-cloud"}:
             if current in visited or current not in self.backend_types:
                 raise ValueError("unresolvable alias")
             visited.add(current)

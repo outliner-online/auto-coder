@@ -6,7 +6,7 @@ from auto_coder.automation_config import AutomationConfig
 from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
 from auto_coder.cloud_run import CloudRun, CloudRunRepository
 from auto_coder.codex_pr_attribution import CodexPrAttributionRepository
-from auto_coder.pr_processor import _record_codex_pr_attribution, _resolve_cloud_task_origin, _send_codex_cloud_error_feedback
+from auto_coder.pr_processor import _record_pr_attribution, _resolve_cloud_task_origin, _send_codex_cloud_error_feedback
 
 
 def _accepted_run(task_id: str = "task_e_Verified") -> CloudRun:
@@ -40,7 +40,7 @@ def _pr() -> dict[str, object]:
 def test_verified_pr_publication_overrides_stale_issue_binding(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     CloudRunRepository("owner/repo").save(_accepted_run())
-    assert CloudManager("owner/repo").ensure_binding(2232, CloudTaskBinding("jules", "old-jules", "jules"))
+    assert CloudManager("owner/repo").ensure_binding(2232, CloudTaskBinding("claude-routine", "old-claude_routine", "claude-routine"))
 
     with patch("auto_coder.codex_cloud_client.CodexCloudClient") as client_type:
         resolution = _resolve_cloud_task_origin("owner/repo", _pr())
@@ -53,31 +53,31 @@ def test_verified_pr_publication_overrides_stale_issue_binding(tmp_path, monkeyp
         "1",
     )
     client_type.assert_called_once_with(backend_name="codex-alias", repo_name="owner/repo")
-    assert CloudManager("owner/repo").get_binding(2232) == CloudTaskBinding("jules", "old-jules", "jules")
+    assert CloudManager("owner/repo").get_binding(2232) == CloudTaskBinding("claude-routine", "old-claude_routine", "claude-routine")
 
 
-def test_direct_jules_pr_origin_survives_later_codex_issue_work(tmp_path, monkeypatch):
+def test_direct_claude_routine_pr_origin_survives_later_codex_issue_work(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     CloudRunRepository("owner/repo").save(_accepted_run("task_e_Later"))
     manager = CloudManager("owner/repo")
-    assert manager.ensure_binding(88, CloudTaskBinding("jules", "original-jules", "jules"))
+    assert manager.ensure_binding(88, CloudTaskBinding("claude-routine", "original-claude_routine", "claude-routine"))
     data = _pr()
-    data["head"] = {"ref": "jules/original", "sha": "old-head", "repo": {"full_name": "owner/repo"}}
-    jules_client = MagicMock()
+    data["head"] = {"ref": "claude_routine/original", "sha": "old-head", "repo": {"full_name": "owner/repo"}}
+    claude_routine_client = MagicMock()
 
-    _record_codex_pr_attribution("owner/repo", data)
-    with patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=jules_client) as get_client:
+    _record_pr_attribution("owner/repo", data)
+    with patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=claude_routine_client) as get_client:
         resolution = _resolve_cloud_task_origin("owner/repo", data)
 
     assert data["_codex_pr_attribution_required"] is True
     assert resolution.reason == ""
     assert resolution.origin is not None
     assert (resolution.origin.provider, resolution.origin.task_id, resolution.origin.client) == (
-        "jules",
-        "original-jules",
-        jules_client,
+        "claude-routine",
+        "original-claude_routine",
+        claude_routine_client,
     )
-    get_client.assert_called_once_with("jules", "owner/repo")
+    get_client.assert_called_once_with("claude-routine", "owner/repo", backend_name="claude-routine")
 
 
 def test_unverified_codex_indicator_blocks_ci_transport(tmp_path, monkeypatch):

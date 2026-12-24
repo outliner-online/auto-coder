@@ -34,7 +34,6 @@ from auto_coder.local_review_repair import LocalReviewRepairStore, local_review_
 from auto_coder.managed_implementation_contract import ManagedContractUnavailable
 from auto_coder.muse_background_observation import current_muse_job_observation
 from auto_coder.pr_correction_job import PRCorrectionJobAdapter, build_captured_executor
-from auto_coder.speculative_jules_lifecycle import configure_speculative_jules_lifecycle
 from auto_coder.util.gh_cache import PullRequestRepairMetadata, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 from auto_coder.utils import CommandExecutor
 from tests import test_issue_job_finalizer as finalizer_support
@@ -87,7 +86,7 @@ def configure_ordinary_fixture(fixture, monkeypatch):
     native.get_pr_reviews_strict = lambda *_: []
     fixture.thread = ReviewThread(id="review-thread", comments=[ReviewThreadComment(database_id=201, body="Correct the retained value regression", author_login="human-reviewer")])
     monkeypatch.setattr(type(native), "get_pr_review_threads_strict", lambda *_: [fixture.thread], raising=False)
-    native.get_pull_request_routing_metadata_strict = lambda *_: PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 91, native.pr["state"], native.pr["body"], native.pr["head"]["repo"]["full_name"], native.pr["head"]["ref"], native.pr["head"]["sha"])
+    native.get_pull_request_routing_metadata_strict = lambda *_: PullRequestRoutingMetadata("https://api.github.com", "owner/repo", native.pr["number"], native.pr["state"], native.pr["body"], native.pr["head"]["repo"]["full_name"], native.pr["head"]["ref"], native.pr["head"]["sha"])
     install_pr_history(native, lambda *_: native.pr["head"]["sha"])
     config = LLMBackendConfiguration.load_from_dict({"backends": {"codex-exec-cloud": {"environment_id": "asenvcfg_fixture", "model": "fixture-model", "timeout": 30}, "hosted": {"backend_type": "codex-exec-cloud", "environment_id": "asenvcfg_fixture", "model": "fixture-model", "timeout": 30}}})
     fixture.backends = config.backends
@@ -114,7 +113,7 @@ def configure_ordinary_fixture(fixture, monkeypatch):
     monkeypatch.setattr(pr_processor, "_check_github_actions_status", authoritative_ci_status(success=True, ids=[1]))
     fixture.config = AutomationConfig(repo_name="owner/repo")
     fixture.config.AUTO_MERGE = False
-    fixture.config.review_without_merge_pr_url = "https://github.com/owner/repo/pull/91"
+    fixture.config.review_without_merge_pr_url = f"https://github.com/owner/repo/pull/{native.pr['number']}"
     monkeypatch.chdir(fixture.case.checkpoint.workspace)
     return fixture
 
@@ -122,10 +121,10 @@ def configure_ordinary_fixture(fixture, monkeypatch):
 def ordinary(fixture, *, local_repair_context=None):
     collector = get_trace_collector()
     collector.clear()
-    with collector.start_execution(repository="owner/repo", item_type="pr", item_number=91, origin="explicit-single-target"), patch.object(pr_processor, "LabelManager") as labels:
+    with collector.start_execution(repository="owner/repo", item_type="pr", item_number=fixture.native.pr["number"], origin="explicit-single-target"), patch.object(pr_processor, "LabelManager") as labels:
         labels.return_value.__enter__.return_value = True
         result = pr_processor.process_pull_request(fixture.native, fixture.config, "owner/repo", copy.deepcopy(fixture.native.pr), local_repair_context=local_repair_context)
-    fixture.events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events
+    fixture.events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=fixture.native.pr["number"]).events
     return result
 
 
@@ -315,7 +314,7 @@ def test_stale_or_unproved_recovery_never_admits_a_job(recovered, change):
             db.execute("DELETE FROM local_job_effects WHERE name='operator_recovery'")
         supplied["body"] = "Issue #41, task_e_observed, thread 11111111-1111-4111-8111-111111111111"
         if change == "body_only":
-            supplied["_verified_non_jules_pr_origin"] = "operator-recovery:supplied"
+            supplied["_verified_pr_origin"] = "operator-recovery:supplied"
     else:
         with fixture.store._connect() as db:
             db.execute("UPDATE local_job_results SET output='unreadable'")
@@ -532,7 +531,6 @@ def test_fresh_ordinary_repair_cannot_fall_back_to_historical_source_issue(recov
     # a selected route decision forward into either subsequent evaluation.
     for _ in range(2):
         fixture.store = LocalJobStore()
-        configure_speculative_jules_lifecycle(None)
         ordinary(fixture)
         assert fixture.store.discover_unsettled_strict() == ()
         assert counts == Counter()
@@ -626,7 +624,6 @@ def lose_fixture_store(fixture, tmp_path, storage):
         assert LocalJobStore().get(fixture.case.record.job_id) is None
     elif storage == "unreadable":
         path.write_bytes(b"invalid fixture database")
-    configure_speculative_jules_lifecycle(None)
 
 
 def _restart_ordinary_worker(pair, pr, case, storage, reviewer):
@@ -695,13 +692,10 @@ def _assert_no_issue_delegation(fixture, storage):
         assert origin is not None and origin.task_id == "session_historical"
         provider.reset_mock()
         with patch.object(pr_processor, "_resolve_cloud_task_origin_from_sources", wraps=pr_processor._resolve_cloud_task_origin_from_sources) as resolver:
-            configure_speculative_jules_lifecycle(None)
             result = ordinary(fixture)
             assert (resolver.call_count, provider.call_count, provider.return_value.send_followup.call_count, offer.call_count, comment.call_count) == (0, 0, 0, 0, 0), result.actions_taken
-            if storage == "unreadable":
-                assert any("Manual publication provenance unavailable" in action for action in result.actions_taken), result.actions_taken
-            else:
-                assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("route_disposition") == "UNAVAILABLE" and event.outcome == "failed" for event in fixture.events), result.actions_taken
+            assert any("Publication provenance unavailable" in action for action in result.actions_taken), result.actions_taken
+            assert any(event.stage_id == "pr.origin-validation" and event.outcome == "deferred" for event in fixture.events)
 
 
 @pytest.fixture
@@ -771,7 +765,6 @@ def test_transient_role_read_cannot_dispatch_historical_issue(recovered, tmp_pat
     client.get_authenticated_user_login = lambda: "fixture-controller"
     client.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=client.pr["head"]["ref"], head_sha=client.pr["head"]["sha"], base_ref=client.pr["base"]["ref"])
     assert CloudManager("owner/repo").ensure_binding(41, CloudTaskBinding("claude-routine", "session_historical"))
-    lose_fixture_store(fixture, tmp_path, "absent")
     ledger = WorkflowPrBindingRepository("owner/repo")
     original = ledger.get_by_pr(91)
     assert original.binding.publication_attempt == fixture.case.record.job_id
@@ -780,6 +773,7 @@ def test_transient_role_read_cannot_dispatch_historical_issue(recovered, tmp_pat
     observations = []
 
     def observe(*args):
+        lose_fixture_store(fixture, tmp_path, "absent")
         observations.append(fault)
         monkeypatch.setattr(client, "get_pull_request_routing_metadata_strict", metadata)
         monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", transient)
@@ -982,7 +976,7 @@ def test_upheld_review_cannot_delegate_recovered_pr_to_historical_issue(recovere
     monkeypatch.setattr(pr_processor, "plan_adjudication_effects", lambda *_: AdjudicationEffectPlan(upholds=(effect,)))
     with patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider") as provider:
         provider.return_value.send_followup.return_value = True
-        actions, revalidate = pr_processor._apply_review_adjudication_effects("owner/repo", 91, native.pr, native)
+        actions, revalidate = pr_processor._apply_review_adjudication_effects("owner/repo", native.pr["number"], native.pr, native)
         assert (provider.call_count, provider.return_value.send_followup.call_count) == (0, 0), actions
         assert revalidate and any("was not delivered" in action for action in actions)
 

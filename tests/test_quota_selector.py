@@ -590,7 +590,7 @@ class TestHighScoreBackendManagerIntegration:
     def test_cloud_order_regression_keeps_first_backend_primary(self, mock_evaluate, mock_build, mock_get_config):
         """backend_cloud.order wins even when its second item has more quota."""
         mock_config = MagicMock(spec=LLMBackendConfiguration)
-        mock_config.backend_cloud_order = ["codex-cloud-spark", "codex-cloud-luna", "jules"]
+        mock_config.backend_cloud_order = ["codex-cloud-spark", "codex-cloud-luna", "claude-routine"]
         mock_config.backend_cloud_priority_groups = []
         mock_config.get_backend_cloud.return_value = None
         mock_config.get_model_for_backend.side_effect = lambda name: f"model-{name}"
@@ -598,7 +598,7 @@ class TestHighScoreBackendManagerIntegration:
         surpluses = {
             "codex-cloud-spark": -0.8,
             "codex-cloud-luna": 0.8,
-            "jules": None,
+            "claude-routine": None,
         }
         mock_evaluate.side_effect = lambda backend_name, **kwargs: BackendQuotaEvaluation(
             backend_name=backend_name,
@@ -611,7 +611,7 @@ class TestHighScoreBackendManagerIntegration:
         assert call_args["selected_backends"] == [
             "codex-cloud-spark",
             "codex-cloud-luna",
-            "jules",
+            "claude-routine",
         ]
         assert call_args["primary_backend"] == "codex-cloud-spark"
 

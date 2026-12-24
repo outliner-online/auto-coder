@@ -27,7 +27,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from auto_coder.automation_config import AutomationConfig, EmptyPRResult, PRProcessingOutcome, StaleJulesPRResult
+from auto_coder.automation_config import AutomationConfig, EmptyPRResult, PRProcessingOutcome
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.fix_to_pass_tests_runner import fix_to_pass_tests

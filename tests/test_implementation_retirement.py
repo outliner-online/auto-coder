@@ -57,15 +57,15 @@ def _setup_stores(tmp_path: Path, limit: int = 1) -> tuple[ImplementationSlotRep
 
 
 def test_as001_open_issue_with_terminal_closed_pr_releases(tmp_path):
-    """AS-001: open Issue with closed/unmerged PR and ended Jules session releases capacity."""
+    """AS-001: open Issue with closed/unmerged PR and ended Codex Cloud session releases capacity."""
     slots, routing = _setup_stores(tmp_path, limit=1)
 
     # 1. Create reservation through real execution/admission writer
     execution_id = slots.start_execution(ISSUE_100, generation="gen-100")
     assert execution_id is not None
-    # 2. Register implementation PR and Jules session through real membership writers
+    # 2. Register implementation PR and Codex Cloud session through real membership writers
     assert slots.record_implementation_pr(ISSUE_100, 201) is True
-    assert slots.record_provider_session(ISSUE_100, "session-jules-1") is True
+    assert slots.record_provider_session(ISSUE_100, "session-codex-cloud-1") is True
     # 3. Finish the local execution
     slots.finish_execution(ISSUE_100, execution_id)
     # Captured generation remains preserved
@@ -86,8 +86,8 @@ def test_as001_open_issue_with_terminal_closed_pr_releases(tmp_path):
         implementation_prs=(ImplementationPRObservation(number=201, state=PRTerminalState.CLOSED, merged=False),),
         provider_sessions=(
             ProviderSessionObservation(
-                session_id="session-jules-1",
-                provider="jules",
+                session_id="session-codex-cloud-1",
+                provider="codex-cloud",
                 state=SessionTerminalState.ENDED,
                 latest_activity_ended=True,
             ),
@@ -120,13 +120,13 @@ def test_as001_open_issue_with_terminal_closed_pr_releases(tmp_path):
     # Historical associations preserved
     assert new_slots.has_retired_associations(ISSUE_100)
     assert new_slots.has_retired_pr(201)
-    assert new_slots.has_retired_session("session-jules-1")
+    assert new_slots.has_retired_session("session-codex-cloud-1")
     assert new_slots.has_retired_generation("gen-100")
     records = new_slots.retired_records()
     assert len(records) == 1
     assert records[0].incarnation == incarnation
     assert records[0].implementation_prs == (201,)
-    assert records[0].provider_sessions == ("session-jules-1",)
+    assert records[0].provider_sessions == ("session-codex-cloud-1",)
     assert records[0].generation == "gen-100"
 
     # Preserved acquired-start evidence in routing store
@@ -165,7 +165,7 @@ def test_as001_variant_merged_pr_releases(tmp_path):
 
 
 def test_as001_variant_local_only_work_releases(tmp_path):
-    """AS-001 variant: local-only PR-backed work (no Jules session) releases."""
+    """AS-001 variant: local-only PR-backed work (no Codex Cloud session) releases."""
     slots, routing = _setup_stores(tmp_path, limit=1)
     execution_id = slots.start_execution(ISSUE_100, generation="gen-local")
     assert slots.record_implementation_pr(ISSUE_100, 203) is True
@@ -235,7 +235,7 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
             ImplementationPRObservation(number=201, state=PRTerminalState.CLOSED),
             ImplementationPRObservation(number=202, state=PRTerminalState.OPEN),
         ),
-        provider_sessions=(ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),),
+        provider_sessions=(ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),),
         local_executions=(LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.ENDED),),
     )
     assert_blocked(obs_open_pr, RetirementStatus.RETAINED_ACTIVE, "pr:202")
@@ -253,8 +253,8 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
             ImplementationPRObservation(number=202, state=PRTerminalState.CLOSED),
         ),
         provider_sessions=(
-            ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),
-            ProviderSessionObservation(session_id="session-2", provider="jules", state=SessionTerminalState.ACTIVE),
+            ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-2", provider="codex-cloud", state=SessionTerminalState.ACTIVE),
         ),
         local_executions=(LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.ENDED),),
     )
@@ -274,8 +274,8 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
             ImplementationPRObservation(number=202, state=PRTerminalState.CLOSED),
         ),
         provider_sessions=(
-            ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),
-            ProviderSessionObservation(session_id="session-2", provider="jules", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-2", provider="codex-cloud", state=SessionTerminalState.ENDED),
         ),
         local_executions=(
             LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.ENDED),
@@ -297,8 +297,8 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
             ImplementationPRObservation(number=202, state=PRTerminalState.CLOSED),
         ),
         provider_sessions=(
-            ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),
-            ProviderSessionObservation(session_id="session-2", provider="jules", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-2", provider="codex-cloud", state=SessionTerminalState.ENDED),
         ),
         local_executions=(LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.UNKNOWN),),
     )
@@ -315,8 +315,8 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
             ImplementationPRObservation(number=202, state=PRTerminalState.CLOSED),
         ),
         provider_sessions=(
-            ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),
-            ProviderSessionObservation(session_id="session-2", provider="jules", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-2", provider="codex-cloud", state=SessionTerminalState.ENDED),
         ),
         local_executions=(LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.ENDED),),
         continuing_obligations=ContinuingObligations(has_replacement_publication=True),
@@ -334,8 +334,8 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
             ImplementationPRObservation(number=202, state=PRTerminalState.CLOSED),
         ),
         provider_sessions=(
-            ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),
-            ProviderSessionObservation(session_id="session-2", provider="jules", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-2", provider="codex-cloud", state=SessionTerminalState.ENDED),
         ),
         local_executions=(LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.ENDED),),
         continuing_obligations=ContinuingObligations(has_unresolved_submission=True),
@@ -350,8 +350,8 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
         activity_revision=rev_after_finish,
         implementation_prs=(ImplementationPRObservation(number=201, state=PRTerminalState.CLOSED),),
         provider_sessions=(
-            ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),
-            ProviderSessionObservation(session_id="session-2", provider="jules", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-2", provider="codex-cloud", state=SessionTerminalState.ENDED),
         ),
         local_executions=(LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.ENDED),),
     )
@@ -385,7 +385,7 @@ def test_as002_each_independent_blocker_defeats_terminality(tmp_path):
         ),
         provider_sessions=(
             ProviderSessionObservation(session_id="session-1", provider="unsupported_ai", state=SessionTerminalState.ENDED),
-            ProviderSessionObservation(session_id="session-2", provider="jules", state=SessionTerminalState.ENDED),
+            ProviderSessionObservation(session_id="session-2", provider="codex-cloud", state=SessionTerminalState.ENDED),
         ),
         local_executions=(LocalExecutionObservation(execution_id=execution_id, state=ExecutionTerminalState.ENDED),),
     )
@@ -512,7 +512,7 @@ def test_as003_variant_4_same_session_id_followup(tmp_path):
 
     exec_id = slots1.start_execution(ISSUE_100, generation="gen-100")
     slots1.record_implementation_pr(ISSUE_100, 201)
-    slots1.record_provider_session(ISSUE_100, "session-jules-1")
+    slots1.record_provider_session(ISSUE_100, "session-codex-cloud-1")
     slots1.finish_execution(ISSUE_100, exec_id)
 
     obs = ImplementationRetirementObservation(
@@ -521,7 +521,7 @@ def test_as003_variant_4_same_session_id_followup(tmp_path):
         reservation_incarnation=slots1.owner_incarnation(ISSUE_100),
         activity_revision=slots1.owner_activity_revision(ISSUE_100),
         implementation_prs=(ImplementationPRObservation(number=201, state=PRTerminalState.CLOSED),),
-        provider_sessions=(ProviderSessionObservation(session_id="session-jules-1", provider="jules", state=SessionTerminalState.ENDED),),
+        provider_sessions=(ProviderSessionObservation(session_id="session-codex-cloud-1", provider="codex-cloud", state=SessionTerminalState.ENDED),),
         local_executions=(LocalExecutionObservation(execution_id=exec_id, state=ExecutionTerminalState.ENDED),),
     )
 
@@ -702,7 +702,7 @@ def test_as005_legacy_recovery_and_honest_counts(tmp_path):
         reservation_incarnation=inc_100,
         activity_revision=rev_100,
         implementation_prs=(ImplementationPRObservation(number=101, state=PRTerminalState.CLOSED),),
-        provider_sessions=(ProviderSessionObservation(session_id="sess-1", provider="jules", state=SessionTerminalState.ENDED),),
+        provider_sessions=(ProviderSessionObservation(session_id="sess-1", provider="codex-cloud", state=SessionTerminalState.ENDED),),
     )
     res_100 = slots.retire_owner(obs_100, routing)
     assert res_100.status is RetirementStatus.RELEASED
@@ -720,7 +720,7 @@ def test_as005_legacy_recovery_and_honest_counts(tmp_path):
         reservation_incarnation=inc_200,
         activity_revision=slots.owner_activity_revision(ImplementationOwner("issue", 200)),
         implementation_prs=(ImplementationPRObservation(number=201, state=PRTerminalState.CLOSED),),
-        provider_sessions=(ProviderSessionObservation(session_id="sess-2", provider="jules", state=SessionTerminalState.UNKNOWN),),
+        provider_sessions=(ProviderSessionObservation(session_id="sess-2", provider="codex-cloud", state=SessionTerminalState.UNKNOWN),),
     )
     res_200 = slots.retire_owner(obs_200, routing)
     assert res_200.status is RetirementStatus.RETAINED_UNKNOWN
@@ -806,7 +806,7 @@ def test_as006_retired_history_neither_authority_nor_blacklist(tmp_path):
         reservation_incarnation=slots.owner_incarnation(ISSUE_100),
         activity_revision=slots.owner_activity_revision(ISSUE_100),
         implementation_prs=(ImplementationPRObservation(number=201, state=PRTerminalState.CLOSED),),
-        provider_sessions=(ProviderSessionObservation(session_id="session-1", provider="jules", state=SessionTerminalState.ENDED),),
+        provider_sessions=(ProviderSessionObservation(session_id="session-1", provider="codex-cloud", state=SessionTerminalState.ENDED),),
         local_executions=(LocalExecutionObservation(execution_id=exec_id, state=ExecutionTerminalState.ENDED),),
     )
     assert slots.retire_owner(obs, routing).status is RetirementStatus.RELEASED

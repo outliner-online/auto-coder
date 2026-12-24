@@ -96,7 +96,7 @@ pr_allowlist = [99887766]
             config_file = os.path.join(tmpdir, "config.toml")
             with open(config_file, "w") as f:
                 f.write("""
-[jules]
+[unrelated]
 enabled = true
 """)
 

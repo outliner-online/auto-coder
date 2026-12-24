@@ -11,7 +11,7 @@ they resolve to the same backend type.
 An explicitly empty `order` or `priority_groups` is an empty pool and starts no
 implementation. `default` is used only when neither selector is present, and
 the built-in fallback is `codex` only when `default` is also absent. Disabled,
-quota-ineligible, and invalid candidates are never replaced with Jules or an
+quota-ineligible, and invalid candidates are never replaced with an
 unlisted default.
 
 The old top-level `backend_cloud` key is a configuration error, including an

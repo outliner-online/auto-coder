@@ -221,7 +221,6 @@ from .reviewer_session_registry import ReviewerSessionRegistry, TestOracleGap
 from .runtime_locks import LockAcquisitionTimeout, ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
 from .shutdown_context import new_work_allowed
-from .speculative_jules_lifecycle import ArtifactClassification, LifecycleDecision, get_speculative_jules_lifecycle
 from .test_log_utils import extract_all_failed_tests, extract_first_failed_test, extract_important_errors
 from .test_result import TestResult
 from .trace_logger import get_trace_logger
@@ -3017,7 +3016,7 @@ def _offer_selected_local_pr_repair(
                 return False
             local_route = explicit_local_checkout or _is_local_llm_pr(final_metadata, controller_identity) or _has_dependabot_repair_participation(repo_name, final_metadata)
         else:
-            local_route = explicit_local_checkout or _has_dependabot_repair_participation(repo_name, final_metadata) or not (_has_retired_provider_bot_origin(final_metadata) or _is_codex_or_claude_pr(final_metadata) or _is_dependabot_pr(final_metadata, controller_identity))
+            local_route = explicit_local_checkout or _has_dependabot_repair_participation(repo_name, final_metadata) or not (_is_codex_or_claude_pr(final_metadata) or _is_dependabot_pr(final_metadata, controller_identity))
         if not local_route:
             return False
         exhaustion = check_pr_repair_exhaustion(
@@ -4263,23 +4262,46 @@ def _get_review_thread_gate_state(
         return ReviewThreadGateState(lookup_error=str(e))
 
 
-def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any] = None) -> AttributionResult | None:
-    """Reestablish durable non-Jules ownership without provider effects."""
-    # Never accept a marker supplied by a caller or a stale metadata object.
-    # Only the durable resolver below may establish unrelated ownership.
-    pr_data.pop("_verified_codex_pr_origin", None)
-    pr_data.pop("_verified_non_jules_pr_origin", None)
-    try:
-        from .issue_publication_recovery import resolve_recovered_publication_origin
+def _unrelated_to_managed_publication(repo_name: str, pr_data: Dict[str, Any]) -> bool:
+    """Check native identity and workflow claims independently of editable PR text."""
+    from .specification_work_state import WorkStateStore
 
-        recovered_origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client)
+    author = (get_pr_author_login(pr_data) or "").casefold()
+    head = pr_data.get("head") or {}
+    if not author or author.endswith("[bot]") or author.startswith("codex") or not all(isinstance(head.get(key), str) and head[key].strip() for key in ("ref", "sha")):
+        return False
+    ledger = WorkflowPrBindingRepository(repo_name)
+    if ledger.get_by_pr(pr_data["number"]).disposition is not WorkflowBindingDisposition.NOT_FOUND:
+        return False
+    if WorkStateStore().retained_implementation_binding(repo_name, pr_data["number"]):
+        return False
+    head_repo = (head.get("repo") or {}).get("full_name")
+    return not any(role.head_ref == head["ref"] and (not head_repo or role.head_repository.casefold() == head_repo.casefold()) for role in ledger.pending_implementation_bindings())
+
+
+def _record_pr_attribution(repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any] = None) -> AttributionResult | None:
+    """Reestablish durable publication ownership without provider effects."""
+    # Never accept a marker supplied by a caller or a stale metadata object.
+    # Only the durable resolver below may establish publication ownership.
+    pr_data.pop("_verified_codex_pr_origin", None)
+    pr_data.pop("_verified_pr_origin", None)
+    pr_data.pop("_codex_pr_attribution_required", None)
+    from .issue_publication_recovery import UnboundPublicationReadError, resolve_recovered_publication_origin
+
+    try:
+        try:
+            recovered_origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client, ingress=True)
+        except UnboundPublicationReadError:
+            if not _unrelated_to_managed_publication(repo_name, pr_data):
+                raise
+            recovered_origin = None
         if recovered_origin:
-            pr_data["_verified_non_jules_pr_origin"] = recovered_origin
+            pr_data["_verified_pr_origin"] = recovered_origin
             return None
     except Exception as exc:
         # A retained recovery is independent operator authority, never native
-        # Codex publication proof or permission to erase historical Jules data.
-        return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Manual publication provenance unavailable: {exc}", managed_revalidation=True)
+        # Codex publication proof.
+        return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Publication provenance unavailable: {exc}", managed_revalidation=True)
     try:
         from .cloud_run import CloudRunRepository
         from .codex_pr_attribution import CodexPrAttributionRepository, resolve_codex_pr_origin
@@ -4292,66 +4314,55 @@ def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], gi
             CodexPrAttributionRepository(repo_name),
             github_client=github_client,
         )
-        if result.managed_revalidation:
+        if result.task_link_ambiguity_only or result.launch_inventory_unavailable:
+            # Ambiguous references must never select a repair recipient.
+            if result.task_link_ambiguity_only or _is_codex_pr(pr_data):
+                pr_data["_codex_pr_attribution_required"] = True
+            if _unrelated_to_managed_publication(repo_name, pr_data):
+                return None
+            return result
+        if result.managed_revalidation or result.disposition is AttributionDisposition.UNAVAILABLE:
             pr_data["_codex_pr_attribution_required"] = True
             return result
         linked_issues = _resolve_pr_issue_numbers(repo_name, pr_data, None)
-        has_accepted_codex_work = any(run.provider == "codex-cloud" and run.submission_outcome == "accepted" for issue_number in linked_issues for run in runs.list_for_issue(issue_number))
+        try:
+            has_accepted_codex_work = any(run.provider == "codex-cloud" and run.submission_outcome == "accepted" for issue_number in linked_issues for run in runs.list_for_issue(issue_number))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+            if result.disposition is AttributionDisposition.UNRESOLVED and _unrelated_to_managed_publication(repo_name, pr_data):
+                if _is_codex_pr(pr_data):
+                    pr_data["_codex_pr_attribution_required"] = True
+                return None
+            raise
         if _is_codex_pr(pr_data) or has_accepted_codex_work or result.origin is not None:
             pr_data["_codex_pr_attribution_required"] = True
         if result.disposition is AttributionDisposition.CONFLICT:
             return result
         if result.disposition is AttributionDisposition.VERIFIED and result.origin is not None:
             pr_data["_verified_codex_pr_origin"] = result.origin.task_id
-            pr_data["_verified_non_jules_pr_origin"] = f"codex-cloud:{result.origin.task_id}"
+            pr_data["_verified_pr_origin"] = f"codex-cloud:{result.origin.task_id}"
         logger.debug(f"Codex PR attribution for #{pr_data.get('number')}: {result.disposition.value} ({result.boundary})")
     except Exception as exc:
-        # An unclassified bookkeeping error supplies no Codex origin or retry evidence.
-        logger.warning(f"Codex PR attribution unavailable for #{pr_data.get('number')}: {type(exc).__name__}")
+        return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Codex PR attribution unavailable: {type(exc).__name__}")
 
-    if pr_data.get("_verified_non_jules_pr_origin"):
-        return None
-    try:
-        from .cloud_manager import CloudManager
-
-        bindings = CloudManager(repo_name).read_bindings_strict()
-        # Cloud bindings are keyed by Issue, not PR number.
-        sessions = {session for _, session in _extract_session_id_candidates(str(pr_data.get("body") or ""))}
-        for issue_number in _resolve_pr_issue_numbers(repo_name, pr_data, None):
-            binding = bindings.get(str(issue_number))
-            if binding is not None and binding.provider == "claude-routine" and binding.task_id in sessions:
-                pr_data["_verified_non_jules_pr_origin"] = f"{binding.provider}:{binding.task_id}"
-                return None
-    except Exception as exc:
-        logger.warning(f"Cloud PR attribution unavailable for #{pr_data.get('number')}: {type(exc).__name__}")
-
-    # These established publication identities combine author and branch/body
-    # evidence; bot authorship or a PR number by itself never authorizes the
-    # bypass.  The caller supplies a current production PR observation.
-    author = (get_pr_author_login(pr_data) or "").casefold()
-    raw_head = pr_data.get("head")
-    head = raw_head if isinstance(raw_head, dict) else {}
-    head_ref = str(head.get("ref") or pr_data.get("headRefName") or pr_data.get("head_branch") or "")
-    if author == "dependabot[bot]" and head_ref.startswith("dependabot/"):
-        pr_data["_verified_non_jules_pr_origin"] = f"dependabot:{head_ref}"
-    elif any(marker in str(pr_data.get("body") or "") for marker in ("<!-- auto-coder:local-llm -->", "<!-- auto-coder:local -->")):
-        controller_identity = None
-        if author.endswith("[bot]") and github_client is not None:
-            try:
-                controller_identity = github_client.get_authenticated_controller_identity(repo_name)
-            except Exception as exc:
-                logger.warning(f"Controller identity unavailable for local PR #{pr_data.get('number')}: {type(exc).__name__}")
-        if _is_local_llm_pr(pr_data, controller_identity):
-            pr_data["_verified_non_jules_pr_origin"] = f"local:{head_ref or 'publication-marker'}"
     return None
 
 
-def _record_codex_pr_attribution(repo_name: str, pr_data: Dict[str, Any]) -> None:
-    """Compatibility entry point for callers that request Codex attribution."""
-    _record_non_jules_pr_attribution(repo_name, pr_data)
+@dataclass(frozen=True)
+class PRIngressDecision:
+    reason: str = ""
+    retry_not_before: Optional[float] = None
+
+    @property
+    def allow_ordinary_processing(self) -> bool:
+        return not self.reason
 
 
-def evaluate_retired_jules_ingress(github_client: Any, repo_name: str, pr_data: Dict[str, Any], *, refresh_metadata: bool = True) -> LifecycleDecision:
+def _defer_origin(number: int, reason: str) -> PRIngressDecision:
+    _record_pr_stage(number, "pr.origin-validation", f"pr#{number} publication origin", Outcome.DEFERRED, {"reason": reason})
+    return PRIngressDecision(reason)
+
+
+def evaluate_pr_ingress(github_client: Any, repo_name: str, pr_data: Dict[str, Any], *, refresh_metadata: bool = True, automatic: bool = False) -> PRIngressDecision:
     """Apply the same read-only origin fence before every PR ingress effect."""
     # Reduced queue/list snapshots are not enough to prove publication origin.
     # Reuse the existing uncached safety read before any policy may mutate the PR.
@@ -4361,32 +4372,19 @@ def evaluate_retired_jules_ingress(github_client: Any, repo_name: str, pr_data: 
         refreshed, metadata_error = _resolve_pr_safety_metadata(github_client, repo_name, pr_data)
         if metadata_error or refreshed.get("number") != pr_data.get("number"):
             reason = metadata_error or "GitHub returned a different PR identity"
-            decision = LifecycleDecision(ArtifactClassification.UNKNOWN, False, False, f"authoritative PR origin lookup failed: {reason}")
-            _record_pr_stage(
-                pr_data["number"],
-                "pr.speculative-jules-authority",
-                f"pr#{pr_data['number']} speculative Jules authority",
-                Outcome.DEFERRED,
-                {"classification": decision.classification.value, "reason": decision.reason},
-            )
-            return decision
+            return _defer_origin(pr_data["number"], f"authoritative PR origin lookup failed: {reason}")
         if refreshed is not pr_data:
             pr_data.clear()
             pr_data.update(refreshed)
-    attribution = _record_non_jules_pr_attribution(repo_name, pr_data, github_client)
-    return _evaluate_pr_origin_authority(github_client, repo_name, pr_data, attribution)
+    decision = _evaluate_pr_origin_authority(github_client, repo_name, pr_data)
+    if automatic and decision.allow_ordinary_processing and not _has_candidate_authority(repo_name, pr_data, github_client):
+        return _defer_origin(pr_data["number"], "Automatic processing requires verified bot publication authority")
+    return decision
 
 
-def _evaluate_pr_origin_authority(github_client: Any, repo_name: str, pr_data: Dict[str, Any], attribution: AttributionResult | None) -> LifecycleDecision:
-    lifecycle = get_speculative_jules_lifecycle(
-        github_client,
-        possible_retired_ownership=_has_retired_provider_bot_origin(pr_data),
-    )
-    decision = LifecycleDecision()
-    if lifecycle is not None:
-        issue_numbers = _resolve_pr_issue_numbers(repo_name, pr_data, github_client)
-        decision = lifecycle.evaluate_pr(repo_name, pr_data["number"], tuple(issue_numbers), pr_data)
-    if attribution is not None and (decision.classification is ArtifactClassification.LEGACY or decision.empty_unassociated_history):
+def _evaluate_pr_origin_authority(github_client: Any, repo_name: str, pr_data: Dict[str, Any]) -> PRIngressDecision:
+    attribution = _record_pr_attribution(repo_name, pr_data, github_client)
+    if isinstance(attribution, AttributionResult):
         retry = attribution.source_read_retry
         if retry is not None:
             retry_at = max(time.time() + max(PROCESSING_FAILURE_BACKOFF_SECONDS, retry.retry_after_seconds), retry.rate_limit_reset)
@@ -4397,18 +4395,10 @@ def _evaluate_pr_origin_authority(github_client: Any, repo_name: str, pr_data: D
                 Outcome.DEFERRED,
                 {"reason": attribution.boundary, "http_status": retry.status, "retry_not_before": retry_at},
             )
-            return LifecycleDecision(ArtifactClassification.UNKNOWN, False, False, attribution.boundary, retry_at)
-        if attribution.managed_revalidation or not decision.allow_ordinary_processing:
-            decision = LifecycleDecision(ArtifactClassification.UNKNOWN, False, False, attribution.boundary)
-    if not decision.allow_ordinary_processing:
-        _record_pr_stage(
-            pr_data["number"],
-            "pr.speculative-jules-authority",
-            f"pr#{pr_data['number']} speculative Jules authority",
-            Outcome.DEFERRED,
-            {"classification": decision.classification.value, "cleanup_pending": decision.cleanup_pending, "reason": decision.reason},
-        )
-    return decision
+            return PRIngressDecision(attribution.boundary, retry_at)
+        if attribution.managed_revalidation or attribution.disposition in {AttributionDisposition.CONFLICT, AttributionDisposition.UNAVAILABLE}:
+            return _defer_origin(pr_data["number"], attribution.boundary or "Conflicting publication evidence")
+    return PRIngressDecision()
 
 
 def _pr_automation_decision(github_client: Any, repo_name: str, pr_number: int):
@@ -4464,10 +4454,10 @@ def process_pull_request(
         )
 
 
-def _defer_pr_at_ingress(result: ProcessedPRResult, decision: LifecycleDecision) -> ProcessedPRResult:
-    result.priority = "cleanup" if decision.cleanup_pending else "defer"
+def _defer_pr_at_ingress(result: ProcessedPRResult, decision: PRIngressDecision) -> ProcessedPRResult:
+    result.priority = "defer"
     result.outcome = PRProcessingOutcome.DEFERRED
-    result.actions_taken = [decision.fenced_action]
+    result.actions_taken = [decision.reason if decision.retry_not_before else f"Deferred PR origin: {decision.reason}"]
     if decision.retry_not_before is not None:
         result.retry_not_before = decision.retry_not_before
         result.target_reason = decision.reason
@@ -4495,7 +4485,7 @@ def _process_pull_request_impl(
         _require_pr_automation(github_client, repo_name, pr_number)
 
         # All public ingress origins use the same pre-effect authority.
-        decision = evaluate_retired_jules_ingress(github_client, repo_name, pr_data)
+        decision = evaluate_pr_ingress(github_client, repo_name, pr_data)
         if not decision.allow_ordinary_processing:
             return _defer_pr_at_ingress(processed_pr, decision)
 
@@ -4524,20 +4514,18 @@ def _process_pull_request_impl(
             _record_pr_stage(pr_number, "pr.unsafe-branch-recovery", f"pr#{pr_number} unsafe-branch recovery", Outcome.COMPLETED, {"effect": "closed", "reissue_delivered": unsafe_branch_result.reissue_delivered})
             return processed_pr
 
-        attribution = _record_non_jules_pr_attribution(repo_name, pr_data, github_client)
-        if isinstance(attribution, AttributionResult) and attribution.managed_revalidation:
-            decision = _evaluate_pr_origin_authority(github_client, repo_name, pr_data, attribution)
-            if not decision.allow_ordinary_processing:
-                return _defer_pr_at_ingress(processed_pr, decision)
+        decision = _evaluate_pr_origin_authority(github_client, repo_name, pr_data)
+        if not decision.allow_ordinary_processing:
+            return _defer_pr_at_ingress(processed_pr, decision)
 
         # Attribution just cleared caller-supplied markers and verified this
         # exact PR. A recovered local publication has no Cloud link to write.
         # Skip only that optional projection, never a later authority gate.
-        recovered = str(pr_data.get("_verified_non_jules_pr_origin", "")).startswith(("operator-recovery:", "operator-recovery-continuation:"))
+        recovered = str(pr_data.get("_verified_pr_origin", "")).startswith(("operator-recovery:", "operator-recovery-continuation:", "controller-publication:"))
         projection_action = "" if recovered else _codex_projection_action(_link_codex_cloud_pr_to_issue(repo_name, pr_data, github_client))
 
         # Claude Routine still uses its durable task binding to recover the
-        # source Issue. Retired Jules URLs are no longer parsed by the shared
+        # source Issue. Unrelated URLs are no longer parsed by the shared
         # candidate extractor and therefore cannot enter this boundary.
         _link_supported_provider_pr_to_issue(repo_name, pr_data, github_client)
 
@@ -4688,13 +4676,61 @@ def _has_local_implementation_origin(pr_obj: Any) -> bool:
     return bool(re.search(r"\bThis PR addresses issue #\d+", body) or "Auto-Coder: Address issue #" in body)
 
 
-def _has_retired_provider_bot_origin(pr_obj: Any) -> bool:
-    """Return durable negative provenance for the retired provider bot.
+def _has_candidate_authority(repo_name: str, pr_data: dict, github_client: Any) -> bool:
+    """Filter automatic discovery after the native guard and publication checks."""
+    from .workflow_pr_binding import WorkflowPrPurpose
 
-    This is deliberately author-only. Legacy URLs, titles, branch names and
-    Auto-Coder prose are not ownership evidence and cannot grant local repair.
-    """
-    return (get_pr_author_login(pr_obj) or "").casefold().startswith("google-labs-jules")
+    login = (get_pr_author_login(pr_data) or "").casefold()
+    user = pr_data.get("user") or {}
+    if not isinstance(user, dict):
+        return False
+    native_login = str(user.get("login") or login).casefold()
+    if not (login.endswith("[bot]") or native_login.endswith("[bot]") or user.get("type") == "Bot"):
+        return True
+    if not login or login != native_login:
+        return False
+    if _is_feature_slotless_dependabot_pr(pr_data) or pr_data.get("_verified_pr_origin"):
+        return True
+    # A local marker can describe the route only after native account proof.
+    author_id = user.get("id", pr_data.get("author_id"))
+    if type(author_id) is int and author_id > 0 and _has_local_implementation_origin(pr_data):
+        try:
+            controller = github_client.get_authenticated_controller_identity(repo_name)
+        except Exception:
+            controller = None
+        if controller and type(controller.account_id) is int and controller.account_id == author_id and is_same_github_login(login, controller.login):
+            return True
+    # The automation guard already validated the managed contract. A confirmed
+    # product role also covers managed providers without a Codex origin.
+    located = WorkflowPrBindingRepository(repo_name).get_by_pr(pr_data["number"])
+    if located.disposition is not WorkflowBindingDisposition.NOT_FOUND:
+        return located.disposition is WorkflowBindingDisposition.CONFIRMED and located.binding is not None and located.binding.purpose == WorkflowPrPurpose.IMPLEMENTATION.value
+
+    # Older Routine publications can predate product roles. Only durable
+    # PR-number associations count here, never an Issue or session in the body.
+    from .cloud_run import CloudRunRepository
+
+    number = pr_data["number"]
+    try:
+        direct = CloudManager(repo_name).read_bindings_strict().get(str(number))
+        runs = [run for run in CloudRunRepository(repo_name).list_all() if number in run.pull_request_numbers]
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+    if not runs:
+        return direct is not None and direct.provider == "claude-routine" and bool(direct.task_id)
+    if len(runs) != 1:
+        return False
+    run = runs[0]
+    head = pr_data.get("head") or {}
+    return (
+        run.repo_name == repo_name
+        and run.provider == "claude-routine"
+        and run.submission_outcome == "accepted"
+        and bool(run.task_id)
+        and (direct is None or (direct.provider, direct.task_id) == (run.provider, run.task_id))
+        and (not run.publication_head_repository or run.publication_head_repository == (head.get("repo") or {}).get("full_name"))
+        and (not run.publication_head_ref or run.publication_head_ref == head.get("ref"))
+    )
 
 
 def _is_dependency_bot_login(login: str) -> bool:
@@ -5136,8 +5172,7 @@ def _is_cloud_run_retry_blocked(
     Looks up the `CloudRun` (if any) persisted for the issue's current
     attempt and, when one exists, associates `pr_number` with it and asks
     its provider policy whether `reason` authorizes a new attempt. Issues
-    with no persisted `CloudRun` (e.g. Jules, or any other path not yet
-    migrated to this lifecycle) are unaffected and always return False so
+    with no persisted `CloudRun` are unaffected and return False so
     their existing behavior is preserved (see issue #1607, REQ-006/REQ-007).
 
     Centralizing this lookup keeps provider-name branching out of PR
@@ -5487,7 +5522,7 @@ def _admit_ordinary_cloud_conflict_handoff(
     github_client: Any,
 ) -> Optional[PRRepairResult]:
     """Route an exact, freshly confirmed conflict before checkout preparation."""
-    if any(marker in str(admitted.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS) or _has_retired_provider_bot_origin(admitted):
+    if any(marker in str(admitted.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS):
         return None
     resolution = _resolve_cloud_task_origin(repo_name, admitted, github_client)
     origin = resolution.origin
@@ -5625,8 +5660,7 @@ def _start_mergeability_remediation(
             base = pr_details.get("base") or {}
             durable_snapshot = bool(head.get("sha") and head.get("ref") and (head.get("repo") or {}).get("full_name") and base.get("sha") and base.get("ref") and (base.get("repo") or {}).get("full_name"))
             controller_identity = client.get_authenticated_controller_identity(repo_name)
-            retired_provider_origin = _has_retired_provider_bot_origin(pr_details)
-            selected_local = not (retired_provider_origin or _is_codex_or_claude_pr(pr_details)) and (not _is_dependabot_pr(pr_details, controller_identity) or _has_dependabot_repair_participation(repo_name, {**pr_details, "number": pr_number}))
+            selected_local = not _is_codex_or_claude_pr(pr_details) and (not _is_dependabot_pr(pr_details, controller_identity) or _has_dependabot_repair_participation(repo_name, {**pr_details, "number": pr_number}))
             if durable_snapshot and selected_local:
                 admission = _offer_selected_local_pr_repair(
                     repo_name,
@@ -5639,9 +5673,6 @@ def _start_mergeability_remediation(
                     actions.repair_result = admission
                     actions.append(admission.reason)
                     return actions
-            if retired_provider_origin:
-                actions.append(f"Skipped local mergeability remediation for retired-provider PR #{pr_number}")
-                return actions
 
         except Exception as e:
             error_msg = f"Failed to get PR #{pr_number} details via GhApi: {e}"
@@ -10963,7 +10994,7 @@ def _handle_pr_merge(
                     ci_watch_store.record_ci_wait(repo_name, pr_number, watched_head, fingerprint, dispatch_complete=settled_ci_dispatch(github_checks))
             return actions
 
-        # Step 4: GitHub Actions failed - handle Jules PR feedback loop
+        # Step 4: GitHub Actions failed - handle PR repair
         from .pr_processing_evidence import record_independent_review
 
         record_independent_review(repo_name, pr_number, watched_head, "not_started")
@@ -11422,6 +11453,9 @@ _CODEX_TASK_URL_PATTERN = re.compile(
 )
 
 
+_UNRELATED_SESSION_URL = re.compile(r"(?:https?://)?[a-z0-9.-]+\.[a-z]+/(?:session|task)/[^\s)\]>]+", re.IGNORECASE)
+
+
 def _extract_session_id_candidates(pr_body: str) -> List[Tuple[str, str]]:
     """Extract candidate (pattern_name, session_id) pairs in order of priority.
 
@@ -11443,8 +11477,8 @@ def _extract_session_id_candidates(pr_body: str) -> List[Tuple[str, str]]:
     if not pr_body:
         return []
 
-    # Retired URLs must not yield generic session or task tokens either.
-    pr_body = re.sub(r"(?:https?://)?jules\.google\.com/(?:session|task)/[^\s)\]>]+", "", pr_body, flags=re.IGNORECASE)
+    # Ignore tokens embedded in unrelated session or task links.
+    pr_body = _UNRELATED_SESSION_URL.sub("", pr_body)
     candidates: List[Tuple[str, str]] = []
     seen: set = set()
 
@@ -11591,9 +11625,9 @@ def _find_issue_by_session_id_in_comments_detailed(repo_name: str, session_id: s
     def matches_session(text: Optional[str]) -> bool:
         if not text:
             return False
-        # A token appearing only inside a retired provider URL is not
+        # A token appearing only inside an unrelated URL is not
         # evidence that the Issue owns a supported Claude session.
-        text = re.sub(r"(?:https?://)?jules\.google\.com/(?:session|task)/[^\s)\]>]+", "", text, flags=re.IGNORECASE)
+        text = _UNRELATED_SESSION_URL.sub("", text)
         return any(pattern.search(text) for pattern in token_patterns)
 
     # Step 1: discover candidate issue numbers, each spelling bounded to its
@@ -11694,6 +11728,24 @@ def _is_unsafe_codex_cloud_branch(pr_data: Dict[str, Any]) -> bool:
     return remote_head == "work" and _is_codex_pr(pr_data)
 
 
+def _strict_pr_metadata_error(refreshed: object) -> Optional[str]:
+    """Apply the same safety requirements to fresh and handed-off REST responses."""
+    if not isinstance(refreshed, dict):
+        return "GitHub returned malformed PR metadata"
+    refreshed_head = refreshed.get("head")
+    refreshed_author = refreshed.get("author", refreshed.get("user"))
+    if (
+        not isinstance(refreshed_head, dict)
+        or not isinstance(refreshed_head.get("ref"), str)
+        or "body" not in refreshed
+        or not (refreshed.get("body") is None or isinstance(refreshed.get("body"), str))
+        or not (isinstance(refreshed_author, str) or (isinstance(refreshed_author, dict) and isinstance(refreshed_author.get("login"), str)))
+        or not isinstance(refreshed.get("state"), str)
+    ):
+        return "GitHub returned incomplete PR safety metadata"
+    return None
+
+
 def _resolve_pr_safety_metadata(
     github_client: Any,
     repo_name: str,
@@ -11716,19 +11768,9 @@ def _resolve_pr_safety_metadata(
             require_admitted_pr_read(repo_name, int(pr_data["number"]), refreshed)
         except Exception as exc:
             return pr_data, str(exc)
-        if not isinstance(refreshed, dict):
-            return pr_data, "GitHub returned malformed PR metadata"
-        refreshed_head = refreshed.get("head")
-        refreshed_author = refreshed.get("author", refreshed.get("user"))
-        if (
-            not isinstance(refreshed_head, dict)
-            or not isinstance(refreshed_head.get("ref"), str)
-            or "body" not in refreshed
-            or not (refreshed.get("body") is None or isinstance(refreshed.get("body"), str))
-            or not (isinstance(refreshed_author, str) or (isinstance(refreshed_author, dict) and isinstance(refreshed_author.get("login"), str)))
-            or not isinstance(refreshed.get("state"), str)
-        ):
-            return pr_data, "GitHub returned incomplete PR safety metadata"
+        error = _strict_pr_metadata_error(refreshed)
+        if error:
+            return pr_data, error
         return refreshed, None
 
     head = pr_data.get("head")
@@ -11953,7 +11995,7 @@ def _is_local_llm_pr(pr_data: Dict[str, Any], controller_identity: Optional[Any]
     """Check if a PR was created by local LLM execution.
 
     Returns True if:
-    1. The PR is not from Jules, Codex Cloud, Claude Routine, or Dependabot/bots.
+    1. The PR is not from Codex Cloud, Claude Routine, or Dependabot/bots.
     2. And either:
        - PR body contains the explicit local marker `<!-- auto-coder:local-llm -->` or `<!-- auto-coder:local -->`.
        - PR head branch matches the Auto-Coder work branch pattern (e.g. `issue-<number>`, `issue-<number>_attempt-<attempt>`, `issue-<number>/attempt-<attempt>`).
@@ -11964,7 +12006,7 @@ def _is_local_llm_pr(pr_data: Dict[str, Any], controller_identity: Optional[Any]
 
     # Exclude cloud LLM PRs and dependency bots. Explicit local origin markers
     # are evaluated by the dependency classifier without recursing here.
-    if _has_retired_provider_bot_origin(pr_data) or _is_codex_or_claude_pr(pr_data):
+    if _is_codex_or_claude_pr(pr_data):
         return False
     if _is_dependabot_pr(pr_data, controller_identity):
         return False
@@ -12052,7 +12094,7 @@ def _update_supported_provider_pr_body(repo_name: str, pr_data: Dict[str, Any], 
 
 
 def _link_supported_provider_pr_to_issue(repo_name: str, pr_data: Dict[str, Any], github_client: Any) -> bool:
-    """Recover Claude Routine Issue attribution without accepting Jules prose."""
+    """Recover Claude Routine Issue attribution without accepting unverified prose."""
     if not _is_claude_pr(pr_data):
         return True
     issue_number = _resolve_supported_provider_issue_number(repo_name, pr_data, github_client)
@@ -12268,7 +12310,7 @@ def _resolve_cloud_conflict_origin(
             return CodexCloudClient(repo_name=repo_name), task_id
 
     if _is_claude_pr(pr_data):
-        task_id = pr_data.get("_jules_session_id") or _extract_session_id_from_pr_body(pr_data.get("body", "") or "")
+        task_id = _extract_session_id_from_pr_body(pr_data.get("body", "") or "")
         if not task_id:
             for issue_number in extract_linked_issues_from_pr_body(pr_data.get("body", "") or ""):
                 binding = manager.get_binding(issue_number)
@@ -12740,8 +12782,8 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
         role = located.binding
         # A prior canonical observation can veto fallback if the store disappears
         # during this pass. It can never authorize execution.
-        ingress = str(pr_data.get("_verified_non_jules_pr_origin", ""))
-        recovered_at_ingress = ingress.startswith(("operator-recovery:", "operator-recovery-continuation:"))
+        ingress = str(pr_data.get("_verified_pr_origin", ""))
+        recovered_at_ingress = ingress.startswith(("operator-recovery:", "operator-recovery-continuation:", "controller-publication:"))
         if located.disposition is WorkflowBindingDisposition.CONFLICT:
             return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "conflicting workflow PR bindings", evidence)
         if located.disposition is WorkflowBindingDisposition.NOT_FOUND and role is None:
@@ -12981,19 +13023,13 @@ def _resolve_cloud_task_origin_from_sources(
     pr_number = int(pr_data["number"])
     manager = CloudManager(repo_name)
     direct_binding = manager.get_binding(pr_number)
-    if direct_binding is not None and direct_binding.provider != "codex-cloud":
+    if direct_binding is not None and direct_binding.provider not in {"claude-routine", "codex-cloud"}:
+        return CloudTaskOriginResolution(reason="unsupported PR provider binding")
+    if direct_binding is not None and direct_binding.provider == "claude-routine":
         from .cloud_task_engine import CloudTaskEngine
 
         try:
-            engine = CloudTaskEngine()
-            if direct_binding.provider == "claude-routine":
-                client = engine.get_client_for_provider(
-                    direct_binding.provider,
-                    repo_name,
-                    backend_name=direct_binding.backend_name or "claude-routine",
-                )
-            else:
-                client = engine.get_client_for_provider(direct_binding.provider, repo_name)
+            client = CloudTaskEngine().get_client_for_provider(direct_binding.provider, repo_name, backend_name=direct_binding.backend_name or "claude-routine")
         except Exception as exc:
             logger.error(f"Failed to initialize direct PR cloud provider '{direct_binding.provider}' for PR #{pr_number}: {exc}")
             return CloudTaskOriginResolution(reason=f"cloud provider '{direct_binding.provider}' is unavailable: {exc}")
@@ -13008,7 +13044,7 @@ def _resolve_cloud_task_origin_from_sources(
             )
         )
     # Codex-associated PRs are exceptional: an Issue's current cloud binding is
-    # only a projection and can point at an older Jules session or a later retry.
+    # only a projection and can point at an older provider session or a later retry.
     # Resolve the publication-owned PR binding before consulting that projection.
     try:
         from .cloud_run import CloudRunRepository
@@ -13101,6 +13137,8 @@ def _resolve_cloud_task_origin_from_sources(
         reason = "no provider-owned cloud task association was found" if not unique_bindings else "multiple conflicting cloud task associations were found"
         return CloudTaskOriginResolution(reason=reason)
     provider, task_id, backend_name = unique_bindings.pop()
+    if provider not in {"claude-routine", "codex-cloud"}:
+        return CloudTaskOriginResolution(reason="unsupported Issue provider binding")
 
     from .cloud_task_engine import CloudTaskEngine
 
@@ -13559,7 +13597,7 @@ def _deliver_cloud_review_thread_feedback(
     pr_number = int(pr_data["number"])
 
     provider, task_id, client = selected_origin.provider, selected_origin.task_id, selected_origin.client
-    provider_label = {"codex-cloud": "Codex Cloud", "jules": "Jules", "claude-routine": "Claude Routine"}.get(provider, provider)
+    provider_label = {"codex-cloud": "Codex Cloud", "claude-routine": "Claude Routine"}.get(provider, provider)
     state_path = _cloud_review_repair_state_path(repo_name)
     prefix = f"{repo_name}#{pr_number}:{provider}:{task_id}:"
     implementer_login = (get_pr_author_login(pr_data) or "").lower()
@@ -15598,7 +15636,7 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     ``_close_linked_issues`` swallows its own failures internally, so a
     post-processing problem is observable via its own logging without ever
     turning a confirmed merge back into a reported failure or triggering a
-    re-merge/re-approval. Historical Jules sessions are intentionally left
+    re-merge/re-approval. Historical provider sessions are intentionally left
     untouched: a merged PR is not authority to mutate or replace them.
     """
     from .specification_product_merge import product_merge_policy
@@ -15755,37 +15793,12 @@ def _merge_pr(
         if config.development_pr_admission is not None:
             config.development_pr_admission.require(repo_name, pr_number, pr_info)
 
-        # The strict, freshly-read PR must independently reestablish non-Jules
-        # ownership before unavailable or recreated Jules history can be
-        # treated as unrelated at the final mutation boundary.
-        _record_non_jules_pr_attribution(repo_name, pr_info, client)
-
-        # The ingress classification is not merge authority: selection or
-        # invalidation may change while CI/review work is running.  Re-read the
-        # durable competition immediately inside the final sender and fail
-        # closed unless this exact PR is still the selected artifact.  Legacy
-        # PRs remain governed by the ordinary merge gates.
-        speculative = get_speculative_jules_lifecycle(
-            client,
-            possible_retired_ownership=_has_retired_provider_bot_origin(pr_info),
-        )
-        if speculative is not None:
-            issue_numbers = _resolve_pr_issue_numbers(repo_name, pr_info, client)
-            issue_data: Dict[str, Any] = {}
-            if len(issue_numbers) == 1:
-                issue = client.get_issue(repo_name, issue_numbers[0])
-                issue_data = issue if isinstance(issue, dict) else {"state": getattr(issue, "state", None), "body": getattr(issue, "body", None)}
-            authority = speculative.evaluate_merge_authority(repo_name, pr_number, pr_info, issue_data, tuple(issue_numbers))
-            if not authority.allow_ordinary_processing:
-                logger.warning(f"Merge aborted for PR #{pr_number}: speculative Jules " f"authority is {authority.classification.value} ({authority.reason})")
-                _record_pr_stage(
-                    pr_number,
-                    "pr.speculative-jules-merge-authority",
-                    f"pr#{pr_number} speculative Jules merge authority",
-                    Outcome.BLOCKED,
-                    {"classification": authority.classification.value, "reason": authority.reason},
-                )
-                return False
+        # Use the fresh native merge read directly, without a second metadata GET.
+        if pr_info.get("number", pr_number) != pr_number:
+            return False
+        pr_info.setdefault("number", pr_number)
+        if not _evaluate_pr_origin_authority(client, repo_name, pr_info).allow_ordinary_processing:
+            return False
 
         exhaustion_info = check_pr_repair_exhaustion(repo_name, pr_number)
         if exhaustion_info and exhaustion_info.is_exhausted:

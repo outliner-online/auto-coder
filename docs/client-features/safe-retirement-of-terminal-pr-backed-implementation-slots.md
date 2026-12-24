@@ -6,7 +6,7 @@ Safe retirement of terminal PR-backed implementation slots introduces a coordina
 
 ## Scope and Invariants
 
-Retirement applies exclusively to ordinary Issue-owned implementation reservations that have established at least one implementation PR and whose retained work is identified as local execution, Jules provider tasks, or positively attributed Codex Cloud work. Speculative competition owners, recurrent tasks, standalone PR owners, never-published reservations with no PR, unsupported providers, mixed remote ownership, and ambiguous provider attribution are out of scope and cannot acquire an early-release entitlement.
+Retirement applies exclusively to ordinary Issue-owned implementation reservations that have established at least one implementation PR and whose retained work is identified as local execution or positively attributed Codex Cloud work. Standalone PR owners, never-published reservations with no PR, unsupported providers, mixed remote ownership, and ambiguous provider attribution are out of scope and cannot acquire an early-release entitlement.
 
 Retirement requires proving a conclusive terminal predicate across complete, coherent lifecycle evidence:
 * Every associated implementation pull request must be authoritatively closed or merged.
@@ -38,11 +38,11 @@ The retirement transaction follows a crash-safe commit sequence: acquired-start 
 
 ## Evidence Collection for Retirement Decisions
 
-The `implementation_retirement_observer` module derives authoritative `ImplementationRetirementObservation` instances from strict GitHub reads and durable ownership data. It is strictly read-only — it does not close issues, merge or reopen PRs, send Jules messages, or mutate any store. Scheduled production reclamation does not construct or invoke `JulesClient`; historical Jules membership whose terminal state is no longer observable remains explicitly `UNKNOWN` and is isolated to that owner, while Codex Cloud and local owners continue through their supported evidence paths. Codex reclamation retains an owner as unknown when its CloudManager binding identifies a different historical provider, and rechecks that binding before retirement.
+The `implementation_retirement_observer` module derives authoritative `ImplementationRetirementObservation` instances from strict GitHub reads and durable ownership data. It is strictly read-only — it does not close issues, merge or reopen PRs, or mutate any store. Historical provider membership whose terminal state is no longer observable remains explicitly `UNKNOWN` and is isolated to that owner, while Codex Cloud and local owners continue through their supported evidence paths. Codex reclamation retains an owner as unknown when its CloudManager binding identifies a different historical provider, and rechecks that binding before retirement.
 
 ### PR Candidate Set Construction
 
-The candidate set is the union of: durable implementation PR membership from the slot store, native GitHub Development/closing associations to the source Issue, every PR output of each positively bound Jules session, and current open PR discovery with restricted attribution. Attribution requires a closing directive for the exact local Issue, an Issue-bearing head-branch marker, a native association, or an established durable provider association — ordinary mentions and "relates to" prose are not counted. Contradictory or foreign-repository attribution, or a failed/incomplete native-association or open-PR enumeration, marks discovery incomplete rather than attributing ambiguously.
+The candidate set is the union of: durable implementation PR membership from the slot store, native GitHub Development/closing associations to the source Issue, and current open PR discovery with restricted attribution. Attribution requires a closing directive for the exact local Issue, an Issue-bearing head-branch marker, a native association, or an established durable provider association — ordinary mentions and "relates to" prose are not counted. Contradictory or foreign-repository attribution, or a failed/incomplete native-association or open-PR enumeration, marks discovery incomplete rather than attributing ambiguously.
 
 Incomplete discovery blocks retirement **unconditionally**: even when one or more already-known PR candidates are all terminal, a failed or incomplete enumeration means an unobserved implementation PR (for example, one published just after a crash before it was recorded in the slot store) could still exist. This is never gated on "no other known PRs are terminal" — that would let a stale/partial crash-recovery discovery authorize release merely because the already-known PR happened to be closed.
 
@@ -52,7 +52,6 @@ Each candidate PR is read individually with the strict, cache-bypassing PR metad
 
 ### CloudRunRepository Provider Evidence
 
-Jules ownership resolution also queries the repository's real `CloudRunRepository` API — `list_for_issue(issue_number)` (preferred) or `list_all()` — never invented methods. This surfaces accepted/unresolved Jules work recorded in `CloudRunRepository` even when it has not yet been mirrored into the slot's own `provider_sessions` list, so such work cannot be silently excluded from retirement evidence.
 
 ### Retained Retry Ownership
 
@@ -64,8 +63,8 @@ explicitly unknown. An uncertain retry alone does not stop collection of availab
 and CloudRun session attribution. Captured remote predecessors remain evidence even when the
 successor used a local backend or definitely did not start.
 
-Historical Jules evidence stays unknown on both the ordinary and Codex
-reclamation paths, without a Jules API request and without blocking an unrelated
+Unsupported provider evidence stays unknown on both the ordinary and Codex
+reclamation paths, without without blocking an unrelated
 owner. Pointer supersession and a different generation do not prove terminality;
 only matching retired owner, generation, and session history discharges an old
 receipt. Captured predecessors have no recorded predecessor generation and are
@@ -73,26 +72,6 @@ discharged only by the same owner's retired session history. A missing journal
 contains no retry evidence, while an unreadable one
 retains the affected reservation as unknown. Codex's supported retry evidence
 still follows its complete reconstruction and terminality checks.
-
-### Jules Session Observation
-
-Legacy diagnostic callers may still supply a Jules reader and read each bound session individually with a direct session GET (not from the cached full-session list). The scheduled production path supplies no reader and records every durably attributed Jules session as `UNKNOWN`, rather than treating the missing response as an empty session set or terminal evidence. When explicit diagnostic evidence is available, COMPLETED and FAILED states are terminal candidates only when established PR publication exists in the session's outputs. COMPLETED without established publication is retained as ACTIVE (waiting-for-publication). Every `pullRequest` or `pull_request` output in both mapping and list payloads is preserved without flattening to avoid silently discarding additional output entries, and a PR is identified either by a `number` field or by parsing the canonical GitHub PR URL, with repository identity always validated so a foreign repository's PR number is never reinterpreted as local. Only `pullRequest`/`pull_request` output keys are ever treated as PR evidence — a URL-shaped value under an unrelated output key is never adopted.
-
-Recognition never requires the `number` field: the official Jules Get Session example (`outputs: [{pullRequest: {url, title, description}}]`) supplies only a `url`/`html_url`, and this alone establishes the exact repository/PR identity (Issue #2284). GitHub PR URLs are parsed strictly — `https://github.com/<owner>/<repo>/pull/<positive-decimal-number>` only, with the host matched exactly (case-insensitively), no user-info, no non-default port, and no extra path segments; a trailing slash, query string, or fragment does not change identity, but a host look-alike (e.g. `github.com` embedded in a different host or path) never matches. When an entry supplies more than one identity signal — `number`, `url`, `html_url`, `repository.full_name`, `base.repo.full_name` — every signal present must agree; a malformed URL, a boolean/zero/negative/non-integer `number`, or any disagreement between signals marks discovery incomplete (never silently ignored, and never silently trusted from a single field). An entry with no identity evidence at all (only `title`/`description`) is genuinely-empty publication, not malformed. Exact duplicate PR identities collapse to one; distinct PR outputs are all preserved.
-
-Explicitly supported states (`QUEUED`, `PLANNING`, `IN_PROGRESS`, `PAUSED`, `AWAITING_PLAN_APPROVAL`, `AWAITING_USER_FEEDBACK`, `AWAITING_COMMENT`, `AWAITING_COMMENTS`) retain capacity as ACTIVE. Any other state — including an `AWAITING_*` variant that is *not* in this supported list — resolves to `UNKNOWN`, never implicitly ACTIVE merely because it shares the `AWAITING_` prefix.
-
-### Activity Causality Binding
-
-A COMPLETED or FAILED terminal state captured before a later resume, repair, or plan-approval must not settle the newer activity. The observer queries the Jules activities API (following pagination completely — a partial first page is never treated as complete history) for each terminal session and confirms that no user-message or plan-approval event post-dates the terminal completion event. Event kind is recognized from the real oneof-shaped Jules Activity payload (e.g. a `sessionCompleted` field holding the event's own object) as well as a legacy `type`-string shape. When activities are unavailable, unreadable, malformed, incomplete, or contradictory, causality is conservatively unconfirmed and the session is retained as `UNKNOWN` — absence of contrary evidence is never treated as proof that the latest admitted activity ended, even when the activities API does not exist at all for a given client.
-
-### Retired Session and PR Guards, and Durable Outbound Admission
-
-Before automatically resuming, continuing, or reusing a Jules session, callers check `guard_retired_session_reuse` and `guard_retired_pr_reuse`. A session or PR that belongs to a durably retired implementation slot must not be revived by stale maintenance or rediscovery scans.
-
-`register_outbound_jules_activity` (backed by `ImplementationSlotRepository.admit_outbound_provider_activity`) must be called, and must succeed, immediately before sending resume, feedback, plan-approval, replacement-session, or publication work. Unlike `record_provider_session` — whose membership recording is idempotent and does not by itself advance the activity revision for an already-known session id — this admission unconditionally advances `activity_revision` even for a same-session continuation, so any retirement observation captured before the admission is durably staled (`STALE_OBSERVATION`) rather than able to release the slot afterward. If the owner has already retired, admission fails and the outbound mutation must not be sent. This guard/admission pair is wired into every production caller that sends implementation-mutating work to an existing Jules session: the periodic Jules maintenance loop (`check_and_resume_or_archive_sessions`, invoked with the repository's real `ImplementationSlotRepository`), its failed-session replacement-session path, the PR CI-failure repair path (`_send_jules_error_feedback`), and both PR-side merge-conflict-resolution delegation paths (`_update_with_base_branch` and `_handle_definitive_merge_rejection` in `pr_processor.py`, both via the shared `_guard_outbound_jules_send` wrapper) — a guard or admission failure blocks the send rather than being silently treated as permission to proceed.
-
-The one outbound Jules send that is deliberately excluded from the admission half of this guard is the stale-session "stop" request (`_stop_jules_session_for_issue` in `issue_processor.py`). Ending a session creates no new implementation-mutating responsibility, and this call site is reached specifically for orphaned/legacy stale sessions that may predate any provider-session membership ever being durably recorded for their owner; requiring an active store record here (as full admission does) would incorrectly block stopping and replacing such a session. It still applies the independent, membership-free `guard_retired_session_reuse` check, so a session already committed to a durably retired incarnation is never resumed or reused through this path either.
 
 ## Runtime Reclamation Scheduling (Issue #2148)
 
@@ -128,7 +107,7 @@ incomplete history, competing requests, source races or open PRs keep capacity
 reserved and use the same 60-second reevaluation. No request is replayed, no
 allowance is reset, and neither task completion nor handoff alone releases a slot.
 
-`run_due_reclamation_checks` services every currently due obligation once. Local/Jules owners use `collect_retirement_observation`; an owner carrying the Codex accounting fence uses the complete Codex collector and its source-bound reconstruction identities. Terminal Codex execution certificates are persisted under the same owner guard, all evidence is recollected after that valid settlement mutation, and only then is the shared retirement transaction allowed to remove capacity. On `RELEASED`, the obligation is cleared. On `RETAINED_ACTIVE`/`RETAINED_UNKNOWN`/`STALE_OBSERVATION`, or an evidence-collection failure, the obligation is rescheduled 60 seconds out (`RECLAMATION_RECHECK_SECONDS`).
+`run_due_reclamation_checks` services every currently due obligation once. Local owners use `collect_retirement_observation`; an owner carrying the Codex accounting fence uses the complete Codex collector and its source-bound reconstruction identities. Terminal Codex execution certificates are persisted under the same owner guard, all evidence is recollected after that valid settlement mutation, and only then is the shared retirement transaction allowed to remove capacity. On `RELEASED`, the obligation is cleared. On `RETAINED_ACTIVE`/`RETAINED_UNKNOWN`/`STALE_OBSERVATION`, or an evidence-collection failure, the obligation is rescheduled 60 seconds out (`RECLAMATION_RECHECK_SECONDS`).
 
 The Codex inventory includes slot membership, CloudManager and CloudRun bindings,
 retry authority and dispatch, follow-up delivery, repair admission, PR-recovery
@@ -147,8 +126,7 @@ the accounting flags are not a circular prerequisite for observing those durable
 facts. Immediately before active removal, the guarded commit recollects and
 compares the complete Codex source and PR evidence, returning stale/unknown rather
 than releasing when it changed. Startup reconstruction creates Codex accounting
-only when the source inventory contains Codex operations, leaving local-only and
-Jules-only reservations on their established retirement path.
+only when the source inventory contains Codex operations, leaving local reservations on their established retirement path.
 
 Each owner's check runs inside `ImplementationSlotRepository.serialize(owner)` — the same per-owner cross-process lock ordinary admission/mutation paths already use — so two overlapping checks for the same incarnation never run. Before doing anything, a due check re-reads the live store's current incarnation for the owner and compares it against the obligation's recorded incarnation; a mismatch (already retired, or retired-and-recreated under a new incarnation) safely discards only the stale entry via `ReclamationObligationStore.clear`, which itself re-checks the incarnation immediately before removing the record — so an older incarnation's completion can never consume or clear a newer incarnation's obligation.
 
@@ -162,7 +140,7 @@ permission and persistence failures remain errors rather than being treated as
 contention. Once the guard becomes available, the next due check collects fresh
 evidence and follows the ordinary retirement transaction.
 
-This consumer is piggybacked onto the daemon's existing per-repository capacity-refill loop (`_capacity_refill_loop`, already ticking once per second) rather than adding a new global poller or asyncio task. No obligation store scan happens when nothing is pending in it, so idle repositories with no reclamation obligation incur no extra GitHub/Jules reads on this loop's account.
+This consumer is piggybacked onto the daemon's existing per-repository capacity-refill loop (`_capacity_refill_loop`, already ticking once per second) rather than adding a new global poller or asyncio task. No obligation store scan happens when nothing is pending in it, so idle repositories with no reclamation obligation incur no extra GitHub reads on this loop's account.
 
 ### Capacity Refill Integration (REQ-006)
 
@@ -188,7 +166,7 @@ visible, while unchanged repeats are debug-only. This suppression affects loggin
 only: every due check still recollects evidence and advances its durable obligation
 by 60 seconds, and suppression deliberately starts fresh after process restart.
 Expected per-member read failures log at debug level inside the collector so they
-cannot bypass the scheduler's warning/error suppression, including Jules session
+cannot bypass the scheduler's warning/error suppression, including provider session
 and activity reads that remain unavailable across repeated due checks.
 
 ### Scope Boundary (REQ-007, REQ-009)

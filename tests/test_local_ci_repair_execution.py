@@ -145,10 +145,10 @@ def test_failed_publication_keeps_candidate_and_synchronization_facts_distinct()
         ),
         PRRepairResult(
             RepairDisposition.ACCEPTED_OR_UNCERTAIN,
-            reason="Jules owns the conflict repair",
+            reason="Claude Routine owns the conflict repair",
             attempt_started=True,
             receipt_state=RepairFactState.AVAILABLE,
-            receipt="jules-session-7",
+            receipt="session_7",
         ),
     ],
 )

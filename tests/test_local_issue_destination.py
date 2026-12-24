@@ -535,15 +535,6 @@ def test_mandatory_target_cannot_fall_through_a_difficult_issue_to_synchronous_l
     assert not route.prompts and not route.pushes and not route.creates
 
 
-def test_stale_replacement_defers_before_increment_or_synchronous_fallback(tmp_path, monkeypatch):
-    route = LocalRoute(tmp_path, monkeypatch)
-    snapshot = route.snapshots[1]
-    monkeypatch.setattr("auto_coder.issue_processor.increment_attempt", lambda *_: pytest.fail("Attempt incremented"))
-    result = route.engine._dispatch_stale_jules_replacement(REPO, 1, dict(snapshot), snapshot, None)
-    assert result.cloud_submission_not_started and "Target-Branch" in result.actions[0], result
-    assert not route.prompts and not route.pushes and not route.creates
-
-
 def test_lost_binding_on_retry_still_recognizes_previously_explicit_default(tmp_path, monkeypatch):
     route = LocalRoute(tmp_path, monkeypatch)
     route.snapshots[1]["body"] = route.snapshots[1]["body"].replace(TARGET, "main")

@@ -231,9 +231,7 @@ def test_unconfigured_high_score_route_rechecks_retained_cloud_dispatch(tmp_path
     assert not s.branches.calls and len(s.argv) == 1 and not s.posts
 
 
-@pytest.mark.parametrize("route", ["high-score", "stale-replacement"])
-def test_lost_cloud_target_cannot_start_synchronous_replacement_on_main(tmp_path, monkeypatch, route):
-    from auto_coder.automation_engine import AutomationEngine
+def test_lost_cloud_target_cannot_start_synchronous_replacement_on_main(tmp_path, monkeypatch):
 
     s = Dispatch(tmp_path, monkeypatch)
     accepted = s.dispatch(high_score=True)
@@ -249,23 +247,15 @@ def test_lost_cloud_target_cannot_start_synchronous_replacement_on_main(tmp_path
     snapshot = github.get_issue_dispatch_snapshot_strict(REPO, 17)
     slots = ImplementationSlotRepository(REPO, 8)
     monkeypatch.setattr(issue_processor, "_take_issue_actions", lambda *args, **kwargs: pytest.fail("Entered synchronous implementation"))
-    if route == "high-score":
-        monkeypatch.setattr(issue_processor, "get_current_attempt", lambda *_: 1)
-        s.settings.backend_with_high_score_cloud_order = []
-        gate = managed_family_gate(github, REPO, 17)
-        assert gate.eligible and slots.start_execution(ImplementationOwner("issue", 17), generation=gate.generation)
-        captured = []
-        issue_processor._process_issue_high_score_cloud(REPO, snapshot, s.config, github, implementation_slots=slots, dispatch_observer=captured.append)
-        (dispatch,) = captured
-        result = dispatch.result
-        assert result.outcome is DispatchOutcome.DEFERRED and "destination" in result.diagnostic, result
-    else:
-        monkeypatch.setattr(issue_processor, "increment_attempt", lambda *_: pytest.fail("Attempt incremented"))
-        engine = AutomationEngine(github, s.config)
-        engine.implementation_slots = slots
-        monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda *_: True)
-        replacement = engine._dispatch_stale_jules_replacement(REPO, 17, dict(snapshot), snapshot, None)
-        assert replacement.target_outcome is ExplicitTargetOutcome.DEFERRED and "destination" in replacement.actions[0], replacement
+    monkeypatch.setattr(issue_processor, "get_current_attempt", lambda *_: 1)
+    s.settings.backend_with_high_score_cloud_order = []
+    gate = managed_family_gate(github, REPO, 17)
+    assert gate.eligible and slots.start_execution(ImplementationOwner("issue", 17), generation=gate.generation)
+    captured = []
+    issue_processor._process_issue_high_score_cloud(REPO, snapshot, s.config, github, implementation_slots=slots, dispatch_observer=captured.append)
+    (dispatch,) = captured
+    result = dispatch.result
+    assert result.outcome is DispatchOutcome.DEFERRED and "destination" in result.diagnostic, result
     assert len(s.argv) == 1 and not s.posts
 
 

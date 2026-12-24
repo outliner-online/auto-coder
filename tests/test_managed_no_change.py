@@ -314,33 +314,3 @@ def test_synchronous_ordinary_adapter_hands_its_reserved_incarnation_to_no_chang
     assert captured == [s.dispatch.inspect(identity).claim_incarnation]
     assert result.result.outcome is DispatchOutcome.LOCAL_COMPLETED and "Recorded verified no-change" in result.actions[0]
     assert s.work.work(PRODUCT, 17).terminal.result_sha == s.target
-
-
-def test_stale_jules_replacement_uses_its_owned_execution_for_the_exact_direct_handoff(tmp_path, monkeypatch):
-    s = Scenario(tmp_path, monkeypatch)
-    owner = ImplementationOwner("issue", 17)
-    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json", tmp_path / "retired.json")
-    assert slots.reserve_new(owner)
-    execution = slots.start_execution(owner, generation="current")
-    assert execution
-    engine = AutomationEngine(s.github)
-    monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
-    monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_: None)
-    monkeypatch.setattr(engine, "_compute_implementation_generation", lambda *_: "current")
-    monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts", lambda *_args, **_kw: s.contracts())
-    monkeypatch.setattr("auto_coder.automation_engine.IssueImplementationService.execute", lambda _self, _request, ports: ports.dispatch(None))
-    monkeypatch.setattr("auto_coder.issue_processor.increment_attempt", lambda *_: 2)
-    monkeypatch.setattr("auto_coder.cli_helpers.create_high_score_backend_manager", lambda: object())
-    captured = []
-
-    def consume(_repo, _issue, _config, github, **kwargs):
-        assert kwargs["managed_contract"] == s.contract and kwargs["implementation_attempt"] == execution
-        captured.append(kwargs.get("implementation_incarnation"))
-        return [_managed_no_change_action(github, kwargs["managed_contract"], kwargs["implementation_attempt"], kwargs.get("implementation_incarnation", ""), source=s.target)]
-
-    monkeypatch.setattr("auto_coder.issue_processor._take_issue_actions", consume)
-    seen = {"number": 17, "state": "open"}
-    result = engine._dispatch_stale_jules_replacement(PRODUCT, 17, seen.copy(), seen, "previous")
-    assert captured == [execution]
-    assert any("Recorded verified no-change" in item for item in result.actions)
-    assert s.work.work(PRODUCT, 17).terminal.result_sha == s.target

@@ -60,16 +60,6 @@ local invocation (REQ-004, REQ-005):
   (`CANNOT_FIX`, "no changes needed") are recognized as completed corrections with
   `code_changed=False`, eligible for independent validation rather than discarded.
 
-### Google Jules (`jules`)
-- **Native Evidence:** REST session state (`outputs`, `updateTime`, `state`, messages).
-- **Correlation:** Anchored to pre-send `updateTime` and message baseline. Completion
-  requires the session state to reach `COMPLETED` with timestamp advancement past the
-  baseline.
-- **Paused / Intermediate States:** `PAUSED`, `AWAITING_USER_FEEDBACK`, `AWAITING_PLAN_APPROVAL`,
-  or a changed `updateTime` alone is never a completed correction (REQ-005, AS-002).
-- **Inability / No-Change:** Explicit session output messages indicating inability or
-  unmodified files are recorded as completed corrections with `code_changed=False`.
-
 ### Claude Routine (`claude-routine`)
 - **Native Evidence:** Routine session API data (`raw_data`, `updated_at`, `state`).
 - **Correlation:** Requires session status to reach `COMPLETED` causally after the pre-send
@@ -109,4 +99,3 @@ On daemon restart or process recovery:
 - **Ownership Preservation:** Quota limits and remote execution retain the existing owner
   task and PR; Auto-Coder never creates a replacement PR to evade uncertain delivery or
   exhaustion (REQ-009).
-

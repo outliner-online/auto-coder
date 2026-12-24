@@ -389,20 +389,20 @@ def test_passing_codex_pr_delegates_blocking_review_threads(
     )
 
 
-def test_passing_jules_pr_routes_review_repair_from_durable_origin(tmp_path) -> None:
+def test_passing_claude_routine_pr_routes_review_repair_from_durable_origin(tmp_path) -> None:
     """Exercise the production merge gate through ownership and transport."""
     repair = _thread()
     provenance = ReviewThread(
         id="PRRT_provenance",
         comments=[ReviewThreadComment(database_id=301, body="<!-- auto-coder-change-provenance-clarification:v1 -->\nWhich commit introduced this?", author_login="reviewer")],
     )
-    client = _github_client(head_sha="head-2", head_ref="jules/live-repair-5262")
-    jules = MagicMock()
-    jules.send_followup.return_value = True
+    client = _github_client(head_sha="head-2", head_ref="claude_routine/live-repair-5262")
+    claude_routine = MagicMock()
+    claude_routine.send_followup.return_value = True
     config = AutomationConfig()
     config.AUTO_MERGE = True
     pr_data = _pr_data()
-    pr_data["user"] = {"login": "google-labs-jules[bot]"}
+    pr_data["user"] = {"login": "fixture-user"}
 
     with (
         patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "repairs.json"),
@@ -413,22 +413,22 @@ def test_passing_jules_pr_routes_review_repair_from_durable_origin(tmp_path) -> 
             "auto_coder.pr_processor._get_claimed_review_thread_state",
             return_value=ClaimedReviewThreadGateState(unresolved=(repair, provenance), blocking_unresolved=(repair, provenance), has_blocking_unresolved=True),
         ),
-        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding(provider="jules", task_id="existing-jules-session")),
-        patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=jules),
+        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding(provider="claude-routine", task_id="existing-claude_routine-session")),
+        patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=claude_routine),
     ):
         actions = _handle_pr_merge(client, "owner/repo", pr_data, config, {})
 
-    jules.send_followup.assert_called_once()
-    task_id, prompt = jules.send_followup.call_args.args
-    assert task_id == "existing-jules-session"
+    claude_routine.send_followup.assert_called_once()
+    task_id, prompt = claude_routine.send_followup.call_args.args
+    assert task_id == "existing-claude_routine-session"
     assert "existing pull request #5262" in prompt
-    assert "jules/live-repair-5262" in prompt
+    assert "claude_routine/live-repair-5262" in prompt
     assert "head-2" in prompt
     assert "head-1" not in prompt
     assert "codex/review-5262" not in prompt
     assert "This misses the empty-input case" in prompt
     assert "Which commit introduced this?" not in prompt
-    assert any("Requested Jules task 'existing-jules-session'" in action for action in actions)
+    assert any("Requested Claude Routine task 'existing-claude_routine-session'" in action for action in actions)
 
 
 def test_unresolved_repair_without_durable_owner_fails_processing_visibly() -> None:
@@ -457,8 +457,9 @@ def test_unresolved_repair_without_durable_owner_fails_processing_visibly() -> N
 
 
 @pytest.mark.parametrize("shared_account_guidance", [False, True])
-def test_accepted_repair_without_any_durable_receipt_is_not_redelivered(tmp_path, shared_account_guidance) -> None:
+def test_accepted_repair_without_any_durable_receipt_is_not_redelivered(tmp_path, shared_account_guidance, monkeypatch) -> None:
     """A transport success with indeterminate persistence fails closed across runs."""
+    monkeypatch.setattr("auto_coder.pr_no_commit_recovery.NoCommitRecovery.record_acceptance", MagicMock(side_effect=OSError("recovery store unavailable")))
     thread = _thread()
     if shared_account_guidance:
         from auto_coder.review_feedback_marker import REVIEW_GUIDANCE_MARKER
@@ -468,7 +469,7 @@ def test_accepted_repair_without_any_durable_receipt_is_not_redelivered(tmp_path
     client = _github_client()
     if shared_account_guidance:
         client.get_authenticated_user_login.return_value = "controller"
-        identity = _review_feedback_identity("owner/repo#5262:jules:existing-jules-session:", thread, 0)
+        identity = _review_feedback_identity("owner/repo#5262:claude-routine:existing-claude_routine-session:", thread, 0)
         client.get_pr_comments.return_value = [{"user": {"login": "controller"}, "body": _cloud_review_feedback_markers([identity])}]
     provider = MagicMock()
     provider.send_followup.return_value = True
@@ -484,7 +485,7 @@ def test_accepted_repair_without_any_durable_receipt_is_not_redelivered(tmp_path
             "auto_coder.pr_processor._get_claimed_review_thread_state",
             return_value=ClaimedReviewThreadGateState(unresolved=(thread,), blocking_unresolved=(thread,), has_blocking_unresolved=True),
         ),
-        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding(provider="jules", task_id="existing-jules-session")),
+        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding(provider="claude-routine", task_id="existing-claude_routine-session")),
         patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=provider),
         patch("auto_coder.pr_processor._record_delivered_review_feedback", side_effect=OSError("local disk unavailable")),
         patch("auto_coder.pr_processor._record_pr_delivered_review_feedback", side_effect=RuntimeError("GitHub receipt unavailable")),
@@ -506,7 +507,8 @@ def test_accepted_repair_without_any_durable_receipt_is_not_redelivered(tmp_path
     assert len(persisted["pending_feedback"]) == 1
 
 
-def test_new_finding_remains_deliverable_beside_indeterminate_old_finding(tmp_path) -> None:
+def test_new_finding_remains_deliverable_beside_indeterminate_old_finding(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("auto_coder.pr_no_commit_recovery.NoCommitRecovery.record_acceptance", MagicMock(side_effect=OSError("recovery store unavailable")))
     old_finding = _thread()
     new_finding = ReviewThread(
         id="PRRT_thread_2",
@@ -518,7 +520,7 @@ def test_new_finding_remains_deliverable_beside_indeterminate_old_finding(tmp_pa
 
     with (
         patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "repairs.json"),
-        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding(provider="jules", task_id="existing-jules-session")),
+        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding(provider="claude-routine", task_id="existing-claude_routine-session")),
         patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=provider),
         patch("auto_coder.pr_processor._record_observed_review_feedback", side_effect=OSError("local disk unavailable")),
         patch("auto_coder.pr_processor._record_delivered_review_feedback", side_effect=OSError("local disk unavailable")),
@@ -1037,7 +1039,7 @@ def test_due_review_checkpoint_refreshes_scope_before_any_send(tmp_path, change)
             def resolve(*args, **kwargs):
                 calls[0] += 1
                 if calls[0] > 1:
-                    return CloudTaskOriginResolution(CloudTaskOrigin("jules", "new-owner", MagicMock()))
+                    return CloudTaskOriginResolution(CloudTaskOrigin("claude-routine", "new-owner", MagicMock()))
                 return original(*args, **kwargs)
 
         clock[0] += 3600
@@ -1223,27 +1225,6 @@ def test_idle_invalidation_scheduler_reaches_all_three_checkpoints_without_webho
     assert next(iter(json.loads(path.read_text())["no_commit_series"].values()))["ordinal"] == 3
 
 
-def test_jules_is_not_enrolled_in_no_commit_recovery(tmp_path):
-    path = tmp_path / "repairs.json"
-    clock = [1000.0]
-    github = _github_client()
-    native = MagicMock()
-    native.send_followup.return_value = True
-    with (
-        patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=path),
-        patch("auto_coder.pr_processor.time.time", side_effect=lambda: clock[0]),
-        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding("jules", "existing-jules-session")),
-        patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=native),
-    ):
-        assert _delegate_cloud_review_thread_repair("owner/repo", _pr_data(), github_client=github, unresolved_threads=(_thread(),)).delivered
-        for _ in range(4):
-            clock[0] += 3600
-            _delegate_cloud_review_thread_repair("owner/repo", _pr_data(), github_client=github, unresolved_threads=(_thread(),))
-    native.send_followup.assert_called_once()
-    assert json.loads(path.read_text()).get("no_commit_series", {}) == {}
-    github.get_pull_request_metadata_strict.assert_not_called()
-
-
 def test_stale_peer_write_cannot_erase_accepted_claude_receipt_after_restart(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -1406,32 +1387,6 @@ def test_pre_send_refusal_clears_only_its_own_reservation_and_remains_retryable(
         native.send_followup.assert_called_once()
         assert _load_pending_review_feedback(path) == peer_pending
         assert not peer_pending.intersection(_load_delivered_review_feedback(path))
-
-
-@pytest.mark.parametrize("failure", [False, RuntimeError("legacy send failed")])
-def test_legacy_jules_false_and_exception_remain_retryable_without_enrollment(tmp_path, failure):
-    from auto_coder.pr_processor import _load_pending_review_feedback, _record_review_feedback_state
-
-    path = tmp_path / "repairs.json"
-    peer_pending = {"owner/repo#5263:claude-routine:session-B:unknown-post"}
-    _record_review_feedback_state(path, set(), peer_pending)
-    github = _github_client()
-    native = MagicMock()
-    native.send_followup.side_effect = [failure, True]
-    with (
-        patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=path),
-        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding("jules", "existing-jules-session")),
-        patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=native),
-    ):
-        first = _delegate_cloud_review_thread_repair("owner/repo", _pr_data(), github_client=github, unresolved_threads=(_thread(),))
-        assert not first.delivered
-        assert _load_pending_review_feedback(path) == peer_pending
-        second = _delegate_cloud_review_thread_repair("owner/repo", dict(_pr_data()), github_client=github, unresolved_threads=(_thread(),))
-        assert second.delivered
-        assert native.send_followup.call_count == 2
-        assert all(len(call.args) == 2 for call in native.send_followup.call_args_list)
-        assert _load_pending_review_feedback(path) == peer_pending
-        assert not json.loads(path.read_text()).get("no_commit_series")
 
 
 @pytest.mark.parametrize("outcome", ["rejected", "indeterminate", "lost", "malformed", "mixed"])

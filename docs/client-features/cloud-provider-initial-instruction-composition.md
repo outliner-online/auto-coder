@@ -4,8 +4,7 @@
 editable initial-instruction slots for the supported cloud task providers —
 `claude-routine` and `codex-cloud` — and a pure
 configuration/composition boundary for applying them to a raw task string.
-It replaces the retired ambiguous `is_jules` template selection with an
-explicit provider identity at the transport boundary.
+It uses explicit provider identity at the transport boundary.
 
 `cloud_provider_instructions.py` itself performs no GitHub or cloud-provider
 transport. `ClaudeRoutineClient.fire_routine` and
@@ -74,11 +73,10 @@ and never undergoes a second `render_prompt` template substitution.
 
 `prepare_cloud_task(task, *, recipient, operation, no_edit, prompts_path=None)`
 takes explicit inputs rather than inferring provider identity from labels,
-backend names, model names, prompt contents, or the historical `is_jules`
-flag:
+backend names, model names or prompt contents.
 
 - `recipient`: the canonical provider key. Only `"claude-routine"` and
-  `"codex-cloud"` are eligible for a component; `"jules"`, `"local"`, and any
+  `"codex-cloud"` are eligible for a component; `"local"`, and any
   unrecognized string always yield the original task unchanged.
 - `operation`: a `CloudTaskOperation` (`NEW_TASK` or `CONTINUATION`, also
   accepted as their string values). Only `NEW_TASK` is eligible; a

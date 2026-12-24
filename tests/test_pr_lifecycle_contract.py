@@ -183,7 +183,7 @@ def test_public_processing_preserves_typed_repair_evidence(tmp_path, monkeypatch
         ),
         PRRepairResult(
             RepairDisposition.ACCEPTED_OR_UNCERTAIN,
-            reason="existing Jules session accepted conflict work",
+            reason="existing Claude Routine session accepted conflict work",
             attempt_started=True,
         ),
     ],
@@ -1169,9 +1169,9 @@ def test_public_processing_preserves_cloud_ci_executor_result(
     with ExitStack() as stack:
         stack.enter_context(
             patch(
-                "auto_coder.pr_processor._record_non_jules_pr_attribution",
+                "auto_coder.pr_processor._record_pr_attribution",
                 side_effect=lambda _repo, data, _client=None: data.__setitem__(
-                    "_verified_non_jules_pr_origin",
+                    "_verified_pr_origin",
                     "codex-cloud:task_result_owner",
                 ),
             )

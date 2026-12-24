@@ -41,6 +41,9 @@ client = cloud.client
 @pytest.fixture
 def published(tmp_path, monkeypatch, client, request):
     resumed = getattr(request, "param", False)
+    incident = resumed == "outliner"
+    if incident:
+        resumed = False
     queued = resumed == "queued"
     if queued:
         resumed = False
@@ -108,7 +111,7 @@ def published(tmp_path, monkeypatch, client, request):
         checkpoint = IssueJobWorkspaceProducer(previous, tmp_path / "jobs", slots).execute(claim, IssueJobSource("owner/repo", root, "main", "issue-42"), invoke)
         assert previous.get(old.job_id) == old
     else:
-        root, remote, previous, slots, checkpoint = _completed_job(tmp_path, backend_name="hosted", provider=implement)
+        root, remote, previous, slots, checkpoint = _completed_job(tmp_path, number=6221 if incident else 41, backend_name="hosted", provider=implement)
     store = LocalJobStore()
     with previous._connect() as old, store._connect() as new:
         old.backup(new)
@@ -118,7 +121,7 @@ def published(tmp_path, monkeypatch, client, request):
     created = []
 
     def create(job, summary):
-        pr = _pr_snapshot(91, job.work_branch, job.target_number)
+        pr = _pr_snapshot(6270 if incident else 91, job.work_branch, job.target_number)
         pr["head"]["sha"] = git(remote, "rev-parse", job.work_branch)
         pr["body"] += "\n<!-- auto-coder:local-llm -->"
         pr.update(state="open", user={"login": "fixture"}, author="fixture")
@@ -916,7 +919,7 @@ def test_manual_child_verification(published, monkeypatch, tmp_path, fault):
         assert repairs.get(request) == before and ledger.get_snapshot(*ns).epoch == authority.epoch
         return
     if fault in {"lost_receipt", "later_head"}:
-        assert "Local repair verification failed" in str(processed.actions_taken), processed.actions_taken
+        assert ("Missing ordinary controller publication receipts" if fault == "lost_receipt" else "Local repair verification failed") in str(processed.actions_taken), processed.actions_taken
         review.assert_not_called()
         publish.assert_not_called()
         offer.assert_not_called()
@@ -1277,3 +1280,77 @@ def test_disconnected_review(published, monkeypatch, case):
             assert [tuple(row) for row in db.execute("SELECT job_id,native_turn,answer FROM cloud_pr_recoveries")] == [(job.job_id, "repair", answer)]
         else:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_pr_recoveries'").fetchone()
+
+
+@pytest.mark.parametrize("published", ["outliner"], indirect=True)
+@pytest.mark.parametrize("fault", ["none", "wrong-pr", "missing-result", "moved-head"])
+def test_controller_publication_ordinary_review_ingress(published, monkeypatch, fault):
+    """Replay #6270 using isolated stores, a synthetic repository and the reported head."""
+    f = published
+    source = f.case.record
+    assert (source.target_number, source.diagnostic) == (6221, "pr:6270")
+    sha = "8b37b41a687dc2e20def81d90a782be985c325f4"
+    pr = f.native.pr
+    pr.update(merged=False, body="Closes #6221", author="controller[bot]", user={"login": "controller[bot]"})
+    pr["head"]["sha"] = sha
+    # Substitute the incident SHA for the random local fixture commit on both sides.
+    with f.store._connect() as db:
+        assert db.execute("UPDATE local_job_effects SET evidence=? WHERE job_id=? AND name IN ('commit','push') AND state='completed'", (sha, source.job_id)).rowcount == 2
+        if fault == "wrong-pr":
+            db.execute("UPDATE local_job_effects SET evidence='6271' WHERE job_id=? AND name='association'", (source.job_id,))
+        if fault == "missing-result":
+            db.execute("DELETE FROM local_job_results WHERE job_id=?", (source.job_id,))
+    if fault == "moved-head":
+        f.native.before_read = lambda: pr["head"].update(sha="b" * 40)
+    reads = []
+    monkeypatch.setattr(type(f.native), "get_pr_review_threads_strict", lambda _, repo, number: reads.append((repo, number)) or [])
+    effects = []
+
+    def forbidden(*args, **kwargs):
+        effects.append(args)
+        pytest.fail("No external effect permitted")
+
+    for method in ("create_pull_request", "merge_pull_request", "send_message"):
+        monkeypatch.setattr(f.native, method, forbidden, raising=False)
+    for method in ("_send_followup_with_quota_admission", "_offer_selected_local_pr_repair"):
+        monkeypatch.setattr(pr_processor, method, forbidden)
+    with monkeypatch.context() as review:
+        review.setattr(pr_processor, "_merge_pr", forbidden)
+        result = support.ordinary(f)
+    assert f.store.discover_unsettled_strict() == ()
+    assert effects == []
+    if fault == "none":
+        assert result.pr_data["_verified_pr_origin"] == f"controller-publication:{source.job_id}", result
+        assert ("owner/repo", 6270) in reads, result
+    else:
+        assert result.outcome.value == "deferred", result
+        assert reads == []
+        assert any(event.stage_id == "pr.origin-validation" and event.outcome == "deferred" for event in f.events)
+
+    # Exercise the production merge entry up to its first post-origin read.
+    f.config.review_without_merge_pr_url = None
+    f.native.token = None
+    preflight_reads = []
+    allowance_reads = []
+
+    def fresh_pr(owner, repository, number):
+        preflight_reads.append(number)
+        return f.native.get_pull_request_metadata_strict(f"{owner}/{repository}", number)
+
+    def stop_before_effects(repo, number):
+        allowance_reads.append((repo, number))
+        raise RuntimeError("stop after publication preflight")
+
+    pr["head"]["sha"] = sha
+    api = SimpleNamespace(pulls=SimpleNamespace(get=fresh_pr, merge=forbidden))
+    monkeypatch.setattr("auto_coder.util.gh_cache.get_ghapi_client", lambda _: api)
+    monkeypatch.setattr("auto_coder.merge_operation_adapter.attempt_merge", forbidden)
+    monkeypatch.setattr("auto_coder.merge_operation_adapter.attempt_approval", forbidden)
+    monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", stop_before_effects)
+    native_reads = f.native.native_reads
+    assert pr_processor._merge_pr("owner/repo", 6270, {}, f.config, github_client=f.native, expected_head_sha=sha) is False
+    if fault in {"none", "moved-head"}:
+        assert f.native.native_reads > native_reads
+    assert preflight_reads == [6270]
+    assert allowance_reads == ([("owner/repo", 6270)] if fault == "none" else [])
+    assert effects == []

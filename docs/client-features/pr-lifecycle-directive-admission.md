@@ -51,7 +51,7 @@ resolver, constrained
 to lifecycle-validated Issue ownership or direct durable PR associations,
 rather than broad review-context prose. An editable PR session marker matching
 a stored task on another Issue does not independently establish that association.
-Missing-slot Jules/Claude recovery requires a direct PR binding or a validated
+Missing-slot Claude recovery requires a direct PR binding or a validated
 lifecycle Issue owner; missing provenance defers admission. Codex publication
 attribution remains required through its existing authority path. A confirmed
 draft without a usable provider origin is deferred before execution admission,

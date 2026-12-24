@@ -452,6 +452,13 @@ class _StartupReconciliationHandler:
         return StageOutcome(completed_effects=(STARTUP_RECONCILIATION_EFFECT,))
 
 
+@dataclasses.dataclass
+class _ObservedPRCandidate(Candidate):
+    """One uncached PR response for immediate admission, never a queue payload."""
+
+    observation: Optional[tuple[str, int, dict]] = dataclasses.field(default=None, repr=False, compare=False)
+
+
 def _strict_pr_observation(engine: "AutomationEngine", repository: str, number: int) -> tuple[Any, ReadyTarget | None]:
     """Share revocation on existing strict reads, including early resumption exits."""
     readiness = engine.invalidations.readiness if ci_ready_enabled() else None
@@ -563,7 +570,7 @@ class _PrProcessingStageHandler:
                 {"expected_head": obligation.identity.revision, "current_head": current_head},
             )
             return StageOutcome(superseded=True), None
-        result = engine._process_single_candidate(self._repo_name, Candidate(type="pr", data=pr_data, priority=0), origin="pr-pending-work-resumption")
+        result = engine._process_single_candidate(self._repo_name, _ObservedPRCandidate(type="pr", data=pr_data, priority=0, observation=(self._repo_name, pr_number, raw_pr)), origin="pr-pending-work-resumption")
         if result.target_outcome is ExplicitTargetOutcome.DEFERRED:
             # The resumed evaluation hit another operational failure and has
             # already re-persisted its own obligation through the same defer
@@ -1247,152 +1254,9 @@ class AutomationEngine:
             action_lower = action.lower()
             if "successfully merged pr" in action_lower or "merged pr #" in action_lower or "was merged" in action_lower:
                 return True
-            if "closed pr #" in action_lower or "closed unfixable pr" in action_lower or "closed stale jules pr" in action_lower or "closed empty jules pr" in action_lower or "closing pr" in action_lower:
+            if "closed pr #" in action_lower or "closed unfixable pr" in action_lower or "closing pr" in action_lower:
                 return True
         return False
-
-    def handle_stale_jules_issue_sessions(self, repo_name: str) -> List[str]:
-        """Hand issues over to backend_with_high_score when Jules times out without a PR."""
-        from .issue_processor import handle_stale_jules_issue_sessions
-
-        try:
-            stale_result = handle_stale_jules_issue_sessions(
-                repo_name,
-                self.config,
-                self.github,
-                implementation_slots=self._get_implementation_slots(repo_name),
-                authorize_dispatch=self._authorize_stale_jules_dispatch,
-                routing=self.issue_stage_routing,
-                dispatch_replacement=lambda number, issue_data, authorized, generation: self._dispatch_stale_jules_replacement(repo_name, number, issue_data, authorized, generation),
-            )
-            for action in stale_result.actions:
-                logger.info(f"Stale Jules issue session: {action}")
-            return stale_result.actions
-        except Exception as e:
-            logger.error(f"Error handling stale Jules issue sessions: {e}")
-            return []
-
-    def _dispatch_stale_jules_replacement(
-        self,
-        repo_name: str,
-        issue_number: int,
-        issue_data: Dict[str, Any],
-        authorized_issue: Dict[str, Any],
-        generation: Optional[str],
-    ) -> CandidateProcessingResult:
-        """Run the daemon's high-score fallback through Issue execution ownership."""
-        slots = self._get_implementation_slots(repo_name)
-        owner = ImplementationOwner("issue", issue_number)
-        current_snapshot: dict[str, Any] = dict(authorized_issue)
-        current_identity: Optional[str] = None
-
-        def snapshot_generation(snapshot: Dict[str, Any]) -> str:
-            from .managed_family_admission import has_family_role
-
-            if has_family_role(repo_name, issue_number, self.github):
-                return self._compute_implementation_generation(repo_name, snapshot, None)
-            parent_number = self._get_authoritative_parent_number(repo_name, issue_number, snapshot)
-            family_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number) if parent_number is not None else None
-            return self._compute_implementation_generation(repo_name, snapshot, family_set)
-
-        # Authorization runs after the remote session is stopped, so its snapshot
-        # is the authority for the replacement generation.  The captured value is
-        # only legacy ownership evidence and may describe the pre-stop Issue body.
-        generation = snapshot_generation(current_snapshot)
-
-        def refresh_generation() -> Optional[str]:
-            nonlocal current_snapshot, current_identity
-            refreshed = self._authorize_stale_jules_dispatch(repo_name, issue_number, current_snapshot)
-            if refreshed is None:
-                return None
-            from .managed_family_admission import has_family_role
-
-            if has_family_role(repo_name, issue_number, self.github):
-                current_snapshot = refreshed
-                current_identity = self._compute_implementation_generation(repo_name, refreshed, None)
-                return current_identity
-            parent_number = self._get_authoritative_parent_number(repo_name, issue_number, refreshed)
-            family_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number) if parent_number is not None else None
-            relationship = self._child_review_context(*family_set, issue_number) if family_set is not None else None
-            current_snapshot = refreshed
-            current_identity = (
-                self._get_specification_validator(repo_name)
-                .identity(
-                    issue_number,
-                    str(refreshed.get("title") or ""),
-                    str(refreshed.get("body") or ""),
-                    relationship,
-                )
-                .key
-            )
-            return self._compute_implementation_generation(repo_name, refreshed, family_set)
-
-        def dispatch(_retry: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
-            from . import issue_processor
-            from .cli_helpers import create_high_score_backend_manager
-            from .issue_destination import synchronous_target_refusal
-            from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
-
-            result = CandidateProcessingResult(type="issue", number=issue_number, success=True)
-            refusal = synchronous_target_refusal(repo_name, issue_number, current_snapshot.get("body") or "", self.config.MAIN_BRANCH, jobs=self.local_job_store)
-            if refusal:
-                result.success = False
-                result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                result.cloud_submission_not_started = True
-                result.actions = [f"Deferred Jules replacement: {refusal}"]
-                return result
-            execution_id = slots.current_execution_id(owner) or ""
-            try:
-                managed = ManagedImplementationContracts(self.github).resolve_attempt(repo_name, issue_number, execution_id, incarnation=execution_id, slots=slots)
-            except ManagedContractUnavailable as exc:
-                result.success = False
-                result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                result.cloud_submission_not_started = True
-                result.actions = [f"Deferred Jules replacement: {exc}"]
-                return result
-            try:
-                attempt = issue_processor.increment_attempt(repo_name, issue_number)
-                result.actions.append(f"Incremented attempt for issue #{issue_number} to {attempt}")
-            except Exception as exc:
-                logger.error("Failed to increment attempt for issue #{}: {}", issue_number, exc)
-                result.actions.append(f"Failed to increment attempt for issue #{issue_number}: {exc}")
-            backend_manager = create_high_score_backend_manager()
-            if backend_manager is None:
-                logger.warning("backend_with_high_score is not configured; using the default backend for the Jules fallback")
-            issue_data.update(current_snapshot)
-            contract_args: dict[str, Any] = {"managed_contract": managed, "specification_pair": managed.adoption.pair, "implementation_attempt": execution_id, "implementation_incarnation": execution_id} if managed is not None else {}
-            result.actions.extend(
-                issue_processor._take_issue_actions(
-                    repo_name,
-                    issue_data,
-                    self.config,
-                    self.github,
-                    backend_manager=backend_manager,
-                    implementation_slots=slots,
-                    **contract_args,
-                )
-            )
-            return result
-
-        service = IssueImplementationService(self.issue_stage_routing, slots)
-        return service.execute(
-            IssueImplementationRequest(
-                repository=repo_name,
-                target_number=issue_number,
-                initial_generation=generation,
-                resume_owned_generation=True,
-            ),
-            IssueImplementationPorts(
-                refresh_generation=refresh_generation,
-                dispatch=dispatch,
-                is_draining=lambda: self.is_draining,
-                github_client=self.github if isinstance(self.github, GitHubClient) else None,
-                reconciliation_client=self.github,
-                bind_validation_identity=lambda _execution_id: current_identity is not None and slots.record_validation_identity(owner, current_identity),
-                owner_already_serialized=True,
-                reconcile_after_dispatch=False,
-            ),
-        )
 
     def _get_specification_validator(self, repo_name: str) -> SpecificationValidationLifecycle:
         with self._validator_cache_lock:
@@ -2528,7 +2392,7 @@ class AutomationEngine:
         """Submitted family verification is performed by the normal specification intake."""
         return None
 
-    def _authorize_stale_jules_dispatch(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _authorize_issue_dispatch(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         from .managed_family_admission import registered_issue_gate
 
         gate = registered_issue_gate(self.github, repo_name, issue_number, check_dependencies=True)
@@ -2923,7 +2787,7 @@ class AutomationEngine:
             github=cast(IssueJobGitHubPort, self.github),
             main_branch=self.config.MAIN_BRANCH,
             author_allowed=self._is_issue_author_allowed,
-            authorize_dispatch=self._authorize_stale_jules_dispatch,
+            authorize_dispatch=self._authorize_issue_dispatch,
             implementation_generation=self._compute_implementation_generation,
         )
 
@@ -4239,10 +4103,6 @@ class AutomationEngine:
         if execution_id is not None:
             confirm_implementation_ownership(routing, repo_name, owner, generation)
         return execution_id, False
-
-    def _pending_stale_jules_recovery(self, repo_name: str, item_number: int, generation: str) -> Optional[ImplementationRetryRequest]:
-        """Never turn a historical stale-Jules row into fresh authority."""
-        return None
 
     def _routing_members_are_stable(self, repo_name: str, members: List[Dict[str, Any]]) -> bool:
         """Retain creation-anchored invalidations until every member is stable."""
@@ -6299,7 +6159,7 @@ class AutomationEngine:
             _is_dependabot_pr,
             _is_feature_slotless_dependabot_pr,
             _reject_unsafe_codex_cloud_pr,
-            evaluate_retired_jules_ingress,
+            evaluate_pr_ingress,
             is_current_head_adversarial_review_blocked,
         )
         from .pr_progress_policy import ProgressPhase, ProgressRoute, PRProgressInputs, PRProgressScope, select_pr_progress
@@ -6342,16 +6202,14 @@ class AutomationEngine:
                     guarded_open_pr_numbers.add(pr_number)
                     continue
 
-                authority = evaluate_retired_jules_ingress(self.github, repo_name, pr_data)
+                authority = evaluate_pr_ingress(self.github, repo_name, pr_data, automatic=True)
                 if not authority.allow_ordinary_processing:
-                    logger.info("PR #{} withheld at retired Jules ingress: {} ({})", pr_number, authority.classification.value, authority.reason)
+                    logger.info("PR #{} withheld at ingress: {}", pr_number, authority.reason)
                     withheld_open_pr_numbers.add(pr_number)
                     continue
 
-                # Branch identity is a safety invariant, not a normal PR
-                # processing decision. Reject unsafe Codex Cloud heads before
-                # even preloading CI, or author/label/CI gates can defer them
-                # indefinitely.
+                # Cleanup can close a PR, so it follows publication and bot
+                # authority checks but still precedes label and CI scheduling.
                 try:
                     unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, pr_data, self.config, refresh_metadata=False)
                 except PRAutomationRefused as exc:
@@ -6593,7 +6451,7 @@ class AutomationEngine:
                         continue
 
                 # Skip if has sub-issues or linked PR
-                # Already queued by the stale-Jules-PR path above
+                # Already queued
                 if number in requeued_issue_numbers:
                     continue
 
@@ -6731,7 +6589,7 @@ class AutomationEngine:
         repo_name: str,
         candidate: Candidate,
         config: AutomationConfig,
-        jules_mode: bool = False,
+        cloud_mode: bool = False,
         explicit_only: bool = False,
         force: bool = False,
         continue_execution: bool = False,
@@ -6741,6 +6599,7 @@ class AutomationEngine:
         origin: str = "worker",
         retry: bool = False,
         retry_request_id: Optional[str] = None,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Open (or continue) an execution-scoped trace, then dispatch to the real implementation.
 
@@ -6771,7 +6630,7 @@ class AutomationEngine:
             repo_name,
             candidate,
             config,
-            jules_mode,
+            cloud_mode,
             explicit_only,
             force,
             continue_execution,
@@ -6781,6 +6640,7 @@ class AutomationEngine:
             origin,
             retry,
             retry_request_id,
+            automatic_pr,
         )
 
         def dispatch() -> CandidateProcessingResult:
@@ -6923,7 +6783,7 @@ class AutomationEngine:
         repo_name: str,
         candidate: Candidate,
         config: AutomationConfig,
-        jules_mode: bool = False,
+        cloud_mode: bool = False,
         explicit_only: bool = False,
         force: bool = False,
         continue_execution: bool = False,
@@ -6933,6 +6793,7 @@ class AutomationEngine:
         origin: str = "worker",
         retry: bool = False,
         retry_request_id: Optional[str] = None,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Unified function for processing single issue or PR candidate.
 
@@ -6944,7 +6805,7 @@ class AutomationEngine:
             repo_name: Repository name
             candidate: Target candidate to process
             config: AutomationConfig instance
-            jules_mode: Whether to use Jules mode for processing (default: False)
+            cloud_mode: Whether to use cloud mode for processing (default: False)
             continue_execution: Whether this is an internal lifecycle transition that
                 must continue the caller's execution for the same logical owner.
             origin: Diagnostic label propagated to a recursive dispatch into a
@@ -6976,7 +6837,7 @@ class AutomationEngine:
             result.error = f"Item number is missing for {candidate.type} #{candidate.data.get('number', 'N/A')}"
             return result
         if candidate.type == "pr":
-            from .pr_processor import _pr_automation_decision, evaluate_retired_jules_ingress
+            from .pr_processor import _defer_origin, _pr_automation_decision, _strict_pr_metadata_error, evaluate_pr_ingress
 
             guard = _pr_automation_decision(self.github, repo_name, item_number)
             if not guard.allowed:
@@ -6990,13 +6851,28 @@ class AutomationEngine:
                     result.retry_not_before = time.time() + 60
                 return result
 
-            authority = evaluate_retired_jules_ingress(self.github, repo_name, candidate.data, refresh_metadata=False)
+            # A claimed invalidation and pending-work resumption already read the
+            # uncached REST record. Consume it once, before any adjudication.
+            # Keep the independent refresh at reserved dispatch.
+            refresh = automatic_pr
+            observation_error = None
+            if automatic_pr and isinstance(candidate, _ObservedPRCandidate) and candidate.observation is not None:
+                repository, number, raw = candidate.observation
+                candidate.observation = None
+                observation_error = _strict_pr_metadata_error(raw)
+                if not observation_error:
+                    if repository != repo_name or number != item_number or raw.get("number") != number or not guard.head_sha or raw["head"].get("sha") != guard.head_sha:
+                        observation_error = "Strict PR observation differs from current automation identity"
+                    else:
+                        candidate.data = raw.copy()
+                        refresh = False
+            authority = _defer_origin(item_number, observation_error) if observation_error else evaluate_pr_ingress(self.github, repo_name, candidate.data, refresh_metadata=refresh, automatic=automatic_pr)
             if not authority.allow_ordinary_processing:
                 result.outcome = PRProcessingOutcome.DEFERRED
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
                 result.target_reason = authority.reason
                 result.retry_not_before = authority.retry_not_before
-                result.actions = [authority.fenced_action]
+                result.actions = [authority.reason]
                 return result
             try:
                 self.refresh_review_adjudications(repo_name, candidate.data)
@@ -7122,7 +6998,7 @@ class AutomationEngine:
                     result.retry_not_before = time.time() + 60
                     return result
                 if participation is None:
-                    return self._process_slotless_dependabot(repo_name, candidate, config, jules_mode, explicit_only, force, advance_issue_attempt)
+                    return self._process_slotless_dependabot(repo_name, candidate, config, cloud_mode, explicit_only, force, advance_issue_attempt, automatic_pr)
         try:
             owner = slots.resolve_owner(candidate.type, candidate.data, self.github)
         except ImplementationOwnerResolutionError as exc:
@@ -7203,14 +7079,14 @@ class AutomationEngine:
             def dispatch_issue(retry_authority: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
                 if retry_authority is not None and not manual_retry:
                     self._get_local_job_store()
-                    return self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, retry_authority=retry_authority, explicit_only=explicit_only)
+                    return self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, retry_authority=retry_authority, explicit_only=explicit_only)
                 if retry_authority is not None:
                     if explicit_only:
                         return self._process_single_candidate_reserved(
                             repo_name,
                             candidate,
                             config,
-                            jules_mode,
+                            cloud_mode,
                             manual_retry=True,
                             retry_authority=retry_authority,
                             explicit_only=True,
@@ -7219,7 +7095,7 @@ class AutomationEngine:
                         repo_name,
                         candidate,
                         config,
-                        jules_mode,
+                        cloud_mode,
                         manual_retry=True,
                         retry_authority=retry_authority,
                     )
@@ -7229,7 +7105,7 @@ class AutomationEngine:
                             repo_name,
                             candidate,
                             config,
-                            jules_mode,
+                            cloud_mode,
                             advance_issue_attempt=True,
                             explicit_only=True,
                         )
@@ -7237,12 +7113,12 @@ class AutomationEngine:
                         repo_name,
                         candidate,
                         config,
-                        jules_mode,
+                        cloud_mode,
                         advance_issue_attempt=True,
                     )
                 if explicit_only:
-                    return self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, explicit_only=True)
-                return self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode)
+                    return self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, explicit_only=True)
+                return self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode)
 
             def explain_duplicate_generation(generation: str, execution_id: str) -> str:
                 try:
@@ -7446,34 +7322,15 @@ class AutomationEngine:
                             result.actions = [f"Deferred - {admission.reason}"]
                     else:
                         retry_authority = None
-                        auto_retry = self._pending_stale_jules_recovery(repo_name, item_number, implementation_key) if candidate.type == "issue" and implementation_key is not None else None
-                        if auto_retry is not None:
-                            assert implementation_key is not None
-                            admission = IssueRetryAdmissionService(self.issue_stage_routing, slots).admit(
-                                repo_name,
-                                item_number,
-                                implementation_key,
-                                auto_retry.request_id,
-                                IssueRetryOrigin.STALE_JULES,
-                                github_client=self.github if isinstance(self.github, GitHubClient) else None,
-                            )
-                            if admission.disposition is IssueRetryDisposition.FAILED:
-                                result.error = f"Cannot acquire durable Issue retry authority: {admission.reason}"
-                                return result
-                            execution_id = admission.authority.ownership_reference if admission.disposition is IssueRetryDisposition.OWNED and admission.authority is not None else None
-                            already_owned = False
-                            retry_authority = admission.authority if admission.disposition is IssueRetryDisposition.OWNED else None
-                            auto_retry_deferred = admission.disposition in {IssueRetryDisposition.DEFERRED, IssueRetryDisposition.STALE}
-                        else:
-                            execution_id, already_owned = start_reserved_execution(
-                                implementation_key,
-                                implementation_pr=implementation_pr,
-                                **fresh_pr_admission,
-                                bypass_capacity=explicit_only,
-                                bypass_active_execution=explicit_only and force and candidate.type == "pr",
-                                allow_urgent_emergency=urgent_issue,
-                                github_client=self.github if owner.kind == "issue" and isinstance(self.github, GitHubClient) else None,
-                            )
+                        execution_id, already_owned = start_reserved_execution(
+                            implementation_key,
+                            implementation_pr=implementation_pr,
+                            **fresh_pr_admission,
+                            bypass_capacity=explicit_only,
+                            bypass_active_execution=explicit_only and force and candidate.type == "pr",
+                            allow_urgent_emergency=urgent_issue,
+                            github_client=self.github if owner.kind == "issue" and isinstance(self.github, GitHubClient) else None,
+                        )
                 if execution_id is None and not already_owned and not explicit_only and not auto_retry_deferred:
                     slots.reconcile(self.github)
                     try:
@@ -7569,12 +7426,12 @@ class AutomationEngine:
                         repo_name,
                         candidate,
                         config,
-                        jules_mode,
+                        cloud_mode,
                         force_adversarial_validation=True,
                         advance_issue_attempt=True,
                     )
                 else:
-                    result = self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, force_adversarial_validation=True)
+                    result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, force_adversarial_validation=True)
             else:
                 with slots.serialize(owner), draft_pr_repair_authority_scope(draft_evidence.authority or draft_authority):
                     if retry_authority is not None:
@@ -7584,7 +7441,7 @@ class AutomationEngine:
                             f"issue#{item_number} manual retry authorized",
                             Outcome.COMPLETED,
                             {
-                                "reason": "explicit --only --force --retry" if manual_retry else "automatic stale-Jules recovery",
+                                "reason": "explicit --only --force --retry",
                                 "owner": owner.key,
                                 "request_id": retry_authority.request_id,
                                 "attempt_id": retry_authority.attempt_id,
@@ -7596,7 +7453,7 @@ class AutomationEngine:
                             repo_name,
                             candidate,
                             config,
-                            jules_mode,
+                            cloud_mode,
                             manual_retry=True,
                             retry_authority=retry_authority,
                             **({"explicit_only": True} if explicit_only and candidate.type == "issue" else {}),
@@ -7607,14 +7464,16 @@ class AutomationEngine:
                         )
                     elif advance_issue_attempt:
                         if explicit_only and candidate.type == "issue":
-                            result = self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, advance_issue_attempt=True, explicit_only=True)
+                            result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, advance_issue_attempt=True, explicit_only=True)
                         else:
-                            result = self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, advance_issue_attempt=True)
+                            result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, advance_issue_attempt=True)
                     else:
                         if explicit_only and candidate.type == "issue":
-                            result = self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, explicit_only=True)
+                            result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, explicit_only=True)
+                        elif automatic_pr:
+                            result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, automatic_pr=True)
                         else:
-                            result = self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode)
+                            result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode)
         finally:
             from .issue_dispatch import DispatchOutcome
 
@@ -7663,10 +7522,11 @@ class AutomationEngine:
         repo_name: str,
         candidate: Candidate,
         config: AutomationConfig,
-        jules_mode: bool,
+        cloud_mode: bool,
         explicit_only: bool,
         force: bool,
         advance_issue_attempt: bool,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Hold existing per-PR mutation authority without a feature reservation.
 
@@ -7724,7 +7584,7 @@ class AutomationEngine:
             if self._get_local_job_store().unsettled_pr_repair(repo_name, number) is not None:
                 return defer("Dependabot PR has retained local repair ownership")
             _record_pr_stage_result(number, "pr.implementation-admission", f"pr#{number} implementation admission", Outcome.COMPLETED, {"owner": pr_owner.key, "capacity_class": "slotless-dependabot", "feature_slot_reserved": False})
-            return self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, force_adversarial_validation=explicit_only and force, advance_issue_attempt=advance_issue_attempt)
+            return self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, force_adversarial_validation=explicit_only and force, advance_issue_attempt=advance_issue_attempt, automatic_pr=automatic_pr)
 
     @staticmethod
     def _is_difficult_issue(candidate: Candidate) -> bool:
@@ -7735,12 +7595,13 @@ class AutomationEngine:
         repo_name: str,
         candidate: Candidate,
         config: AutomationConfig,
-        jules_mode: bool = False,
+        cloud_mode: bool = False,
         force_adversarial_validation: bool = False,
         advance_issue_attempt: bool = False,
         manual_retry: bool = False,
         retry_authority: Optional[ImplementationRetryRequest] = None,
         explicit_only: bool = False,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Process a candidate under reserved execution or slotless PR serialization."""
         result = CandidateProcessingResult(
@@ -7779,17 +7640,17 @@ class AutomationEngine:
                 previous_binding = CloudManager(repo_name).read_bindings_strict().get(str(item_number))
 
             if item_type == "pr":
-                from .pr_processor import _reject_unsafe_codex_cloud_pr, _require_pr_automation, evaluate_retired_jules_ingress
+                from .pr_processor import _reject_unsafe_codex_cloud_pr, _require_pr_automation, evaluate_pr_ingress
 
                 _require_pr_automation(self.github, repo_name, item_number)
 
-                authority = evaluate_retired_jules_ingress(self.github, repo_name, candidate.data)
+                authority = evaluate_pr_ingress(self.github, repo_name, candidate.data, automatic=automatic_pr)
                 if not authority.allow_ordinary_processing:
                     result.outcome = PRProcessingOutcome.DEFERRED
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.target_reason = authority.reason
                     result.retry_not_before = authority.retry_not_before
-                    result.actions = [authority.fenced_action]
+                    result.actions = [authority.reason]
                     return result
 
                 unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, candidate.data, config, refresh_metadata=False)
@@ -7846,7 +7707,7 @@ class AutomationEngine:
                     result.actions = list(empty_pr_result.actions)
                     # Start the new attempt on the unlocked issue(s) right away
                     for issue_number in empty_pr_result.issue_numbers:
-                        result.actions.extend(self._process_unlocked_issue(repo_name, issue_number, config, jules_mode))
+                        result.actions.extend(self._process_unlocked_issue(repo_name, issue_number, config, cloud_mode))
                     result.success = True
                     result.target_outcome = ExplicitTargetOutcome.SUCCESS
                     return result
@@ -7897,7 +7758,7 @@ class AutomationEngine:
                             _record_issue_stage_result(item_number, "issue.dispatch-route", f"issue#{item_number} dispatch route", Outcome.FAILED, {"route": "operator", "reason": "provider_unavailable"})
                             return result
                     if is_difficult and not operator:
-                        # For difficult issues, bypass Jules and delegate to backend_with_high_score_cloud directly
+                        # For difficult issues, delegate to backend_with_high_score_cloud directly
                         logger.info(f"Issue #{item_number} has 'difficult' label. Delegating to backend_with_high_score_cloud.")
                         get_trace_logger().log("Dispatch", f"Dispatching issue #{item_number} to High Score Cloud Backend (difficult label)", item_type="issue", item_number=item_number, details={"mode": "high_score_cloud"})
                         _record_issue_stage_result(item_number, "issue.dispatch-route", f"issue#{item_number} dispatch route", Outcome.COMPLETED, {"route": "high-score-cloud"})
@@ -8349,8 +8210,7 @@ class AutomationEngine:
         arrive already misclassified from stale collections, explicit
         target_type arguments, or other internal enqueue paths. Delegates to
         the shared implementation (util.gh_cache.resolve_authoritative_item_type)
-        so every Issue dispatch path -- including the direct Jules-fallback
-        resumption path in issue_processor.handle_stale_jules_issue_sessions --
+        so every Issue dispatch path
         uses the same cache-bypassing lookup and the same fail-closed behavior.
         """
         return resolve_authoritative_item_type(self.github, repo_name, item_number)
@@ -8360,16 +8220,16 @@ class AutomationEngine:
         repo_name: str,
         issue_number: int,
         config: AutomationConfig,
-        jules_mode: bool,
+        cloud_mode: bool,
         advance_attempt: bool = False,
     ) -> List[str]:
-        """Process an issue whose Jules attempt was just abandoned.
+        """Process an issue unlocked after empty PR closure.
 
         Args:
             repo_name: Repository name
             issue_number: Issue to start the next attempt on
             config: AutomationConfig instance
-            jules_mode: Whether to use Jules mode for processing
+            cloud_mode: Whether to use cloud mode for processing
 
         Returns:
             Actions taken while processing the issue
@@ -8384,7 +8244,7 @@ class AutomationEngine:
             repo_name,
             issue_candidate,
             config,
-            jules_mode=jules_mode,
+            cloud_mode=cloud_mode,
             continue_execution=True,
             advance_issue_attempt=advance_attempt,
             origin="stale-provider-session-reassignment",
@@ -8412,15 +8272,12 @@ class AutomationEngine:
         if candidate.type == "issue":
             self._get_local_job_store()
 
-        # Supported cloud policy must not depend on Jules availability.  Keep
-        # the legacy Jules signal only for historical reconciliation paths;
-        # ordinary candidate projection independently excludes new Jules work.
-        if self.config.jules_mode is not None:
-            jules_mode = self.config.jules_mode
+        if self.config.cloud_mode is not None:
+            cloud_mode = self.config.cloud_mode
         else:
-            from .llm_backend_config import is_cloud_mode_enabled, is_jules_mode_enabled
+            from .llm_backend_config import is_cloud_mode_enabled
 
-            jules_mode = is_cloud_mode_enabled(repo_name=repo_name) or is_jules_mode_enabled(repo_name=repo_name)
+            cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
         readiness = worker_readiness(self.invalidations.readiness, candidate.ready_target, candidate.invalidation_generation) if ci_ready_enabled() and candidate.type == "pr" and candidate.ready_target is not None and candidate.invalidation_generation is not None else nullcontext()
         with readiness:
@@ -8428,8 +8285,9 @@ class AutomationEngine:
                 repo_name,
                 candidate,
                 self.config,
-                jules_mode=jules_mode,
+                cloud_mode=cloud_mode,
                 origin=origin,
+                automatic_pr=candidate.type == "pr",
             )
 
     def _future_issue_admission_deferral(self, repo_name: str, issue_number: int) -> PendingObligation | None:
@@ -8631,7 +8489,7 @@ class AutomationEngine:
         repo_name: str,
         target_type: str,
         number: int,
-        jules_mode: bool = False,
+        cloud_mode: bool = False,
         *,
         explicit_only: bool = False,
         force: bool = False,
@@ -8644,7 +8502,7 @@ class AutomationEngine:
             repo_name: Repository name
             target_type: Type of target ('issue' or 'pr')
             number: Issue or PR number
-            jules_mode: Whether to use Jules mode for processing (default: False)
+            cloud_mode: Whether to use cloud mode for processing (default: False)
 
         Returns:
             Dictionary with processing results
@@ -8681,9 +8539,9 @@ class AutomationEngine:
         with active_repo_context(repo_name), development_pr_scope(admission):
             os.environ["REPO_NAME"] = repo_name
             self.config.repo_name = repo_name
-            from .llm_backend_config import is_cloud_mode_enabled, is_jules_mode_enabled
+            from .llm_backend_config import is_cloud_mode_enabled
 
-            jules_mode = jules_mode and (is_cloud_mode_enabled(repo_name=repo_name) or is_jules_mode_enabled(repo_name=repo_name))
+            cloud_mode = cloud_mode and (is_cloud_mode_enabled(repo_name=repo_name))
             from datetime import datetime
 
             with ProgressStage("Processing single PR/IS"):
@@ -8777,7 +8635,7 @@ class AutomationEngine:
                         return explicit_result()
 
                     # Use unified processing function
-                    processing_args = (repo_name, candidate, self.config, jules_mode)
+                    processing_args = (repo_name, candidate, self.config, cloud_mode)
                     if explicit_only and retry_request_id is not None:
                         processing_result = self._process_single_candidate_unified(
                             *processing_args,
@@ -9651,7 +9509,8 @@ class AutomationEngine:
                 if pr_body:
                     related_issues = extract_linked_issues_from_pr_body(pr_body)
 
-                return Candidate(
+                return _ObservedPRCandidate(
+                    observation=(repo_name, number, pr) if propagate_errors else None,
                     type="pr",
                     data=pr_data,
                     priority=0,  # Single processing doesn't need priority

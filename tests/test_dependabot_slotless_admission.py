@@ -9,7 +9,7 @@ import copy
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -208,12 +208,8 @@ def test_other_authors_do_not_inherit_dependabot_publication_or_slotless_authori
         flow.pr["body"] = "<!-- auto-coder:local-llm -->"
     result = flow.run()
     assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    if author == "human":
-        assert result.capacity_deferred is True
-        assert "logical implementation limit" in " ".join(result.actions)
-    else:
-        assert result.capacity_deferred is False
-        assert "unknown artifact fenced" in " ".join(result.actions)
+    assert result.capacity_deferred is True
+    assert "logical implementation limit" in " ".join(result.actions)
     assert not any(request.method != "GET" for request in flow.requests)
 
 
@@ -359,6 +355,53 @@ def test_active_execution_retries_but_provider_membership_alone_does_not(flow):
     assert not any(request.method != "GET" for request in flow.requests)
 
 
+def _observe_slotless_metadata(flow, monkeypatch, hold):
+    """Inject at the real PR lock and policy boundaries, independent of earlier native reads."""
+    from auto_coder import pr_processor
+
+    reads = []
+    phase = "other"
+    serialize = flow.slots.try_serialize
+    policy = pr_processor.evaluate_dependency_bot_admission
+    strict = flow.engine.github.get_pull_request_metadata_strict
+
+    @contextmanager
+    def observe_lock(owner):
+        nonlocal phase
+        with serialize(owner) as acquired:
+            previous = phase
+            if acquired and owner == ImplementationOwner("pr", NUMBER):
+                phase = "serialized-refresh"
+            try:
+                yield acquired
+            finally:
+                phase = previous
+
+    def observe_policy(*args, **kwargs):
+        nonlocal phase
+        previous = phase
+        phase = "serialized-policy-refresh" if previous == "serialized-refresh" else "initial-refresh"
+        try:
+            return policy(*args, **kwargs)
+        finally:
+            phase = previous
+
+    def metadata(*args, **kwargs):
+        first = phase not in reads
+        reads.append(phase)
+        if first and phase == hold:
+            raise RuntimeError("temporarily unavailable authoritative metadata")
+        pr = strict(*args, **kwargs)
+        if hold == "identity" and "serialized-refresh" in reads:
+            pr["user"]["login"] = "human"
+        return pr
+
+    monkeypatch.setattr(flow.slots, "try_serialize", observe_lock)
+    monkeypatch.setattr(pr_processor, "evaluate_dependency_bot_admission", observe_policy)
+    monkeypatch.setattr(flow.engine.github, "get_pull_request_metadata_strict", metadata)
+    return reads
+
+
 @pytest.mark.parametrize("hold", ["execution", "lock", "initial-refresh", "serialized-refresh", "serialized-policy-refresh"])
 def test_first_green_event_retries_durably_after_temporary_hold_without_webhook(flow, tmp_path, monkeypatch, hold):
     clock = [time.time()]
@@ -372,16 +415,7 @@ def test_first_green_event_retries_durably_after_temporary_hold_without_webhook(
     lock = ExitStack()
     if hold == "lock":
         lock.enter_context(flow.slots.serialize(owner))
-    reads = []
-    fail_at = {"initial-refresh": 2, "serialized-refresh": 4, "serialized-policy-refresh": 5}.get(hold)
-
-    def metadata(*_):
-        reads.append(clock[0])
-        if len(reads) == fail_at:
-            raise RuntimeError("temporarily unavailable authoritative metadata")
-        return copy.deepcopy(flow.pr)
-
-    monkeypatch.setattr(engine.github, "get_pull_request_metadata_strict", metadata)
+    reads = _observe_slotless_metadata(flow, monkeypatch, hold)
 
     async def scenario():
         await engine.invalidate_entity(REPOSITORY, "pr", NUMBER)
@@ -390,6 +424,8 @@ def test_first_green_event_retries_durably_after_temporary_hold_without_webhook(
         try:
             await _wait_for_worker(lambda: engine.invalidations.get_deferred(identity) is not None and engine.active_workers.get(0) is None)
             deferred = engine.invalidations.get_deferred(identity)
+            if hold.endswith("refresh"):
+                assert reads[-1] == hold
             assert deferred.retry_not_before == clock[0] + 60
             assert deferred.api_origin == "pr-processing-cycle"
             assert engine.invalidations.pending_count(REPOSITORY) == 1
@@ -442,16 +478,7 @@ def test_non_timed_slotless_holds_are_observable_without_retry_loop(flow, tmp_pa
         assert flow.slots.record_provider_session(owner, "retained-session")
     elif hold == "policy":
         flow.config.IGNORE_DEPENDABOT_PRS = True
-    reads = []
-
-    def metadata(*_):
-        reads.append(True)
-        pr = copy.deepcopy(flow.pr)
-        if hold == "identity" and len(reads) >= 4:
-            pr["user"]["login"] = "human"
-        return pr
-
-    monkeypatch.setattr(engine.github, "get_pull_request_metadata_strict", metadata)
+    reads = _observe_slotless_metadata(flow, monkeypatch, hold)
     before = flow.slots.storage_path.read_bytes()
 
     async def scenario():
@@ -460,6 +487,9 @@ def test_non_timed_slotless_holds_are_observable_without_retry_loop(flow, tmp_pa
         try:
             await _wait_for_worker(lambda: engine.invalidations.pending_count(REPOSITORY) == 0)
             assert engine.invalidations.get_deferred(identity) is None
+            if hold == "identity":
+                assert reads[-1] == "serialized-refresh"
+                assert flow.store.get(flow.identity) is None
             read_count = len(reads)
             await engine._enqueue_pending_invalidations(REPOSITORY)
             assert len(reads) == read_count
@@ -567,3 +597,35 @@ def test_retained_dependabot_requires_fresh_authority(flow, monkeypatch, change)
     assert result.target_outcome is (ExplicitTargetOutcome.DEFERRED if change == "storage" else ExplicitTargetOutcome.SKIPPED)
     assert not result.capacity_deferred
     assert not any(request.method != "GET" for request in flow.requests)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_worker_rechecks_bot_before_reserved_cleanup(flow, changed):
+    reserved = flow.engine._process_single_candidate_reserved
+
+    def dispatch(*args, **kwargs):
+        if changed:
+            flow.pr["user"] = {"login": "unrelated[bot]"}
+            flow.pr["head"]["ref"] = "work"
+            flow.pr["body"] = "https://chatgpt.com/codex/tasks/task_e_reissue161"
+        return reserved(*args, **kwargs)
+
+    candidate = Candidate(type="pr", data=copy.deepcopy(flow.pr), priority=0)
+    with (
+        patch.object(flow.engine, "_process_single_candidate_reserved", side_effect=dispatch) as admission,
+        patch.object(flow.engine.github, "close_pr") as close,
+        patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup") as send,
+    ):
+        result = flow.engine._process_single_candidate(REPOSITORY, candidate, origin="durable-invalidation-worker")
+    admission.assert_called_once()
+    close.assert_not_called()
+    send.assert_not_called()
+    assert flow.slots.storage_path.read_bytes() == flow.before
+    if changed:
+        assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+        assert "verified bot publication authority" in result.target_reason
+        assert flow.store.get(flow.identity) is None
+        assert all(request.method == "GET" for request in flow.requests)
+    else:
+        assert result.target_outcome is ExplicitTargetOutcome.SUCCESS
+        assert [request.method for request in flow.requests if request.method != "GET"] == ["POST", "PUT"]

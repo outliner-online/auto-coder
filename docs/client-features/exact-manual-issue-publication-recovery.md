@@ -54,7 +54,7 @@ never creates a PR, rewrites a remote branch, force-pushes or fabricates a provi
 creation receipt. Adoption authority remains separate from Git push and slots.
 
 Ordinary PR ingress independently consumes this receipt in
-`_record_non_jules_pr_attribution` before the retired-Jules classifier. A role is
+`_record_pr_attribution`. A role is
 only an index into evidence: the reader requires the settled completed local job,
 its authenticated result artifact, completed commit/PR/association receipts, a
 completed operator receipt, exact local dispatch and owner incarnation/generation,
@@ -63,9 +63,6 @@ again, checking both repositories, base/head refs, PR number and current head.
 Missing, supplied-only, stale or contradictory evidence supplies no provenance.
 The internal origin is `operator-recovery`, never Codex/provider-created or
 provider-published. No GitHub body marker or special author identity is required.
-The classifier still gives genuine historical Jules associations and selected
-candidate rules their existing authority; independent recovery does not erase
-them.
 The subsequent Codex task-body projection also revalidates the recovery and
 reports it as inapplicable to native Codex publication. A closing reference and
 older accepted task intent cannot turn this recovered local result into a new

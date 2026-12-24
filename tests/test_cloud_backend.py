@@ -27,7 +27,6 @@ from auto_coder.llm_backend_config import (
     BackendConfig,
     LLMBackendConfiguration,
     is_cloud_mode_enabled,
-    is_jules_mode_enabled,
 )
 from auto_coder.local_job_handoff import LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
@@ -895,7 +894,7 @@ backend_type = "codex-cloud"
 
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._dispatch_issue_candidates")
-    @patch("auto_coder.issue_processor._ordinary_issue_candidates", return_value=["jules-alias"])
+    @patch("auto_coder.issue_processor._ordinary_issue_candidates", return_value=["routine-alias"])
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
     def test_automation_engine_routes_non_difficult_to_backend_cloud(self, mock_high_score_cloud, mock_candidates, mock_dispatch, mock_label_manager, tmp_path, monkeypatch):
         """The explicit route initializes and passes the shared durable authority."""
@@ -903,9 +902,9 @@ backend_type = "codex-cloud"
         dispatch_result = DispatchResult(
             IssueAttemptIdentity("owner", "repo", 105, "0"),
             DispatchOutcome.REMOTE_ACCEPTED,
-            "jules-alias",
-            "jules",
-            "sessions/real-provider-id",
+            "routine-alias",
+            "claude-routine",
+            "session_fixture",
         )
         mock_dispatch.return_value = IssueDispatchExecution(dispatch_result, ["Cloud action"])
         mock_ctx = MagicMock()
@@ -938,7 +937,7 @@ backend_type = "codex-cloud"
             "owner/repo",
             candidate,
             config,
-            jules_mode=True,
+            cloud_mode=True,
             explicit_only=True,
         )
 

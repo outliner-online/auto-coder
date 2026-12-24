@@ -1,5 +1,19 @@
 # Structured PR processing outcomes
 
+Automatic collection checks bot authors after native ingress and before shared-branch
+closure, empty-diff cleanup or priority scheduling. Unattended workers check before
+adjudication and repeat the check on the refreshed PR before reserved cleanup.
+These checks apply even when dependency filters are disabled. They accept
+the exact Dependabot account, verified publication origins and confirmed
+managed implementation roles. Earlier Claude Routine PRs can also use a direct
+PR binding or a unique accepted run recording that PR number with consistent
+publication coordinates. Issue references and session links cannot supply
+that association. The local controller route requires both
+the authenticated login and numeric account ID to match the native author
+alongside local implementation signals. A copied marker or task link alone
+cannot admit a bot. Ordinary human PRs retain the author allowlist and
+standard review gates.
+
 The dependency-bot processing policy (`IGNORE_DEPENDABOT_PRS`,
 `AUTO_MERGE_DEPENDABOT_PRS`) is enforced by one shared decision
 (`evaluate_dependency_bot_admission` in `src/auto_coder/pr_processor.py`) at
@@ -43,8 +57,6 @@ retry loops.
 
 Stored provider-session membership is ownership evidence, not a liveness signal.
 Membership alone remains an observable deferral with no timed retry or deletion.
-The existing `finish_provider_session` caller settles stopped Jules work for an
-Issue owner; it does not independently settle standalone PR-owned membership.
 Generic PR reconciliation retains an open PR and only retires its owner after
 authoritative terminal evidence. Consequently, old PR provider membership can
 continue blocking admission pending independently authorized lifecycle settlement

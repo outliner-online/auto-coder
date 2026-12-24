@@ -201,7 +201,7 @@ def test_development_followup_cli_reaches_single_issue(monkeypatch, tmp_path):
     auth.assert_called_once_with()
     stopped.assert_called_once()
     commands.check_backend_prerequisites.assert_called_once_with(["hosted"])
-    engine.return_value.process_single.assert_called_once_with("owner/repo", "issue", 42, jules_mode=True, explicit_only=True, force=True, retry=True)
+    engine.return_value.process_single.assert_called_once_with("owner/repo", "issue", 42, cloud_mode=True, explicit_only=True, force=True, retry=True)
     assert engine.call_args.kwargs["config"].cloud_followup == CloudFollowup("a" * 64, "implement", ".github/workflows/product.yml::Hosted tests")
     assert json.loads(receipt.read_text())["configured_primary_backend"] == "hosted"
 

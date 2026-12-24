@@ -190,7 +190,7 @@ def test_draft_preflight_preserves_executable_routes(route):
     install_mock_pr_history(github, "a" * 40)
     pr = {"number": 5940, "state": "open", "draft": route != "ready"}
     github.get_pull_request_metadata_strict.return_value = pr
-    origin = CloudTaskOriginResolution(origin=CloudTaskOrigin("jules", "existing-task", MagicMock()))
+    origin = CloudTaskOriginResolution(origin=CloudTaskOrigin("claude-routine", "existing-task", MagicMock()))
     with patch("auto_coder.pr_processor._selected_local_backend_name", return_value="local-edit" if route == "local" else ""), patch("auto_coder.pr_processor._resolve_cloud_task_origin", return_value=origin):
         assert draft_pr_implementation_blocker("owner/repo", 5940, github) is None
 
@@ -273,7 +273,7 @@ def test_draft_provider_preflight_does_not_promote_narrative_to_provider_ownersh
     from auto_coder.cloud_manager import CloudManager
     from auto_coder.pr_processor import draft_pr_implementation_blocker
 
-    assert CloudManager("owner/repo").add_session(5459, "historical-task", provider="jules")
+    assert CloudManager("owner/repo").add_session(5459, "historical-task", provider="claude-routine")
     github = MagicMock()
     install_mock_pr_history(github, "a" * 40)
     github.get_pull_request_metadata_strict.return_value = {
@@ -296,7 +296,6 @@ def test_draft_provider_preflight_does_not_promote_narrative_to_provider_ownersh
 @pytest.mark.parametrize(
     "provider,stored,marker",
     [
-        ("jules", "known-task", "https://jules.google.com/session/known-task"),
         ("claude-routine", "cse_known", "https://claude.ai/code/session_known"),
     ],
 )
@@ -346,11 +345,11 @@ def test_unassociated_recorded_provider_sessions_do_not_admit_draft(shared_sessi
     from auto_coder.pr_processor import draft_pr_implementation_blocker
 
     manager = CloudManager("owner/repo")
-    assert manager.add_session(5459, "first-task", provider="jules")
-    assert manager.add_session(5460, "first-task" if shared_session else "second-task", provider="jules")
+    assert manager.add_session(5459, "session_first", provider="claude-routine")
+    assert manager.add_session(5460, "session_first" if shared_session else "session_second", provider="claude-routine")
     github = MagicMock()
     install_mock_pr_history(github, "a" * 40)
-    github.get_pull_request_metadata_strict.return_value = {"number": 5940, "state": "open", "draft": True, "body": "https://jules.google.com/session/first-task\nhttps://jules.google.com/task/second-task"}
+    github.get_pull_request_metadata_strict.return_value = {"number": 5940, "state": "open", "draft": True, "body": "https://claude.ai/code/session_first\nhttps://claude.ai/code/session_second"}
     with patch("auto_coder.pr_processor._selected_local_backend_name", return_value=""), patch("auto_coder.cloud_task_engine.CloudTaskEngine") as factory:
         blocker = draft_pr_implementation_blocker("owner/repo", 5940, github)
     assert "no provider-owned" in blocker
@@ -629,8 +628,7 @@ def _joined_draft_review_repair(tmp_path, monkeypatch, *, other_binding, retaine
     from auto_coder import claude_routine_client as claude
     from auto_coder.cloud_manager import CloudManager
     from auto_coder.execution_trace import Outcome
-    from auto_coder.pr_processor import _adversarial_repair_outcome, _delegate_cloud_review_thread_repair, _resolve_pr_issue_numbers
-    from auto_coder.speculative_jules_lifecycle import LifecycleDecision
+    from auto_coder.pr_processor import PRIngressDecision, _adversarial_repair_outcome, _delegate_cloud_review_thread_repair, _resolve_pr_issue_numbers
     from auto_coder.util.gh_cache import PullRequestRepairMetadata, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 
     manager = CloudManager("owner/repo")
@@ -685,7 +683,7 @@ def _joined_draft_review_repair(tmp_path, monkeypatch, *, other_binding, retaine
         return CandidateProcessingResult(type="pr", number=5940, success=repairs[-1].delivered, target_outcome=ExplicitTargetOutcome.SUCCESS if repairs[-1].delivered else ExplicitTargetOutcome.DEFERRED)
 
     with (
-        patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
+        patch("auto_coder.pr_processor.evaluate_pr_ingress", return_value=PRIngressDecision()),
         patch.object(engine, "refresh_review_adjudications"),
         patch("auto_coder.pr_processor._selected_local_backend_name", return_value=""),
         patch.object(claude.ClaudeRoutineClient, "get_task", return_value=None),

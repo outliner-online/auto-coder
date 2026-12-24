@@ -441,7 +441,7 @@ def test_native_child_added_after_submission_is_fenced_at_explicit_processing_an
     monkeypatch.setattr(engine, "_process_single_candidate_reserved", lambda *_: pytest.fail("An unsubmitted child received an implementation handoff"))
     result = engine._process_single_candidate_unified(PRODUCT, Candidate("issue", gh.issues[25], 0), config, explicit_only=True, force=True, origin="explicit-single-target")
     assert result.target_outcome is ExplicitTargetOutcome.BLOCKED and "intended member set" in result.target_reason
-    assert engine._authorize_stale_jules_dispatch(PRODUCT, 25, gh.issues[25]) is None
+    assert engine._authorize_issue_dispatch(PRODUCT, 25, gh.issues[25]) is None
     with pytest.raises(ManagedContractUnavailable, match="intended member set"):
         ManagedImplementationContracts(gh).resolve_attempt(PRODUCT, 25, "old", incarnation="old")
     assert authority.store.by_root(PRODUCT, 7) == accepted

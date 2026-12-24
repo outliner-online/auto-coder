@@ -297,7 +297,7 @@ retry. Original receipts and migration fences remain unchanged.
 
 This does not retry Compose setup or consume `outliner.compose-ci/v1` stage JSON
 as retry authority. It is separate from #3153 local verification environment
-recovery, #2275 legacy Jules waiting, #3181 reviewer-requested repeat review and
+recovery, #3181 reviewer-requested repeat review and
 #3179 confirmed CI-failure repair. Source changes in Auto-Coder do not authorize
 another product review. Offline proof is in `tests/test_ci_recovered_review.py`,
 which joins this scheduler to the actual public CLI using fake native evidence.

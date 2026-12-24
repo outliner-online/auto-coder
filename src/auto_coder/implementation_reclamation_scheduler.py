@@ -289,7 +289,7 @@ def _has_codex_accounting(slots: ImplementationSlotRepository, owner: Implementa
 
     Presence, rather than validity, selects this path.  Malformed or incomplete
     accounting must fail closed instead of falling through to the less
-    restrictive local/Jules collector.
+    restrictive local collector.
     """
     with slots._state_lock():
         record = slots._read().get(owner.key)
@@ -497,7 +497,6 @@ def run_due_reclamation_checks(
     store: Optional[ReclamationObligationStore] = None,
     *,
     github_client: Any,
-    jules_client: Optional[Any] = None,
     cloud_manager: Optional[Any] = None,
     cloud_run_store: Optional[Any] = None,
     cloud_provider_stores_available: bool = True,
@@ -507,11 +506,6 @@ def run_due_reclamation_checks(
     now: Optional[float] = None,
 ) -> int:
     """Service every currently-due reclamation obligation once (REQ-003, REQ-004).
-
-    ``jules_client`` remains an optional compatibility seam for callers that
-    explicitly recheck legacy Jules work.  Scheduled production reclamation
-    never constructs or supplies one; durable legacy membership is therefore
-    collected as UNKNOWN without coupling other owners to the Jules API.
 
     Each owner's check runs under ``slots.serialize(owner)``, the same
     per-owner cross-process lock ordinary admission/mutation paths already
@@ -554,7 +548,6 @@ def run_due_reclamation_checks(
                         owner,
                         slots,
                         github_client,
-                        jules_client,
                         cloud_manager,
                         cloud_run_store,
                         cloud_provider_stores_available,

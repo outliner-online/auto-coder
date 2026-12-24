@@ -1,5 +1,11 @@
 # Durable GitHub Entity Invalidations
 
+A claimed PR invalidation or pending PR evaluation passes its uncached REST
+response directly to initial admission once. The repository, PR number and
+commit history head must agree, and the same native metadata and publication
+checks apply. A list or queue snapshot cannot substitute for that response.
+Dependency readiness and reserved dispatch retain their independent refreshes.
+
 A typed GitHub failure while verifying a PR closing directive or Issue-bearing
 branch during startup ownership discovery is retained unchanged under the
 repository's `startup-reconciliation` pending-work identity. The daemon remains
@@ -46,10 +52,7 @@ before another request can send. At the deadline
 the ordinary worker reads current authority again before eligibility checks.
 The processor also propagates this retry when a later revalidation fails after
 healthy ingress, before projection, empty-diff closure, or label handling.
-The same exact managed-source retry is retained before any retired-Jules
-history has been initialized. Missing installation history supplies no ordinary
-authority; recovery still revalidates the accepted task, current native PR,
-adoption and execution receipt. Retained Jules associations and conflicting or
+Conflicting or
 unaccepted Codex launches keep their existing ownership fence.
 
 Native managed-intake Bot denials do not participate in webhook custody. The

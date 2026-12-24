@@ -5,7 +5,7 @@ model (see `tests/test_invocation_admission.py`). These tests exercise the
 real production boundaries this Issue connects to that model: the shared
 `BackendManager._execute_backend_with_providers` invocation boundary, the
 `SpecificationValidationLifecycle`/`DecompositionValidationLifecycle` decision
-checkpoints, the Jules remote-handoff receipt, and the `AutomationEngine`
+checkpoints, the provider remote-handoff receipt, and the `AutomationEngine`
 daemon lifetime that owns and drives the gate.
 """
 

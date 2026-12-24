@@ -25,10 +25,10 @@ with permission-refusal and remote-head-conflict negative controls and independe
 zero-effect assertions. The new `pending_reason` and explicit `manual_recovery`
 facts and runnable bounded command are recorded in `docs/dashboard-observability.md`.
 Ordinary ingress is separately exercised by
-`tests/test_issue_publication_recovery_ingress.py`: its authentic pre-association
+`tests/test_issue_publication_recovery_ingress.py`: its authentic moved-head
 deferral reaches the mounted PR detail, while a corroborated settled recovery
 permits ordinary evaluation without inventing a provider or review-completion
-event. Historical retired-Jules ownership remains a negative fence.
+event.
 
 The opt-in worker decision for required CI adds `pr.ci-readiness` to the
 existing PR detail view. `tests/test_ci_ready_worker.py` follows a signed
@@ -370,10 +370,10 @@ deferred outcome and the pending invalidation, then restores the source read
 and observes ordinary eligibility on the same PR.
 `test_native_worker_revalidation_without_retired_history` in that file also
 drives native Issue HTTP responses through the real worker and author allowlist
-before any Jules history exists. Temporary 503/429/quota failures emit
+on a fresh installation. Temporary 503/429/quota failures emit
 `pr.codex-origin-revalidation` with their original status and deadline. Recovery
 reenters ordinary admission on the same PR. Plain 401/403, unaccepted or
-conflicting launches, and retained Jules ownership produce no retry authority.
+conflicting launches produce no retry authority.
 
 `tests/test_native_bot_intake.py::test_bot_regular_cycles_restart_and_unrelated_human`
 drives the ordinary collector and real worker through the native intake gate,

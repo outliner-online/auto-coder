@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobState, LocalJobStore
-from auto_coder.speculative_jules_lifecycle import ArtifactClassification
 
 from . import test_issue_publication_recovery_ingress as ingress_support
 from .test_local_job_handoff import _issue_offer
@@ -211,8 +210,7 @@ def test_repeated_recovered_publication_and_ordinary_readback_bound_job_descript
                 ingress_support.recover_via_cli(fixture)
                 decision, pr = ingress_support.ingress(fixture)
                 assert decision.allow_ordinary_processing, decision.reason
-                assert decision.classification is ArtifactClassification.LEGACY
-                assert pr["_verified_non_jules_pr_origin"].startswith("operator-recovery:")
+                assert pr["_verified_pr_origin"].startswith("operator-recovery:")
                 assert "_verified_codex_pr_origin" not in pr
                 reopened = LocalJobStore(fixture.store.path)
                 assert reopened.get(record.job_id) == record

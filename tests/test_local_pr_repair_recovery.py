@@ -341,6 +341,9 @@ async def test_ordinary_webhook_races_workspace_entry(pending_repair, winner):
     current = _pr(17)
     current["head"]["sha"] = "H2"
     engine.github.get_pull_request_metadata_strict.side_effect = lambda *_: current
+    # The retained job belongs to H17. Both native reads for this synchronize
+    # event must observe H2 before the worker may attempt retirement.
+    install_pr_history(engine.github, "H2")
     del slots.resolve_owner
     if owner.kind == "issue":
         current["body"] = f"Closes #{owner.number}\n{current['body']}"

@@ -9,7 +9,6 @@ import pytest
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.cloud_provider_instructions import SUPPORTED_CLOUD_PROVIDERS, prepare_cloud_task
 from auto_coder.cloud_task_engine import CloudTaskEngine
-from auto_coder.llm_backend_config import is_jules_mode_enabled
 from auto_coder.prompt_loader import load_prompts, render_prompt
 
 
@@ -19,6 +18,11 @@ from auto_coder.prompt_loader import load_prompts, render_prompt
         "auto_coder.jules_client",
         "auto_coder.jules_engine",
         "auto_coder.jules_candidate_submission",
+        "auto_coder.speculative_jules_lifecycle",
+        "auto_coder.jules_candidate_selection",
+        "auto_coder.jules_candidate_observation",
+        "auto_coder.jules_competition_ledger",
+        "auto_coder.stale_jules_recovery",
     ),
 )
 def test_executable_jules_modules_are_not_packaged(module):
@@ -28,7 +32,6 @@ def test_executable_jules_modules_are_not_packaged(module):
 def test_jules_cannot_resolve_a_transport_or_configuration():
     assert CloudTaskEngine().get_client_for_provider("jules", "owner/repo") is None
     assert "jules" not in SUPPORTED_CLOUD_PROVIDERS
-    assert is_jules_mode_enabled("owner/repo") is False
 
 
 def test_retired_speculative_setting_does_not_block_supported_startup(tmp_path, monkeypatch):

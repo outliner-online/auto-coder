@@ -864,7 +864,7 @@ class TestAdversarialValidationCodexFeedback:
         with patch("auto_coder.cloud_manager.CloudManager.get_binding", binding):
             yield
 
-    @pytest.mark.parametrize("provider", ["codex-cloud", "jules", "claude-routine"])
+    @pytest.mark.parametrize("provider", ["codex-cloud", "claude-routine", "claude-routine"])
     def test_failed_corrective_generations_are_redelivered_once_across_restarts_and_providers(self, tmp_path, provider):
         """GitHub review input traverses production routing and durable delivery."""
         finding = "### Auto-Coder material test-oracle gap\n\nThe focused production-boundary regression still fails"
@@ -1119,30 +1119,30 @@ class TestAdversarialValidationCodexFeedback:
         assert finding_f in batch_prompt
         assert finding_h not in batch_prompt
 
-    def test_jules_binding_routes_through_provider_followup_without_codex_probe(self, tmp_path):
-        finding = "### Auto-Coder adversarial finding\n\nConcrete Jules defect"
+    def test_claude_routine_binding_routes_through_provider_followup_without_codex_probe(self, tmp_path):
+        finding = "### Auto-Coder adversarial finding\n\nConcrete Claude Routine defect"
         github = controller_github_mock()
         github.get_pr_comments.return_value = []
         github.get_pr_comments_strict = github.get_pr_comments
         github.get_authenticated_user_login.return_value = "controller"
-        github.get_pr_review_threads_strict.return_value = [ReviewThread(id="PRRT_jules", comments=[ReviewThreadComment(database_id=1677, body=finding)])]
-        jules = MagicMock()
-        jules.send_followup.return_value = True
-        pr_data = {"number": 1676, "body": "Fixes #1677", "head": {"ref": "jules-fix", "sha": "head"}, "base": {"ref": "main"}}
+        github.get_pr_review_threads_strict.return_value = [ReviewThread(id="PRRT_claude_routine", comments=[ReviewThreadComment(database_id=1677, body=finding)])]
+        claude_routine = MagicMock()
+        claude_routine.send_followup.return_value = True
+        pr_data = {"number": 1676, "body": "Fixes #1677", "head": {"ref": "claude_routine-fix", "sha": "head"}, "base": {"ref": "main"}}
 
         with (
-            patch("auto_coder.cloud_manager.CloudManager.get_binding", return_value=CloudTaskBinding("jules", "11778985556824899970")),
-            patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=jules) as resolver,
+            patch("auto_coder.cloud_manager.CloudManager.get_binding", return_value=CloudTaskBinding("claude-routine", "11778985556824899970")),
+            patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=claude_routine) as resolver,
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "delivery.json"),
             patch("auto_coder.codex_cloud_client.CodexCloudClient") as codex,
         ):
             actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head", finding, github, [finding])
 
-        resolver.assert_called_once_with("jules", "owner/repo")
-        jules.send_followup.assert_called_once()
-        assert jules.send_followup.call_args.args[0] == "11778985556824899970"
+        resolver.assert_called_once_with("claude-routine", "owner/repo", backend_name="claude-routine")
+        claude_routine.send_followup.assert_called_once()
+        assert claude_routine.send_followup.call_args.args[0] == "11778985556824899970"
         codex.assert_not_called()
-        assert "Sent adversarial NEEDS_FIX report to jules" in actions[0]
+        assert "Sent adversarial NEEDS_FIX report to claude-routine" in actions[0]
 
     def test_providerless_legacy_binding_fails_closed_without_client_probe(self):
         github = controller_github_mock()
@@ -1157,9 +1157,9 @@ class TestAdversarialValidationCodexFeedback:
 
     def test_provider_initialization_failure_reports_non_delivery_without_fallback(self, tmp_path):
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
-        assert manager.add_session(1676, "jules-session", provider="jules")
+        assert manager.add_session(1676, "claude_routine-session", provider="claude-routine")
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
-        resolver_error = RuntimeError("Jules configuration unavailable")
+        resolver_error = RuntimeError("Claude Routine configuration unavailable")
         pr_data = {"number": 1676, "body": "Fixes #1677"}
 
         with (
@@ -1172,12 +1172,12 @@ class TestAdversarialValidationCodexFeedback:
         ):
             actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head", "report", MagicMock())
 
-        resolver.assert_called_once_with("jules", "owner/repo")
-        assert actions == ["Adversarial feedback was not delivered for PR #1676: cloud provider 'jules' is unavailable: Jules configuration unavailable"]
+        resolver.assert_called_once_with("claude-routine", "owner/repo", backend_name="claude-routine")
+        assert actions == ["Adversarial feedback was not delivered for PR #1676: cloud provider 'claude-routine' is unavailable: Claude Routine configuration unavailable"]
 
     def test_conflicting_linked_issue_bindings_fail_closed_before_provider_resolution(self, tmp_path):
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
-        assert manager.add_session(1677, "jules-session", provider="jules")
+        assert manager.add_session(1677, "claude_routine-session", provider="claude-routine")
         assert manager.add_session(1678, "codex-task", provider="codex-cloud")
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
         pr_data = {"number": 1676, "body": "Fixes #1677\nFixes #1678"}
@@ -1208,8 +1208,8 @@ class TestAdversarialValidationCodexFeedback:
         github.get_pr_review_threads_strict.return_value = [thread]
         codex = MagicMock()
         codex.send_followup.return_value = True
-        jules = MagicMock()
-        jules.send_followup.return_value = True
+        claude_routine = MagicMock()
+        claude_routine.send_followup.return_value = True
         pr_data = {
             "number": 100,
             "body": "Fixes #99",
@@ -1224,17 +1224,17 @@ class TestAdversarialValidationCodexFeedback:
                 lambda self, number: self._read_bindings().get(str(number)),
             ),
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "delivery.json"),
-            patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", side_effect=lambda provider, _repo: {"codex-cloud": codex, "jules": jules}[provider]) as resolver,
+            patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", side_effect=lambda provider, _repo, **kwargs: {"codex-cloud": codex, "claude-routine": claude_routine}[provider]) as resolver,
         ):
             first_actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github, [finding])
-            assert manager.add_session(100, "shared-id", provider="jules")
+            assert manager.add_session(100, "shared-id", provider="claude-routine")
             second_actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github, [finding])
 
         assert resolver.call_count == 2
         codex.send_followup.assert_called_once()
-        jules.send_followup.assert_called_once()
+        claude_routine.send_followup.assert_called_once()
         assert "codex-cloud task 'shared-id'" in first_actions[0]
-        assert "jules task 'shared-id'" in second_actions[0]
+        assert "claude-routine task 'shared-id'" in second_actions[0]
 
     def test_invalid_metadata_falls_back_to_corroborated_pr_body_task_for_delivery(self, tmp_path, monkeypatch):
         from auto_coder.cloud_run import CloudRun

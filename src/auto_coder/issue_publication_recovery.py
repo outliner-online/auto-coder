@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import subprocess
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -167,7 +168,11 @@ def is_local_job_publication_key(attempt: str) -> bool:
     return re.fullmatch(r"[0-9a-f]{64}", attempt) is not None
 
 
-def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, object], github, *, ordinary_cloud: bool = False, ci: bool = False) -> str | None:
+class UnboundPublicationReadError(RuntimeError):
+    """The secondary local job index could not be checked for an unregistered PR."""
+
+
+def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, object], github, *, ordinary_cloud: bool = False, ci: bool = False, ingress: bool = False) -> str | None:
     """Corroborate operator recovery or an explicitly requested controller publication.
 
     A role only locates evidence. Neither caller markers nor an accepted cloud
@@ -189,16 +194,40 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
     located = ledger.get_by_pr(number)
     role = located.binding
     if located.disposition is not WorkflowBindingDisposition.CONFIRMED or role is None or role.purpose != WorkflowPrPurpose.IMPLEMENTATION.value:
+        if ingress and default_local_job_db_path().is_file():
+            from .cloud_pr_followup import has_unbound_publication
+
+            try:
+                unbound = has_unbound_publication(repository, number)
+            except (sqlite3.Error, OSError) as exc:
+                raise UnboundPublicationReadError("Local publication index unavailable") from exc
+            if unbound:
+                raise ValueError("Controller publication lacks a confirmed product role")
         return None
-    if not is_local_job_publication_key(role.publication_attempt) or not default_local_job_db_path().is_file():
+    if not is_local_job_publication_key(role.publication_attempt):
         return None
+    if not default_local_job_db_path().is_file():
+        raise ValueError("Local publication store unavailable")
     store = LocalJobStore()
     record = store.get(role.publication_attempt)
     if record is None:
-        return None
+        raise ValueError("Local publication job unavailable")
     receipt = store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery")
-    if (receipt is None) != ordinary_cloud:
+    if not ingress and (receipt is None) != ordinary_cloud:
         return None
+    contracts = ManagedImplementationContracts(github)
+    organization, name = repository.split("/")
+    admission = contracts.dispatch_guard.inspect(IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt), import_legacy=False)
+    if admission is None or admission.provider.casefold() not in OrdinaryIssueAdapterComposition._LOCAL_TYPES or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
+        raise ValueError("Publication has no matching local implementation admission")
+    if ingress and receipt is None:
+        # Resolve the provider from durable dispatch ownership, never the PR author.
+        dispatch_receipt = store.get_effect_strict(record.job_id, record.execution_incarnation, "pr_dispatch")
+        if record.state != LocalJobState.SETTLED or not dispatch_receipt or dispatch_receipt.state != "completed":
+            raise ValueError("Unverified controller publication")
+        if admission.provider.casefold() != "codex-exec-cloud":
+            return None
+        ordinary_cloud = True
     if (record.repository, record.kind, record.state, record.invocation_outcome, record.provider_entered, record.diagnostic, role.members) != (
         repository,
         LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -242,11 +271,6 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
     snapshot = slots.snapshot()
     if not isinstance(snapshot, ImplementationSlotSnapshot) or not any(item.owner == owner and number in item.implementation_prs for item in snapshot.owners):
         raise ValueError("Manual publication is not associated with its current owner")
-    contracts = ManagedImplementationContracts(github)
-    organization, name = repository.split("/")
-    admission = contracts.dispatch_guard.inspect(IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt), import_legacy=False)
-    if admission is None or admission.provider.casefold() not in OrdinaryIssueAdapterComposition._LOCAL_TYPES or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
-        raise ValueError("Manual publication has no matching local implementation admission")
     from .managed_implementation_contract import reuse_verified_implementation_artifacts
     from .recovered_family_validation import recovered_publication_family_phase
     from .specification_repository import specification_pair_identity
@@ -319,7 +343,7 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
         if not isinstance(snapshot, ImplementationSlotSnapshot) or not any(item.owner == owner and number in item.implementation_prs for item in snapshot.owners):
             raise ValueError("Manual publication owner association changed during validation")
         # The closing native family scan is an independent observation. Recheck
-        # local authority after it, before exposing any non-Jules provenance.
+        # local authority after it, before exposing any publication provenance.
         state = contracts.work.work(repository, record.target_number)
         identity = IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt)
         if (
@@ -340,6 +364,8 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
 
         if admission.provider.casefold() != "codex-exec-cloud" or any(effect is None or store.get_effect_strict(record.job_id, record.execution_incarnation, effect.name) != effect for effect in (push, dispatch, *effects.values())):
             raise ValueError("Cloud publication authority changed")
+        if ingress:
+            return f"controller-publication:{record.job_id}"
         verify_repair_history(store, record, number, expected_head, observed[0], github=github, ci=ci)
         return publication_origin(store, record)
     return f"{origin}:{record.job_id}"

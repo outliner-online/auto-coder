@@ -81,7 +81,7 @@ def _dispose_local_sessions(sessions: dict[str, RetainedLocalSession]) -> None:
             logger.warning("Could not release abandoned local session: {}", exc)
 
 
-CLOUD_BACKEND_TYPES = frozenset({"claude-routine", "codex-cloud", "jules"})
+CLOUD_BACKEND_TYPES = frozenset({"claude-routine", "codex-cloud"})
 
 # Global singleton instance for general LLM operations
 _llm_instance: Optional[BackendManager] = None

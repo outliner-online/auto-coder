@@ -542,43 +542,6 @@ class TestPRProcessorMerge:
         store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
         return patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store)
 
-    @patch("auto_coder.util.gh_cache.get_ghapi_client")
-    def test_merge_pr_blocks_stale_selected_jules_authority(self, mock_get_ghapi_client, tmp_path):
-        """The final sender consumes fresh selected-pair currency, not classification alone."""
-        from src.auto_coder.automation_config import AutomationConfig
-        from src.auto_coder.jules_candidate_observation import ArtifactClassification
-        from src.auto_coder.pr_processor import _merge_pr
-        from src.auto_coder.speculative_jules_lifecycle import LifecycleDecision
-
-        client = MagicMock(token="token")
-        client.get_issue.return_value = {"state": "open", "body": "requirements-v2"}
-        install_pr_history(client, "head-b")
-        api = MagicMock()
-        api.pulls.get.return_value = {
-            "number": 123,
-            "head": {"sha": "head-b"},
-            "base": {"sha": "base-a", "ref": "main"},
-        }
-        mock_get_ghapi_client.return_value = api
-        lifecycle = MagicMock()
-        lifecycle.evaluate_merge_authority.return_value = LifecycleDecision(
-            ArtifactClassification.BLOCKED,
-            False,
-            False,
-            "selected acceptance is stale or invalidated",
-        )
-
-        with (
-            self._patch_merge_operation_store(tmp_path),
-            patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=lifecycle),
-            patch("src.auto_coder.pr_processor._resolve_pr_issue_numbers", return_value=[2074]),
-        ):
-            assert _merge_pr("owner/repo", 123, {}, AutomationConfig(), github_client=client) is False
-
-        lifecycle.evaluate_merge_authority.assert_called_once_with("owner/repo", 123, api.pulls.get.return_value, {"state": "open", "body": "requirements-v2"}, (2074,))
-        api.pulls.merge.assert_not_called()
-
     @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
     @patch("src.auto_coder.pr_processor.GitHubClient")
@@ -792,7 +755,6 @@ class TestPRProcessorMerge:
         with (
             patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
             patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
             patch("src.auto_coder.pr_processor._close_linked_issues") as close_linked,
         ):
             with production_wire(old_handler):
@@ -969,7 +931,6 @@ class TestPRProcessorMerge:
         with (
             patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
             patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
             patch("src.auto_coder.merge_operation_adapter.attempt_approval", side_effect=settle_new_head_before_reservation),
             patch("src.auto_coder.pr_processor._close_linked_issues") as close_linked,
         ):
@@ -1039,7 +1000,6 @@ class TestPRProcessorMerge:
         with (
             patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
             patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
             patch(
                 "src.auto_coder.merge_operation_adapter.attempt_approval",
                 side_effect=advance_head_before_approval_reservation,
@@ -1140,7 +1100,6 @@ class TestPRProcessorMerge:
         with (
             patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
             patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
             patch(
                 "src.auto_coder.merge_operation_adapter.attempt_merge",
                 side_effect=advance_head_before_merge_reservation,
@@ -1194,7 +1153,6 @@ class TestPRProcessorMerge:
         with (
             self._patch_merge_operation_store(tmp_path),
             patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
             patch("src.auto_coder.pr_processor.resolve_reviewer_app_identity") as reviewer,
         ):
             reviewer.return_value.login = "reviewer[bot]"
@@ -1372,74 +1330,6 @@ class TestPRProcessorMerge:
         assert disposition.outcome is PRProcessingOutcome.FAILED
         assert disposition.reason == "Definitive merge rejection"
         mock_resolve.assert_not_called()
-
-    @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
-    @patch("auto_coder.util.gh_cache.get_ghapi_client")
-    @patch("src.auto_coder.pr_processor.GitHubClient")
-    @patch("src.auto_coder.pr_processor._get_allowed_merge_methods", return_value=[])
-    def test_definitive_rejection_never_messages_historical_jules_session(
-        self,
-        _allowed_methods,
-        github_client_class,
-        get_ghapi_client,
-        get_ghapi_client_adapter,
-        tmp_path,
-    ):
-        """The production merge sender leaves a conflicted Jules session inert."""
-        from src.auto_coder.automation_config import AutomationConfig
-        from src.auto_coder.pr_processor import _merge_pr
-        from src.auto_coder.util.github_request_outcome import (
-            DeliveryCertainty,
-            GitHubApiOutcome,
-            GitHubRequestContext,
-            GitHubRequestError,
-            GitHubRequestOutcome,
-            GitHubResponseMetadata,
-            RequestProvenance,
-        )
-
-        github_client_class.get_instance.return_value.token = "token"
-        api = MagicMock()
-        get_ghapi_client.return_value = api
-        get_ghapi_client_adapter.return_value = api
-        head_sha = "e" * 40
-        install_pr_history(github_client_class.get_instance.return_value, head_sha)
-        api.pulls.get.return_value = {
-            "number": 127,
-            "user": {"login": "google-labs-jules"},
-            "body": "https://jules.google.com/session/historical-conflict",
-            "head": {"sha": head_sha},
-            "mergeable": False,
-        }
-        context = GitHubRequestContext(
-            operation_id="op",
-            attempt_id="attempt",
-            subsystem="test",
-            api_origin="https://api.github.com",
-            method="PUT",
-            kind="mutation",
-            endpoint_template="/pulls/{n}/merge",
-        )
-        outcome = GitHubRequestOutcome(
-            context=context,
-            status=405,
-            classification=GitHubApiOutcome.REMOTE_ERROR,
-            provenance=RequestProvenance.NETWORK,
-            delivery=DeliveryCertainty.HTTP_RESPONSE_RECEIVED,
-            metadata=GitHubResponseMetadata(),
-            elapsed_ms=1.0,
-            message="Method Not Allowed",
-        )
-        api.pulls.merge.side_effect = GitHubRequestError(outcome)
-
-        with (
-            self._patch_merge_operation_store(tmp_path),
-            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
-            patch("src.auto_coder.pr_processor._extract_session_id_from_pr_body", side_effect=AssertionError("historical session binding read")),
-        ):
-            assert _merge_pr("owner/repo", 127, {}, AutomationConfig()) is False
-
-        api.pulls.merge.assert_called_once()
 
 
 class TestUpdateWithBaseBranchDependabot:

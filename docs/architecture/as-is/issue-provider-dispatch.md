@@ -52,7 +52,7 @@ sequenceDiagram
         D->>R: Submit task
         R-->>D: Receipt, definite rejection or unknown transport outcome
         D->>C: Retain/reconcile provider evidence and tracking
-    else Ordinary non-retry Jules or Claude submission
+    else Ordinary non-retry Claude submission
         D->>R: Submit through provider adapter
         R-->>D: Provider response
         D->>D: Bind returned task identity when accepted
@@ -60,7 +60,7 @@ sequenceDiagram
     end
 ```
 
-Retry-submission journaling is a separate path described in [retry and recovery](issue-retry-and-recovery.md). Jules speculation also uses a separate batch/ledger path; it is not an extra ordinary-lane fallback or a replacement for local-job recovery.
+Retry-submission journaling is a separate path described in [retry and recovery](issue-retry-and-recovery.md).
 
 Changing future backend policy does not transfer existing provider ownership or rewrite an existing PR's repair route. In particular, temporary cloud-only operation must distinguish new submissions from already-owned work; see the [routing matrix](backend-routing-matrix.md).
 

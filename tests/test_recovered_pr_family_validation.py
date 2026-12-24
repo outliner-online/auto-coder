@@ -232,7 +232,7 @@ def test_ordinary_recovered_review_has_bounded_native_reads(publication_ingress,
         assert any("checks are still in progress" in action for action in result.actions_taken)
     else:
         assert "rate_limit_cooldown" in str(result.actions_taken)
-        assert any(event.kind == EventKind.STAGE_RESULT and event.stage_id == "pr.speculative-jules-authority" and event.outcome == "deferred" for event in six_node_family.events)
+        assert any(event.kind == EventKind.STAGE_RESULT and event.stage_id == "pr.origin-validation" and event.outcome == "deferred" for event in six_node_family.events)
 
 
 @pytest.mark.parametrize(
@@ -306,7 +306,7 @@ def test_ordinary_recovered_review_rejects_changed_phase_evidence(publication_in
         elif change == "supplied_only":
             with fixture.store._connect() as db:
                 db.execute("DELETE FROM local_job_effects WHERE name='operator_recovery'")
-            fixture.native.pr["_verified_non_jules_pr_origin"] = "operator-recovery:supplied"
+            fixture.native.pr["_verified_pr_origin"] = "operator-recovery:supplied"
             fixture.native.pr["operator_recovery"] = {"state": "completed"}
         else:
             meter.fault = mutate
@@ -319,14 +319,6 @@ def test_ordinary_recovered_review_rejects_changed_phase_evidence(publication_in
     assert family_phase._phase.get() is None
     assert meter.wire.total() < 300
     assert any("defer" in action.lower() or "unknown" in action.lower() for action in result.actions_taken)
-
-
-def test_ordinary_recovered_review_keeps_retired_jules_fence(publication_ingress, six_node_family, monkeypatch):
-    result, admissions = run_processing(publication_ingress, six_node_family, monkeypatch, budget=300, prepare=lambda: ingress_support.install_retired_jules_binding(publication_ingress))
-    assert admissions == []
-    assert "retired" in str(result.actions_taken).lower()
-    assert six_node_family.wire.total() == 73
-    assert family_phase._phase.get() is None
 
 
 @pytest.mark.parametrize("repeat_member_reads,latency,reads,progresses", [(True, 1.1, 77, False), (False, 1.1, 146, True), (False, 1.3, 73, False)])

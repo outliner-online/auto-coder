@@ -57,7 +57,6 @@ class ProductController:
         monkeypatch.setattr("auto_coder.merge_operation_state.get_merge_operation_store", lambda: self.store)
         monkeypatch.setattr("auto_coder.specification_product_merge.product_merge_policy", lambda github, **kw: ProductMergePolicy(self.env.verifier(), self.store))
         monkeypatch.setattr(pr_processor, "_two_tier_gate_inputs", lambda *_: None)
-        monkeypatch.setattr(pr_processor, "get_speculative_jules_lifecycle", lambda *a, **kw: None)
         monkeypatch.setattr(pr_processor, "_close_linked_issues", lambda *a: pytest.fail("Managed PR entered generic linked-Issue closure"))
         ctx, ordinary = self.env.reviewed(self.contract)
         self.verification = self.env.verifier().record_pr(self.contract, 31, ctx, ordinary)

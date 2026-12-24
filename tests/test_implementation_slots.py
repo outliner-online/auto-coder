@@ -1064,12 +1064,12 @@ def test_source_less_provider_pr_reuses_durable_recurrent_owner(tmp_path):
     slots = repository(tmp_path)
     recurrent_owner = ImplementationOwner("recurrent", 12345)
     assert slots.reserve_new(recurrent_owner) is True
-    assert slots.record_provider_session(recurrent_owner, "session-abc") is True
+    assert slots.record_provider_session(recurrent_owner, "session_abc") is True
 
     github = GitHubState()
     owner_from_session = slots.resolve_owner(
         "pr",
-        {"number": 123, "body": "Created by https://jules.google.com/session/session-abc"},
+        {"number": 123, "body": "Created by https://claude.ai/code/session_abc"},
         github,
     )
     assert owner_from_session == recurrent_owner
@@ -1088,12 +1088,12 @@ def test_startup_records_open_provider_pr_membership(tmp_path):
     slots = repository(tmp_path)
     recurrent_owner = ImplementationOwner("recurrent", 12345)
     assert slots.reserve_new(recurrent_owner) is True
-    assert slots.record_provider_session(recurrent_owner, "session-abc") is True
+    assert slots.record_provider_session(recurrent_owner, "session_abc") is True
     github = GitHubState(
         open_prs=[
             {
                 "number": 123,
-                "body": "Created by https://jules.google.com/session/session-abc",
+                "body": "Created by https://claude.ai/code/session_abc",
             }
         ]
     )

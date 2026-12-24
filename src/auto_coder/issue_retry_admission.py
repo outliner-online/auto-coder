@@ -24,16 +24,19 @@ from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingSt
 from .local_job_handoff import ContinuationState, LocalJobContinuation, LocalJobRecord, LocalJobState, LocalJobStore
 from .local_job_runner import runner_owner_alive, writer_group_settled
 from .logger_config import get_logger
-from .stale_jules_recovery import is_recovery_request_id
 
 logger = get_logger(__name__)
+
+
+def is_recovery_request_id(request_id: str) -> bool:
+    """Reserved persisted IDs cannot authorize an operator retry."""
+    return request_id.startswith("stale-jules-recovery-")
 
 
 class IssueRetryOrigin(str, Enum):
     """Supported sources of durable Issue retry authority."""
 
     MANUAL = "manual"
-    STALE_JULES = "stale_jules"
 
 
 class IssueRetryDisposition(str, Enum):
@@ -55,7 +58,7 @@ class IssueRetryAdmission:
 
 
 class IssueRetryAdmissionService:
-    """Coordinate manual and stale-Jules Issue retry ownership acquisition."""
+    """Coordinate manual Issue retry ownership acquisition."""
 
     def __init__(self, routing: IssueStageRoutingStore, slots: ImplementationSlotRepository, local_jobs: Optional[LocalJobStore] = None) -> None:
         self._routing = routing
@@ -141,40 +144,34 @@ class IssueRetryAdmissionService:
         retained_issue = None
         authority: Optional[ImplementationRetryRequest] = None
         try:
-            if origin is IssueRetryOrigin.STALE_JULES:
-                authority = self._routing.retry_request(request_id)
+            if origin is not IssueRetryOrigin.MANUAL or is_recovery_request_id(request_id):
+                return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, self._routing.retry_request(request_id), "Not a manual retry request")
+            blockers = tuple(request for request in self._routing.retry_requests(repository, target_number) if request.status == "pending" and request.request_id != request_id and not is_recovery_request_id(request.request_id))
+            if blockers and not independent:
+                blocker = blockers[0]
                 return IssueRetryAdmission(
                     IssueRetryDisposition.DEFERRED,
-                    authority,
-                    "automatic stale-Jules retry authority is retired",
+                    blocker,
+                    f"retry request {blocker.request_id} has no known creation outcome",
                 )
-            if origin is IssueRetryOrigin.MANUAL:
-                blockers = tuple(request for request in self._routing.retry_requests(repository, target_number) if request.status == "pending" and request.request_id != request_id and not is_recovery_request_id(request.request_id))
-                if blockers and not independent:
-                    blocker = blockers[0]
-                    return IssueRetryAdmission(
-                        IssueRetryDisposition.DEFERRED,
-                        blocker,
-                        f"retry request {blocker.request_id} has no known creation outcome",
-                    )
-                with self._slots.serialize(ImplementationOwner("issue", target_number)):
-                    authority = self._routing.retry_request(request_id)
-                    if request_id.startswith("cloud-followup-"):
-                        from .cloud_issue_followup import stopped_job
+            with self._slots.serialize(ImplementationOwner("issue", target_number)):
+                authority = self._routing.retry_request(request_id)
+                if request_id.startswith("cloud-followup-"):
+                    from .cloud_issue_followup import stopped_job
 
-                        if authority is not None:
-                            return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, "Cloud follow-up already admitted")
-                        retained_issue = stopped_job(self._local_jobs or LocalJobStore(), repository, target_number, request_id.removeprefix("cloud-followup-"))
-                        if retained_issue.owner_generation != generation or not self._slots.matches_retained_issue(retained_issue):
-                            return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, None, "Stopped Cloud Issue ownership changed or competing work exists")
-                    if authority is None or authority.status == "pending":
-                        predecessors, reason = ((), None) if retained_issue else self._stopped_predecessors(repository, target_number, independent=independent)
-                        if reason is not None:
-                            return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, reason)
-                        authority = self._routing.accept_retry_request(request_id, repository, target_number, generation)
-                        reason = self._retire_stopped_predecessors(predecessors, authority) if predecessors or not independent else None
-                        if reason is not None:
-                            return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, reason)
+                    if authority is not None:
+                        return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, "Cloud follow-up already admitted")
+                    retained_issue = stopped_job(self._local_jobs or LocalJobStore(), repository, target_number, request_id.removeprefix("cloud-followup-"))
+                    if retained_issue.owner_generation != generation or not self._slots.matches_retained_issue(retained_issue):
+                        return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, None, "Stopped Cloud Issue ownership changed or competing work exists")
+                if authority is None or authority.status == "pending":
+                    predecessors, reason = ((), None) if retained_issue else self._stopped_predecessors(repository, target_number, independent=independent)
+                    if reason is not None:
+                        return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, reason)
+                    authority = self._routing.accept_retry_request(request_id, repository, target_number, generation)
+                    reason = self._retire_stopped_predecessors(predecessors, authority) if predecessors or not independent else None
+                    if reason is not None:
+                        return IssueRetryAdmission(IssueRetryDisposition.DEFERRED, authority, reason)
             assert authority is not None
             acquired = acquire_explicit_retry(
                 self._routing,
@@ -184,7 +181,7 @@ class IssueRetryAdmissionService:
                 generation,
                 authority.request_id,
                 github_client=github_client,
-                bypass_capacity=bypass_capacity if origin is IssueRetryOrigin.MANUAL else False,
+                bypass_capacity=bypass_capacity,
                 retained_issue=retained_issue,
                 independent=independent,
             )

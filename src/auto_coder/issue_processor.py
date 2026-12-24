@@ -18,7 +18,7 @@ from auto_coder.util.gh_cache import get_ghapi_client, is_implementation_ready, 
 from auto_coder.util.github_action import _check_github_actions_status, check_and_handle_closed_state, check_github_actions_and_exit_if_in_progress, get_detailed_checks_from_history
 
 from .attempt_manager import get_current_attempt, increment_attempt
-from .automation_config import AutomationConfig, CandidateProcessingResult, ProcessedIssueResult, ProcessResult, StaleJulesIssueResult
+from .automation_config import AutomationConfig, CandidateProcessingResult, ProcessedIssueResult, ProcessResult
 from .backend_manager import BackendManager, get_llm_backend_manager, parse_llm_output_as_json, run_llm_noedit_prompt
 from .branch_manager import BranchManager
 from .cloud_issue_destination import CloudDestinationConflict, provider_destination, require_cloud_evidence, require_live_destination
@@ -1495,20 +1495,6 @@ def _process_issue_cloud_backend(
         retry_authority=retry_authority,
     )
     return execution.actions
-
-
-def handle_stale_jules_issue_sessions(
-    repo_name: str,
-    config: AutomationConfig,
-    github_client: GitHubClient,
-    implementation_slots: Optional[ImplementationSlotRepository] = None,
-    authorize_dispatch: Optional[Callable[[str, int, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
-    routing: Optional[IssueStageRoutingStore] = None,
-    dispatch_replacement: Optional[Callable[[int, Dict[str, Any], Dict[str, Any], Optional[str]], CandidateProcessingResult]] = None,
-) -> StaleJulesIssueResult:
-    """Return an inert result; retired providers are never contacted or retried."""
-    del repo_name, config, github_client, implementation_slots, authorize_dispatch, routing, dispatch_replacement
-    return StaleJulesIssueResult()
 
 
 def _is_local_issue_publication(job: "LocalJobRecord") -> bool:

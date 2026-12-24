@@ -8,7 +8,7 @@ eligibility. Invalid values produce a warning and use the default.
 
 The daemon scans after startup local-job reconciliation and on a dedicated,
 provider-neutral hourly maintenance deadline. This cleanup remains available
-without Jules session enumeration. A failed store read or reclamation attempt
+independently of provider state. A failed store read or reclamation attempt
 is reported, leaves unrelated producer maintenance available, and is retried at
 the next hourly opportunity rather than in a tight loop. It does not infer
 success from age or job settlement. Before

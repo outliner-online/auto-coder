@@ -364,7 +364,7 @@ def process_issues(
     # Configure engine behavior flags
     engine_config = AutomationConfig()
     engine_config.repo_name = repo_name
-    engine_config.jules_mode = configured_cloud_mode
+    engine_config.cloud_mode = configured_cloud_mode
 
     # Explicitly show base branch update policy for PR checks failure
     policy_str = "SKIP (default)" if skip_main_update else "ENABLED (--no-skip-main-update)"
@@ -408,7 +408,7 @@ def process_issues(
     # client, which can probe that candidate's own prerequisites (e.g. an
     # OpenCode/local CLI executable). Neither manager is required to reach
     # ordinary dispatch, so a construction failure here is isolated rather
-    # than aborting startup: an earlier remote candidate (e.g. Jules) that the
+    # than aborting startup: an earlier remote candidate that the
     # ordinary policy would actually select must not be blocked merely
     # because a later, unused local fallback's prerequisites are missing.
     synchronous_backends = [] if resume else [name for name in selected_backends if config.resolve_backend_type(name) not in TASK_ONLY_BACKEND_TYPES]
@@ -526,7 +526,7 @@ def process_issues(
                 logger.info(f"Resuming work on {target_type} #{number}")
 
                 # Run single-item processing
-                _ = automation_engine.process_single(repo_name, target_type, number, jules_mode=configured_cloud_mode)
+                _ = automation_engine.process_single(repo_name, target_type, number, cloud_mode=configured_cloud_mode)
                 # Print brief summary to stdout
                 click.echo(f"Processed {target_type} #{number}")
                 # Close MCP session if present
@@ -570,9 +570,9 @@ def process_issues(
             if target_type is None:
                 # Auto-detect the type; process_single reports failures in its result
                 # instead of raising, so the detection happens while building the candidate.
-                result = automation_engine.process_single(repo_name, "auto", number, jules_mode=configured_cloud_mode, explicit_only=True, force=operator_force, **({"retry": True} if retry else {}), **({"resume": True} if resume else {}))
+                result = automation_engine.process_single(repo_name, "auto", number, cloud_mode=configured_cloud_mode, explicit_only=True, force=operator_force, **({"retry": True} if retry else {}), **({"resume": True} if resume else {}))
             else:
-                result = automation_engine.process_single(repo_name, target_type, number, jules_mode=configured_cloud_mode, explicit_only=True, force=operator_force, **({"retry": True} if retry else {}), **({"resume": True} if resume else {}))
+                result = automation_engine.process_single(repo_name, target_type, number, cloud_mode=configured_cloud_mode, explicit_only=True, force=operator_force, **({"retry": True} if retry else {}), **({"resume": True} if resume else {}))
 
             diagnostics = list(result.get("errors") or [])
             resolved_type = result.get("target_type")
@@ -1141,7 +1141,7 @@ def serve(
     engine_config.AUTO_MERGE_DEPENDABOT_PRS = bool(auto_merge_dependabot_prs)
     engine_config.DISABLE_LABELS = bool(disable_labels)
     engine_config.FORCE_CLEAN_BEFORE_CHECKOUT = bool(force_clean_before_checkout)
-    engine_config.jules_mode = configured_cloud_mode
+    engine_config.cloud_mode = configured_cloud_mode
 
     automation_engine = AutomationEngine(
         github_client,  # type: ignore[arg-type]

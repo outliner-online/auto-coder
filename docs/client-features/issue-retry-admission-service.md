@@ -11,10 +11,7 @@ attempt, predecessor, and ownership reference. The capacity bypass remains
 available only to the explicit manual path selected by the existing combined
 `--only --force --retry` flags.
 
-Automatic stale-Jules recovery retains its existing durable request while
-predecessor implementation activity remains. Once that activity is retired,
-the same request may acquire ownership under ordinary capacity rules. The
-typed result distinguishes owned, deferred, stale, and failed admission and
+The typed result distinguishes owned, deferred, stale, and failed admission and
 always carries the durable authority when one could be established. Provider
 acceptance and later publication remain separate downstream transitions.
 
@@ -34,4 +31,3 @@ With positive runner and writer-group settlement, an unfinished local Issue
 job may be superseded under the accepted request. The store atomically fences
 concurrent resumes/results, preserves retained files and invocation uncertainty,
 and records a receipt for crash-safe release of only the predecessor execution.
-Automatic stale-Jules admission does not retire local jobs.

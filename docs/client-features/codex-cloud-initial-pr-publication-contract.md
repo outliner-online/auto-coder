@@ -30,7 +30,12 @@ Before task creation, the route durably records a replay-stable, unique expected
 head repository and ref with the accepted launch identity. PR attribution is a
 separate, conflict-detecting durable record: it requires an accepted run, an
 exact source-Issue closing relationship, and either a supported exact task URL
-in fresh PR metadata or the exact retained publication head. It never follows
+in fresh PR metadata or the exact retained publication head. A known different
+head repository or ref defeats URL attribution. This leaves a historical task
+without recorded head coordinates eligible for its existing exact URL check.
+An unrelated human PR proceeds through ordinary gates without acquiring a
+Cloud recipient. Independent ownership of the actual PR makes a contradiction
+blocking. The resolver never follows
 the mutable Issue current-task pointer, and exposes verified, unresolved,
 unavailable, and conflict outcomes plus a repository consistency revision.
 

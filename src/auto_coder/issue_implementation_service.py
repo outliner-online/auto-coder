@@ -24,7 +24,7 @@ from .implementation_ownership import (
 )
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, SuccessorGuard
 from .issue_dispatch import DispatchOutcome, IssueAttemptIdentity
-from .issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposition, IssueRetryOrigin
+from .issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposition, IssueRetryOrigin, is_recovery_request_id
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore, RetryRequestConflict
 from .local_job_handoff import LocalJobRecord, LocalJobStore
 from .logger_config import get_logger
@@ -108,7 +108,6 @@ class IssueImplementationService:
             predecessor = None
             # A new supervised operator job owns a private checkout. Keep cross-generation
             # replacement and stopped-thread continuation on their existing protocols.
-            from .stale_jules_recovery import is_recovery_request_id
 
             key = request.retry_request_id
             if request.manual_retry and key and (key.startswith("specification-successor-") or is_recovery_request_id(key)):

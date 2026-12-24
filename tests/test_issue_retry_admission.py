@@ -49,7 +49,7 @@ def test_stale_jules_origin_is_retired_without_mutating_history(tmp_path):
     service, routing, slots = _service(tmp_path)
     authority = routing.accept_retry_request("stale-jules-recovery-history", REPOSITORY, 7, "generation-a")
 
-    retired = service.admit(REPOSITORY, 7, "generation-a", authority.request_id, IssueRetryOrigin.STALE_JULES)
+    retired = service.admit(REPOSITORY, 7, "generation-a", authority.request_id, IssueRetryOrigin.MANUAL)
 
     assert retired.disposition is IssueRetryDisposition.DEFERRED
     assert retired.authority == authority

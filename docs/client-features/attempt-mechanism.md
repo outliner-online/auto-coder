@@ -10,15 +10,13 @@
       - "PR-driven increments carry a trigger marker 'trigger=pr-<number>-<head sha (12 chars)>' in the attempt comment."
       - "increment_attempt skips the increment when the latest attempt comment already records the same trigger, so a PR that keeps failing on the same commit bumps the counter only once."
       - "New commits on the PR produce a new trigger and therefore a new attempt; sub-issue propagation inherits the parent trigger."
-      - "Callers that pass no trigger (e.g. Jules timeout handling, which runs once per closed PR) keep incrementing unconditionally."
+      - "Callers that pass no trigger keep incrementing unconditionally."
     branching:
       - "Work branches follow issue-<number> for the first pass and issue-<number>/attempt-<N> for subsequent passes; parent branches cascade to sub-issues."
       - "When the local branch is behind the recorded attempt, Auto-Coder switches or recreates the correct attempt branch before continuing work."
       - "New attempt branches are created from the validated base branch (main or the parent's current attempt branch) to re-implement changes safely."
     fallback:
       - "PR failures that cannot be auto-merged (LLM CANNOT_FIX/unclear output, commit/push errors, failed merges or conflict resolution) trigger attempt increments for every linked issue."
-      - "Jules PRs that still have failing CI more than [jules].pr_ci_timeout_hours (default 12) after PR creation are closed, and the attempt counter of the linked issue is incremented so the issue is retried from scratch. When a current Implementation generation for the linked issue is available, this increment is a durable automatic recovery grant rather than a bare counter change; see `automatic-stale-jules-pr-recovery-successor-dispatch.md`."
-      - "Jules sessions that do not open a PR within [jules].issue_pr_timeout_hours (default 12) are stopped, the attempt counter of the issue is incremented, and the issue is implemented by the backend_with_high_score backend instead."
       - "Conflict resolver fallbacks do the same when LLM-based conflict handling leaves unresolved markers or cannot push a clean merge, deduplicated by the PR head commit."
       - "When attempt count reaches 3 for any linked issue, the system automatically switches to the configured fallback backend (see [backend_with_high_score] configuration)."
       - "Backend fallback provides a fresh perspective using a different LLM after multiple failed attempts, improving chances of successful PR resolution."

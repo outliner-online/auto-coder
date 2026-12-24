@@ -430,12 +430,12 @@ def test_production_runner_decodes_failed_checks_captured_by_handler(tmp_path: P
     runner.close()
 
 
-def test_explicit_checked_out_jules_authority_survives_into_production_runner(tmp_path: Path, _use_real_commands) -> None:
+def test_explicit_checked_out_external_pr_authority_survives_into_production_runner(tmp_path: Path, _use_real_commands) -> None:
     harness = Harness.create(tmp_path)
-    jules = metadata(harness.head, harness.base)
-    jules["user"] = {"login": "google-labs-jules[bot]"}
-    jules["body"] = "Jules session: session-17"
-    harness.github.get_pull_request_metadata_strict.side_effect = lambda *_args: jules
+    external_pr = metadata(harness.head, harness.base)
+    external_pr["user"] = {"login": "external-app[bot]"}
+    external_pr["body"] = "External contribution"
+    harness.github.get_pull_request_metadata_strict.side_effect = lambda *_args: external_pr
     authority = CIRepairAuthority(True, "current exact-head CI failure", harness.head, snapshot(harness.head))
     with (
         pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(harness.store, "execution-17")),
@@ -444,7 +444,7 @@ def test_explicit_checked_out_jules_authority_survives_into_production_runner(tm
     ):
         admitted = pr_processor._offer_selected_local_pr_repair(
             "owner/repo",
-            jules,
+            external_pr,
             RepairKind.CI_FAILURE,
             harness.github,
             ci_authority=authority,

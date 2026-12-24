@@ -139,7 +139,7 @@ def test_live_labels_gate_forced_processing_even_with_unchanged_cached_history(t
     assert assess_pr_automation(client, "owner/repo", 42).allowed
     metadata["labels"] = [{"name": "PENDING"}]
     ingress = Mock(side_effect=AssertionError("paused PR reached ordinary processing"))
-    monkeypatch.setattr(pr_processor, "evaluate_retired_jules_ingress", ingress)
+    monkeypatch.setattr(pr_processor, "evaluate_pr_ingress", ingress)
     stale_listing = {"number": 42, "labels": []}
     result = pr_processor.process_pull_request(client, AutomationConfig(), "owner/repo", stale_listing, force_adversarial_validation=True)
     assert result.outcome is PRProcessingOutcome.BLOCKED
@@ -384,7 +384,7 @@ def test_pr_safety_uses_operator_credentials_without_permission_fallback(monkeyp
 def test_stopped_open_pr_preserves_managed_issue_observation_and_unrelated_work(monkeypatch, mock_github_client, operator_pause) -> None:
     from contextlib import nullcontext
 
-    from auto_coder.automation_config import EmptyPRResult, StaleJulesPRResult
+    from auto_coder.automation_config import EmptyPRResult
     from tests.ci_observation_fakes import authoritative_ci_status
 
     client = mock_github_client
@@ -437,7 +437,6 @@ def test_stop_after_approval_lookup_is_unsent_and_reports_blocked(tmp_path, monk
     monkeypatch.setattr(merge_operation_adapter, "get_ghapi_client", lambda _token: api)
     monkeypatch.setattr("auto_coder.util.gh_cache.get_ghapi_client", lambda _token: api)
     monkeypatch.setattr(pr_processor, "_is_pr_review_thread_gate_enabled", lambda *_args: False)
-    monkeypatch.setattr(pr_processor, "get_speculative_jules_lifecycle", lambda _client, **_kwargs: None)
     monkeypatch.setattr(pr_processor, "_is_dependabot_pr", lambda *_args: True)
     disposition = pr_processor.MergeRouteDisposition()
     assert not pr_processor._merge_pr("owner/repo", 42, {}, AutomationConfig(), github_client=client, route_disposition=disposition)

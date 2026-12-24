@@ -237,12 +237,6 @@ def _reset_llm_config_singleton():
 
 
 @pytest.fixture(autouse=True)
-def _reset_jules_sessions_cache():
-    """Reset the cached Jules session listing between tests to ensure isolation."""
-    yield
-
-
-@pytest.fixture(autouse=True)
 def _cleanup_loguru_handlers():
     """Clean up loguru handlers after each test to prevent queue hangs."""
     from loguru import logger as loguru_logger

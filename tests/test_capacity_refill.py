@@ -55,7 +55,7 @@ def _finished_owner(slots, owner, pr_number, generation):
     return incarnation
 
 
-def _run_engine_reclamation(engine, slots, jules_constructor):
+def _run_engine_reclamation(engine, slots):
     cloud_manager = MagicMock()
     cloud_manager.get_binding.return_value = None
     cloud_runs = MagicMock()
@@ -88,11 +88,9 @@ def test_engine_reclamation_retires_local_owner_while_legacy_jules_stays_unknown
     obligations = ReclamationObligationStore.for_slots(slots)
     assert schedule_reevaluation(legacy, slots, obligations, due_at=0)
     assert schedule_reevaluation(local, slots, obligations, due_at=0)
-    jules_constructor = MagicMock(side_effect=AssertionError("scheduled reclamation constructed JulesClient"))
 
-    assert _run_engine_reclamation(engine, slots, jules_constructor) == 1
+    assert _run_engine_reclamation(engine, slots) == 1
 
-    jules_constructor.assert_not_called()
     assert slots.owner_incarnation(legacy) == legacy_incarnation
     assert slots.owner_incarnation(local) is None
     assert slots.available_normal_slots() == 1
@@ -177,11 +175,9 @@ def test_engine_reclamation_incomplete_github_discovery_retains_capacity(monkeyp
     incarnation = _finished_owner(slots, owner, 201, "incomplete-generation")
     obligations = ReclamationObligationStore.for_slots(slots)
     assert schedule_reevaluation(owner, slots, obligations, due_at=0)
-    jules_constructor = MagicMock(side_effect=AssertionError("scheduled reclamation constructed JulesClient"))
 
-    assert _run_engine_reclamation(engine, slots, jules_constructor) == 0
+    assert _run_engine_reclamation(engine, slots) == 0
 
-    jules_constructor.assert_not_called()
     assert slots.owner_incarnation(owner) == incarnation
     assert slots.available_normal_slots() == 0
     assert incarnation not in slots._read_retired()
@@ -645,9 +641,9 @@ def test_engine_reclamation_does_not_revive_retired_retry_work(monkeypatch, tmp_
     authority = admission.admit("owner/repo", 100, "old-generation", "old-retry", IssueRetryOrigin.MANUAL).authority
     assert authority is not None and authority.ownership_reference is not None
     retries = RetryDispatchRepository("owner/repo")
-    retries.claim(authority, "jules", "jules", {})
-    retries.record_outcome(authority.request_id, "accepted", external_id="retired-jules")
-    assert slots.record_provider_session(owner, "retired-jules")
+    retries.claim(authority, "codex-cloud", "codex-cloud", {})
+    retries.record_outcome(authority.request_id, "accepted", external_id="retired-codex-cloud")
+    assert slots.record_provider_session(owner, "retired-codex-cloud")
     slots.finish_execution(owner, authority.ownership_reference)
     old_observation = ImplementationRetirementObservation(
         "owner/repo",
@@ -655,19 +651,19 @@ def test_engine_reclamation_does_not_revive_retired_retry_work(monkeypatch, tmp_
         old_incarnation,
         slots._read()[owner.key]["activity_revision"],
         implementation_prs=(ImplementationPRObservation(201, PRTerminalState.CLOSED),),
-        provider_sessions=(ProviderSessionObservation("retired-jules", "jules", SessionTerminalState.ENDED),),
+        provider_sessions=(ProviderSessionObservation("retired-codex-cloud", "codex-cloud", SessionTerminalState.ENDED),),
     )
     assert retire_implementation_slot(slots, old_observation, engine.issue_stage_routing).status is RetirementStatus.RELEASED
     new_incarnation = _finished_owner(slots, owner, 203, "new-generation")
     if captured_predecessor:
         successor = admission.admit("owner/repo", 100, "new-generation", "new-retry", IssueRetryOrigin.MANUAL).authority
         assert successor is not None and successor.ownership_reference is not None
-        retries.claim(successor, "local", "codex", {}, predecessor=("jules", "retired-jules", "jules"))
+        retries.claim(successor, "local", "codex", {}, predecessor=("codex-cloud", "retired-codex-cloud", "codex-cloud"))
         retries.record_outcome(successor.request_id, "definitely-not-started")
         slots.finish_execution(owner, successor.ownership_reference)
     obligations = ReclamationObligationStore.for_slots(slots)
     assert schedule_reevaluation(owner, slots, obligations, due_at=0)
-    assert _run_engine_reclamation(engine, slots, MagicMock()) == 1
+    assert _run_engine_reclamation(engine, slots) == 1
     assert slots.owner_incarnation(owner) is None
     assert {old_incarnation, new_incarnation}.issubset(slots._read_retired())
     assert obligations.all() == ()

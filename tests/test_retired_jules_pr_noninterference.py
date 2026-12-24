@@ -36,26 +36,8 @@ def test_retired_pr_entry_points_are_removed():
         "_should_skip_waiting_for_jules",
         "_close_stale_jules_pr",
         "_send_jules_error_feedback",
-        "_process_pr_jules_mode",
+        "_process_pr_cloud_mode",
         "_link_jules_pr_to_issue",
         "_archive_jules_session",
     ):
         assert not hasattr(pr_processor, name)
-
-
-def test_retired_bot_origin_is_only_negative_speculative_fence_evidence():
-    lifecycle = MagicMock()
-    lifecycle.evaluate_pr.return_value.allow_ordinary_processing = False
-    github = MagicMock()
-    pr = {"number": 42, "user": {"login": "google-labs-jules[bot]"}, "body": ""}
-
-    original = pr_processor.get_speculative_jules_lifecycle
-    factory = MagicMock(return_value=lifecycle)
-    try:
-        pr_processor.get_speculative_jules_lifecycle = factory
-        pr_processor.evaluate_retired_jules_ingress(github, "owner/repo", pr, refresh_metadata=False)
-    finally:
-        pr_processor.get_speculative_jules_lifecycle = original
-
-    factory.assert_called_once_with(github, possible_retired_ownership=True)
-    lifecycle.evaluate_pr.assert_called_once()

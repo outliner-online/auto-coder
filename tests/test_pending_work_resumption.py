@@ -281,7 +281,7 @@ def test_pr_processing_resumes_automatically_without_new_webhook(tmp_path):
     through the real _process_single_candidate entrypoint, with no operator
     action or new webhook."""
     store = PendingWorkStore(tmp_path / "pending.db")
-    fresh_pr = {"number": 42, "head": {"ref": "work", "sha": "headsha1"}, "body": "<!-- auto-coder:local-llm -->", "title": "t", "user": {"id": 999}}
+    fresh_pr = {"number": 42, "state": "open", "head": {"ref": "work", "sha": "headsha1"}, "body": "<!-- auto-coder:local-llm -->", "title": "t", "user": {"login": "contributor", "id": 999}}
     github = _FakePrGithub({42: [fresh_pr]})
     engine = AutomationEngine(github, _skip_all_prs_config())
     engine.pending_work_scheduler = PendingWorkScheduler(store, repository="owner/repo", poll_interval=0.02)
@@ -518,6 +518,37 @@ def test_production_binding_rejects_scp_style_git_remote(tmp_path, monkeypatch):
 
 def _fail_if_called(*_args, **_kwargs):
     raise AssertionError("a stale-revision obligation must not authorize a new evaluation")
+
+
+@pytest.mark.parametrize("case", ["current", "missing-author", "changed-history", "unverified-bot"])
+def test_pr_resumption_uses_one_strict_observation_before_adjudication(case, monkeypatch, tmp_path):
+    raw = {"number": 42, "state": "open", "user": {"login": "contributor", "id": 999}, "head": {"ref": "topic", "sha": "headsha1"}, "body": "<!-- auto-coder:local-llm -->"}
+    if case == "missing-author":
+        del raw["user"]
+    if case == "unverified-bot":
+        raw["user"]["login"] = "unrelated[bot]"
+    github = _FakePrGithub({42: [raw]})
+    if case == "changed-history":
+        monkeypatch.setattr(github, "get_pr_automation_history_strict", lambda *_: single_commit_history("headsha2"))
+    engine = AutomationEngine(github, _skip_all_prs_config())
+    checks = []
+    monkeypatch.setattr(engine, "refresh_review_adjudications", lambda repo, pr: checks.append((repo, pr["number"], pr["head"]["sha"])))
+    monkeypatch.setattr(engine, "_get_implementation_slots", _fail_if_called)
+    effects = ("authoritative-refresh", "pr-processing")
+    identity = WorkIdentity("owner/repo", "pr:42", PR_PROCESSING_STAGE, "headsha1")
+    store = PendingWorkStore(tmp_path / "pending.db")
+    store.defer(identity, _github_error(GitHubApiOutcome.REFUSED, delivery=DeliveryCertainty.DEFINITELY_NOT_SENT), effects, governor_deadline=time.time())
+    store.mark_running(identity)
+    outcome = _PrProcessingStageHandler(engine, "owner/repo").dispatch(store.get(identity))
+    PendingWorkScheduler(store, repository="owner/repo")._apply_outcome(identity, outcome)
+    remaining = store.get(identity)
+    if case == "current":
+        assert remaining is None
+    else:
+        assert remaining and remaining.status == "waiting" and remaining.unfinished_effects == effects
+    assert github.calls == [("get_pull_request_metadata_strict", "owner/repo", 42)]
+    assert checks == ([("owner/repo", 42, "headsha1")] if case == "current" else [])
+    assert outcome == (StageOutcome(completed_effects=effects) if case == "current" else StageOutcome())
 
 
 def test_pr_stage_handler_supersedes_when_head_changed_while_waiting():
@@ -1290,7 +1321,7 @@ def test_ordinary_worker_reports_retained_issue_as_deferred(tmp_path, monkeypatc
         "user": {"id": 1},
     }
     engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine.config.jules_mode = False
+    engine.config.cloud_mode = False
     deferred = _admission_deferral()
     engine.github.get_issue_dispatch_snapshot_strict.side_effect = deferred
     monkeypatch.setattr("auto_coder.automation_engine.is_item_closed_on_github", lambda *_args: False)

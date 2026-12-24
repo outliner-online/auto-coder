@@ -122,7 +122,6 @@ def test_adapter_preserves_structured_effect_evidence() -> None:
     [
         (RepairOrigin.CODEX_CLOUD, "", ""),
         (RepairOrigin.CLAUDE_ROUTINE, "", ""),
-        (RepairOrigin.JULES, "", ""),
         (RepairOrigin.LOCAL, "", ""),
     ],
 )
