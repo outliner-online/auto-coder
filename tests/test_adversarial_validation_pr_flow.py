@@ -2896,23 +2896,33 @@ class TestAdversarialValidationPRFlow:
         pr_data = {"number": 100, "body": "Fixes #99", "labels": [], "head": {"ref": "feature-branch", "sha": "abc123456789"}}
         client = controller_github_mock()
         client.get_pr_review_threads_strict.return_value = []
+        dedicated_reviewer_publication.return_value = ReviewPublicationResult(True, "REQUEST_CHANGES", "")
         if local:
-            from auto_coder.pr_processor import ReviewRepairRouteDecision, ReviewRepairRouteDisposition
+            from auto_coder.local_job_handoff import LocalJobStore
+            from auto_coder.pr_correction_job import offer_pr_correction_job
+            from auto_coder.pr_processor import resolve_reviewer_app_identity
             from auto_coder.util.gh_cache import PullRequestRoutingMetadata
 
             pr_data["body"] = "<!-- auto-coder:local-llm -->\nFixes #99"
             pr_data["base"] = {"ref": "main"}
-            evidence = PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 100, "open", pr_data["body"], "owner/repo", "feature-branch", "abc123456789")
-            route = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "local", evidence)
-            monkeypatch.setattr("auto_coder.pr_processor._select_review_repair_route", lambda *args: route)
-            monkeypatch.setattr("auto_coder.pr_processor._revalidate_local_review_repair_route", lambda *args: route)
+            client.get_pull_request_routing_metadata_strict.return_value = PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 100, "open", pr_data["body"], "owner/repo", "feature-branch", "abc123456789")
+            reviewer = resolve_reviewer_app_identity("owner/repo")
             finding_body = format_adversarial_finding_comment(result.findings[0])
-            client.get_pr_review_threads_strict.return_value = [ReviewThread(id="finding", comments=[ReviewThreadComment(database_id=1, author_login="reviewer", body=finding_body)])]
-            monkeypatch.setattr("auto_coder.pr_processor._get_claimed_review_thread_state", lambda *args, **kwargs: ClaimedReviewThreadGateState())
-            monkeypatch.setattr("auto_coder.local_review_repair.admit_local_repair_allowance", lambda request: (object(), ""))
-            offer = MagicMock(return_value=MagicMock(job_id="job-100"))
+            root = ReviewThread(id="finding", comments=[ReviewThreadComment(database_id=1, author_login=reviewer.login, body=finding_body)])
+
+            def publish_finding(repository, number, head, published, **kwargs):
+                assert (repository, number, head, published) == ("owner/repo", 100, "abc123456789", result)
+                assert published.result == "NEEDS_FIX"
+                assert kwargs["new_effect_authorizer"]() == ""
+                assert client.get_pr_review_threads_strict.return_value == []
+                client.get_pr_review_threads_strict.return_value = [root]
+                client.get_pr_reviews_strict.return_value = [{"id": 17, "commit_id": head, "state": "CHANGES_REQUESTED", "user": {"login": reviewer.login}, "body": format_adversarial_validation_comment(published, head)}]
+                return ReviewPublicationResult(True, "REQUEST_CHANGES", "")
+
+            dedicated_reviewer_publication.side_effect = publish_finding
+            offer = Mock(wraps=offer_pr_correction_job)
             monkeypatch.setattr("auto_coder.pr_correction_job.offer_pr_correction_job", offer)
-            monkeypatch.setattr("auto_coder.pr_processor.get_linked_issues_context", lambda *args: "REQ-001: idempotency")
+            monkeypatch.setattr("auto_coder.local_review_repair.select_local_review_repair_candidates", lambda *_: ["codex"])
         from auto_coder.execution_trace import TraceCollector, get_trace_collector
 
         monkeypatch.setattr(TraceCollector, "_instance", None)
@@ -2928,12 +2938,27 @@ class TestAdversarialValidationPRFlow:
         assert callable(dedicated_reviewer_publication.call_args.kwargs["new_effect_authorizer"])
         assert any("Adversarial validation failed for PR #100" in action for action in actions)
         if local:
+            from auto_coder.durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
             from auto_coder.execution_trace import Outcome
             from tests.test_dashboard_observability import _mounted_detail
 
+            assert any("durable job" in action and "was accepted" in action for action in actions), actions
             offer.assert_called_once()
-            assert finding_body in offer.call_args.args[0].prompt
-            assert offer.call_args.args[0].head_sha == "abc123456789"
+            request = offer.call_args.args[0]
+            (job,) = LocalJobStore().discover_unsettled()
+            assert job.upstream_attempt == request.attempt_id
+            assert job.provider_entered is False
+            published, error = _find_authoritative_adversarial_review(client, "owner/repo", 100, request.head_sha, require_current_nonpass=True, expected_review_id=17)
+            assert error is None
+            assert published == format_adversarial_validation_comment(result, request.head_sha)
+            allowance = RepairAllowanceLedger().get_snapshot("https://api.github.com", "owner/repo", 100)
+            (generation,) = allowance.generations
+            assert generation.lifecycle_state is GenerationLifecycleState.RESERVED
+            assert generation.generation_id == job.owner_generation
+            assert generation.covered_blocker_ids == request.feedback_identities
+            assert request.feedback_identities == (_review_feedback_identity("owner/repo#100:local:", root, 0),)
+            assert finding_body in request.prompt
+            assert request.head_sha == "abc123456789"
             events = [event for event in collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=100).events if event.stage_id == "pr.repair-delegation"]
             assert len(events) == 1
             assert events[0].outcome == Outcome.DEFERRED.value

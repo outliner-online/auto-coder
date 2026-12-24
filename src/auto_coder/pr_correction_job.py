@@ -119,6 +119,9 @@ def offer_pr_correction_job(
     if request.head_repository != request.repository:
         return None
     captured = asdict(request)
+    for name in ("scoped_input", "scoped_base_sha", "scoped_discussions", "scoped_contract"):
+        if not captured[name]:
+            captured.pop(name)
     if not request.adopted_specification_id:
         captured.pop("adopted_specification_id")
     payload = json.dumps(captured, sort_keys=True, separators=(",", ":"))
@@ -173,6 +176,8 @@ class PRCorrectionJobAdapter:
     def _request(job: LocalJobRecord) -> LocalReviewRepairRequest:
         raw = json.loads(job.invocation_input)
         raw["feedback_identities"] = tuple(raw["feedback_identities"])
+        if "scoped_discussions" in raw:
+            raw["scoped_discussions"] = tuple(tuple(item) for item in raw["scoped_discussions"])
         return LocalReviewRepairRequest(**raw)
 
     def authorize_provider_entry(self, job: LocalJobRecord) -> bool:
@@ -234,6 +239,21 @@ class PRCorrectionJobAdapter:
         if route.evidence != metadata:
             return False
         threads = self.github_client.get_pr_review_threads_strict(request.repository, request.pr_number)  # type: ignore[attr-defined]
+        if request.scoped_input:
+            from .controller_identity_history import controller_author_set_for_client
+            from .pr_processor import _scoped_local_contract_identity
+            from .review_thread_validation import substantive_discussion_digest
+
+            live = self.github_client.get_pull_request_metadata_strict(request.repository, request.pr_number)  # type: ignore[attr-defined]
+            if not isinstance(live, dict) or live.get("number") != request.pr_number or live.get("state") != "open" or live.get("merged") is True or (live.get("head") or {}).get("sha") != request.head_sha or (live.get("base") or {}).get("sha") != request.scoped_base_sha:
+                return False
+            if not request.scoped_contract or _scoped_local_contract_identity(self.github_client, request.repository, live) != request.scoped_contract:
+                return False
+            authors = controller_author_set_for_client(self.github_client, request.repository)
+            expected = dict(request.scoped_discussions)
+            actual = {thread.id: substantive_discussion_digest(thread, authors) for thread in threads if thread.id in expected}
+            if actual != expected or not expected:
+                return False
         actionable: set[str] = set()
         for thread in threads:
             if thread.is_resolved or thread.is_outdated or is_change_provenance_thread(thread):

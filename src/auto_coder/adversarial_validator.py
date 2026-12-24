@@ -89,6 +89,7 @@ from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
     from .review_thread_validation import ClaimedReviewThread
+    from .util.gh_cache import ReviewThread
     from .util.github_action import GitHubActionsStatusResult
 
 logger = get_logger(__name__)
@@ -5032,6 +5033,7 @@ def run_adversarial_validation(
     native_recovery_continuation: NativeRecoveryContinuation | None = None,
     ci_repeat_evidence_only: bool = False,
     followup: ReviewerFollowup | None = None,
+    ordinary_reconciliation_threads: Sequence["ReviewThread"] = (),
     _retained_reply: tuple[str, str] | None = None,
 ) -> AdversarialValidationResult:
     """Run strong-model adversarial validation on a green PR.
@@ -5077,7 +5079,11 @@ def run_adversarial_validation(
     pending_readiness = native_recovery_continuation.readiness if native_recovery_continuation is not None else None
     captured_recovery_request: NativeRecoveryRequest | None = None
 
+    context_only_ids = {thread.id for thread in ordinary_reconciliation_threads}
+
     def retain_evidence(candidate: AdversarialValidationResult) -> AdversarialValidationResult:
+        if context_only_ids:
+            candidate.thread_dispositions = [item for item in candidate.thread_dispositions if item.thread_id not in context_only_ids]
         candidate.hosted_jobs = tuple(hosted_jobs)
         candidate.ci_review_evidence_history = tuple(ci_review_history)
         if latest_verification is not None:
@@ -5544,6 +5550,23 @@ def run_adversarial_validation(
         evidence_recovery_budget=ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET,
         closure_extension=closure_extension,
     )
+    if ordinary_reconciliation_threads:
+        prompt += "\n\n" + render_prompt(
+            "pr.ordinary_reconciliation_context",
+            threads=json.dumps(
+                [
+                    {
+                        "thread_id": thread.id,
+                        "root_comment_id": thread.comments[0].database_id,
+                        "discussion": [{"comment_id": comment.database_id, "author": comment.author_login, "body": comment.body} for comment in thread.comments],
+                    }
+                    for thread in ordinary_reconciliation_threads
+                ],
+                indent=2,
+                ensure_ascii=False,
+            ),
+            include_header=False,
+        )
     if native_recovery_continuation is not None:
         prompt = render_prompt(
             "pr.adversarial_validation_native_recovery",
@@ -5720,6 +5743,7 @@ def run_adversarial_validation(
                     refresh_ci_status=refresh_ci_status,
                     closure_input=closure_input,
                     accepted_finding_bridge=bridge,
+                    ordinary_reconciliation_threads=ordinary_reconciliation_threads,
                     _retained_reply=(prompt_digest, answer),
                 )
 

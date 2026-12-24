@@ -12,7 +12,7 @@ from typing import Callable, Optional, Sequence
 
 from .adversarial_validator import AdversarialValidationResult, UnverifiedLocalRepair, _extract_thread_dispositions
 from .backend_manager import BackendManager, run_llm_prompt
-from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger, ValidationObservation
+from .durable_repair_allowance import BlockerSettlement, GenerationLifecycleState, RepairAllowanceLedger, RepairAllowanceLedgerSnapshot, ValidationObservation
 from .local_review_repair import LocalReviewRepairRequest, LocalReviewRepairStore, local_review_repair_db_path, settle_local_review_repair_validation
 from .prompt_loader import render_prompt
 from .review_thread_validation import ClaimedReviewThread, render_claimed_review_threads_section
@@ -31,8 +31,21 @@ class VerificationCheckpoint:
     attempt: int = 0
 
 
-def _verification_response(result: AdversarialValidationResult) -> str:
-    return json.dumps({"summary": result.summary, "dispositions": [asdict(item) for item in result.thread_dispositions], "unverified": [asdict(item) for item in result.unverified_local_repairs]}, sort_keys=True)
+@dataclass(frozen=True)
+class ScopedFeedbackBinding:
+    base_sha: str
+    adoption: str
+    discussion: str
+    canonical_scope: tuple[tuple[str, str], ...]
+
+
+def _verification_response(result: AdversarialValidationResult, base_sha: str, bindings: dict[str, ScopedFeedbackBinding] | None = None) -> str:
+    payload: dict[str, object] = {"summary": result.summary, "dispositions": [asdict(item) for item in result.thread_dispositions], "unverified": [asdict(item) for item in result.unverified_local_repairs]}
+    if base_sha:
+        payload["base_sha"] = base_sha
+    if bindings:
+        payload["bindings"] = {identity: asdict(binding) for identity, binding in bindings.items()}
+    return json.dumps(payload, sort_keys=True)
 
 
 MISSING_RESULT = "completed correction has no retained result commit"
@@ -71,6 +84,11 @@ class LocalRepairVerificationStore:
                 "PRIMARY KEY (generation_id, head_sha, attempt))"
             )
 
+    def claim_closure_readback(self, identity: str) -> bool:
+        with self._connect() as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS scoped_closure_readbacks (identity TEXT PRIMARY KEY)")
+            return connection.execute("INSERT OR IGNORE INTO scoped_closure_readbacks VALUES (?)", (identity,)).rowcount == 1
+
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=30)
 
@@ -84,8 +102,8 @@ class LocalRepairVerificationStore:
             row = connection.execute("SELECT phase, response, published, publication_started, diagnostic_published, attempt FROM verifications WHERE generation_id=? AND head_sha=?", (generation_id, head_sha)).fetchone()
         return VerificationCheckpoint(str(row[0]), str(row[1]), bool(row[2]), bool(row[3]), bool(row[4]), int(row[5])) if row else VerificationCheckpoint()
 
-    def complete(self, generation_id: str, head_sha: str, result: AdversarialValidationResult) -> None:
-        payload = _verification_response(result)
+    def complete(self, generation_id: str, head_sha: str, result: AdversarialValidationResult, *, base_sha: str = "", bindings: dict[str, ScopedFeedbackBinding] | None = None) -> None:
+        payload = _verification_response(result, base_sha, bindings)
         with self._connect() as connection:
             connection.execute("UPDATE verifications SET phase='completed', response=? WHERE generation_id=? AND head_sha=?", (payload, generation_id, head_sha))
 
@@ -133,6 +151,37 @@ class LocalRepairVerificationStore:
             return cursor.rowcount == 1
 
 
+def retained_scoped_feedback(snapshot: RepairAllowanceLedgerSnapshot, head_sha: str) -> dict[str, ScopedFeedbackBinding | None]:
+    """Join the exact published checkpoint and settled root dispositions."""
+    path = local_review_repair_db_path(snapshot.repository).with_name("local_review_verifications.sqlite3")
+    store = LocalRepairVerificationStore(path) if path.is_file() else None
+    repairs = None
+    request = LocalReviewRepairRequest(snapshot.repository, snapshot.pr_number, snapshot.repository, "", head_sha, (), "")
+    verified: dict[str, ScopedFeedbackBinding | None] = {}
+    for generation in sorted(snapshot.generations, key=lambda item: item.admission_epoch):
+        if generation.owning_identity != "local-review-repair" or generation.lifecycle_state != GenerationLifecycleState.SETTLED:
+            continue
+        checkpoint = store.get(generation.generation_id, head_sha) if store is not None else VerificationCheckpoint()
+        if checkpoint.phase == "completed" and checkpoint.published:
+            bindings = json.loads(checkpoint.response).get("bindings", {})
+        else:
+            repair_path = local_review_repair_db_path(snapshot.repository)
+            if not repair_path.is_file():
+                continue
+            repairs = repairs or LocalReviewRepairStore(repair_path)
+            repair = repairs.get(request, generation.bundle_reference)
+            if repair is None or repair.result_sha != head_sha:
+                continue
+            bindings = {}
+        for item in generation.settlements:
+            if item.settlement is not BlockerSettlement.CORRECTED:
+                verified.pop(item.blocker_id, None)
+                continue
+            binding = bindings.get(item.blocker_id)
+            verified[item.blocker_id] = ScopedFeedbackBinding(binding["base_sha"], binding["adoption"], binding["discussion"], tuple(tuple(scope) for scope in binding["canonical_scope"])) if binding else None
+    return verified
+
+
 def _target_identity(repository: str, pr_number: int, target: ClaimedReviewThread) -> str:
     from .pr_processor import _review_feedback_identity
     from .util.gh_cache import ReviewThread, ReviewThreadComment
@@ -145,6 +194,8 @@ def run_pending_local_repair_verification(
     pr_number: int,
     head_sha: str,
     *,
+    base_sha: str = "",
+    bind_targets: Callable[[Sequence[ClaimedReviewThread]], dict[str, ScopedFeedbackBinding]] | None = None,
     select_threads: Callable[[], Sequence[ClaimedReviewThread]],
     linked_issue_contract: Callable[[], str],
     worktree: Callable[[], object],
@@ -224,8 +275,10 @@ def run_pending_local_repair_verification(
             if select_threads():
                 retry_claimed = verification_store.reclaim_missing_roots(generation.generation_id, head_sha, checkpoint)
                 checkpoint = VerificationCheckpoint() if retry_claimed else verification_store.get(generation.generation_id, head_sha)
+    bindings: dict[str, ScopedFeedbackBinding] = {}
     if checkpoint.phase == "completed":
         payload = json.loads(checkpoint.response)
+        base_sha = payload.get("base_sha", "")
         result.summary = payload["summary"]
         result.thread_dispositions = _extract_thread_dispositions(payload["dispositions"])
         result.unverified_local_repairs = [UnverifiedLocalRepair(**item) for item in payload["unverified"]]
@@ -249,6 +302,8 @@ def run_pending_local_repair_verification(
             targets = checked_targets()
             if not targets:
                 raise RuntimeError("pending correction roots could not be acquired")
+            if bind_targets is not None and external is None:
+                bindings = bind_targets(targets)
             if backend_manager is None:
                 from .cli_helpers import resolve_adversarial_validation_availability
 
@@ -308,14 +363,29 @@ def run_pending_local_repair_verification(
                 if disposition is None or disposition.status == "INCONCLUSIVE":
                     reason = f"{disposition.rationale}; {disposition.evidence}" if disposition else "Reviewer omitted the required disposition; this target was not verified."
                     result.unverified_local_repairs.append(UnverifiedLocalRepair(identity, target.thread_id, reason))
+        if bindings and bind_targets is not None:
+            try:
+                current = bind_targets(checked_targets())
+            except Exception:
+                current = {}
+            addressed = {item.thread_id: item for item in result.thread_dispositions if item.status == "ADDRESSED"}
+            stable = {}
+            for target in targets:
+                identity = _target_identity(repository, pr_number, target)
+                binding = bindings.get(identity)
+                disposition = addressed.get(target.thread_id)
+                if binding is None or current.get(identity) != binding or disposition is None:
+                    continue
+                stable[identity] = binding
+            bindings = stable
         result.summary = f"Verification limited to {len(pending)} pending local correction target(s): {len(result.thread_dispositions)} disposition(s) returned, {len(result.unverified_local_repairs)} target(s) NOT verified. No full PR validation was performed."
         if external:
             result.summary += f" External correction evidence request {external.request.request_id}, workflow run {external.request.run_id}."
         if checkpoint.attempt:
             result.summary += f" Explicit verification retry: {checkpoint.attempt}. Earlier failed reports are retained."
-        verification_store.complete(generation.generation_id, head_sha, result)
+        verification_store.complete(generation.generation_id, head_sha, result, base_sha=base_sha, bindings=bindings)
     if not checkpoint.published:
-        expected_response = _verification_response(result)
+        expected_response = checkpoint.response or _verification_response(result, base_sha, bindings)
         require_current_binding()
         may_send = verification_store.reserve_publication(generation.generation_id, head_sha, expected_response)
         if not publish(result, may_send, require_current_binding):
@@ -324,6 +394,7 @@ def run_pending_local_repair_verification(
             raise RuntimeError("verification report changed before publication confirmation")
     if head_is_current is not None and not head_is_current():
         raise RuntimeError("PR head changed before verification settlement; the pinned report is retained without settling pending corrections")
+    target_label = f"{head_sha} against {base_sha}" if base_sha else head_sha
     observations = []
     # Recover identities from the same authoritative roots, preserving covered scope.
     if result.thread_dispositions:
@@ -331,7 +402,7 @@ def run_pending_local_repair_verification(
             identity = _target_identity(repository, pr_number, target)
             disposition = next((item for item in result.thread_dispositions if item.thread_id == target.thread_id), None)
             if disposition and disposition.status in {"ADDRESSED", "STILL_VALID"}:
-                observations.append(ValidationObservation(identity, disposition.status == "STILL_VALID", validation_seq=time.time_ns(), evidence=f"scoped independent verification at {head_sha}: {disposition.evidence}"))
+                observations.append(ValidationObservation(identity, disposition.status == "STILL_VALID", validation_seq=time.time_ns(), evidence=f"scoped independent verification at {target_label}: {disposition.evidence}"))
     require_current_binding()
     settle_local_review_repair_validation(repository, pr_number, head_sha, tuple(observations), ledger=ledger, store=repair_store, expected_generation_id=generation.generation_id, external_request_id=result.external_correction_request_id, external_source=source)
     return result

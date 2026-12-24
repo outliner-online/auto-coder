@@ -50,12 +50,18 @@ class LocalReviewRepairRequest:
     recovered_origin: str = ""
     base_ref: str = ""
     base_sha: str = ""
+    scoped_input: str = ""
+    scoped_base_sha: str = ""
+    scoped_contract: str = ""
+    scoped_discussions: tuple[tuple[str, str], ...] = ()
 
     @property
     def attempt_id(self) -> str:
         material = "\n".join((self.repository, str(self.pr_number), self.head_sha, *sorted(self.feedback_identities)))
         if self.adopted_specification_id:
             material += "\nAdoption: " + self.adopted_specification_id
+        if self.scoped_input:
+            material += "\nScoped input: " + self.scoped_input
         return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -212,10 +218,14 @@ class LocalRepairAllowanceAuthority:
 def admit_local_repair_allowance(
     request: LocalReviewRepairRequest,
     ledger: Optional[RepairAllowanceLedger] = None,
+    *,
+    observed_epoch: Optional[int] = None,
 ) -> tuple[Optional[LocalRepairAllowanceAuthority], str]:
     """Acquire or recover the production corrective-generation authority."""
     ledger = ledger or RepairAllowanceLedger()
     snapshot = ledger.initialize_namespace("https://api.github.com", request.repository, request.pr_number)
+    if observed_epoch is not None and snapshot.epoch != observed_epoch:
+        return None, "Local repair allowance changed during scope evaluation"
     outstanding = snapshot.get_outstanding_generation()
     if outstanding is not None:
         if outstanding.owning_identity == "local-review-repair":
