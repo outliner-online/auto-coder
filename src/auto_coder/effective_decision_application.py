@@ -882,7 +882,7 @@ def classify_repair_handoff(result: Sequence[str]) -> tuple[str, str]:
     declared = str(getattr(result, "wait_reason", ""))
     if declared == WAIT_ASSOCIATION_EVIDENCE and getattr(result, "diagnostic_reason", "") in {"resolved_root_authority_not_sent", "incomplete_generation_coverage"}:
         return HANDOFF_WAITING, declared
-    if declared in {WAIT_ROUTE_UNAVAILABLE, WAIT_QUOTA, WAIT_INDETERMINATE, WAIT_ALLOWANCE_EXHAUSTED}:
+    if declared in {WAIT_ROUTE_UNAVAILABLE, WAIT_QUOTA, WAIT_INDETERMINATE, WAIT_ALLOWANCE_EXHAUSTED, WAIT_RECONCILIATION}:
         return HANDOFF_WAITING, declared
     if getattr(result, "quota_deferred", False) or ("until" in text and "deferred claude" in text):
         return HANDOFF_WAITING, WAIT_QUOTA

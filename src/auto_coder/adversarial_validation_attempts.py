@@ -92,6 +92,10 @@ class RegisteredAttempt:
     status: str = ""
 
 
+class ScopedReconciliationAlreadyStarted(RuntimeError):
+    """An ordinary review already owns this exact scoped reconciliation input."""
+
+
 class AdversarialValidationAttemptRepository:
     """Allocate attempts atomically and update only the identified attempt."""
 
@@ -176,7 +180,7 @@ class AdversarialValidationAttemptRepository:
         state["next_sequence"] = next_sequence + 1
         return attempt
 
-    def start(self, pr_number: int, head_sha: str, *, require_unattempted: bool = False) -> AdversarialValidationAttempt:
+    def start(self, pr_number: int, head_sha: str, *, require_unattempted: bool = False, scoped_reconciliation: str = "") -> AdversarialValidationAttempt:
         # Starting an attempt participates in the same transition fence as
         # review-thread mutation/publication. Once an attempt has established
         # authority, a newer start cannot appear midway through those effects.
@@ -188,7 +192,13 @@ class AdversarialValidationAttemptRepository:
                     assert isinstance(attempts, list)
                     if any(isinstance(item, dict) and item.get("pr_number") == pr_number and item.get("head_sha") == head_sha for item in attempts):
                         raise RuntimeError("CI recovery cannot repeat an attempted independent review")
+                attempts = state["attempts"]
+                assert isinstance(attempts, list)
+                if scoped_reconciliation and any(item.get("pr_number") == pr_number and item.get("scoped_reconciliation") == scoped_reconciliation for item in attempts if isinstance(item, dict)):
+                    raise ScopedReconciliationAlreadyStarted()
                 attempt = self._allocate_locked(state, pr_number, head_sha)
+                if scoped_reconciliation:
+                    attempts[-1]["scoped_reconciliation"] = scoped_reconciliation
                 self._write(state)
                 return attempt
 

@@ -425,14 +425,14 @@ _pr_review_designated: ContextVar[bool] = ContextVar("auto_coder_pr_review_desig
 
 
 @contextmanager
-def bind_pr_review_designation() -> Iterator[None]:
+def bind_pr_review_designation(*, editable: bool = True) -> Iterator[None]:
     """Keep editable PR review verification focused on the review's own scope.
 
-    This per-context bootstrap policy skips only the automatic unscoped baseline
-    in a fresh local clone. It grants no admission or publication authority and
-    does not prevent the reviewer from running relevant focused checks.
+    The editable designation skips the automatic unscoped baseline in a
+    fresh local clone. A read-only review can explicitly clear the designation
+    for its invocation. Neither mode grants admission or publication authority.
     """
-    token = _pr_review_designated.set(True)
+    token = _pr_review_designated.set(editable)
     try:
         yield
     finally:

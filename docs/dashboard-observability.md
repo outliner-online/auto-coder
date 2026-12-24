@@ -3699,9 +3699,18 @@ produces `COMPLETED` and `local_phase=validation_complete`. Both defer PR
 processing and never imply a full validation PASS or merge approval. Publication
 and settlement failures emit `FAILED` with the retained phase and reason. A head
 refresh emits `DEFERRED` with `effect=local-validation-head-refresh`.
-Confirmed addressed-thread closure uses `pr.review-thread-closure` with confirmed
-and unfinished counts and the scoped effect. The generic detail table displays
-these facts without a schema or renderer change.
+Scoped closure uses `pr.review-thread-closure` with confirmed and unfinished
+counts, the scoped effect, and the thread ID, phase, and reason for each unfinished
+closure. When ordinary correction admission encounters only already verified
+feedback at the current target, `pr.repair-delegation` reports `DEFERRED` with
+`local_phase=verified_scope` and a reason explaining that independent review and
+outstanding closure still apply. A bounded `scoped-local-closure-readback` event
+records native receipt observations without claiming canonical acceptance. An
+eligible independent attempt records `scoped-local-reconciliation` with its
+attempt ID. The repair-delegation stage reports a specific authority refusal when
+the remaining verified ordinary roots lack a matching canonical scope or
+configured reviewer identity. The generic detail table displays these facts and the explicit-target
+Reason reflects the deferral.
 
 Exact ordinary roots owned by the pending generation, including human comments,
 now enter this scoped lane without acquiring automatic thread-closure authority.
@@ -3726,6 +3735,16 @@ human roots through this same collector and mounted view.
 `test_missing_roots_before_backend_entry_can_resume_at_same_head` verifies
 same-head recovery and separate diagnostic/report publication;
 `test_missing_root_recovery_claim_has_only_one_owner` verifies atomic readmission.
+`tests/test_local_review_validation.py::test_ordinary_repair_after_scoped_verification`
+drives ordinary processing through confirmed scoped publication and unfinished
+canonical closure, then checks persisted allowance, durable job admission, and
+both production trace stages on repeated evaluation. It also exercises new
+feedback, a still-valid finding, changed head, base, contract or discussion,
+compound roots, authenticated ordinary roots and refused controls, uncertainty,
+and bounded continuation after the incident's older head-only settlement.
+A root added after a published error admits one new evaluation. The trusted
+ordinary-root case observes the actual read-only review input while leaving
+the existing stage fields, canonical closure, and merge gate in place.
 The existing local repair tests retain exact-root authentication, admission, and
 causal settlement coverage. Run `bash scripts/test.sh
 tests/test_local_review_validation.py tests/test_local_review_repair.py

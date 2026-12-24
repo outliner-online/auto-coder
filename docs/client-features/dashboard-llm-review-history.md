@@ -269,6 +269,15 @@ pending repair generation, while preserving their ordinary GitHub merge gate.
 Empty-root failures recorded before reviewer entry can recover on the same head;
 the existing repair-delegation event shows the resulting dispositions and pending
 reasons. The explicit-target Reason and action list expose those reasons as well.
+When settled scoped verification covers all requested local feedback at the
+current target, the ordinary repair-delegation trace shows a deferred
+`verified_scope` phase and the explicit-target Reason keeps independent review
+and outstanding closure visible. Scoped closure records confirmed and unfinished
+counts and the phase and reason for each unfinished thread in the detail view.
+Head-only history without a full authority binding can lead to a bounded
+native closure readback or an eligible ordinary independent review. These use
+`scoped-local-closure-readback` and `scoped-local-reconciliation` in the existing
+stage details.
 
 Accepted-finding adjudication of a shared historical review root uses Strong
 source aliases, and historical roots with the declared oracle-gap fields retain

@@ -83,12 +83,37 @@ A completed allowance generation is never reused as delivery authority for a
 new attempt. Its pending-revalidation state instead sends ordinary PR processing
 through independent verification of only its unsettled covered roots, even when
 unresolved threads would otherwise stop that pass. After confirmed review publication, exact-current-head dispositions
-settle only the original covered root identities: `ADDRESSED` clears that blocker
-and `STILL_VALID` charges one failed generation. Missing or inconclusive
+settle only the original covered root identities. `ADDRESSED` records a corrected
+feedback identity and `STILL_VALID` charges one failed generation. Missing or inconclusive
 observations retain the outstanding generation. Validation must examine the
 published correction or a descendant; unrelated heads cannot settle it. A later
-repair then receives a fresh allowance generation. An unfinished generation for a
-different attempt cannot authorize a new invocation.
+repair for remaining actionable feedback can receive a fresh allowance generation.
+An unfinished generation for a different attempt cannot authorize a new invocation.
+
+Ordinary correction admission checks a settled root against its exact published
+scoped checkpoint. The controller binds the examined head and authoritative
+base, contract, substantive discussion digest and canonical scope at
+verification. The contract identity uses the adoption for managed PRs and
+the explicit Objectives and Requirements of verified linked Issues for
+unmanaged PRs. Issue metadata and background context do not change that
+identity. A stable root ID by itself supplies only a lookup key. Changes
+to the base, contract, discussion or canonical scope can require fresh work.
+Mixed canonical requests omit previously verified scope before rendering the
+bundle, including when a genuinely new blocker shares the same native root.
+A queued correction with a changed scoped input rechecks the captured base,
+contract and discussion at provider entry.
+
+Older head-only settlements are preserved. Without independent evidence of
+their full binding, ordinary processing holds repeated correction and uses
+bounded native closure readback. A review-eligible PR can proceed through the
+ordinary independent review path once per authorized root set and material
+contract, including across restart. A new authorized finding can trigger a new
+evaluation after a prior error. Verified ordinary roots from configured
+reviewers can advance to independent review when their canonical scope still
+matches. The read-only reviewer receives the exact native root and discussion
+as context. Those roots stay outside claimed-addressed dispositions and
+remain ordinary blockers unless the existing closure authority is established. A scoped report supplies neither a full review
+verdict nor an approval.
 
 An allowance-delivery failure before entering the backend leaves the local claim
 `not_started`, with `executed=False`, so a later pass can retry. Exceptions after
