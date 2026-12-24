@@ -238,6 +238,7 @@ from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
     from .cloud_pr_followup import PendingCorrection
+    from .local_job_handoff import RetainedPRRepairClaim
     from .managed_implementation_contract import ManagedImplementationContract
     from .ordinary_pair_admission import OrdinaryPreparedClaim
 
@@ -2935,6 +2936,8 @@ def _offer_selected_local_pr_repair(
             provenance = ci_evidence(repo_name, ci_authority.head_sha, failed)
         except ValueError as exc:
             return PRRepairResult(RepairDisposition.DEFERRED, reason=str(exc))
+        if publication.controller_ci_author:
+            provenance["controller_ci_author"] = publication.controller_ci_author
     # Observation cycle IDs identify one read, not one repair operation. Stable
     # workflow execution identities make independently repeated current-head
     # reads replay the same durable envelope across controller restarts.
@@ -3013,10 +3016,12 @@ def _offer_selected_local_pr_repair(
         explicit_local_checkout=explicit_local_checkout,
     )
 
-    try:
-        controller_identity = github_client.get_authenticated_controller_identity(repo_name)
-    except Exception:
-        controller_identity = None
+    controller_identity = None
+    if not (publication and publication.controller_ci_author):
+        try:
+            controller_identity = github_client.get_authenticated_controller_identity(repo_name)
+        except Exception:
+            pass
 
     def owner_allowed(_request: LocalPRRepairOffer, final_metadata: Dict[str, Any]) -> bool:
         # Re-evaluate the selected origin on the same strict metadata read used
@@ -3025,7 +3030,8 @@ def _offer_selected_local_pr_repair(
         if kind is RepairKind.CI_FAILURE:
             if _select_recovered_review_repair_route(repo_name, {"number": _request.pr_number, **final_metadata}, github_client, None, ci=True) != publication:
                 return False
-            local_route = explicit_local_checkout or _is_local_llm_pr(final_metadata, controller_identity) or _has_dependabot_repair_participation(repo_name, final_metadata)
+            # Equality includes the Controller author verified on this final read.
+            local_route = bool(publication and publication.controller_ci_author) or explicit_local_checkout or _is_local_llm_pr(final_metadata, controller_identity) or _has_dependabot_repair_participation(repo_name, final_metadata)
         else:
             local_route = explicit_local_checkout or _has_dependabot_repair_participation(repo_name, final_metadata) or not (_is_codex_or_claude_pr(final_metadata) or _is_dependabot_pr(final_metadata, controller_identity))
         if not local_route:
@@ -3234,6 +3240,7 @@ class ReviewRepairRouteDecision:
     # A proven prior publication never makes the current head executable.
     verification_source_job: str = ""
     pending_correction: Optional["PendingCorrection"] = None
+    controller_ci_author: Optional[tuple[str, int]] = None
 
     @property
     def synchronous(self) -> bool:
@@ -4327,9 +4334,7 @@ def _record_pr_attribution(repo_name: str, pr_data: Dict[str, Any], github_clien
         if recovered_origin:
             if recovered_origin.startswith("controller-publication:"):
                 login = (get_pr_author_login(pr_data) or "").casefold()
-                user = pr_data.get("user")
-                native_bot = isinstance(user, dict) and (str(user.get("login") or "").casefold().endswith("[bot]") or user.get("type") == "Bot")
-                if login.endswith("[bot]") or native_bot:
+                if _has_native_or_reported_bot_author(pr_data, login):
                     controller = github_client.get_authenticated_controller_identity(repo_name) if github_client is not None and not _is_dependency_bot_login(login) else None
                     if not _matches_native_controller_author(pr_data, controller):
                         raise ValueError("Cloud publication bot author does not match the authenticated Controller")
@@ -4773,6 +4778,11 @@ def _has_candidate_authority(repo_name: str, pr_data: dict, github_client: Any) 
 def _is_dependency_bot_login(login: str) -> bool:
     """Identify dependency services that cannot use the controller exception."""
     return "dependabot" in login or "renovate" in login
+
+
+def _has_native_or_reported_bot_author(pr_data: dict, login: str) -> bool:
+    user = pr_data.get("user")
+    return login.endswith("[bot]") or (isinstance(user, dict) and (str(user.get("login") or "").casefold().endswith("[bot]") or user.get("type") == "Bot"))
 
 
 def _matches_native_controller_author(pr_data: dict, identity: Any) -> bool:
@@ -11237,17 +11247,19 @@ def _handle_pr_merge(
         already_on_pr_branch = (current_branch == pr_branch_name) and (current_branch != "")
 
         # Step 5: Skip to process PR if it is dependabot PR
-        try:
-            controller_identity = github_client.get_authenticated_controller_identity(repo_name)
-        except Exception:
-            controller_identity = None
-        if _is_dependabot_pr(pr_data, controller_identity) and not _has_dependabot_repair_participation(repo_name, pr_data):
+        controller_identity = None
+        if not publication.controller_ci_author:
+            try:
+                controller_identity = github_client.get_authenticated_controller_identity(repo_name)
+            except Exception:
+                pass
+        if not publication.controller_ci_author and _is_dependabot_pr(pr_data, controller_identity) and not _has_dependabot_repair_participation(repo_name, pr_data):
             actions.append(f"PR #{pr_number} is a dependabot PR, skipping fixes")
             _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.SKIPPED, {"effect": "ci-failure-repair", "reason": "dependabot PR"})
             return actions
 
         # Step 6: Only PRs created by local LLM execution (or explicit local checkout) are fixed by local LLM
-        if not _is_local_llm_pr(pr_data, controller_identity) and not already_on_pr_branch and not _has_dependabot_repair_participation(repo_name, pr_data):
+        if not publication.controller_ci_author and not _is_local_llm_pr(pr_data, controller_identity) and not already_on_pr_branch and not _has_dependabot_repair_participation(repo_name, pr_data):
             actions.append(f"PR #{pr_number} was not created by local LLM, skipping local LLM fixes")
             _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.SKIPPED, {"effect": "ci-failure-repair", "reason": "not created by local LLM"})
             return actions
@@ -12987,9 +12999,18 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             raise ValueError("identified synchronous publication lacks controller or operator receipts")
         if operator and (ci or (evidence and any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS))):
             return cloud
+        controller_ci_author = None
         if ci:
             evidence = _read_review_repair_routing_metadata(repo_name, int(pr_data["number"]), pr_data, github_client)
             if ordinary and evidence:
+                login = (get_pr_author_login(pr_data) or "").casefold()
+                if _has_native_or_reported_bot_author(pr_data, login):
+                    if evidence.head_sha != (pr_data.get("head") or {}).get("sha"):
+                        raise ValueError("Controller Cloud CI observation is stale")
+                    controller = github_client.get_authenticated_controller_identity(repo_name) if not _is_dependency_bot_login(login) else None
+                    if not _matches_native_controller_author(pr_data, controller):
+                        raise ValueError("Cloud publication bot author does not match the authenticated Controller")
+                    controller_ci_author = (login, pr_data["user"]["id"])
                 pr_data = {**pr_data, "head": {**pr_data["head"], "sha": evidence.head_sha}}
         from .cloud_pr_followup import ControllerHistoryBoundary, publication_origin
 
@@ -13034,7 +13055,7 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             raise ValueError("exact recovered base is unavailable")
         if boundary is not None:
             return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, str(boundary), evidence, base_ref=base["ref"], base_sha=base["sha"], defer_correction=True, verification_source_job=record.job_id)
-        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS, "authenticated recovered synchronous correction", evidence, origin, record.backend_name, base["ref"], base["sha"])
+        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS, "authenticated recovered synchronous correction", evidence, origin, record.backend_name, base["ref"], base["sha"], controller_ci_author=controller_ci_author)
     except Exception as exc:
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"recovered synchronous authority is unavailable: {exc}", evidence, defer_correction=ordinary, pending_correction=exc.intent if ordinary and not ci and isinstance(exc, UnconfirmedCorrection) else None)
 
@@ -16763,10 +16784,18 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
         from .managed_implementation_contract import ManagedImplementationContracts
 
         cloud_ci_resolution = None
+        controller_ci_authority = None
         if isinstance(job, LocalJobRecord) and follows_pr_head(job):
             contract, pr_data = ManagedImplementationContracts(github_client).cloud_ci_input(job.repository, job.target_number, job.adopted_specification_id)
             cloud_ci_resolution = IssueOracleResolution(managed_contract=contract)
+            actor_type = _native_cloud_ci_actor_type(pr_data)
+            if actor_type == "Bot":
+                controller_ci_authority = _controller_cloud_ci_entry_check(job, prepared.authority, github_client, payload, captured)
+            elif actor_type != "User" or "controller_ci_author" in captured or not (payload.get("explicit_local_checkout") is True or _is_local_llm_pr(pr_data)):
+                return None
         else:
+            if "controller_ci_author" in captured:
+                return None
             pr_data = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
         pr_data = dict(pr_data)
         pr_data["_dependabot_compatibility_repair"] = captured.get("dependabot_compatibility_repair") is True
@@ -16810,7 +16839,46 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
     request = LocalCIRepairRequest(job.repository, job.target_number, prepared.authority.head_sha, prepared.authority.head_ref, True, tuple(failed_checks), config, github_client)
     initial_reads = contextlib.ExitStack()
     ports = _local_ci_correction_ports(job.repository, pr_data, config, github_client=github_client, adopted_specification_id=job.adopted_specification_id, initial_reads=initial_reads, cloud_ci_resolution=cloud_ci_resolution, captured_manager=manager, workspace_root=prepared.workspace)
-    return DurableCICorrection(request, diagnostics, failed_tests, ports, extract_all_failed_tests, execution_context, initial_reads)
+    return DurableCICorrection(request, diagnostics, failed_tests, ports, extract_all_failed_tests, execution_context, initial_reads, controller_ci_authority)
+
+
+def _native_cloud_ci_actor_type(metadata: Mapping[str, object]) -> str | None:
+    """Classify the native REST actor before selecting a Cloud CI entry policy."""
+    user = metadata.get("user")
+    if not isinstance(user, dict):
+        return None
+    login, account_id, kind = user.get("login"), user.get("id"), user.get("type")
+    if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\[bot\])?", login, re.ASCII | re.IGNORECASE) or not is_same_github_login(login, get_pr_author_login(metadata)) or type(account_id) is not int or account_id <= 0 or _is_dependency_bot_login(login.casefold()):
+        return None
+    if kind == "Bot":
+        return "Bot"
+    if kind == "User" and not login.casefold().endswith("[bot]"):
+        return "User"
+    return None
+
+
+def _controller_cloud_ci_entry_check(job: "LocalJobRecord", retained: "RetainedPRRepairClaim", github_client: GitHubClient, payload: Mapping[str, object], captured: Mapping[str, object]) -> Callable[[], bool]:
+    """Re-prove the coordinator's Controller route on an exact runner observation."""
+    from .pr_automation_guard import assess_pr_automation
+
+    def allowed() -> bool:
+        metadata = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
+        head, base = metadata["head"], metadata["base"]
+        if (
+            _native_cloud_ci_actor_type(metadata) != "Bot"
+            or (metadata["number"], metadata["state"]) != (job.target_number, "open")
+            or metadata.get("merged")
+            or metadata.get("merged_at")
+            or (head["repo"]["full_name"], head["ref"], head["sha"]) != (retained.head_repository, retained.head_ref, retained.head_sha)
+            or (base["repo"]["full_name"], base["ref"], base["sha"]) != (retained.base_repository, retained.base_ref, retained.base_identity)
+            or captured["ci_tested_sha"] != retained.head_sha
+            or not assess_pr_automation(github_client, job.repository, job.target_number).allowed
+        ):
+            return False
+        route = _select_recovered_review_repair_route(job.repository, metadata, github_client, None, ci=True)
+        return route.controller_ci_author is not None and ("controller_ci_author" not in captured or captured["controller_ci_author"] == list(route.controller_ci_author)) and (route.recovered_origin, route.backend_name) == (payload["recovered_origin"], job.backend_name)
+
+    return allowed
 
 
 def _submit_ci_repair_candidate(repo_name: str, pr_number: int) -> CIRepairSubmission:

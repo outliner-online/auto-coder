@@ -34,6 +34,7 @@ class DurableCICorrection:
     extract_failed_tests: Callable[[str], list[str]]
     execution_context: Callable[[], AbstractContextManager[object]] = nullcontext
     initial_reads: ExitStack = field(default_factory=ExitStack)
+    controller_ci_authority: Callable[[], bool] | None = None
 
     @contextmanager
     def entry_reads(self) -> Iterator[None]:
@@ -102,6 +103,7 @@ class LocalCIRepairJobAdapter:
         if correction is None or github is None or correction.request.expected_head != retained.head_sha:
             raise LocalJobProviderEntryRefused("captured backend or correction inputs are unavailable")
 
+        controller_authority = correction.controller_ci_authority
         if cloud_ci:
             # Native failure evidence belongs to the tested revision, even
             # when the verified branch advanced before workspace preparation.
@@ -112,12 +114,20 @@ class LocalCIRepairJobAdapter:
                     raise ValueError("Captured CI evidence changed")
             except (KeyError, ValueError, TypeError) as exc:
                 raise LocalJobProviderEntryRefused("Captured CI evidence is missing or inconsistent") from exc
+        if cloud_ci and controller_authority is None:
             authority_context: AbstractContextManager[CIRepairAuthority | None] = nullcontext(None)
         else:
             authority_context = self._ports.authority(github, job.repository, job.target_number, retained.head_sha)
         with authority_context as authority, correction.entry_reads():
             if authority is not None and (not authority.allowed or authority.failure_identities != retained.failed_check_identities):
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
+            if controller_authority is not None:
+                try:
+                    allowed = controller_authority()
+                except Exception as exc:
+                    raise LocalJobProviderEntryRefused(f"Controller Cloud CI route unavailable: {exc}") from exc
+                if not allowed:
+                    raise LocalJobProviderEntryRefused("Controller Cloud CI route changed before entry")
             if not cloud_ci:
                 try:
                     ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
@@ -142,7 +152,7 @@ class LocalCIRepairJobAdapter:
             def recheck(current: LocalJobRecord) -> bool:
                 if cloud_ci:
                     # The native claim checks local publication ownership and thread history.
-                    return current == observed_job and self._store.get_pr_repair_claim(current.job_id) == retained
+                    return current == observed_job and self._store.get_pr_repair_claim(current.job_id) == retained and (controller_authority is None or controller_authority())
                 live = github.get_pull_request_metadata_strict(current.repository, current.target_number)  # type: ignore[attr-defined]
                 return live == metadata and self._ports.local_route(current, live)
 

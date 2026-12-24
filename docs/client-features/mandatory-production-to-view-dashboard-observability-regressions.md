@@ -506,3 +506,11 @@ Check the operator result for `provider_not_started` on a confirmed hosted
 launch refusal or `provider_unknown` when the provider effect is unresolved.
 The failed completion stage describes the operator invocation.
 Do not interpret missing Cloud thread evidence as permission to resend.
+
+The Controller Cloud failed-CI replay for #3461 covers the ordinary native
+metadata refresh and final durable offer. The existing repair-delegation
+stage reports the admitted job ID before provider entry. A refused final
+offer reports deferred admission in the same stage. Runner authorization
+refusals, including a legacy offer with unknown native actor information,
+use the existing job checkpoint and leave the provider command unstarted. See the runnable replay
+in the [dashboard observability inventory](../dashboard-observability.md).
