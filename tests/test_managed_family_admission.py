@@ -95,7 +95,7 @@ class Scenario:
         return managed_family_gate(self.github, PRODUCT, n)
 
 
-def test_fork_join_uses_own_adoption_and_verified_delivery_independent_of_cleanup(tmp_path, monkeypatch):
+def test_fork_join_requires_own_adoption_and_current_prerequisite_closure(tmp_path, monkeypatch):
     s = Scenario(tmp_path, monkeypatch)
     unrelated = FamilyNative(PAIR, 88)
     s.github.issues.update(unrelated.issues)
@@ -105,7 +105,8 @@ def test_fork_join_uses_own_adoption_and_verified_delivery_independent_of_cleanu
     s.adopt((13,))
     s.github.issues[11].update(state="closed", state_reason="completed")
     s.github.issues[12].update(state="closed", state_reason="not_planned")
-    assert s.gate(13).status == "waiting"
+    assert s.gate(13).eligible
+    assert not complete_managed_family(s.github, PRODUCT, 10)[0] and not s.sends
     s.adopt((11, 12))
     assert not s.gate(11).eligible and not s.gate(12).eligible
     s.github.issues[11]["state"] = s.github.issues[12]["state"] = "open"
@@ -114,6 +115,8 @@ def test_fork_join_uses_own_adoption_and_verified_delivery_independent_of_cleanu
     s.deliver(11, "pr")
     assert not s.gate(13).eligible
     s.deliver(12)
+    assert s.gate(13).status == "waiting"
+    s.github.issues[11]["state"] = s.github.issues[12]["state"] = "closed"
     assert s.gate(13).eligible and not CleanupStore(s.work).by_work(PRODUCT, 11)
     s.github.offline.add(11)
     assert s.gate(13).status == "deferred"
@@ -126,8 +129,7 @@ def test_new_specification_amendment_authorizes_only_current_contract(tmp_path, 
     s = Scenario(tmp_path, monkeypatch)
     first = s.adopt((13,))
     s.adopt((11, 12))
-    s.deliver(11)
-    s.deliver(12)
+    s.github.issues[11]["state"] = s.github.issues[12]["state"] = "closed"
     original = s.gate(13)
     assert original.eligible
     from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
@@ -187,10 +189,9 @@ def test_strict_gate_on_recovery_and_normal_worker_uses_real_slot_and_suppresses
         run(n)
     assert sorted(calls) == [11, 12]
     assert engine._authorize_issue_dispatch(PRODUCT, 11, s.github.issues[11])["id"] == 10011
-    with pytest.raises(ManagedContractUnavailable, match="family"):
+    with pytest.raises(ManagedContractUnavailable, match="No active controller ownership"):
         ManagedImplementationContracts(s.github).resolve_attempt(PRODUCT, 13, "force", incarnation="stale")
-    s.deliver(11, "pr")
-    s.deliver(12)
+    s.github.issues[11]["state"] = s.github.issues[12]["state"] = "closed"
     run(13)
     assert sorted(calls) == [11, 12, 13]
 
@@ -269,6 +270,7 @@ def test_retained_terminal_member_supplies_positive_receipt_across_family_revisi
     s.plan = s.authority.submit(PRODUCT, 10, "revision", pair=PAIR, expected_plan_id=original.plan_id, groups=((11,), (12,), (13,)))
     assert original != s.plan and not s.gate(13).eligible
     s.adopt((13,))
+    s.github.issues[11]["state"] = s.github.issues[12]["state"] = "closed"
     assert s.gate(13).eligible
     s.deliver(13)
     for n in (11, 12, 13):
@@ -276,15 +278,16 @@ def test_retained_terminal_member_supplies_positive_receipt_across_family_revisi
     assert complete_managed_family(s.github, PRODUCT, 10)[0]
 
 
-def test_cancellation_or_manual_native_completion_cannot_settle_parent_or_prerequisites(tmp_path, monkeypatch):
+def test_closed_cancelled_prerequisite_allows_start_but_cannot_settle_parent(tmp_path, monkeypatch):
     s = Scenario(tmp_path, monkeypatch)
     s.adopt((11, 12))
     s.adopt((13,))
     s.deliver(11)
     s.work.cancel(PRODUCT, 12, "cancel", "Withdraw child", pair=PAIR, native_id=s.plan.member(12).native_id)
     s.github.issues[12].update(state="closed", state_reason="completed")
+    s.github.issues[11]["state"] = "closed"
+    assert s.gate(13).eligible
     s.github.issues[10].update(state="closed", state_reason="completed")
-    assert not s.gate(13).eligible
     assert not complete_managed_family(s.github, PRODUCT, 10)[0] and not s.sends
 
 
@@ -368,3 +371,35 @@ def test_superseded_lane_claim_cannot_dispatch_the_new_adoption(tmp_path, monkey
     [fresh] = engine.pump_issue_implementation_lane(PRODUCT, max_items=1, managed_members={11})
     assert (fresh.target_number, fresh.generation, fresh.status) == (11, current.generation, "owned")
     assert handoffs == [current.adoption_id]
+
+
+@pytest.mark.parametrize("fault, status", [("missing", "deferred"), ("unknown", "deferred"), ("unqualified", "deferred"), ("pr", "blocked"), ("id", "blocked"), ("number", "blocked"), ("repository", "blocked")])
+def test_registered_dispatch_rejects_untrusted_closed_prerequisite(tmp_path, monkeypatch, fault, status):
+    from auto_coder.managed_family_admission import registered_issue_gate
+
+    s = Scenario(tmp_path, monkeypatch)
+    s.adopt((13,))
+    for n in (11, 12):
+        s.github.issues[n].update(state="closed", state_reason="not_planned")
+
+    def gate():
+        return registered_issue_gate(s.github, PRODUCT, 13, check_open=True, check_dependencies=True)
+
+    assert gate().eligible
+    row = s.github.issues[11]
+    if fault == "missing":
+        s.github.offline.add(11)
+    elif fault == "unknown":
+        del row["state"]
+    elif fault == "unqualified":
+        del row["url"]
+    elif fault == "pr":
+        row["pull_request"] = {}
+    elif fault == "id":
+        row["id"] += 100
+    elif fault == "number":
+        s.github.issues[11] = dict(s.github.issues[12])
+    else:
+        row["repository_url"] = "https://api.github.com/repos/other/project"
+    assert gate().status == status
+    assert all(s.work.work(PRODUCT, n).terminal is None for n in (11, 12, 13))

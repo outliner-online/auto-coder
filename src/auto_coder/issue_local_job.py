@@ -41,6 +41,7 @@ class IssueJobAuthorizationPorts:
     author_allowed: Callable[[Any], bool]
     authorize_dispatch: Callable[[str, int, Any], Optional[Any]]
     implementation_generation: Callable[[str, Any, Any], str]
+    retained_generation: Callable[[str, int, Any], str] | None = None
 
 
 def issue_job_authorization_ports(controller: object) -> IssueJobAuthorizationPorts:
@@ -52,6 +53,7 @@ def issue_job_authorization_ports(controller: object) -> IssueJobAuthorizationPo
         author_allowed=getattr(controller, "_is_issue_author_allowed"),
         authorize_dispatch=getattr(controller, "_authorize_issue_dispatch"),
         implementation_generation=getattr(controller, "_compute_implementation_generation"),
+        retained_generation=getattr(controller, "_retained_issue_generation", None),
     )
 
 
@@ -78,6 +80,9 @@ class IssueLocalJobAdapter:
         self._start_notifier.recover(repository, job_ids)
 
     def authorize_provider_entry(self, job: LocalJobRecord) -> bool:
+        return self._authorize_job(job, for_start=True)
+
+    def _authorize_job(self, job: LocalJobRecord, *, for_start: bool) -> bool:
         if job.repository != self._repository:
             return False
         if not job.implementation_target_branch:
@@ -132,10 +137,13 @@ class IssueLocalJobAdapter:
             snapshot = self._ports.github.get_issue_dispatch_snapshot_strict(job.repository, job.target_number)
             if not isinstance(snapshot, Mapping) or not self._ports.author_allowed(snapshot):
                 return False
-            authorized = self._ports.authorize_dispatch(job.repository, job.target_number, snapshot)
-            if authorized is None:
-                return False
-            current_generation = self._ports.implementation_generation(job.repository, authorized, None)
+            if not for_start and self._ports.retained_generation is not None:
+                current_generation = self._ports.retained_generation(job.repository, job.target_number, snapshot)
+            else:
+                authorized = self._ports.authorize_dispatch(job.repository, job.target_number, snapshot)
+                if authorized is None:
+                    return False
+                current_generation = self._ports.implementation_generation(job.repository, authorized, None)
             if self._slots.implementation_generation(owner) != current_generation:
                 return False
         except Exception:
@@ -163,7 +171,9 @@ class IssueLocalJobAdapter:
 
     def authorize_recovery(self, job: LocalJobRecord) -> bool:
         """Revalidate the same accepted attempt without fresh admission."""
-        return self.authorize_provider_entry(job)
+        if self._ports.retained_generation is None:
+            return self.authorize_provider_entry(job)
+        return job.provider_entered and self._authorize_job(job, for_start=False)
 
     def recover_continuation(
         self,
@@ -246,7 +256,7 @@ class IssueLocalJobAdapter:
         prompt = render_prompt("issue.local_resume", task_prompt=self._workspace_prompt(job))
         with bind_existing_local_workspace(Path(continuation.provider_workspace), Path(job.workspace_path)) as binding:
             with bind_local_execution_boundary(binding, backend_type="muse", editable=True) as boundary:
-                if not self.authorize_recovery(job):
+                if not self.authorize_provider_entry(job):
                     raise RuntimeError("Retained authority changed before Muse continuation")
                 with bind_muse_job_observation(self._store, job, executor_token):
                     output = client.continue_session(provider_session, prompt)

@@ -10,7 +10,7 @@ from typing import Iterator
 
 from .entity_invalidation import DurableInvalidationQueue, EntityIdentity
 from .managed_family import FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
-from .managed_family_admission import FamilyRoutingPass, _family_gate, _FamilyReceipts, _matches_issue, _RoutingObservation, managed_family_gate
+from .managed_family_admission import FamilyRoutingPass, _family_gate, _FamilyReceipts, _matches_issue, _RoutingObservation
 from .specification_repository import workflow_repository_client
 
 
@@ -108,7 +108,7 @@ class _RecoveredFamilyPhase(FamilyRoutingPass):
             latest = self.github.get_issue_dispatch_snapshot_strict(self.repository, self.issue, fresh=True)
             if not _matches_issue(self.observation.issues, self.repository, self.issue, latest):
                 raise FamilyDeferred("Recovered publication target revision changed during closing validation")
-            gate = _family_gate(self.github, self.repository, self.issue, work=store.work, routing_pass=self)
+            gate = _family_gate(self.github, self.repository, self.issue, work=store.work, routing_pass=self, for_start=False)
             if gate is None or not gate.eligible:
                 raise FamilyDeferred(gate.reason if gate is not None else "Recovered publication family disappeared")
             self._current(store, self.plan)
@@ -149,5 +149,5 @@ def recovered_publication_family_phase(github, repository: str, issue: int) -> I
 def recovered_family_gate(github, repository: str, issue: int, *, work):
     phase = _phase.get()
     if phase is not None and phase.github is github and phase.repository == repository and phase.issue == issue:
-        return _family_gate(github, repository, issue, work=work, routing_pass=phase)
-    return managed_family_gate(github, repository, issue, work=work)
+        return _family_gate(github, repository, issue, work=work, routing_pass=phase, for_start=False)
+    return _family_gate(github, repository, issue, work=work, for_start=False)

@@ -209,7 +209,24 @@ class _FamilyReceipts:
             return False
         return (target.kind == "no_change" and terminal.result_sha == target.sha) or (target.kind == "pr" and bool(target.binding_id and target.pr_number and terminal.result_sha))
 
-    def gate(self, github: Any, number: int, *, check_open: bool = True) -> FamilyAdmission:
+    def _prerequisite_closed(self, github: Any, number: int, verified: tuple[_Issue, ...] | None) -> bool:
+        native_id = self.plan.member(number).native_id
+        if verified is not None:
+            state = next((item.state for item in verified if item.number == number and item.native_id == native_id), None)
+        else:
+            if github is None:
+                from .util.gh_cache import GitHubClient
+
+                github = GitHubClient.get_instance()
+            snapshot = github.get_issue_dispatch_snapshot_strict(self.repository, number, fresh=True)
+            if _link(self.repository, snapshot) != (number, native_id):
+                raise FamilyBlocked(f"Prerequisite #{number} differs from the submitted Issue")
+            state = snapshot.get("state")
+        if state not in ("open", "closed"):
+            raise FamilyDeferred(f"Current state of prerequisite #{number} is unavailable")
+        return state == "closed"
+
+    def gate(self, github: Any, number: int, *, check_open: bool = True, for_start: bool = True, verified: tuple[_Issue, ...] | None = None) -> FamilyAdmission:
         plan = self.plan
         member = plan.member(number)
         if plan.tracking and plan.root.issue == number:
@@ -221,13 +238,14 @@ class _FamilyReceipts:
             return FamilyAdmission("waiting", "The submitted group needs a complete current adoption and available product work", plan.plan_id)
         if not _revision_matches(self.work, plan, number, state.adopted):
             raise FamilyBlocked("The current adopted revision belongs to different work")
-        missing = [str(n) for n in member.dependencies if not self.delivered(n)]
-        if missing:
-            return FamilyAdmission("waiting", "Awaiting verified product delivery of " + ", ".join("#" + n for n in missing), plan.plan_id)
+        if for_start:
+            missing = [str(n) for n in member.dependencies if not self._prerequisite_closed(github, n, verified)]
+            if missing:
+                return FamilyAdmission("waiting", "Awaiting closure of " + ", ".join("#" + n for n in missing), plan.plan_id)
         if check_open and not self._native_open(github, number, member.native_id):
             return FamilyAdmission("waiting", "The submitted implementation Issue is no longer open", plan.plan_id)
         generation = adopted_implementation_generation(plan, number, state.adopted)
-        return FamilyAdmission("eligible", "Adopted child contract and prerequisite deliveries are current", plan.plan_id, generation, member.native_id, state.adopted.adoption_id)
+        return FamilyAdmission("eligible", "Adopted child contract is current and prerequisites are closed" if for_start else "Adopted child contract is current", plan.plan_id, generation, member.native_id, state.adopted.adoption_id)
 
     def _native_open(self, github: Any, number: int, native_id: int) -> bool:
         native = github.get_issue_dispatch_snapshot_strict(self.repository, number)
@@ -256,14 +274,14 @@ def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | N
     numbers = (plan.root.issue, *(child.issue for child in plan.children if child.issue != plan.root.issue))
     try:
         store = store or ManagedFamilyStore()
-        ManagedFamilyAuthority(github, store=store).verify(plan)
+        verified = ManagedFamilyAuthority(github, store=store).verify(plan)
         receipts = _FamilyReceipts(store.work, plan)
     except Exception as exc:
         return dict.fromkeys(numbers, _failure(exc, plan.plan_id))
     gates = {}
     for number in numbers:
         try:
-            gates[number] = receipts.gate(github, number)
+            gates[number] = receipts.gate(github, number, verified=verified)
         except Exception as exc:
             gates[number] = _failure(exc, plan.plan_id, member=number)
     return gates
@@ -274,8 +292,8 @@ def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkS
     return _family_gate(github, repository, issue, work=work)
 
 
-def registered_issue_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None, check_open: bool = False, check_dependencies: bool = False) -> FamilyAdmission | None:
-    """Classify registered work locally. Only a live operation needs native facts."""
+def registered_issue_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None, check_open: bool = False, check_dependencies: bool = False, for_start: bool = True) -> FamilyAdmission | None:
+    """Check local admission first, then read only declared prerequisites and requested target facts."""
     plan = None
     try:
         store = ManagedFamilyStore(work)
@@ -288,7 +306,7 @@ def registered_issue_gate(github: Any, repository: str, issue: int, *, work: Wor
             from .util.gh_cache import GitHubClient
 
             github = GitHubClient.get_instance()
-        gate = _FamilyReceipts(store.work, plan).gate(github, issue, check_open=check_open)
+        gate = _FamilyReceipts(store.work, plan).gate(github, issue, check_open=check_open, for_start=for_start)
         dependencies = plan.member(issue).dependencies
         if gate.eligible and check_dependencies and dependencies:
             expected = {n: plan.member(n).native_id for n in dependencies}
@@ -300,7 +318,7 @@ def registered_issue_gate(github: Any, repository: str, issue: int, *, work: Wor
         return _failure(exc, plan.plan_id if plan else "", member=issue)
 
 
-def _family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None, routing_pass: FamilyRoutingPass | None = None) -> FamilyAdmission | None:
+def _family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None, routing_pass: FamilyRoutingPass | None = None, for_start: bool = True) -> FamilyAdmission | None:
     plan = None
     try:
         store = ManagedFamilyStore(work)
@@ -312,16 +330,16 @@ def _family_gate(github: Any, repository: str, issue: int, *, work: WorkStateSto
 
             github = GitHubClient.get_instance()
         if routing_pass is not None:
-            routing_pass.verify(github, store, plan)
+            verified = routing_pass.verify(github, store, plan).issues
         else:
-            ManagedFamilyAuthority(github, store=store).verify(plan)
+            verified = ManagedFamilyAuthority(github, store=store).verify(plan)
     except Exception as exc:
         if routing_pass is not None:
             routing_pass.invalidate()
         return _failure(exc, plan.plan_id if plan is not None else "")
     try:
         receipts = routing_pass._receipts(store, plan) if routing_pass is not None else _FamilyReceipts(store.work, plan)
-        return receipts.gate(github, issue)
+        return receipts.gate(github, issue, verified=verified, for_start=for_start)
     except Exception as exc:
         if routing_pass is not None:
             routing_pass.invalidate()

@@ -67,6 +67,7 @@ def family(tmp_path, monkeypatch, issue, number, baseline, head, result, *, publ
     policy = product_merge_policy(native)
     if not publication:
         policy.verification._begin(contract, ProductRevision(REPO, issue, "main", baseline, BASE, number, role.binding_id), "ordinary")
+    # Native closure clears the declared dependency even when PR settlement fails.
     native.issues[issue].update(state="closed", state_reason="completed")
     repo = {"full_name": REPO, "id": 1}
     native.pr = dict(
@@ -102,7 +103,7 @@ def invoke(*flags, **changes):
 
 def test_exact_recovery(recovery):
     native, work = recovery
-    assert not managed_family_gate(native, REPO, 6218).eligible
+    assert managed_family_gate(native, REPO, 6218).eligible
     before = work.path.read_bytes()
     run = invoke()
     assert run.exit_code == 0, run.output
@@ -222,7 +223,7 @@ def test_changed_external_head_without_final_review(tmp_path, monkeypatch, publi
     native.pr.update(title="Delivered", user={"id": 1, "login": "owner"}, body="Updated after integration", merged_at="2026-12-22T11:50:38Z", updated_at="2026-12-22T11:50:39Z", merged_by={"login": "integrator[bot]", "type": "Bot"})
     verification = product_merge_policy(native).verification.path
     original = None if publication else verification.read_bytes()
-    assert not managed_family_gate(native, REPO, 6221).eligible
+    assert managed_family_gate(native, REPO, 6221).eligible
     before = work.work(REPO, 6220)
     stale = invoke("--apply", issue=6220, pr=6230, head=FORMER, result=MERGED)
     assert stale.exit_code == 1 and "Observed product PR" in stale.output
@@ -339,7 +340,7 @@ def test_unattributable_external_merge(tmp_path, monkeypatch, fault, reason):
     reset_native()
     refresh(native, monkeypatch)
     assert work.work(REPO, 6220) == before
-    assert not managed_family_gate(native, REPO, 6221).eligible
+    assert managed_family_gate(native, REPO, 6221).eligible
 
 
 @pytest.mark.parametrize("conflict", [False, True])
@@ -392,7 +393,7 @@ def test_self_declared_pr_cannot_take_registered_work(recovery, monkeypatch):
     assert refresh(native, monkeypatch) == []
     assert work.work(REPO, 6217) == before
     assert work.retained_implementation_binding(REPO, 9001) is None
-    assert not managed_family_gate(native, REPO, 6218).eligible
+    assert managed_family_gate(native, REPO, 6218).eligible
 
 
 @pytest.mark.parametrize("strategy", ["merge", "rebase", "squash"])
@@ -459,7 +460,7 @@ def test_native_integration_history(tmp_path, monkeypatch, _use_real_commands, s
         return response
 
     native.api_for = api
-    assert not managed_family_gate(native, REPO, 6218).eligible
+    assert managed_family_gate(native, REPO, 6218).eligible
     if entry == "cli":
         preview = invoke(head=head, result=result)
         assert preview.exit_code == 0, preview.output
@@ -564,7 +565,7 @@ def test_prior_native_operation(tmp_path, monkeypatch, phase, entry):
         if phase == "cancel":
             assert after.terminal == claims[0] and after.terminal.kind == "cancelled"
         else:
-            assert after == before and not managed_family_gate(native, REPO, 6218).eligible
+            assert after == before and managed_family_gate(native, REPO, 6218).eligible
         if phase == "race":
             assert len(claims) == 1 and claims[0].granted and store.get(op) == claims[0].operation
         else:

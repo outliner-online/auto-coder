@@ -41,6 +41,7 @@ def current_job_contract(github, job: LocalJobRecord, *, recovery: bool = False)
         incarnation=job.upstream_incarnation,
         expected_adoption_id=job.adopted_specification_id or None,
         recovery=recovery,
+        for_start=False,
     )
     from .specification_repository import specification_pair_identity
 
@@ -58,7 +59,7 @@ def retain_product_role(confirmation: WorkflowBindingResult) -> None:
     WorkStateStore().retain_implementation_binding(confirmation.binding)
 
 
-def revalidate_issue_provider(github, repository: str, issue: int, contract: ManagedImplementationContract | None, attempt: str | None, incarnation: str, *, slots=None) -> ManagedImplementationContract:
+def revalidate_issue_provider(github, repository: str, issue: int, contract: ManagedImplementationContract | None, attempt: str | None, incarnation: str, *, slots=None, publication: bool = False) -> ManagedImplementationContract:
     """Check the exact previously issued oracle before a provider or publication effect."""
     from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
@@ -66,7 +67,7 @@ def revalidate_issue_provider(github, repository: str, issue: int, contract: Man
         raise ManagedContractUnavailable("An adopted specification and its admitted implementation attempt and incarnation are required")
     resolver = ManagedImplementationContracts(github)
     resolver.work.pin_implementation_attempt(contract.adoption, attempt, incarnation, require_existing=True)
-    resolved = resolver.resolve_attempt(repository, issue, attempt, incarnation=incarnation, expected_adoption_id=contract.adoption.adoption_id, expected_pair=contract.adoption.pair, slots=slots)
+    resolved = resolver.resolve_attempt(repository, issue, attempt, incarnation=incarnation, expected_adoption_id=contract.adoption.adoption_id, expected_pair=contract.adoption.pair, slots=slots, for_start=not publication)
     if resolved != contract:
         raise ManagedContractUnavailable("The supplied implementation contract differs from the complete adopted specification")
     return resolved

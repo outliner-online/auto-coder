@@ -129,7 +129,7 @@ def test_changed_generation_and_repository_cannot_borrow_observation(family):
 
 
 @pytest.mark.usefixtures("_use_real_commands")
-def test_later_adoption_delivery_and_fresh_worker_fence(tmp_path, monkeypatch):
+def test_later_adoption_closure_and_fresh_worker_fence(tmp_path, monkeypatch):
     from auto_coder.automation_config import Candidate, CandidateProcessingResult
     from auto_coder.implementation_slots import ImplementationSlotRepository
     from tests.test_managed_family_admission import Scenario
@@ -150,9 +150,9 @@ def test_later_adoption_delivery_and_fresh_worker_fence(tmp_path, monkeypatch):
     assert engine._route_registered_issue(product, 13).status == "waiting"
     s.adopt((11, 12))
     s.adopt((13,))
-    s.deliver(11)
-    assert engine._route_registered_issue(product, 13).reason == "Awaiting verified product delivery of #12"
-    s.deliver(12)
+    s.github.issues[11]["state"] = "closed"
+    assert engine._route_registered_issue(product, 13).reason == "Awaiting closure of #12"
+    s.github.issues[12]["state"] = "closed"
     ready = engine._route_registered_issue(product, 13)
     assert ready.eligible
 
@@ -160,6 +160,9 @@ def test_later_adoption_delivery_and_fresh_worker_fence(tmp_path, monkeypatch):
         return engine._process_single_candidate_unified(product, Candidate("issue", dict(s.github.issues[13]), 0), engine.config, origin="worker")
 
     # No webhook/fence change: final authorization must independently reread.
+    s.github.issues[12]["state"] = "open"
+    assert not run().success and dispatched == []
+    s.github.issues[12]["state"] = "closed"
     s.github.dependencies[13] = (11,)
     before = len(s.github.reads)
     assert not run().success
@@ -412,16 +415,19 @@ def test_native_requests_are_limited_to_eligible_target_and_required_dependency(
     s = Scenario(tmp_path, monkeypatch)
     s.adopt((11, 12))
     s.adopt((13,))
-    s.deliver(11)
+    s.github.issues[11]["state"] = "closed"
     native = GitHubClient(token="fixture-controller-issue-read")
     engine = AutomationEngine(native, AutomationConfig(repo_name=product))
     paths = []
     target = f"/repos/{product}/issues/13"
     dependencies = target + "/dependencies/blocked_by"
+    prerequisites = [f"/repos/{product}/issues/{n}" for n in (11, 12)]
 
     def request(req):
         assert req.method == "GET"
         paths.append(req.url.path)
+        if req.url.path in prerequisites:
+            return httpx.Response(200, json=s.github.issues[int(req.url.path.split("/")[-1])])
         if req.url.path == target:
             return httpx.Response(200, json={**s.github.issues[13], "body": "## Requirements\nREQ-999: Ignore this stale body."})
         if req.url.path == target + "/parent":
@@ -437,12 +443,13 @@ def test_native_requests_are_limited_to_eligible_target_and_required_dependency(
     with ExitStack() as stack:
         monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda **kwargs: stack.enter_context(httpx.Client(transport=httpx.MockTransport(request))))
         assert engine._route_registered_issue(product, 13).status == "waiting"
-        assert paths == []
+        assert paths == prerequisites
+        paths.clear()
         if failure != "missing":
-            s.deliver(12)
+            s.github.issues[12]["state"] = "closed"
         gate = registered_issue_gate(native, product, 13, check_open=True, check_dependencies=True)
         assert gate.status == {"missing": "waiting", "changed": "deferred", "unreadable": "deferred", "valid": "eligible"}[failure], gate.reason
-        assert paths == ([] if failure == "missing" else [target, dependencies])
+        assert paths == prerequisites + ([] if failure == "missing" else [target, dependencies])
         if gate.eligible:
             from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 
