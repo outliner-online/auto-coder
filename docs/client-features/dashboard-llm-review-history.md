@@ -125,7 +125,10 @@ Review-thread closure recognizes concrete browser spec citations as regression
 evidence even when the reviewer does not use the words `test` or `oracle`.
 Accepted citations follow the existing confirmed-closure history; production-only
 paths and green CI alone still leave the independent-decision outcome unfinished.
-An unavailable renewed reviewer is shown as deferred in the same stage timeline.
+A saved Strong INCONCLUSIVE appears as deferred in `pr.strong-audit`.
+The reason identifies reuse. The latest outcome retains the bounded
+category or a later checkout read failure if it interrupted a legacy retry. This observation represents no new model interaction, corrective
+handoff or approval. An unavailable renewed reviewer is shown as deferred in the same stage timeline.
 
 Automatic local rereview without a retained private workspace records a fresh
 provider invocation while carrying durable finding obligations forward. A stored

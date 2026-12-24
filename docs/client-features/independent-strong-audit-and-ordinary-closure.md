@@ -64,11 +64,34 @@ controller never infers a category from surrounding output or copies free
 text into this reason. Earlier uncategorized responses cannot establish why
 verification stopped.
 
-The claim is released and the audit stays pending with the same retry policy.
-Only the text in the existing wait changes. Trace events, dashboard fields,
-admission and merge decisions are unchanged. The synthetic regression
-`test_strong_inconclusive_wait_reason` checks the rendered prompt, parser,
-returned decision and reloaded wait without a live reviewer.
+A complete, identity-bound INCONCLUSIVE releases the claim and leaves a
+durable merge-blocking wait. Ordinary PASS and green CI cannot substitute
+for Strong evidence. No finding, repair or publication follows. Reconsidering
+the same opening, head, reviewed base, contract and policy after restart or
+elapsed time reuses the wait before route selection. The normal PR worker
+records the saved validation wait without a periodic audit retry. The cycle
+also recognizes the exact categorized waits written before #3451.
+
+One legacy case has a later checkout configuration read failure in the
+current wait. The controller defers when the initial opening has only a
+continuous series of automatic RUNTIME rechecks ending in that exact
+pre-dispatch failure, with no quota deadline, active work or accepted round.
+The checkout error remains visible. It explains neither the earlier runtime
+results nor whether the environment recovered. The legacy history has no
+per-attempt policy hash. Only the current wait supplies P, so a policy switch
+before the last checkout cannot be distinguished from continuity using this
+record alone. A current typed wait takes precedence over legacy history.
+
+A new opening or changed H/B/M/P permits independent review after applicable
+ordinary convergence. After fixing a runtime problem on an unchanged target,
+an authorized operator can use the existing single-PR `--only` with `--force`
+to request fresh validation. This is a separate operation. The CLI rejects
+force in review-without-merge mode. The reason code alone cannot establish the
+failed check or prove recovery. Ordinary native environment recovery stays
+scoped to its own evidence. Quota and operational retries remain independent.
+When the final target read fails, the bound response can resume that read
+without another invocation. The synthetic regression
+`test_strong_inconclusive_wait_reason` covers the prompt, parser and wait.
 
 ### Contract identity in the reviewer response
 

@@ -1282,6 +1282,16 @@ also verifies that unavailable-route and base-fetch diagnostics reach the
 production `pr.strong-audit` DEFERRED event and mounted dashboard detail without
 merging or invoking CI repair.
 
+For #3451, `pr.strong-audit` remains DEFERRED on reuse of a saved
+INCONCLUSIVE. The reason identifies the wait and `latest_outcome` preserves
+the current diagnostic. For the legacy checkout interruption the reason
+also identifies the earlier unresolved INCONCLUSIVE. No periodic review wake or new model interaction
+is required. Run
+`bash scripts/test.sh tests/test_strong_audit_origins.py::test_automatic_inconclusive_wait_survives_restart_until_explicit_revalidation tests/test_strong_audit_producer.py::test_recorded_runtime_wait_replay`.
+The worker uses simulated transports. The regression uses synthetic legacy
+records for both a current RUNTIME wait and a later checkout interruption.
+Neither processes the live PR.
+
 Two-tier finding publication retains the `pr.two-tier-review-effect` schema but
 uses the `github-reviewer-app:threads-v1` effect destination. Confirmation now
 includes each finding's native root review comment; a matching summary alone
