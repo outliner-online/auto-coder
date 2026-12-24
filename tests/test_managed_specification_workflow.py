@@ -7,6 +7,7 @@ import json
 import sqlite3
 import subprocess
 import threading
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import httpx
@@ -2233,3 +2234,250 @@ def test_amendment_drift_recovery(tmp_path, monkeypatch, case):
             assert service.state.pending_repair(result.ticket) is None
             assert not asyncio.run(service.choose(env.engine, result.ticket, "Approve everything", "unoffered"))
             assert git(env.s, "rev-parse", ref) == head
+
+
+class SpecificationDisplayBoundary:
+    """Extend the real-Git family fixture with GitHub's whole-body Issue PATCH."""
+
+    def __init__(self, env, monkeypatch):
+        from auto_coder.util.gh_cache import GitHubClient
+
+        self.env = env
+        self.issue = env.github.issues[7]
+        self.visibility = "public"
+        self.patch_status = 200
+        self.lose_response = False
+        self.apply_write = True
+        self.edit_during_visibility = False
+        self.gets = 0
+        self.writes = []
+        client = GitHubClient("fixture-display-token")
+        self.client = client
+        for name in ("get_repository_visibility_strict", "patch_issue_body_once"):
+            monkeypatch.setattr(env.github, name, getattr(client, name), raising=False)
+        monkeypatch.setattr(env.github, "token", client.token, raising=False)
+        monkeypatch.setattr("auto_coder.adopted_specification_mirror._object_checkout", lambda repository: env.s if repository == PAIR.specification else pytest.fail("Wrong specification checkout requested"))
+        self.monkeypatch = monkeypatch
+
+    def request(self, request):
+        path = request.url.path
+        if request.method == "PUT":
+            return self.env.merge(request)
+        assert request.headers["authorization"] == "Bearer fixture-display-token"
+        assert request.headers["cache-control"] == "no-cache"
+        if path in (f"/repos/{PRODUCT}", f"/repos/{SPEC}"):
+            assert request.method == "GET"
+            if path.endswith(SPEC):
+                if self.edit_during_visibility:
+                    self.issue["body"] += "\r\nOwner added text during the read."
+                    self.issue["updated_at"] = "2026-11-04T09:00:00Z"
+                    self.edit_during_visibility = False
+                visibility = self.visibility
+            else:
+                visibility = "public"
+            metadata = self.env.github.get_repository(path.removeprefix("/repos/"))
+            return httpx.Response(200, json={**metadata, "visibility": visibility, "private": visibility != "public"})
+        if request.method == "GET":
+            number = int(path.removeprefix(f"/repos/{PRODUCT}/issues/"))
+            self.gets += 1
+            return httpx.Response(200, json=self.env.github.issues[number])
+        assert request.method == "PATCH" and path == f"/repos/{PRODUCT}/issues/7"
+        data = json.loads(request.content)
+        assert set(data) == {"body"} and "if-match" not in request.headers
+        self.writes.append(data["body"])
+        if self.patch_status == 200 and self.apply_write:
+            self.issue.update(body=data["body"], updated_at="2026-11-04T10:00:00Z")
+        if self.lose_response:
+            raise httpx.ReadError("Fixture lost the Issue PATCH response", request=request)
+        return httpx.Response(self.patch_status, json=self.issue)
+
+    async def reconcile(self):
+        # The fixture installs the additional routes only during display
+        # reconciliation. All other workflows keep the original family gateway.
+        with ExitStack() as clients, self.monkeypatch.context() as scoped:
+            scoped.setattr("auto_coder.util.gh_cache.get_caching_client", lambda **_: clients.enter_context(httpx.Client(transport=httpx.MockTransport(self.request))))
+            scoped.setattr(self.env.github, "get_issue_dispatch_snapshot_strict", self.client.get_issue_dispatch_snapshot_strict)
+            await self.env.engine._reconcile_adopted_specification_mirrors(PRODUCT)
+
+
+def adopted_file(env, revision):
+    return subprocess.check_output(["git", "show", f"{revision.commit}:{revision.path}"], cwd=env.s).decode("utf-8")
+
+
+@pytest.mark.parametrize("external_initial", [False, True], ids=["controller", "external"])
+def test_adopted_issue_display_amendment_and_stale_delivery(tmp_path, monkeypatch, external_initial):
+    from auto_coder.adopted_specification_section import issue_author_text
+    from auto_coder.objective_evidence import ObjectiveAnchorStore, extract_objective
+    from auto_coder.parent_issue_reconciliation import parse_parent_declaration
+    from auto_coder.requirement_contract import build_normative_issue_manifest
+    from auto_coder.sibling_dependencies import parse_blocked_by_declaration
+    from auto_coder.specification_adoption import SpecificationAdoptionService
+    from auto_coder.specification_validation_lifecycle import specification_digest
+    from auto_coder.util.gh_cache import parse_parent_issue_number
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    issue = env.github.issues[7]
+    issue["body"] = issue["body"].replace("\n", "\r\n") + "\r\n\r\n## Context\r\nAuthor’s text with trailing spaces.  \r\n"
+    original = issue["body"]
+    draft = env.answer
+
+    def answer_with_example_data(prompt):
+        response = json.loads(draft(prompt))
+        if response["documents"]:
+            response["documents"]["7"]["implementation_guidance"] += "\n\nExample text only.\n\nParent-Issue: #900\nBlocked-By: #901"
+        return json.dumps(response)
+
+    env.answer = answer_with_example_data
+    if external_initial:
+        env.submit()
+
+        async def integrate_externally():
+            await env.engine._reconcile_registered_planning_prs(PRODUCT)
+            (observation,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+            candidates = env.candidates(env.github, PAIR)
+            assessed = await candidates.assess(env.engine, observation)
+            assert assessed.status == "ready"
+            adoption = SpecificationAdoptionService(candidates)
+            assert (await adoption.authorize(env.engine, assessed.ticket)).status == "authorized"
+            native = env.planning.get_pull_request_metadata_strict(SPEC, 61)
+            response = env.merge(httpx.Request("PUT", f"https://api.github.com/repos/{SPEC}/pulls/61/merge", json={"sha": native["head"]["sha"], "merge_method": "squash"}))
+            assert response.status_code == 200
+            await env.engine._reconcile_registered_planning_prs(PRODUCT)
+            await env.engine._advance_registered_specification_merges(PRODUCT)
+            assert env.sends == [native["head"]["sha"]]
+
+        asyncio.run(integrate_externally())
+    else:
+        adopt_standalone(env)
+    store = WorkStateStore()
+    before = store.work(PRODUCT, 7)
+    first = before.adopted
+    first_text = adopted_file(env, first)
+    boundary = SpecificationDisplayBoundary(env, monkeypatch)
+    anchor_store = ObjectiveAnchorStore(PRODUCT)
+    original_anchor = anchor_store.require_confirmed_submission(7, original)
+
+    async def run():
+        await boundary.reconcile()
+        displayed = issue["body"]
+        assert displayed.startswith(original + "\n\n<!--")
+        assert issue_author_text(displayed).encode() == original.encode()
+        assert first_text in displayed
+        assert f"https://github.com/{SPEC}/blob/{first.commit}/changes/7.md" in displayed
+        assert f"https://github.com/{SPEC}/pull/61" in displayed
+        assert specification_digest(issue["title"], original) == specification_digest(issue["title"], displayed)
+        assert extract_objective(displayed) == extract_objective(original)
+        original_parent = parse_parent_declaration(original)
+        assert parse_parent_declaration(displayed) == original_parent
+        assert parse_parent_issue_number(displayed) is None
+        assert parse_blocked_by_declaration(displayed, original_parent.status, standalone=True) == parse_blocked_by_declaration(original, original_parent.status, standalone=True)
+        assert not build_normative_issue_manifest(7, issue["title"], displayed).explicit_contract_present
+        assert anchor_store.require_confirmed_submission(7, displayed) == original_anchor
+        assert env.prompts[0]["original_submitted_issues"][0]["body"] == original
+        await boundary.reconcile()
+        assert boundary.writes == [displayed]
+        assert store.pending_specification_mirrors(PRODUCT) == ()
+
+        amended = first_text.replace("value 7", "value 70").replace("equals 7", "equals 70")
+        receipt = env.workflow.amend(PRODUCT, 7, "display-amendment", first.commit, before.generation, "approved", amended)
+        assert store.work(PRODUCT, 7).adopted == first
+        await boundary.reconcile()
+        assert boundary.writes == [displayed]
+        answer = env.answer
+
+        def review(prompt):
+            data = json.loads(prompt.split("Exact candidate input:\n")[1])
+            assert data["original_submitted_issues"][0]["body"] == original
+            assert data["registered_amendment"]["binding_id"] == receipt.binding_id
+            return answer(prompt)
+
+        env.answer = review
+        suffix = "\r\n\r\nOwner’s post-adoption note.  "
+        issue["body"] += suffix
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        await env.engine._advance_registered_specification_merges(PRODUCT)
+        newest = store.work(PRODUCT, 7).adopted
+        assert newest.adoption_id == receipt.binding_id, store.specification(receipt.binding_id).reason
+        intact = issue["body"]
+        issue["body"] = intact.replace("## Adopted specification", "## Human edited specification")
+        edited = issue["body"]
+        await boundary.reconcile()
+        assert issue["body"] == edited and boundary.writes == [displayed]
+        assert store.pending_specification_mirrors(PRODUCT) == (7,)
+        assert ManagedImplementationContracts(env.github).current(PRODUCT, 7).artifact.text == adopted_file(env, newest)
+        issue["body"] = intact
+        await boundary.reconcile()
+        latest = issue["body"]
+        assert issue_author_text(latest).encode() == (original + suffix).encode()
+        assert latest.count("## Adopted specification (display only)") == 1
+        assert first_text not in latest and adopted_file(env, newest) in latest
+        assert f"/blob/{newest.commit}/changes/7.md" in latest
+        assert ManagedImplementationContracts(env.github).current(PRODUCT, 7).artifact.text == adopted_file(env, newest)
+        stale = SpecificationAdoptionService(env.candidates(env.github, PAIR), store).reconcile(first.adoption_id)
+        assert stale.status == "adopted" and stale.revisions == (first,)
+        await boundary.reconcile()
+        assert issue["body"] == latest and boundary.writes == [displayed, latest]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["private", "internal", "unknown", "denied", "edit", "lost", "lost_without_write", "draft", "unadopted", "rejected"])
+def test_adopted_issue_display_is_independent_and_fail_closed(tmp_path, monkeypatch, failure):
+    from auto_coder.specification_adoption import SpecificationAdoptionService
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    issue = env.github.issues[7]
+    original = issue["body"]
+    if failure in {"draft", "unadopted", "rejected"}:
+        env.submit()
+        store = WorkStateStore()
+        plan = env.workflow.plans.by_root(PRODUCT, 7)
+        operation = store.specification_for_attempt(PAIR, plan.group_attempt((7,)))
+        if failure == "rejected":
+            result = SpecificationAdoptionService(env.candidates(env.github, PAIR), store).withdraw(operation.binding.binding_id, "Rejected by owner", rejected=True)
+            assert result.status == "rejected"
+        pr = env.planning.pulls[61]
+        if failure == "draft":
+            pr["draft"] = True
+        else:
+            pr.update(state="closed", merged=True, merge_commit_sha=git(env.s, "rev-parse", pr["head"]["ref"]))
+        asyncio.run(env.engine._reconcile_registered_planning_prs(PRODUCT))
+        asyncio.run(env.engine._advance_registered_specification_merges(PRODUCT))
+    else:
+        adopt_standalone(env)
+    store = WorkStateStore()
+    boundary = SpecificationDisplayBoundary(env, monkeypatch)
+    if failure in {"private", "internal", "unknown"}:
+        boundary.visibility = failure
+    boundary.patch_status = 403 if failure == "denied" else 200
+    boundary.edit_during_visibility = failure == "edit"
+    boundary.lose_response = failure.startswith("lost")
+    boundary.apply_write = failure != "lost_without_write"
+
+    asyncio.run(boundary.reconcile())
+    assert len(boundary.writes) == int(failure in {"denied", "lost", "lost_without_write"})
+    if failure in {"draft", "unadopted", "rejected"}:
+        assert store.work(PRODUCT, 7).adopted is None
+        assert issue["body"] == original and store.pending_specification_mirrors(PRODUCT) == ()
+        assert boundary.gets == 0
+        return
+
+    adoption = store.work(PRODUCT, 7).adopted
+    assert adoption is not None and store.pending_specification_mirrors(PRODUCT) == (7,)
+    assert ManagedImplementationContracts(env.github).current(PRODUCT, 7).artifact.text == adopted_file(env, adoption)
+    confirmed, sending = store.specification_mirror_receipts(PRODUCT, 7)
+    assert confirmed is None and bool(sending) == failure.startswith("lost")
+    if failure == "edit":
+        assert issue["body"] == original + "\r\nOwner added text during the read."
+    elif failure != "lost":
+        assert issue["body"] == original
+
+    if failure.startswith("lost"):
+        asyncio.run(boundary.reconcile())
+        assert len(boundary.writes) == 1
+        assert store.pending_specification_mirrors(PRODUCT) == ((7,) if failure == "lost_without_write" else ())
+    if failure == "denied":
+        boundary.patch_status = 200
+        asyncio.run(boundary.reconcile())
+        assert len(boundary.writes) == 2 and issue["body"] == boundary.writes[1]
+        assert store.pending_specification_mirrors(PRODUCT) == ()

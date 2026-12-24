@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, FrozenSet, Optional, Set, Union, cast
 
+from .adopted_specification_section import issue_author_text
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
 
 
@@ -90,7 +91,7 @@ def parse_blocked_by_declaration(body: object, parent_status: ParentDeclarationS
     declarations: list[frozenset[int]] = []
     found_candidate = False
 
-    for line in body.splitlines():
+    for line in issue_author_text(body).splitlines():
         candidate = _BLOCKED_BY_CANDIDATE.fullmatch(line.strip())
         if candidate is None:
             continue

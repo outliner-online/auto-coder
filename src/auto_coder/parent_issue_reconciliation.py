@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
+from .adopted_specification_section import issue_author_text
+
 
 class ParentDeclarationStatus(Enum):
     ABSENT = "absent"
@@ -42,7 +44,7 @@ def parse_parent_declaration(body: object) -> ParentDeclaration:
 
     declared: set[int] = set()
     found_candidate = False
-    for line in body.splitlines():
+    for line in issue_author_text(body).splitlines():
         candidate = _CANDIDATE.fullmatch(line.strip())
         if candidate is None:
             continue
