@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import httpx
+import pytest
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.execution_trace import get_trace_collector
@@ -11,12 +12,14 @@ from auto_coder.issue_processor import _create_pr_for_issue
 from auto_coder.pr_processor import (
     _is_dependabot_pr,
     _is_empty_pr,
+    _is_feature_slotless_dependabot_pr,
     _is_local_llm_pr,
     _start_mergeability_remediation,
     evaluate_dependency_bot_admission,
 )
 from auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
 from auto_coder.util.gh_cache import GitHubClient, create_controller_client
+from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 
 
@@ -733,6 +736,36 @@ def test_common_admission_distinguishes_same_body_controller_and_unrelated_bot()
 
     assert evaluate_dependency_bot_admission(client, "owner/repo", controller, config).allowed is True
     assert evaluate_dependency_bot_admission(client, "owner/repo", unrelated, config).allowed is False
+
+
+@pytest.mark.parametrize(
+    ("login", "account_id", "body", "ordinary", "slotless"),
+    [
+        ("human", 42, "", True, False),
+        ("human", 42, "<!-- auto-coder:local-llm -->", True, False),
+        ("autocoder-controller[bot]", 361397398, "<!-- auto-coder:local-llm -->", True, False),
+        ("autocoder-controller[bot]", 361397398, "<!-- auto-coder-publication-attempt:v1:claimed -->", False, False),
+        ("unrelated[bot]", 43, "<!-- auto-coder:local-llm -->", False, False),
+        ("dependabot[bot]", 49699333, "", False, True),  # Outliner #6278
+        ("renovate[bot]", 29139614, "", False, False),  # renovatebot/renovate #49221
+    ],
+)
+def test_failed_ci_admission_without_verified_cloud_publication(login, account_id, body, ordinary, slotless):
+    client = Mock()
+    client.get_authenticated_controller_identity.return_value = ControllerIdentity("autocoder-controller[bot]", 361397398)
+    config = AutomationConfig()
+    config.AUTO_MERGE_DEPENDABOT_PRS = True
+    pr = {"number": 7, "state": "open", "mergeable": True, "body": body, "user": {"login": login, "id": account_id}, "head": {"ref": "feature", "sha": "a" * 40}}
+    with patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=False, ids=[7])) as checks:
+        decision = evaluate_dependency_bot_admission(client, "owner/repo", pr, config)
+
+    assert _is_feature_slotless_dependabot_pr(pr) is slotless
+    assert decision.allowed is ordinary
+    if ordinary:
+        checks.assert_not_called()
+    else:
+        checks.assert_called_once()
+        assert decision.reason == "dependency-bot PR CI is not passing"
 
 
 def test_issue_comment_uses_repository_scoped_controller_write_credential():

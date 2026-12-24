@@ -4308,6 +4308,14 @@ def _record_pr_attribution(repo_name: str, pr_data: Dict[str, Any], github_clien
                 raise
             recovered_origin = None
         if recovered_origin:
+            if recovered_origin.startswith("controller-publication:"):
+                login = (get_pr_author_login(pr_data) or "").casefold()
+                user = pr_data.get("user")
+                native_bot = isinstance(user, dict) and (str(user.get("login") or "").casefold().endswith("[bot]") or user.get("type") == "Bot")
+                if login.endswith("[bot]") or native_bot:
+                    controller = github_client.get_authenticated_controller_identity(repo_name) if github_client is not None and not _is_dependency_bot_login(login) else None
+                    if not _matches_native_controller_author(pr_data, controller):
+                        raise ValueError("Cloud publication bot author does not match the authenticated Controller")
             pr_data["_verified_pr_origin"] = recovered_origin
             return None
     except Exception as exc:
@@ -4750,6 +4758,17 @@ def _is_dependency_bot_login(login: str) -> bool:
     return "dependabot" in login or "renovate" in login
 
 
+def _matches_native_controller_author(pr_data: dict, identity: Any) -> bool:
+    """Require REST account evidence as well as the repository credential's identity."""
+    user = pr_data.get("user")
+    if not isinstance(user, dict):
+        return False
+    login = user.get("login")
+    account_id = user.get("id")
+    controller_id = getattr(identity, "account_id", None)
+    return isinstance(login, str) and is_same_github_login(login, get_pr_author_login(pr_data) or "") and is_same_github_login(login, getattr(identity, "login", "") or "") and type(account_id) is int and type(controller_id) is int and account_id == controller_id > 0
+
+
 def _is_dependabot_pr(pr_obj: Any, controller_identity: Optional[Any] = None) -> bool:
     """Return True if the PR is authored by a dependency bot.
 
@@ -4763,6 +4782,10 @@ def _is_dependabot_pr(pr_obj: Any, controller_identity: Optional[Any] = None) ->
         login_lower = login.lower()
         if _is_dependency_bot_login(login_lower):
             return True
+        # Ingress reconstructs this origin from the settled Cloud publication
+        # receipts and current managed PR. A body marker cannot supply it.
+        if isinstance(pr_obj, dict) and str(pr_obj.get("_verified_pr_origin", "")).startswith("controller-publication:"):
+            return login_lower.endswith("[bot]") and not _matches_native_controller_author(pr_obj, controller_identity)
         # Only the proven repository controller may combine its App identity
         # with local-origin evidence to retain the ordinary local route.  Text
         # alone must never let an unrelated bot escape dependency-bot policy.

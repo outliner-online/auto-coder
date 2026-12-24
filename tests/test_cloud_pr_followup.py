@@ -1,5 +1,6 @@
 """Offline synchronous publication, ordinary correction and provider transport."""
 
+import copy
 import json
 import shutil
 from contextlib import nullcontext
@@ -9,7 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 from auto_coder import pr_processor
+from auto_coder.ci_observation import CheckExecutionIdentity, CheckObservation, CIConclusion
 from auto_coder.ci_repair_authority import CIRepairAuthority
+from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
 from auto_coder.local_execution_boundary import get_current_local_execution_boundary
@@ -42,7 +45,8 @@ client = cloud.client
 def published(tmp_path, monkeypatch, client, request):
     resumed = getattr(request, "param", False)
     incident = resumed == "outliner"
-    if incident:
+    failed_ci_incident = resumed == "outliner-6282"
+    if incident or failed_ci_incident:
         resumed = False
     queued = resumed == "queued"
     if queued:
@@ -111,7 +115,7 @@ def published(tmp_path, monkeypatch, client, request):
         checkpoint = IssueJobWorkspaceProducer(previous, tmp_path / "jobs", slots).execute(claim, IssueJobSource("owner/repo", root, "main", "issue-42"), invoke)
         assert previous.get(old.job_id) == old
     else:
-        root, remote, previous, slots, checkpoint = _completed_job(tmp_path, number=6221 if incident else 41, backend_name="hosted", provider=implement)
+        root, remote, previous, slots, checkpoint = _completed_job(tmp_path, number=6239 if failed_ci_incident else 6221 if incident else 41, work_branch="issue-6239-attempt-0" if failed_ci_incident else "", backend_name="hosted", provider=implement)
     store = LocalJobStore()
     with previous._connect() as old, store._connect() as new:
         old.backup(new)
@@ -121,9 +125,10 @@ def published(tmp_path, monkeypatch, client, request):
     created = []
 
     def create(job, summary):
-        pr = _pr_snapshot(6270 if incident else 91, job.work_branch, job.target_number)
+        pr = _pr_snapshot(6282 if failed_ci_incident else 6270 if incident else 91, job.work_branch, job.target_number)
         pr["head"]["sha"] = git(remote, "rev-parse", job.work_branch)
-        pr["body"] += "\n<!-- auto-coder:local-llm -->"
+        if not failed_ci_incident:
+            pr["body"] += "\n<!-- auto-coder:local-llm -->"
         pr.update(state="open", user={"login": "fixture"}, author="fixture")
         created.append(pr)
 
@@ -1291,7 +1296,8 @@ def test_controller_publication_ordinary_review_ingress(published, monkeypatch, 
     assert (source.target_number, source.diagnostic) == (6221, "pr:6270")
     sha = "8b37b41a687dc2e20def81d90a782be985c325f4"
     pr = f.native.pr
-    pr.update(merged=False, body="Closes #6221", author="controller[bot]", user={"login": "controller[bot]"})
+    pr.update(merged=False, body="Closes #6221", author="controller[bot]", user={"login": "controller[bot]", "id": 321})
+    f.native.get_authenticated_controller_identity = lambda _: ControllerIdentity("controller[bot]", 321)
     pr["head"]["sha"] = sha
     # Substitute the incident SHA for the random local fixture commit on both sides.
     with f.store._connect() as db:
@@ -1354,3 +1360,108 @@ def test_controller_publication_ordinary_review_ingress(published, monkeypatch, 
     assert preflight_reads == [6270]
     assert allowance_reads == ([("owner/repo", 6270)] if fault == "none" else [])
     assert effects == []
+
+
+@pytest.mark.parametrize("published", ["outliner-6282"], indirect=True)
+@pytest.mark.parametrize("case", ["current", "wrong-id", "wrong-login", "unknown", "foreign-bot", "stale", "closed"])
+def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
+    """Replay native PR/check facts with isolated publication ownership and no provider send."""
+    from unittest.mock import patch
+
+    from auto_coder.automation_engine import AutomationEngine, Candidate
+    from tests.test_local_pr_repair_engine_entry import _production_scope
+
+    f = published
+    source = f.case.record
+    pr = f.native.pr
+    sha = "54efd05f6d07259fa73f22e3b952afdce22b5303"
+    login = "autocoder-controller[bot]"
+    account_id = 361397398
+    assert (pr["number"], source.target_number, source.work_branch) == (6282, 6239, "issue-6239-attempt-0")
+    pr.update(
+        merged=False,
+        author=login,
+        user={"login": login, "id": account_id},
+        body="<!-- auto-coder-publication-attempt:v1:c47d8962a8dc2cd3f6bdfb9544692234f1c66505ac944fa06fbf5982afdda901 -->\n\nCloses #6239",
+    )
+    pr["head"]["sha"] = sha
+    pr["base"]["sha"] = "01aa277fa76c16213506a7d1e984a70b01ae4a7b"
+    assert not pr_processor._has_local_implementation_origin(pr)
+    with f.store._connect() as db:
+        assert db.execute("UPDATE local_job_effects SET evidence=? WHERE job_id=? AND name IN ('commit','push') AND state='completed'", (sha, source.job_id)).rowcount == 2
+    identity = ControllerIdentity("other-controller[bot]" if case == "wrong-login" else login, account_id + (case == "wrong-id"))
+    f.native.get_authenticated_controller_identity = lambda _: None if case == "unknown" else identity
+    f.native.get_issue = lambda _, number: {"number": number, "state": "open"}
+    if case == "foreign-bot":
+        pr.update(author="unrelated[bot]", user={"login": "unrelated[bot]", "id": 42})
+    elif case == "stale":
+        f.native.before_read = lambda: pr["head"].update(sha="b" * 40)
+    elif case == "closed":
+        pr["state"] = "closed"
+
+    failures = [
+        {"name": "integration-test / integration-test", "id": 159524617854},
+        {"name": "unit-test / unit shard 1 of 2", "id": 159524617921},
+    ]
+    observation = snapshot()
+    failures_at_head = replace(
+        observation,
+        subject=replace(observation.subject, pr_number=6282, head_sha=sha),
+        facts=tuple(CheckObservation(CheckExecutionIdentity("1", str(item["id"])), CIConclusion.FAILURE, item["name"]) for item in failures),
+    )
+
+    def current_failure(_client, repository, number, head, **_kwargs):
+        assert (repository, number, head) == ("owner/repo", 6282, sha)
+        return nullcontext(CIRepairAuthority(True, "replayed terminal failure", sha, failures_at_head))
+
+    monkeypatch.setattr(pr_processor, "current_ci_failure_authority", current_failure)
+    monkeypatch.setattr(pr_processor, "_check_github_actions_status", support.authoritative_ci_status(success=False, ids=[item["id"] for item in failures]))
+    monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", lambda *_a, **_k: SimpleNamespace(failed_checks=failures))
+    monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Replayed failing integration and unit checks")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Provider submission is outside this admission replay")
+
+    monkeypatch.setattr(pr_processor, "_send_followup_with_quota_admission", forbidden)
+    f.config.AUTO_MERGE_DEPENDABOT_PRS = True
+    engine = AutomationEngine(f.native, f.config)
+    engine.local_job_store = f.store
+    engine._check_and_handle_closed_branch = lambda *_: True
+    admission = pr_processor.evaluate_dependency_bot_admission
+    collector = support.get_trace_collector()
+    collector.clear()
+    with _production_scope(engine), patch.object(pr_processor, "LabelManager") as labels, patch.object(pr_processor, "evaluate_dependency_bot_admission", admission):
+        labels.return_value.__enter__.return_value = True
+        result = engine._process_single_candidate("owner/repo", Candidate("pr", copy.deepcopy(pr), 0))
+
+    assert f.store.get_dependabot_repair_participation_strict("owner/repo", 6282) is None
+    events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=6282).events
+    if case == "current":
+        assert result.repair_result and result.repair_result.local_handoff, (result.actions, result.error, result.target_reason)
+        (job,) = f.store.discover_unsettled_strict()
+        assert (job.target_number, job.kind, job.backend_name, job.provider_entered) == (6282, LocalJobKind.PR_CI_FAILURE, "hosted", False)
+        claim = f.store.get_pr_repair_claim(job.job_id)
+        assert claim and (claim.head_ref, claim.head_sha, claim.base_ref, claim.base_identity) == (source.work_branch, sha, "main", pr["base"]["sha"])
+        payload = json.loads(job.invocation_input)
+        assert payload["recovered_origin"] == f"cloud-publication:{THREAD_ID}:{source.job_id}"
+        assert payload["adopted_specification_id"] == source.adopted_specification_id
+        detail = json.loads(payload["invocation_input"])
+        assert detail["failed_checks"] == failures
+        assert detail["ci_tested_sha"] == sha
+        assert claim.failed_check_identities == ("check:1:159524617854", "check:1:159524617921")
+        assert result.repair_result.local_handoff.job_id == job.job_id
+        assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("job_id") == job.job_id for event in events)
+        assert not any(event.stage_id == "pr.dependency-bot-admission" for event in events)
+    else:
+        if case == "stale":
+            reason = "Manual publication ingress observation is stale"
+        elif case == "closed":
+            reason = "Manual publication native PR coordinates changed"
+        else:
+            reason = "Cloud publication bot author does not match the authenticated Controller"
+        assert result.outcome.value == "deferred"
+        assert reason in result.target_reason
+        assert result.repair_result is None
+        assert f.store.discover_unsettled_strict() == ()
+        assert any(event.stage_id == "pr.origin-validation" and reason in event.facts.get("reason", "") for event in events)
+        assert not any(event.stage_id == "pr.repair-delegation" for event in events)
