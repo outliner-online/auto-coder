@@ -15,7 +15,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from auto_coder.automation_config import AutomationConfig, Candidate, ExplicitTargetOutcome, StaleJulesPRResult
+from auto_coder.automation_config import AutomationConfig, Candidate, ExplicitTargetOutcome
 from auto_coder.automation_engine import AutomationEngine, _ValidationPublicationStageHandler
 from auto_coder.dashboard import init_dashboard
 from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
@@ -350,7 +350,7 @@ def test_muse_noedit_automatic_permission_reaches_mounted_detail(mock_ui, tmp_pa
 
 
 @patch("auto_coder.dashboard.ui")
-@pytest.mark.parametrize("backend_type", ["codex-exec-cloud", "muse", "codex", "claude", "gemini", "qwen", "opencode", "codex-cloud", "claude-routine", "jules"])
+@pytest.mark.parametrize("backend_type", ["codex-exec-cloud", "muse", "codex", "claude", "gemini", "qwen", "opencode", "codex-cloud", "claude-routine"])
 @pytest.mark.parametrize("continuation,error_type", [(False, None), (True, None), (False, RuntimeError), (True, KeyboardInterrupt)])
 def test_local_llm_dispatch_reaches_mounted_detail_before_return(mock_ui, tmp_path, backend_type, continuation, error_type):
     import contextlib
@@ -367,7 +367,7 @@ def test_local_llm_dispatch_reaches_mounted_detail_before_return(mock_ui, tmp_pa
     client.use_noedit_options = True
     client.supports_retained_local_continuation = False
     client.get_last_session_id.return_value = None
-    is_local = backend_type not in {"codex-cloud", "claude-routine", "jules"}
+    is_local = backend_type not in {"codex-cloud", "claude-routine"}
 
     def provider_call(*args, **kwargs):
         events = [event for event in collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=5467).events if event.stage_id == "llm.local-execution"]
@@ -860,7 +860,7 @@ class TestOutcomeMatrixCoverage:
                 return_value=CloudTaskBinding(backend_type, f"provider-{issue_number}", "backend-1"),
             ),
         ):
-            result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=True)
+            result = engine._process_single_candidate_unified("owner/repo", candidate, config, cloud_mode=True)
 
         # A selected provider without a verified acceptance receipt cannot own an implementation.
         assert result.success is False
@@ -1096,7 +1096,7 @@ def test_cloud_submission_slot_cleanup_reaches_detail_view(mock_ui, tmp_path, mo
         else:
             outcome = {"rejected": CodexSubmissionOutcome.DEFINITELY_NOT_SUBMITTED, "indeterminate": CodexSubmissionOutcome.INDETERMINATE, "accepted": CodexSubmissionOutcome.ACCEPTED}[submission]
             client.submit_task.return_value = CodexSubmissionResult(outcome, "task-a" if submission == "accepted" else "", diagnostic="test submission")
-        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), config, jules_mode=route == "cloud")
+        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), config, cloud_mode=route == "cloud")
     if ineligible:
         client.submit_task.assert_not_called()
     else:

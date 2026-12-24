@@ -874,7 +874,6 @@ def test_merge_entry_and_rejection_recheck_use_installation_pr_reads(tmp_path):
         patch("auto_coder.merge_operation_adapter.get_ghapi_client", return_value=terminal_api),
         patch("auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
         patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-        patch("auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
         patch("auto_coder.pr_processor._get_allowed_merge_methods", return_value=["--squash"]),
         patch("auto_coder.pr_processor._trigger_fallback_for_pr_failure"),
     ):
@@ -943,7 +942,6 @@ def test_controller_local_merge_does_not_enter_dependency_approval(tmp_path):
         patch("auto_coder.merge_operation_adapter.get_ghapi_client", return_value=terminal_api),
         patch("auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
         patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-        patch("auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
         patch("auto_coder.pr_processor._close_linked_issues"),
     ):
         assert _merge_pr("owner/repo", 7, {}, AutomationConfig(), github_client=client) is True
@@ -974,7 +972,6 @@ def test_personal_provider_merge_uses_legacy_token_without_reviewer_auth(tmp_pat
         patch("auto_coder.merge_operation_adapter.get_ghapi_client", return_value=terminal_api) as mutation_client,
         patch("auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
         patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
-        patch("auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
         patch("auto_coder.pr_processor.resolve_reviewer_app_identity", side_effect=AssertionError("reviewer not needed")),
         patch("auto_coder.pr_processor._close_linked_issues"),
     ):

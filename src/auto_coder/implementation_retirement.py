@@ -152,8 +152,6 @@ class ImplementationRetirementObservation:
     provider_sessions: tuple[ProviderSessionObservation, ...] = ()
     local_executions: tuple[LocalExecutionObservation, ...] = ()
     continuing_obligations: ContinuingObligations = field(default_factory=ContinuingObligations)
-    speculative: bool = False
-    recurrent: bool = False
     collection_reasons: tuple[RetirementCollectionReason, ...] = ()
 
 
@@ -196,18 +194,6 @@ def evaluate_retirement_predicate(
             diagnostic=f"Unsupported candidate type {observation.owner.kind}: only Issue-owned reservations are eligible for retirement",
         )
 
-    if observation.speculative:
-        return RetirementResult(
-            RetirementStatus.RETAINED_UNKNOWN,
-            diagnostic="Speculative competition owners are not eligible for PR-backed retirement",
-        )
-
-    if observation.recurrent:
-        return RetirementResult(
-            RetirementStatus.RETAINED_UNKNOWN,
-            diagnostic="Recurrent owners are not eligible for PR-backed retirement",
-        )
-
     if observation.collection_reasons:
         reasons = tuple(reason.identity for reason in observation.collection_reasons)
         return RetirementResult(
@@ -236,7 +222,7 @@ def evaluate_retirement_predicate(
     # 2. Provider Sessions
     for session in observation.provider_sessions:
         provider = session.provider.lower()
-        if provider not in {"jules", "codex-cloud"}:
+        if provider != "codex-cloud":
             unknown_blockers.append(f"session:{session.session_id}")
         elif session.state == SessionTerminalState.ACTIVE or not session.latest_activity_ended:
             active_blockers.append(f"session:{session.session_id}")

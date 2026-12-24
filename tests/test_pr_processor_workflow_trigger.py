@@ -118,7 +118,7 @@ class TestWorkflowTrigger(unittest.TestCase):
 
         mock_run_command.return_value = CommandResult(success=True, stdout="main", stderr="", returncode=0)
 
-        # Mock get_commit_log to prevent git command execution in _process_pr_jules_mode
+        # Mock get_commit_log to prevent git command execution in _process_pr_cloud_mode
         mock_get_commit_log.return_value = "No commits"
 
         # Execute

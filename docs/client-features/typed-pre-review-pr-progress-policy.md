@@ -27,7 +27,7 @@ outcome, provider, resumption, or structured-event state.
 immutable current-head CI observation, passes that same result to the existing
 deployment-approval effect owner, and uses the typed collector route—not the
 legacy helper Boolean—to decide candidate membership. Author, dependency-bot,
-Jules, empty/stale-PR, provider-wait, priority, and Issue-requeue gates remain
+Empty PR, provider-wait, priority, and Issue-requeue gates remain
 independent collector responsibilities. The selected candidate still enters
 the handler, where a fresh in-handler policy evaluation protects remediation,
 review, repair, and merge effect boundaries.

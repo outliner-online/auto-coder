@@ -115,7 +115,7 @@ class TestDispatchRouteRecorded:
         candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 601, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
         use_adopted_engine_issue(engine, candidate)
 
-        result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=True)
+        result = engine._process_single_candidate_unified("owner/repo", candidate, config, cloud_mode=True)
 
         assert result.success is True
 
@@ -131,7 +131,7 @@ class TestDispatchRouteRecorded:
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
     @patch("auto_coder.issue_processor._take_issue_actions")
-    def test_difficult_label_with_no_jules_mode_still_routes_to_high_score_cloud(self, mock_take_actions, mock_high_score_cloud, mock_label_manager):
+    def test_difficult_label_with_no_cloud_mode_still_routes_to_high_score_cloud(self, mock_take_actions, mock_high_score_cloud, mock_label_manager):
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
         mock_ctx.__bool__.return_value = True
@@ -151,7 +151,7 @@ class TestDispatchRouteRecorded:
         candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 604, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
         use_adopted_engine_issue(engine, candidate)
 
-        result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
+        result = engine._process_single_candidate_unified("owner/repo", candidate, config, cloud_mode=False)
 
         assert result.success is True
         mock_high_score_cloud.assert_called_once()
@@ -229,7 +229,7 @@ class TestDispatchRouteRecorded:
         candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 603, "title": "Simple bug", "labels": [{"name": "bug"}]})
         use_adopted_engine_issue(engine, candidate)
 
-        result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
+        result = engine._process_single_candidate_unified("owner/repo", candidate, config, cloud_mode=False)
 
         assert result.success is True
         snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=603)

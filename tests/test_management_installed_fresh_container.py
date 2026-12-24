@@ -222,7 +222,7 @@ class InstalledChain(Chain):
         ownership = self.root / "workers" / "beta-workspace" / "ownership.json"
         assert runtime not in ownership.parents
         ownership.write_text(json.dumps({"fixture/beta": "beta"}))
-        (runtime / "llm_config.toml").write_text('[backend]\norder = ["jules"]\n\n[backends.jules]\nbackend_type = "jules"\nenabled = true\napi_key = "offline-unused"\n')
+        (runtime / "llm_config.toml").write_text('[backend]\norder = ["codex"]\n\n[backends.codex]\nbackend_type = "codex"\nenabled = true\napi_key = "offline-unused"\n')
         return profile
 
     def __init__(self, root: Path, *, installed_ready_beta: bool = False):

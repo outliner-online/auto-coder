@@ -458,7 +458,7 @@ def test_store_write_failure_is_reported_not_swallowed(env: Env, monkeypatch: py
     ("result", "expected"),
     [
         (CloudReviewRepairResult(["Sent adversarial NEEDS_FIX report to codex-cloud task 't' for PR #1"], delivered=True), (HANDOFF_DISPATCHED, "")),
-        (CloudReviewRepairResult(["Skipped duplicate adversarial feedback to jules for PR #1: all actionable feedback was already delivered"], delivered=True), (HANDOFF_DISPATCHED, "")),
+        (CloudReviewRepairResult(["Skipped duplicate adversarial feedback to claude-routine for PR #1: all actionable feedback was already delivered"], delivered=True), (HANDOFF_DISPATCHED, "")),
         (CloudReviewRepairResult(["Local review correction for PR #1 is awaiting_validation: x"], deferred=True, route_disposition="LOCAL_EXECUTION", local_phase="awaiting_validation"), (HANDOFF_DISPATCHED, "")),
         (CloudReviewRepairResult(["Local review repair was not admitted"], route_disposition="LOCAL_EXECUTION", local_phase="not_admitted"), (HANDOFF_WAITING, WAIT_ROUTE_UNAVAILABLE)),
         (CloudReviewRepairResult(["not delivered: no origin"], wait_reason=WAIT_ROUTE_UNAVAILABLE), (HANDOFF_WAITING, WAIT_ROUTE_UNAVAILABLE)),

@@ -50,7 +50,7 @@ def issue_job_authorization_ports(controller: object) -> IssueJobAuthorizationPo
         github=getattr(controller, "github"),
         main_branch=getattr(config, "MAIN_BRANCH"),
         author_allowed=getattr(controller, "_is_issue_author_allowed"),
-        authorize_dispatch=getattr(controller, "_authorize_stale_jules_dispatch"),
+        authorize_dispatch=getattr(controller, "_authorize_issue_dispatch"),
         implementation_generation=getattr(controller, "_compute_implementation_generation"),
     )
 

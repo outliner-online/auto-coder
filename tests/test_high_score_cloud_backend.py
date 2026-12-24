@@ -283,7 +283,7 @@ class TestDifficultIssueHandling:
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
     def test_automation_engine_routes_difficult_issue_to_high_score_cloud(self, mock_high_score_cloud, mock_label_manager):
-        """Test that candidate with difficult label skips Jules mode and routes to high score cloud."""
+        """Test that candidate with difficult label skips cloud mode and routes to high score cloud."""
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
         mock_ctx.__bool__.return_value = True
@@ -319,10 +319,10 @@ class TestDifficultIssueHandling:
             "owner/repo",
             candidate,
             config,
-            jules_mode=True,  # Jules mode is ON
+            cloud_mode=True,  # cloud mode is ON
         )
 
-        # Should NOT call Jules mode because difficult label is present
+        # Should NOT call cloud mode because difficult label is present
         # Should call high score cloud instead
         mock_high_score_cloud.assert_called_once()
         assert result.success is True
@@ -365,7 +365,7 @@ class TestDifficultIssueHandling:
             patch("auto_coder.cli_helpers.create_high_score_backend_manager", return_value=None),
             patch("auto_coder.issue_processor._take_issue_actions") as take_actions,
         ):
-            result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
+            result = engine._process_single_candidate_unified("owner/repo", candidate, config, cloud_mode=False)
 
         assert result.success is False
         assert result.target_outcome.value == "deferred" and result.actions
@@ -374,8 +374,8 @@ class TestDifficultIssueHandling:
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
     @patch("auto_coder.automation_engine.AutomationEngine._take_issue_actions")
-    def test_automation_engine_routes_difficult_issue_to_high_score_cloud_even_when_jules_mode_is_false(self, mock_take_actions, mock_high_score_cloud, mock_label_manager):
-        """Difficult issues always bypass Jules and delegate to high score cloud, regardless of jules_mode."""
+    def test_automation_engine_routes_difficult_issue_to_high_score_cloud_even_when_cloud_mode_is_false(self, mock_take_actions, mock_high_score_cloud, mock_label_manager):
+        """Difficult issues always delegate to high score cloud, regardless of cloud_mode."""
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
         mock_ctx.__bool__.return_value = True
@@ -411,7 +411,7 @@ class TestDifficultIssueHandling:
             "owner/repo",
             candidate,
             config,
-            jules_mode=False,  # Jules mode is OFF
+            cloud_mode=False,  # cloud mode is OFF
         )
 
         # Should still route to high score cloud, not fall back to local processing
@@ -456,7 +456,7 @@ class TestDifficultIssueHandling:
             "owner/repo",
             candidate,
             config,
-            jules_mode=True,
+            cloud_mode=True,
         )
 
         mock_high_score_cloud.assert_not_called()

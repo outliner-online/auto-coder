@@ -317,7 +317,7 @@ def _smoke_system(real_boundary, tmp_path: Path, scenario_id: str, stage_name: s
     for folder in (runtime, workspace, routing, trust, runtime / "home", runtime / "logs"):
         folder.mkdir()
     (routing / "ownership.json").write_text(json.dumps({"fixture/beta": "beta"}), encoding="utf-8")
-    (runtime / "llm_config.toml").write_text('[backend]\norder = ["jules"]\n\n[backends.jules]\nbackend_type = "jules"\nenabled = true\napi_key = "ci-offline-unused"\n', encoding="utf-8")
+    (runtime / "llm_config.toml").write_text('[backend]\norder = ["codex"]\n\n[backends.codex]\nbackend_type = "codex"\nenabled = true\napi_key = "ci-offline-unused"\n', encoding="utf-8")
     secret = os.urandom(48)
     (runtime / "bridge-secret").write_bytes(base64.b64encode(secret) + b"\n")
     fixtures = Path(__file__).parent / "fixtures"

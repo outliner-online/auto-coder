@@ -172,7 +172,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     else:
         github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, _number, *, fresh=False: dict(snapshot)
         monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _snapshot: True)
-        monkeypatch.setattr(engine, "_authorize_stale_jules_dispatch", lambda _repo, _number, current: current)
+        monkeypatch.setattr(engine, "_authorize_issue_dispatch", lambda _repo, _number, current: current)
         monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_args: None)
         monkeypatch.setattr(engine, "_compute_implementation_generation", lambda _repo, current, _family: "generation" if current["body"] == submitted_body else "new-generation")
         monkeypatch.setattr("auto_coder.issue_local_job.get_current_attempt", lambda *_args: 0)

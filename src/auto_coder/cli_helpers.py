@@ -294,7 +294,7 @@ def check_backend_prerequisites(backends: list[str]) -> None:
             check_opencode_cli_or_fail()
         elif backend_name == "codex-cloud":
             check_codex_cli_or_fail()
-        elif backend_name in ("jules", "claude-routine"):
+        elif backend_name == "claude-routine":
             pass  # Cloud/API based, no local CLI binary needed
         else:
             # Check if it's a custom backend with backend_type
@@ -896,7 +896,7 @@ def is_read_only_review_capable_backend(backend_name: Optional[str], config: Opt
     """Check if a backend provides synchronous read-only review execution based on resolved backend_type.
 
     Only local clients with proven client-level read-only sandboxing (Claude, Codex, Muse, OpenCode)
-    are permitted for adversarial validation. Cloud agents (CodexCloud, ClaudeRoutine, Jules),
+    are permitted for adversarial validation. Cloud agents (CodexCloud, ClaudeRoutine),
     MCP variants without sandbox sanitization (CodexMCP), and non-enforcing clients are rejected.
     """
     effective_type = get_effective_backend_type(backend_name, config)

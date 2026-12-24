@@ -21,7 +21,7 @@ def configure_worker(flow, monkeypatch):
     database = flow.root / "native-recovery-invalidations.sqlite3"
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(database))
     flow.scenario.config.PR_ALLOWLIST = [701]
-    flow.scenario.config.jules_mode = False
+    flow.scenario.config.cloud_mode = False
     flow.scenario.pr_data["user"]["id"] = 701
     flow.scenario.pr_data["body"] += "\n<!-- auto-coder:local -->"
     flow.scenario.client.get_pull_request_metadata_strict.return_value = flow.scenario.pr_data

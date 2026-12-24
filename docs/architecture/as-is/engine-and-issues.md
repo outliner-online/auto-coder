@@ -82,7 +82,7 @@ sequenceDiagram
     end
 ```
 
-Normal dispatch is no longer an engine-level `jules_mode` decision tree. The implementation lane calls the coordinator described in [provider dispatch](issue-provider-dispatch.md). A one-shot CLI can wait for its accepted local job; daemon workers can return. Neither behavior permits the worker's `finally` block to retire execution already transferred to that job.
+The implementation lane calls the coordinator described in [provider dispatch](issue-provider-dispatch.md). A one-shot CLI can wait for its accepted local job; daemon workers can return. Neither behavior permits the worker's `finally` block to retire execution already transferred to that job.
 
 Sources: [AutomationEngine][engine] (`start_automation`, `_get_candidates`, `_process_single_candidate`, `_process_single_candidate_reserved`); [dedicated implementation worker][worker]; [Issue dispatcher integration][issue] (`_dispatch_issue_candidates`).
 

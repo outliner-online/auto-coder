@@ -264,7 +264,7 @@ def test_local_history_does_not_select_writer_uncertain_continuation(tmp_path):
     assert manager._last_session_id == "new-session"
 
 
-@pytest.mark.parametrize("backend_type", ["claude-routine", "codex-cloud", "jules"])
+@pytest.mark.parametrize("backend_type", ["claude-routine", "codex-cloud"])
 def test_cloud_alias_still_automatically_resumes_matching_history(tmp_path, backend_type):
     client = SessionClient(fresh_session_id="cloud-session")
     client.config_backend = type("Config", (), {"backend_type": backend_type})()
@@ -278,7 +278,7 @@ def test_cloud_alias_still_automatically_resumes_matching_history(tmp_path, back
     assert client.continued == [("cloud-session", "continue cloud task", False)]
 
 
-@pytest.mark.parametrize("backend_type", ["claude-routine", "codex-cloud", "jules"])
+@pytest.mark.parametrize("backend_type", ["claude-routine", "codex-cloud"])
 @pytest.mark.parametrize(
     "automatic_session_resume,last_backend,last_session_id",
     [

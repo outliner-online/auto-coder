@@ -1088,8 +1088,8 @@ def resolve_authoritative_item_type(github_client: Any, repo_name: str, item_num
 
     This is the single implementation of the Issue-vs-PR dispatch guard. Every path
     that can start Issue implementation work (the shared candidate-dispatch boundary,
-    explicit target_type="issue" requests, retry/resumption paths such as the stale
-    Jules session fallback, and any other internal enqueue path) must call this before
+    explicit target_type="issue" requests, retry/resumption paths,
+    and any other internal enqueue path) must call this before
     performing an Issue lifecycle side effect. A caller-supplied type is not
     authoritative on its own: GitHub's Issues API represents pull requests as
     issue-like objects. Only a validated lookup

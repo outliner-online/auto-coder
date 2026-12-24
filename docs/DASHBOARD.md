@@ -478,7 +478,7 @@ See the release source-deployment and private worker-observation feature fragmen
 for exact recovery evidence and the operator-owned attention boundary on expiry.
 
 Codex Cloud and Claude Routine PR corrections may show a **no-commit recovery**
-stage. Jules is not enrolled in this feature. It displays the
+stage. It displays the
 original task/provider, bound head, checkpoint ordinal, eligibility deadline and
 reason. An accepted checkpoint means the same task received another bounded
 implementation request; it does not establish completion or an implementation
@@ -495,8 +495,7 @@ introduced by this receipt-preservation fix.
 Pending-source writes also preserve reservations absent from an older worker
 snapshot. Codex Cloud and Claude Routine unknown POST outcomes remain fenced across
 restart; confirmed identities and proven pre-send no-effect claims release their
-exact pending identities. Excluded Jules retains its ordinary failure/retry
-cleanup, which releases only its own reservation. The existing indeterminate-
+exact pending identities. The existing indeterminate-
 delivery wait continues to report supported-provider uncertainty.
 
 Ordinary Codex review repair preserves the native journal's definite rejection
@@ -507,12 +506,12 @@ exact entries report indeterminate. Journal absence cannot prove rejection.
 The existing repair result distinguishes rejection from unconfirmed delivery;
 this restores transport outcome reporting without a new event schema or stage.
 The bootstrap-policy retry regression and review-flow unknown-receipt regression
-exercise these outcomes; Claude uncertainty and excluded Jules handling are unchanged.
+exercise these outcomes; Claude uncertainty is unchanged.
 
 The native-journal regression exercises definite refusal, indeterminate delivery,
 a lost-key peer write, a malformed exact entry and mixed identities through the
 ordinary review producer. This hardens existing outcome reporting; it adds no
-processing origin or event schema and leaves Jules unchanged.
+processing origin or event schema.
 
 For mixed Codex review feedback, `unconfirmed_delivery_receipt` can also mean
 that intake held uncertain native identities or feedback whose independence is
@@ -607,3 +606,13 @@ successful merge. `thread_ids` lists the exact retained discussion inputs and
 merge events for the outcome. Repeated observations of unchanged input do not
 admit another binding-recovery review, including after a restart or failed
 review. See [saved PR review resumption](client-features/saved-pr-review-resumption.md).
+
+## PR publication validation
+
+A deferred `pr.origin-validation` row shows the publication check that failed
+before processing or merge. Incidental task links alone produce no deferral
+row or ownership claim, even for an accepted task on a different branch of the same Issue. Unrelated PRs continue to normal gates when only
+optional provider history is unavailable. A verified publication proceeds to ordinary review
+gates without recording review success. The separate
+`pr.codex-origin-revalidation` stage records retryable source reads and their
+deadlines. See [controller publication ingress](client-features/controller-publication-ingress.md).

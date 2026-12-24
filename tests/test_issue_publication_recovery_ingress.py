@@ -1,4 +1,4 @@
-"""Settled manual publication through the ordinary retired-provider fence."""
+"""Settled manual publication through the ordinary publication validation."""
 
 import copy
 import json
@@ -15,10 +15,8 @@ from auto_coder.execution_trace import EventKind, get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_job_finalizer import PublicationPendingReason
 from auto_coder.issue_publication_recovery import recovery_evidence
-from auto_coder.jules_competition_ledger import JulesCompetitionLedger
 from auto_coder.local_job_handoff import LocalJobStore
-from auto_coder.pr_processor import evaluate_retired_jules_ingress
-from auto_coder.speculative_jules_lifecycle import ArtifactClassification, configure_speculative_jules_lifecycle, get_speculative_jules_lifecycle
+from auto_coder.pr_processor import evaluate_pr_ingress
 from auto_coder.util.gh_cache import GitHubClient
 
 from . import test_issue_publication_recovery as recovery_support
@@ -40,7 +38,7 @@ class IngressNative(NativeRecoveryFixture):
         return api
 
     def get_pull_request_metadata_strict(self, repository, number):
-        assert (repository, number) == ("owner/repo", 91)
+        assert (repository, number) == ("owner/repo", self.expected_number)
         return copy.deepcopy(self.pr)
 
 
@@ -70,10 +68,7 @@ def publication_ingress(recovery_case, monkeypatch):
     monkeypatch.setattr("auto_coder.cli_commands_pr_safety.get_github_token_or_fail", lambda _: "fixture-token")
     monkeypatch.setattr("auto_coder.cli_commands_pr_safety.GitHubClient", lambda **_: native)
     monkeypatch.setattr("auto_coder.deployment_channel.validate_repository_ownership", lambda _: None)
-    assert JulesCompetitionLedger().list_issue_numbers("owner/repo") == ()
-    configure_speculative_jules_lifecycle(None)
     yield SimpleNamespace(case=case, native=native, store=store, slots=slots, finalizer=finalizer)
-    configure_speculative_jules_lifecycle(None)
 
 
 def recover_via_cli(fixture):
@@ -88,7 +83,7 @@ def recover_via_cli(fixture):
 def ingress(fixture, supplied=None):
     pr = copy.deepcopy(fixture.native.pr) if supplied is None else supplied
     with get_trace_collector().start_execution(repository="owner/repo", item_type="pr", item_number=91, origin="pr-pending-work-resumption"):
-        decision = evaluate_retired_jules_ingress(fixture.native, "owner/repo", pr)
+        decision = evaluate_pr_ingress(fixture.native, "owner/repo", pr)
     return decision, pr
 
 
@@ -110,25 +105,26 @@ def test_cli_settled_recovery_reaches_real_empty_history_ingress(publication_ing
     record = fixture.store.get(fixture.case.record.job_id)
     assert fixture.store.record_effect(fixture.finalizer._claim(record), "push", "indeterminate", "original indeterminate push observation")
     original_push = fixture.store.get_effect_strict(record.job_id, record.execution_incarnation, "push")
+    recover_via_cli(fixture)
+    fixture.native.comparison_error = True
+    original = fixture.native.pr["head"]["sha"]
+    fixture.native.pr["head"]["sha"] = "c" * 40
     baseline, _ = ingress(fixture)
-    assert baseline.classification is ArtifactClassification.UNKNOWN
     assert not baseline.allow_ordinary_processing
-    assert "empty history" in baseline.reason
+    fixture.native.pr["head"]["sha"] = original
+    fixture.native.comparison_error = False
     collector = get_trace_collector()
-    deferred = [event for event in collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events if event.kind == EventKind.STAGE_RESULT and event.stage_id == "pr.speculative-jules-authority"]
+    deferred = [event for event in collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events if event.kind == EventKind.STAGE_RESULT and event.stage_id == "pr.origin-validation"]
     assert len(deferred) == 1 and deferred[0].outcome == "deferred"
     with patch("auto_coder.dashboard.ui") as ui:
         diagram = _mounted_detail(ui, "pr", 91)
-    _assert_required_stage_visible(diagram, "speculative Jules authority")
-    recover_via_cli(fixture)
+    _assert_required_stage_visible(diagram, "publication origin")
     fixture.store = LocalJobStore()
-    configure_speculative_jules_lifecycle(None)
     decision, pr = ingress(fixture)
     assert decision.allow_ordinary_processing, decision.reason
-    assert decision.classification is ArtifactClassification.LEGACY
-    assert pr["_verified_non_jules_pr_origin"].startswith("operator-recovery:")
+    assert pr["_verified_pr_origin"].startswith("operator-recovery:")
     assert "_verified_codex_pr_origin" not in pr
-    after = [event for event in collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events if event.kind == EventKind.STAGE_RESULT and event.stage_id == "pr.speculative-jules-authority"]
+    after = [event for event in collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events if event.kind == EventKind.STAGE_RESULT and event.stage_id == "pr.origin-validation"]
     assert after == deferred
     assert fixture.store.get_effect_strict(record.job_id, record.execution_incarnation, "push") == original_push
     assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
@@ -138,12 +134,11 @@ def test_supplied_only_recovery_and_role_do_not_supply_provenance(publication_in
     fixture = publication_ingress
     # The authentic automatic finalizer already ran; no operator grant exists.
     supplied = copy.deepcopy(fixture.native.pr)
-    supplied["_verified_non_jules_pr_origin"] = "operator-recovery:supplied"
+    supplied["_verified_pr_origin"] = "operator-recovery:supplied"
     supplied["operator_recovery"] = {"state": "completed", "request": fixture.case.request.__dict__}
-    decision = evaluate_retired_jules_ingress(fixture.native, "owner/repo", supplied, refresh_metadata=False)
-    assert not decision.allow_ordinary_processing
-    assert decision.classification is ArtifactClassification.UNKNOWN
-    assert "_verified_non_jules_pr_origin" not in supplied
+    decision = evaluate_pr_ingress(fixture.native, "owner/repo", supplied, refresh_metadata=False)
+    assert not decision.retry_not_before
+    assert "_verified_pr_origin" not in supplied
     assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
 
 
@@ -231,11 +226,9 @@ def test_stale_or_uncorroborated_recovery_stays_unknown(publication_ingress, neg
         else:
             registry.path.parent.mkdir(parents=True, exist_ok=True)
             registry.path.write_text("unavailable registry")
-    configure_speculative_jules_lifecycle(None)
     decision, pr = ingress(fixture)
     assert not decision.allow_ordinary_processing, decision
-    assert decision.classification is ArtifactClassification.UNKNOWN
-    assert "_verified_non_jules_pr_origin" not in pr
+    assert "_verified_pr_origin" not in pr
     assert "_verified_codex_pr_origin" not in pr
     assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
 
@@ -265,44 +258,11 @@ def test_continued_heads_require_native_lineage_and_current_assignment(publicati
     decision, pr = ingress(fixture)
     assert decision.allow_ordinary_processing is (lineage == "correction"), decision.reason
     if lineage == "correction":
-        assert pr["_verified_non_jules_pr_origin"].startswith("operator-recovery-continuation:")
+        assert pr["_verified_pr_origin"].startswith("operator-recovery-continuation:")
         assert "_verified_codex_pr_origin" not in pr
     else:
-        assert decision.classification is ArtifactClassification.UNKNOWN
-        assert "_verified_non_jules_pr_origin" not in pr
+        assert "_verified_pr_origin" not in pr
     assert fixture.store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") == receipt
-    assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
-
-
-def install_retired_jules_binding(fixture):
-    from auto_coder.jules_candidate_observation import CandidateObservation, EvidenceStatus, PullRequestIdentity, VerifiedPullRequest
-    from auto_coder.jules_competition_ledger import CandidateBindingObservation, SpeculativeGenerationBundle
-
-    ledger = JulesCompetitionLedger()
-    created = ledger.create_generation("owner/repo", 41, "historical-generation", 0, SpeculativeGenerationBundle(candidate_ids=("historical",), issue_oracle_snapshot="original", issue_oracle_fingerprint="original", source_branch="main"))
-    generation = created.generation_id
-    claimed = ledger.claim_candidate_submission("owner/repo", 41, generation, "historical", "historical-claim", created.snapshot.epoch)
-    accepted = ledger.record_candidate_accepted("owner/repo", 41, generation, "historical", "historical-accept", claimed.snapshot.epoch, "jules", "historical-session")
-    lifecycle = get_speculative_jules_lifecycle(fixture.native)
-    observations = lifecycle.classifier.adapter.store
-    scope = observations.scope("owner/repo", 41, generation, "historical")
-    read = observations.begin_read(scope)
-    artifact = VerifiedPullRequest(PullRequestIdentity("owner/repo", 91), "owner/repo", "issue-41", fixture.case.request.expected_head, "owner/repo", "main", fixture.case.request.expected_parent)
-    assert observations.publish(scope, CandidateObservation("owner/repo", 41, generation, "historical", "jules", "historical-session", read, evidence_status=EvidenceStatus.KNOWN, artifacts=(artifact,)))
-    bound = ledger.record_candidate_binding("owner/repo", 41, generation, "historical", "historical-bind", accepted.snapshot.epoch, CandidateBindingObservation("owner/repo", 91, fixture.case.request.expected_head, fixture.case.request.expected_parent))
-    ledger.retire_candidate("owner/repo", 41, generation, "historical", "historical-retire", bound.snapshot.epoch, "Previously retired provider ownership")
-    configure_speculative_jules_lifecycle(None)
-
-
-def test_confirmed_retired_jules_association_still_fences_settled_recovery(publication_ingress):
-    fixture = publication_ingress
-    recover_via_cli(fixture)
-    install_retired_jules_binding(fixture)
-    decision, pr = ingress(fixture)
-    assert not decision.allow_ordinary_processing
-    assert decision.classification is ArtifactClassification.RETIRED
-    # Independent proof cannot erase the genuine historical candidate binding.
-    assert pr["_verified_non_jules_pr_origin"].startswith("operator-recovery:")
     assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
 
 
@@ -311,14 +271,12 @@ def test_recovered_ingress_survives_workspace_disposal_and_rejects_supplied_stal
     recover_via_cli(fixture)
     stale = copy.deepcopy(fixture.native.pr)
     stale["head"]["sha"] = fixture.case.request.expected_result
-    decision = evaluate_retired_jules_ingress(fixture.native, "owner/repo", stale, refresh_metadata=False)
+    decision = evaluate_pr_ingress(fixture.native, "owner/repo", stale, refresh_metadata=False)
     assert not decision.allow_ordinary_processing
-    assert decision.classification is ArtifactClassification.UNKNOWN
     shutil.rmtree(fixture.case.checkpoint.workspace)
-    configure_speculative_jules_lifecycle(None)
     decision, pr = ingress(fixture)
     assert decision.allow_ordinary_processing, decision.reason
-    assert pr["_verified_non_jules_pr_origin"].startswith("operator-recovery:")
+    assert pr["_verified_pr_origin"].startswith("operator-recovery:")
     assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
 
 
@@ -338,13 +296,13 @@ def test_prior_accepted_cloud_task_is_not_recovery_or_native_publication_proof(p
     run = CloudRun("owner/repo", 41, 0, "codex-cloud", task_id="task_e_fixture_prior", backend_name="codex-cloud", launch_identity="prior-accepted", publication_head_repository="owner/repo", publication_head_ref="issue-41")
     assert CloudRunRepository("owner/repo").save(run)
     before, pr = ingress(fixture)
-    assert not before.allow_ordinary_processing
-    assert before.classification is ArtifactClassification.UNKNOWN
-    assert "_verified_non_jules_pr_origin" not in pr
+    assert before.retry_not_before is None
+    assert "_verified_codex_pr_origin" not in pr
+    assert "_verified_pr_origin" not in pr
     recover_via_cli(fixture)
     after, pr = ingress(fixture)
     assert after.allow_ordinary_processing, after.reason
-    assert pr["_verified_non_jules_pr_origin"].startswith("operator-recovery:")
+    assert pr["_verified_pr_origin"].startswith("operator-recovery:")
     assert "_verified_codex_pr_origin" not in pr
     assert CodexPrAttributionRepository("owner/repo").get(91).disposition is AttributionDisposition.UNRESOLVED
     # Normal processing next visits the projection boundary. Even a closing

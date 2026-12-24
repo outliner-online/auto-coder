@@ -50,7 +50,7 @@ tests/test_managed_codex_retry_attempt_projection.py` for isolated ordinary
 managed composition coverage with benign provider and native GitHub boundaries.
 
 The journal intentionally rejects credential-shaped route configuration. It
-is consumed at the local, Jules, Claude Routine, and Codex Cloud creation
+is consumed at the local, Claude Routine, and Codex Cloud creation
 boundaries. Ordinary and high-score cloud selectors preserve the exact
 authority while resolving configured aliases; boolean-only retry dispatch is
 refused rather than converted into a new attempt. Replay of accepted remote
@@ -68,7 +68,7 @@ The provider creation boundary reloads Codex retry authority from the durable
 request store and requires the repository, Issue, generation, logical attempt,
 owned state, and ownership reference to match the supplied handoff. Provider
 predecessor attribution is captured durably when implementation ownership is
-acquired, before later pointer updates can race with dispatch. Jules and Claude
+acquired, before later pointer updates can race with dispatch. Claude
 Routine retry writers use the same conditional promotion fence as Codex, so a
 later accepted cross-provider handoff cannot be overwritten by an older writer.
 If Codex acceptance reached the CloudRun journal before the retry receipt, replay

@@ -35,7 +35,7 @@ def admitted_ci_repair():
 
 
 class TestPRProcessorLocalOverride:
-    """Test cases for local override of Jules PR processing."""
+    """Test cases for local CI repair on a checked-out branch."""
 
     @patch("src.auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress")
     @patch("src.auto_coder.pr_processor._get_mergeable_state")
@@ -47,7 +47,7 @@ class TestPRProcessorLocalOverride:
     @patch("src.auto_coder.pr_processor._update_with_base_branch")
     @patch("src.auto_coder.pr_processor.BranchManager")
     @patch("src.auto_coder.pr_processor._get_github_actions_logs")
-    def test_jules_pr_local_override(
+    def test_checked_out_pr_local_override(
         self,
         mock_get_logs,
         mock_branch_manager,
@@ -60,7 +60,7 @@ class TestPRProcessorLocalOverride:
         mock_get_mergeable_state,
         mock_check_in_progress,
     ):
-        """Test that local processing overrides Jules feedback when on PR branch."""
+        """Use the admitted local correction when already on the PR branch."""
         # Setup
         repo_name = "test/repo"
         pr_branch = "feature/test-branch"
@@ -71,8 +71,6 @@ class TestPRProcessorLocalOverride:
         }
         config = AutomationConfig()
         config.SKIP_MAIN_UPDATE_WHEN_CHECKS_FAIL = True  # Simplify flow
-
-        # Mock Jules PR
 
         # Mock BranchManager
         mock_branch_manager.return_value.__enter__.return_value = MagicMock()
@@ -95,17 +93,12 @@ class TestPRProcessorLocalOverride:
         # Execute
         actions = _handle_pr_merge(_client(), repo_name, pr_data, config, {})
 
-        # Assert
-        # 1. Should NOT send feedback to Jules
-
-        # 2. Should call the narrow initial-correction effect
         mock_fix_issues.assert_called_once()
 
-        # 3. Resumption on the PR branch must not drop the CI evidence
+        # Resumption on the PR branch must not drop the CI evidence
         call_args = mock_fix_issues.call_args
         assert "skip_github_actions_fix" not in call_args.kwargs
 
-        # 4. Verify actions contain expected messages
         assert any("Checked out PR #123 branch" in action for action in actions)
 
 

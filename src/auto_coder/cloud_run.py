@@ -1,5 +1,5 @@
 """
-CloudRun: durable lifecycle abstraction for non-Jules cloud coding runs.
+CloudRun: durable lifecycle abstraction for cloud coding runs.
 
 This module models the lifecycle of a single Issue attempt processed by an
 asynchronous cloud provider (e.g. Codex Cloud, Claude Routine, or a future
@@ -7,9 +7,6 @@ Google Cloud backend), separately from the low-level provider transport
 operations represented by `CloudTaskClientBase` (starting/querying/stopping
 provider tasks).
 
-Scope note: this module intentionally does not change Jules behavior. Jules
-continues to persist its own state and use its existing lifecycle paths;
-it must not be migrated to this abstraction here.
 """
 
 from __future__ import annotations

@@ -41,7 +41,7 @@ retains that restriction. Auto-commits and dirty commits are disabled because
 Auto-Coder owns Git lifecycle operations. Existing configured option-to-environment
 mapping and one-time extra-argument consumption are retained.
 
-The direct `python-dateutil` dependency preserves existing issue, Jules and
+The direct `python-dateutil` dependency preserves existing issue and
 quota imports formerly satisfied transitively by Aider. Aider-only numerical
 overrides and the audioop shim are removed. This change does not alter processing
 origins, admission, provider routing, durable resumption or trace schemas;

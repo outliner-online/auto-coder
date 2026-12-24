@@ -225,7 +225,7 @@ def test_reduced_metadata_lookup_failure_fails_closed(
         result = process_pull_request(client, config, "owner/repo", {"number": 162})
 
     assert result.outcome.value == "deferred"
-    assert result.actions_taken == ["Speculative Jules unknown artifact fenced: authoritative PR origin lookup failed: metadata unavailable"]
+    assert result.actions_taken == ["Deferred PR origin: authoritative PR origin lookup failed: metadata unavailable"]
     empty_check.assert_not_called()
     adversarial.assert_not_called()
 

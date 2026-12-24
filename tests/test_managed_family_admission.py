@@ -177,7 +177,7 @@ def test_strict_gate_on_recovery_and_normal_worker_uses_real_slot_and_suppresses
     for n in (10, 11, 13):
         assert not run(n).success
     assert not calls
-    assert engine._authorize_stale_jules_dispatch(PRODUCT, 13, s.github.issues[13]) is None
+    assert engine._authorize_issue_dispatch(PRODUCT, 13, s.github.issues[13]) is None
     s.adopt((11, 12))
     s.adopt((13,))
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -186,7 +186,7 @@ def test_strict_gate_on_recovery_and_normal_worker_uses_real_slot_and_suppresses
     for n in (11, 12):
         run(n)
     assert sorted(calls) == [11, 12]
-    assert engine._authorize_stale_jules_dispatch(PRODUCT, 11, s.github.issues[11])["id"] == 10011
+    assert engine._authorize_issue_dispatch(PRODUCT, 11, s.github.issues[11])["id"] == 10011
     with pytest.raises(ManagedContractUnavailable, match="family"):
         ManagedImplementationContracts(s.github).resolve_attempt(PRODUCT, 13, "force", incarnation="stale")
     s.deliver(11, "pr")

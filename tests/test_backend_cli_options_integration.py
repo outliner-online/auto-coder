@@ -35,7 +35,7 @@ class RecordingPopen:
 
 
 def _patch_subprocess_for_auggie(monkeypatch):
-    """Patch subprocess for Auggie client (Jules now uses HTTP API)."""
+    """Patch subprocess for Auggie client."""
     monkeypatch.setattr(
         "src.auto_coder.auggie_client.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
@@ -501,12 +501,6 @@ class TestBackendCLIOptions:
 
         # Verify no custom options are present
         assert "-o" not in cmd
-
-    # ================================
-    # Jules Client Tests
-    # ================================
-    # Note: Jules client now uses HTTP API instead of CLI, so CLI option tests are not applicable.
-    # The HTTP API behavior is tested in test_jules_client.py
 
     # ================================
     # Codex-MCP Client Tests

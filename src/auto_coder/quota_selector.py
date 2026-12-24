@@ -268,7 +268,7 @@ def evaluate_backend_quota(
             reason="Eligible (unmetered or without weekly quota)",
         )
 
-    # Other backends (e.g. antigravity, qwen, auggie, aider, jules)
+    # Other backends (e.g. antigravity, qwen, auggie, aider)
     return BackendQuotaEvaluation(
         backend_name=backend_name,
         is_eligible=True,

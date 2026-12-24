@@ -33,11 +33,6 @@ else (no)
     partition "Main Continuous Loop" {
         while (True) is (active)
             :check_for_updates_and_restart;
-            :check_and_resume_or_archive_sessions;
-            :handle_stale_jules_issue_sessions
-            (stop Jules sessions without a PR after
-            [jules].issue_pr_timeout_hours and implement
-            the issue with backend_with_high_score);
 
             partition "automation_engine.run" {
                 :Get candidates (_get_candidates);
@@ -49,11 +44,7 @@ else (no)
                             :Skip candidate;
                         else (no)
                             if (item_type == 'issue') then (yes)
-                                if (Has sub-issues OR not Jules mode?) then (yes)
-                                    :_take_issue_actions (local processing);
-                                else (no)
-                                    :_process_issue_jules_mode;
-                                endif
+                                :Dispatch through ordinary Issue adapters;
                             else (pr)
                                 :process_pull_request;
                             endif

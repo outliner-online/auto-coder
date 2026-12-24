@@ -23,8 +23,7 @@ capability, or an inconsistent state — fails closed for that target only,
 never for unrelated Issues, until it resolves through the existing owner
 lifecycle. This handoff covers every supported production origin that can
 reach ownership acquisition today, including ordinary invalidation
-processing, explicit/single-Issue processing, capacity-refill admission, and
-stale-provider (Jules) recovery, which all converge on the same generation-
+processing, explicit/single-Issue processing and capacity-refill admission, which all converge on the same generation-
 bound adapter and tombstone rather than keeping independent duplicate-start
 safeguards.
 

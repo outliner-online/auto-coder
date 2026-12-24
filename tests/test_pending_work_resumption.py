@@ -1290,7 +1290,7 @@ def test_ordinary_worker_reports_retained_issue_as_deferred(tmp_path, monkeypatc
         "user": {"id": 1},
     }
     engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine.config.jules_mode = False
+    engine.config.cloud_mode = False
     deferred = _admission_deferral()
     engine.github.get_issue_dispatch_snapshot_strict.side_effect = deferred
     monkeypatch.setattr("auto_coder.automation_engine.is_item_closed_on_github", lambda *_args: False)

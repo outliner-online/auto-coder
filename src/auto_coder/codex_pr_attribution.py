@@ -51,6 +51,8 @@ class AttributionResult:
     consistency_token: str = ""
     managed_revalidation: bool = False
     source_read_retry: Optional[ManagedSourceReadRetry] = None
+    task_link_ambiguity_only: bool = False
+    launch_inventory_unavailable: bool = False
 
 
 @dataclass(frozen=True)
@@ -237,6 +239,19 @@ def _managed_source_read_retry(error: Exception, repository: str, issue: int) ->
     return None
 
 
+def _has_managed_coordinates(run: CloudRun) -> bool:
+    """Even partial role-aware publication data must not become legacy proof."""
+    managed_coordinates = (
+        run.adoption_id,
+        run.specification_repository,
+        run.specification_branch,
+        run.implementation_attempt,
+        run.implementation_incarnation,
+        run.publication_attempt,
+    )
+    return any(managed_coordinates)
+
+
 def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudRunRepository, bindings: CodexPrAttributionRepository, *, github_client=None) -> AttributionResult:
     """Resolve and persist a PR origin from accepted launch/publication proof."""
     number = pr.get("number")
@@ -246,9 +261,10 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
     if existing.disposition in {AttributionDisposition.UNAVAILABLE, AttributionDisposition.CONFLICT}:
         return existing
     try:
-        accepted = [run for run in runs.list_codex_attribution_runs() if run.submission_outcome == "accepted" and run.task_id]
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-        return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"accepted launch read failed: {type(exc).__name__}")
+        inventory = runs.list_codex_attribution_runs()
+        accepted = [run for run in inventory if run.submission_outcome == "accepted" and run.task_id]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"accepted launch read failed: {type(exc).__name__}", launch_inventory_unavailable=existing.disposition is AttributionDisposition.UNRESOLVED)
     url_ids = task_ids_from_text(pr.get("body"))
     candidates: list[tuple[CloudRun, str]] = []
     head = pr.get("head")
@@ -261,27 +277,50 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
         head_repo = graph_head_repo.get("nameWithOwner")
     else:
         head_repo = ""
+
+    def different_publication_head(run: CloudRun) -> bool:
+        return bool((head_ref and run.publication_head_ref and head_ref != run.publication_head_ref) or (head_repo and run.publication_head_repository and head_repo.casefold() != run.publication_head_repository.casefold()))
+
+    def matches_publication_head(run: CloudRun) -> bool:
+        return bool(head_ref and run.publication_head_ref == head_ref and run.publication_head_repository == head_repo == repository)
+
     for run in accepted:
         if not closes_issue(pr, repository, run.issue_number):
             continue
         if run.task_id in url_ids:
             candidates.append((run, "authoritative-pr-task-url+closing-reference"))
-        elif run.publication_head_repository == head_repo and run.publication_head_ref == head_ref and head_repo == repository:
+        elif matches_publication_head(run):
             candidates.append((run, "retained-publication-intent+closing-reference"))
     unique = {(run.task_id, run.issue_number, run.backend_name, run.attempt, run.launch_identity): (run, evidence) for run, evidence in candidates}
     established = existing.origin
     ledger = WorkflowPrBindingRepository(repository)
     retained_role = ledger.get_by_pr(number) if established is not None else None
     retained_managed = retained_role is not None and retained_role.binding is not None and retained_role.binding.publication_attempt.startswith("codex-cloud:")
+    # Count independent publication evidence separately from body matches.
+    # An Issue closing line and any number of pasted URLs are one editable source.
+    publication_claim = any(number in run.pull_request_numbers or (_has_managed_coordinates(run) and run.publication_head_ref and run.publication_head_ref == head_ref and not different_publication_head(run)) for run in inventory)
     if len(url_ids) > 1 or len(unique) > 1:
-        return AttributionResult(AttributionDisposition.CONFLICT, boundary="incompatible qualifying accepted-task origins", managed_revalidation=retained_managed)
+        # A lone legacy launch with a secondary reference remains ambiguous
+        # for delivery. Two launches independently claiming this head conflict.
+        competing_heads = sum(matches_publication_head(run) for run, _ in unique.values()) > 1
+        links_only = established is None and not publication_claim and not competing_heads
+        return AttributionResult(AttributionDisposition.CONFLICT, boundary="incompatible qualifying accepted-task origins", managed_revalidation=retained_managed, task_link_ambiguity_only=links_only)
     if not unique:
         if existing.disposition is AttributionDisposition.VERIFIED:
             if retained_managed:
                 return AttributionResult(AttributionDisposition.UNRESOLVED, boundary="Current PR evidence does not match the retained Codex publication", managed_revalidation=True)
             return existing
-        return AttributionResult(AttributionDisposition.UNRESOLVED, boundary="no coherent accepted task and qualifying PR publication proof")
+        return AttributionResult(AttributionDisposition.UNRESOLVED, boundary="no coherent accepted task and qualifying PR publication proof", managed_revalidation=publication_claim)
     run, evidence = next(iter(unique.values()))
+    # An editable task URL cannot retarget a known publication. Keep the
+    # conflict for provider consumers even when ordinary ingress is unrelated.
+    if run.task_id in url_ids and different_publication_head(run):
+        return AttributionResult(
+            AttributionDisposition.CONFLICT,
+            boundary="Task link names a different publication head",
+            managed_revalidation=retained_managed,
+            task_link_ambiguity_only=established is None and not publication_claim,
+        )
     origin = CodexPrOrigin(repository, number, run.issue_number, run.provider, run.task_id, run.backend_name, run.attempt, run.launch_identity, evidence, 0)
     if established is not None and replace(origin, evidence=established.evidence, revision=established.revision) != established:
         return AttributionResult(AttributionDisposition.CONFLICT, established, "fresh qualifying proof conflicts with the verified PR origin", existing.consistency_token, managed_revalidation=retained_managed)
@@ -290,7 +329,7 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
     # Historical runs lacking those coordinates retain legacy attribution but
     # cannot thereby acquire a workflow role.
     managed_publication = all((run.adoption_id, run.base_branch, run.publication_head_repository, run.publication_head_ref, run.specification_repository, run.specification_branch))
-    if retained_managed and not managed_publication:
+    if not managed_publication and (retained_managed or _has_managed_coordinates(run)):
         return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary="The retained Codex publication lacks current managed launch coordinates", managed_revalidation=True)
     if managed_publication:
         from .managed_implementation_handoff import require_cloud_issue_receipt

@@ -421,23 +421,6 @@ def test_definitive_entry_refuses_changed_head_and_base_before_git_effects(tmp_p
     assert git(work, "status", "--porcelain").stdout == ""
 
 
-def test_historical_jules_base_conflict_does_not_send_or_fallback(tmp_path, monkeypatch, _use_real_commands):
-    work, pr_data = conflict_repository(tmp_path)
-    monkeypatch.chdir(work)
-    pr_data.update(author={"login": "google-labs-jules"}, user={"login": "google-labs-jules"}, body="Session ID: historical-session")
-    github = github_for_remote(work, {pr_data["number"]: pr_data})
-    client = MagicMock()
-    with (
-        patch("auto_coder.pr_processor._dispatch_cloud_conflict_repair") as cloud,
-        patch("auto_coder.pr_processor._dispatch_local_conflict_repair") as local,
-    ):
-        result = _update_with_base_branch("owner/repo", pr_data, AutomationConfig(), github_client=github)
-    cloud.assert_not_called()
-    local.assert_not_called()
-    assert result.repair_result.disposition is RepairDisposition.REFUSED
-    assert not (work / ".git" / "MERGE_HEAD").exists()
-
-
 @pytest.mark.parametrize("scoped", [False, True], ids=["ordinary-linked-issue-fallback", "scoped-pr-only-failure"])
 def test_remediation_failure_aborts_merge_without_rescheduling_issues_when_scoped(tmp_path, monkeypatch, _use_real_commands, scoped):
     """Drive remediation -> base update -> real conflict resolver -> fallback."""

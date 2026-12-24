@@ -1119,7 +1119,7 @@ class ProviderRepairCoordinator:
         return adapter
 
     def register_adapter(self, provider: str, adapter: BaseProviderRepairAdapter) -> None:
-        if provider == ProviderType.JULES.value:
+        if provider not in {ProviderType.LOCAL.value, ProviderType.CODEX_CLOUD.value, ProviderType.CLAUDE_ROUTINE.value}:
             raise ValueError(f"Unsupported repair provider: {provider}")
         self._adapters[provider] = adapter
 

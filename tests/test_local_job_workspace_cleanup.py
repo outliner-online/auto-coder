@@ -166,7 +166,7 @@ def test_startup_reclamation_failure_does_not_block_reconciliation(tmp_path: Pat
 
 
 def test_producer_reclamation_is_provider_neutral_and_failure_is_hourly(tmp_path: Path, monkeypatch, _use_real_commands) -> None:
-    """The production producer owns cleanup independently of Jules listing."""
+    """The production producer owns cleanup independently of remote task listing."""
     store, finalized, _ = _published(tmp_path, 2892)
     other_repository = _published_for_repository(store, tmp_path, "other/repo", 3892)
     live_source_root = tmp_path / "live-source"

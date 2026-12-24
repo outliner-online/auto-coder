@@ -14,8 +14,7 @@ existing authenticated same-task senders and typed native call capabilities.
 Codex receives the logical identity in its native journal; Claude uses
 its task/text signature while retaining the shared reservation. Claude's OAuth
 quota admission and durable cooldowns stay controlling. Unsupported providers
-cannot register a series. Jules is excluded from this feature and any subsequent
-initial-task slice; its existing task, review and recovery behavior remains intact. No execution-state
+cannot register a series. No execution-state
 read is added: the task can still
 be running, or its state unknown.
 
@@ -44,9 +43,7 @@ lose a key with a stale whole-file write. Unknown, missing or unreadable receipt
 retain the shared reservation. The native getter reports an exact malformed
 entry as indeterminate instead of silently treating it as absent. Pre-send
 metadata/ownership refusals and typed quota holds release only the sender's own
-reserved identities. Excluded providers retain their legacy failure handling:
-Jules False/exception results release only its own request's reservation and
-remain retryable, without enrolling in checkpoint recovery or clearing peer claims.
+reserved identities.
 
 The normal duplicate-correction wait and retained current-correction handoff
 revisit the series. Before another send, current PR metadata and the exact
@@ -85,7 +82,7 @@ this policy is installed. Legacy receipts without a frozen clock are not
 backfilled. Initial Issue starts, initial PR-conversion task launches, standalone
 CI/conflict/adjudication corrections and first-PR/no-PR reminders do not register
 series. A PR later appearing does not invent an initial request's missing clock
-or baseline. Those existing behaviors, Jules session reconciliation, manual CLI,
+or baseline. Those existing behaviors, manual CLI,
 CI-failure `continue_if_paused`, readiness, configuration and merge/security
 policy remain intact. The unused CloudTaskEngine restart sweep is removed.
 
@@ -101,7 +98,7 @@ native signatures, current-scope refresh, explicit addressed outcome and the cap
 traverses passing-CI PR processing and durable registration to a Claude checkpoint,
 while active CI suppresses it before the corrective handoff. Additional review-flow
 regressions interrupt an accepted Claude source before its later receipt update,
-retain an unknown POST on another PR, explicitly refuse Jules enrollment, and
+retain an unknown POST on another PR, and
 start the real invalidation/worker loops with zero watches. The latter expires
 only existing durable timer deadlines and reaches all three checkpoints without
 another external event or a candidate scan. A controlled peer-write regression
@@ -120,10 +117,6 @@ next eligible time. `accepted` confirms assignment only. `delivery_unknown` and
 series. Inspect the stage and delivery file when investigating holds; do not
 reset a reservation merely because another hour passed.
 
-`test_legacy_jules_false_and_exception_remain_retryable_without_enrollment`
-exercises the excluded Jules route's False and exception retry behavior, preserves
-another PR's unknown claim, and confirms no recovery series is registered. The
-supported-provider crash/restart and stale-writer regressions remain unchanged.
 
 `tests/test_pr_repair_bootstrap_policy_no_replay.py::test_rejected_followup_delivery_remains_retryable_not_terminal`
 verifies a definitively rejected original follow-up can be accepted on its next

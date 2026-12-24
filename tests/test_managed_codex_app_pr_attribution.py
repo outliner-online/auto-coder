@@ -22,11 +22,8 @@ from auto_coder.entity_invalidation import EntityIdentity
 from auto_coder.execution_trace import TraceCollector, get_trace_collector
 from auto_coder.github_request_governor import GitHubRequestDeferred, GitHubRequestGovernor
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
-from auto_coder.jules_candidate_observation import CandidateObservationStore, JulesCandidateObservationAdapter, LegacySessionBinding, PullRequestIdentity, VerifiedPullRequest
-from auto_coder.jules_competition_ledger import JulesCompetitionLedger
 from auto_coder.managed_implementation_contract import ManagedImplementationContracts
-from auto_coder.pr_processor import _pr_automation_decision, evaluate_retired_jules_ingress
-from auto_coder.speculative_jules_lifecycle import ArtifactClassification, RefreshingSpeculativeClassifier, RetiredJulesReader, SpeculativeCleanupStore, SpeculativeJulesLifecycle, configure_speculative_jules_lifecycle
+from auto_coder.pr_processor import _pr_automation_decision, evaluate_pr_ingress
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.util.github_request_outcome import DeliveryCertainty, DiagnosticTransport, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance, github_http_client
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -122,26 +119,19 @@ def managed_app(tmp_path, monkeypatch, native_pr_records):
     return client, native, run, runs, metadata, reads
 
 
-@pytest.fixture
-def isolated_retired_lifecycle():
-    configure_speculative_jules_lifecycle(None)
-    yield
-    configure_speculative_jules_lifecycle(None)
-
-
 @pytest.mark.parametrize("proof", ["task-url", "retained-head"])
-def test_strict_normalized_pr_ingress_preserves_managed_attribution(managed_app, isolated_retired_lifecycle, proof):
+def test_strict_normalized_pr_ingress_preserves_managed_attribution(managed_app, proof):
     """The durable worker's strict snapshot must survive its actual formatter."""
     client, _, run, _, metadata, reads = managed_app
     if proof == "task-url":
         metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK}"
     pr = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, 6107))
 
-    decision = evaluate_retired_jules_ingress(client, REPO, pr, refresh_metadata=False)
+    decision = evaluate_pr_ingress(client, REPO, pr, refresh_metadata=False)
 
-    assert (decision.classification, decision.allow_ordinary_processing) == (ArtifactClassification.LEGACY, True)
+    assert decision.allow_ordinary_processing
     assert pr["_verified_codex_pr_origin"] == TASK
-    assert pr["_verified_non_jules_pr_origin"] == f"codex-cloud:{TASK}"
+    assert pr["_verified_pr_origin"] == f"codex-cloud:{TASK}"
     attributed = CodexPrAttributionRepository(REPO).get(6107)
     assert attributed.disposition is AttributionDisposition.VERIFIED
     assert (attributed.origin.issue_number, attributed.origin.launch_identity, attributed.origin.task_id) == (6106, run.launch_identity, TASK)
@@ -153,14 +143,13 @@ def test_strict_normalized_pr_ingress_preserves_managed_attribution(managed_app,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("current_evidence", ["503", "429", "429-default", "403-primary", "403-secondary", "403-message", "403", "401", "unknown", "conflict", "missing-proof", "missing-receipt", "retained-jules", "untyped"])
-async def test_durable_worker_revalidates_managed_codex_source(managed_app, native_pr_records, isolated_retired_lifecycle, monkeypatch, tmp_path, current_evidence):
+@pytest.mark.parametrize("current_evidence", ["503", "429", "429-default", "403-primary", "403-secondary", "403-message", "403", "401", "unknown", "conflict", "missing-proof", "missing-receipt", "untyped"])
+async def test_durable_worker_revalidates_managed_codex_source(managed_app, native_pr_records, monkeypatch, tmp_path, current_evidence):
     client, native, run, runs, metadata, _ = managed_app
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setattr(TraceCollector, "_instance", None)
-    engine = AutomationEngine(client, AutomationConfig(jules_mode=False))
-    jules_ledger = JulesCompetitionLedger()
-    assert jules_ledger.list_issue_numbers(REPO) == ()
+    metadata["user"] = {"login": "fixture-author", "id": 71001}
+    engine = AutomationEngine(client, AutomationConfig(cloud_mode=False, pr_allowlist=[71001]))
     store = CodexPrAttributionRepository(REPO)
     number = 6107
     if current_evidence == "unknown":
@@ -170,7 +159,7 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, nati
         metadata["head"]["ref"] = "unattributed-topic"
     else:
         control = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, number))
-        assert evaluate_retired_jules_ingress(client, REPO, control, refresh_metadata=False).allow_ordinary_processing
+        assert evaluate_pr_ingress(client, REPO, control, refresh_metadata=False).allow_ordinary_processing
         assert control["_verified_codex_pr_origin"] == TASK
     retained_origin = store.get(number)
     retained_role = WorkflowPrBindingRepository(REPO).get_by_pr(number)
@@ -186,16 +175,18 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, nati
         return complete(claim)
 
     def next_check(repository, pr):
-        next_checks.append((repository, pr["number"], pr["_verified_codex_pr_origin"]))
+        next_checks.append((repository, pr["number"], pr.get("_verified_codex_pr_origin")))
+        # Candidate creation already checked the author. Revoke only at
+        # adjudication so the second real admission check stops processing.
+        engine.config.PR_ALLOWLIST = []
 
     monkeypatch.setattr(engine.invalidations, "complete_with_outcome", acknowledge)
     monkeypatch.setattr(engine, "refresh_review_adjudications", next_check)
-    # Stop at an ordinary admission gate after observing that ingress allowed it.
-    monkeypatch.setattr(engine, "_is_pr_author_allowed", lambda pr: "_verified_codex_pr_origin" not in pr)
+    assert engine._is_pr_author_allowed(client.get_pr_details(metadata))
 
     source_read = native.get_issue_dispatch_snapshot_strict
     retryable = current_evidence in {"503", "429", "429-default", "403-primary", "403-secondary", "403-message"}
-    failure_status = int(current_evidence.split("-")[0]) if retryable or current_evidence in {"403", "401"} else 503 if current_evidence == "retained-jules" else None
+    failure_status = int(current_evidence.split("-")[0]) if retryable or current_evidence in {"403", "401"} else None
     status = failure_status
     reset_at = time.time() + 180
     headers = {"Retry-After": "90"} if current_evidence in {"503", "429", "403-secondary"} else {}
@@ -227,11 +218,6 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, nati
         metadata["body"] = ""
     elif current_evidence == "missing-receipt":
         assert runs.save(replace(run, implementation_incarnation=""))
-    elif current_evidence == "retained-jules":
-        observations = CandidateObservationStore(tmp_path / "retained-observations.db")
-        observations.record_legacy_membership(LegacySessionBinding(REPO, "jules", "historical-session", "historical-binding"), VerifiedPullRequest(PullRequestIdentity(REPO, number)))
-        assert observations.has_retired_pr_association(REPO, REPO, number)
-        configure_speculative_jules_lifecycle(SpeculativeJulesLifecycle(RefreshingSpeculativeClassifier(JulesCandidateObservationAdapter(jules_ledger, observations, RetiredJulesReader(), client), jules_ledger), SpeculativeCleanupStore(tmp_path / "cleanup.db")))
     monkeypatch.setattr(client, "get_issue_dispatch_snapshot_strict", read_issue)
 
     async def wait_until(condition):
@@ -277,9 +263,7 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, nati
             assert failed_reads == [failure_status]
         else:
             await wait_until(lambda: bool(completed))
-            assert next_checks == []
-            if current_evidence == "retained-jules":
-                assert failed_reads == [503]
+            assert next_checks == ([(REPO, number, None)] if current_evidence == "unknown" else [])
         assert completed == [(identity, 1)]
         assert engine.invalidations.get_deferred(identity) is None
         assert store.get(number) == retained_origin
@@ -296,20 +280,20 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, nati
             (row,) = evidence_rows(retries)
             assert row["outcome"] == "deferred"
             assert row["facts"].splitlines() == [f"http_status: {failure_status}", f"pr_number: {number}", f"reason: {retained.reason}", f"retry_not_before: {retained.retry_not_before}"]
+        elif current_evidence == "unknown":
+            assert retries == []
+            assert not any(event.stage_id == "pr.origin-validation" for event in events)
         else:
             assert retries == []
-            fence = [event for event in events if event.stage_id == "pr.speculative-jules-authority" and event.kind == "stage-result"]
+            fence = [event for event in events if event.stage_id == "pr.origin-validation" and event.kind == "stage-result"]
             assert len(fence) == 1
             assert fence[0].outcome == "deferred"
-            assert fence[0].facts["classification"] == "UNKNOWN"
             expected_reason = {
                 "403": "403",
                 "401": "401",
-                "unknown": "retired Jules ownership cannot be reconciled from empty history",
                 "conflict": "incompatible qualifying accepted-task origins",
                 "missing-proof": "Current PR evidence does not match the retained Codex publication",
                 "missing-receipt": "no adopted specification and admitted execution",
-                "retained-jules": "retained association lacks readable ledger authority",
                 "untyped": "HTTP 503",
             }[current_evidence]
             assert expected_reason in fence[0].facts["reason"]
@@ -321,7 +305,7 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, nati
 
 
 @pytest.mark.asyncio
-async def test_durable_worker_early_wake_retains_generation_until_governor_allows_http(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path):
+async def test_durable_worker_early_wake_retains_generation_until_governor_allows_http(managed_app, monkeypatch, tmp_path):
     client, _, _, _, metadata, _ = managed_app
     epoch = 1_800_000_000.0
     elapsed = 0.0
@@ -330,10 +314,10 @@ async def test_durable_worker_early_wake_retains_generation_until_governor_allow
     monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda: epoch + elapsed)
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setattr(TraceCollector, "_instance", None)
-    engine = AutomationEngine(client, AutomationConfig(jules_mode=False))
+    engine = AutomationEngine(client, AutomationConfig(cloud_mode=False))
     number = metadata["number"]
     control = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, number))
-    assert evaluate_retired_jules_ingress(client, REPO, control, refresh_metadata=False).allow_ordinary_processing
+    assert evaluate_pr_ingress(client, REPO, control, refresh_metadata=False).allow_ordinary_processing
     origins = CodexPrAttributionRepository(REPO)
     roles = WorkflowPrBindingRepository(REPO)
     retained_origin = origins.get(number)
@@ -384,7 +368,7 @@ async def test_durable_worker_early_wake_retains_generation_until_governor_allow
         return complete(claim)
 
     def next_check(repository, pr):
-        next_checks.append((repository, pr["number"], pr["_verified_codex_pr_origin"]))
+        next_checks.append((repository, pr["number"], pr.get("_verified_codex_pr_origin")))
 
     monkeypatch.setattr(engine.invalidations, "complete_with_outcome", acknowledge)
     monkeypatch.setattr(engine, "refresh_review_adjudications", next_check)
@@ -480,17 +464,16 @@ def test_managed_source_throttle_requires_exact_native_read(managed_app, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_status", [503, 429, 403])
-async def test_second_processor_source_read_retains_durable_pr_wake(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path, failed_status):
+async def test_second_processor_source_read_retains_durable_pr_wake(managed_app, monkeypatch, tmp_path, failed_status):
     client, native, _, _, metadata, _ = managed_app
     metadata["user"] = {"login": "contributor", "id": 1}
-    assert JulesCompetitionLedger().list_issue_numbers(REPO) == ()
     number = metadata["number"]
     initial = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, number))
-    assert evaluate_retired_jules_ingress(client, REPO, initial, refresh_metadata=False).allow_ordinary_processing
+    assert evaluate_pr_ingress(client, REPO, initial, refresh_metadata=False).allow_ordinary_processing
 
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setattr(TraceCollector, "_instance", None)
-    engine = AutomationEngine(client, AutomationConfig(jules_mode=False))
+    engine = AutomationEngine(client, AutomationConfig(cloud_mode=False))
     monkeypatch.setattr(engine, "_is_pr_author_allowed", lambda _: True)
     monkeypatch.setattr(engine, "refresh_review_adjudications", lambda *_: None)
     monkeypatch.setattr(client, "get_pull_request", client.get_pull_request_metadata_strict)
@@ -577,16 +560,14 @@ async def test_second_processor_source_read_retains_durable_pr_wake(managed_app,
         (403, {}, "accepted"),
         (503, {"Retry-After": "90"}, "unaccepted"),
         (503, {"Retry-After": "90"}, "conflicting"),
-        (503, {"Retry-After": "90"}, "retained-jules"),
     ],
 )
-async def test_native_worker_revalidation_without_retired_history(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path, status, headers, ownership):
+async def test_native_worker_revalidation_without_retired_history(managed_app, monkeypatch, tmp_path, status, headers, ownership):
     client, native, run, runs, metadata, _ = managed_app
     metadata["user"] = {"login": "fixture-author", "id": 71001}
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "independent.sqlite3"))
     monkeypatch.setattr(TraceCollector, "_instance", None)
-    assert not (tmp_path / ".auto-coder" / "jules_competition.db").exists()
-    config = AutomationConfig(jules_mode=False, pr_allowlist=[71001])
+    config = AutomationConfig(cloud_mode=False, pr_allowlist=[71001])
     engine = AutomationEngine(client, config)
     assert engine._is_pr_author_allowed(client.get_pr_details(metadata))
     wall = time.time
@@ -616,10 +597,6 @@ async def test_native_worker_revalidation_without_retired_history(managed_app, i
         assert runs.save(replace(run, submission_outcome="indeterminate"))
     elif ownership == "conflicting":
         metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK} https://chatgpt.com/remote/task_e_competing"
-    elif ownership == "retained-jules":
-        observations = CandidateObservationStore(tmp_path / "runtime" / "state" / "jules_candidate_observations.db")
-        observations.record_legacy_membership(LegacySessionBinding(REPO, "jules", "historical-session", "historical-binding"), VerifiedPullRequest(PullRequestIdentity(REPO, metadata["number"])))
-        assert observations.has_retired_pr_association(REPO, REPO, metadata["number"])
     effects = []
     next_checks = []
     acknowledgements = []
@@ -696,7 +673,7 @@ async def test_native_worker_revalidation_without_retired_history(managed_app, i
 
 @pytest.mark.parametrize("side", ["head", "base"])
 @pytest.mark.parametrize("coordinate", ["missing-repo", "deleted-repo", "missing-name", "empty-name", "mismatched-repo"])
-def test_strict_normalized_pr_ingress_rejects_missing_or_conflicting_repository(managed_app, isolated_retired_lifecycle, side, coordinate):
+def test_strict_normalized_pr_ingress_rejects_missing_or_conflicting_repository(managed_app, side, coordinate):
     client, _, _, runs, metadata, reads = managed_app
     # A supported task URL cannot replace the native publication coordinates.
     metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK}"
@@ -710,11 +687,11 @@ def test_strict_normalized_pr_ingress_rejects_missing_or_conflicting_repository(
         metadata[side]["repo"]["full_name"] = "other/repo" if coordinate == "mismatched-repo" else ""
     pr = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, 6107))
 
-    decision = evaluate_retired_jules_ingress(client, REPO, pr, refresh_metadata=False)
+    decision = evaluate_pr_ingress(client, REPO, pr, refresh_metadata=False)
 
-    assert (decision.classification, decision.allow_ordinary_processing) == (ArtifactClassification.UNKNOWN, False)
+    assert not decision.allow_ordinary_processing
     assert "_verified_codex_pr_origin" not in pr
-    assert "_verified_non_jules_pr_origin" not in pr
+    assert "_verified_pr_origin" not in pr
     bindings = CodexPrAttributionRepository(REPO)
     result = resolve_codex_pr_origin(REPO, pr, runs, bindings, github_client=client)
     expected = AttributionDisposition.CONFLICT if coordinate == "mismatched-repo" else AttributionDisposition.UNAVAILABLE
@@ -857,7 +834,7 @@ def test_pr_processor_routes_preserve_exact_app_client(managed_app, monkeypatch,
     client, _, run, _, metadata, _ = managed_app
     metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK}"
     if route == "bookkeeping":
-        pr_processor._record_non_jules_pr_attribution(REPO, metadata, client)
+        pr_processor._record_pr_attribution(REPO, metadata, client)
         assert metadata["_verified_codex_pr_origin"] == TASK
     elif route == "projection":
         assert pr_processor._link_codex_cloud_pr_to_issue(REPO, metadata, client).status == "present"
@@ -873,3 +850,103 @@ def test_pr_processor_routes_preserve_exact_app_client(managed_app, monkeypatch,
     origin = CodexPrAttributionRepository(REPO).get(6107)
     assert origin.disposition is AttributionDisposition.VERIFIED
     assert origin.origin.launch_identity == run.launch_identity
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_managed_task_with_secondary_reference_defers_at_ingress(managed_app, retained):
+    client, _, _, runs, metadata, _ = managed_app
+    bindings = CodexPrAttributionRepository(REPO)
+    if retained:
+        assert resolve_codex_pr_origin(REPO, metadata, runs, bindings, github_client=client).disposition is AttributionDisposition.VERIFIED
+    before = bindings.get(6107)
+    metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK} https://chatgpt.com/remote/task_e_Secondary"
+    observed = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, 6107))
+    decision = evaluate_pr_ingress(client, REPO, observed, refresh_metadata=False)
+    assert not decision.allow_ordinary_processing
+    assert decision.reason == "incompatible qualifying accepted-task origins"
+    assert "_verified_pr_origin" not in observed
+    assert bindings.get(6107) == before
+
+
+@pytest.mark.parametrize("case", ["pending-inventory", "confirmed-inventory", "linked", "source", "missing-proof", "partial", "missing-role"])
+def test_managed_ingress_requires_current_evidence(managed_app, monkeypatch, case):
+    client, native, run, runs, metadata, _ = managed_app
+    metadata["user"] = {"login": "alice"}
+    bindings = CodexPrAttributionRepository(REPO)
+    if case not in {"pending-inventory", "missing-role", "partial"}:
+        assert resolve_codex_pr_origin(REPO, metadata, runs, bindings, github_client=client).disposition is AttributionDisposition.VERIFIED
+    before = bindings.get(6107)
+    failures = []
+
+    def offline(*args):
+        failures.append(args)
+        raise OSError("offline optional history")
+
+    if case.endswith("inventory"):
+        monkeypatch.setattr(CloudRunRepository, "list_codex_attribution_runs", offline)
+    elif case == "linked":
+        monkeypatch.setattr(CloudRunRepository, "list_for_issue", offline)
+    elif case == "source":
+        native.offline.add(6106)
+    elif case == "missing-proof":
+        metadata["body"] = "No closing relationship"
+    elif case == "partial":
+        assert runs.save(replace(run, adoption_id=""))
+    elif case == "missing-role":
+        ledger = WorkflowPrBindingRepository(REPO)
+        pending = ledger.get_active(6106, WorkflowPrPurpose.IMPLEMENTATION)
+        assert ledger.retire(pending.binding.binding_id).disposition is WorkflowBindingDisposition.CONFIRMED
+
+    observed = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, 6107))
+    decision = evaluate_pr_ingress(client, REPO, observed, refresh_metadata=False)
+    assert not decision.allow_ordinary_processing, decision
+    if case.endswith("inventory") or case == "linked":
+        assert failures
+        assert "OSError" in decision.reason
+    assert "_verified_pr_origin" not in observed
+    assert bindings.get(6107) == before
+
+
+def test_unattributed_candidate_rechecks_author_after_ingress(managed_app, native_pr_records, monkeypatch):
+    client, _, _, _, metadata, _ = managed_app
+    metadata.update(number=6117, user={"login": "fixture-author", "id": 71001}, body="", html_url=f"https://github.com/{REPO}/pull/6117")
+    metadata["head"]["ref"] = "unattributed-topic"
+    native_pr_records[6117] = native_pr_records.pop(6107)
+    engine = AutomationEngine(client, AutomationConfig(cloud_mode=False, pr_allowlist=[71001]))
+    checks = []
+
+    def revoke(repository, pr):
+        checks.append((repository, pr["number"], pr.get("_verified_codex_pr_origin")))
+        engine.config.PR_ALLOWLIST = []
+
+    monkeypatch.setattr(engine, "refresh_review_adjudications", revoke)
+    candidate = engine._create_candidate_from_single(REPO, "pr", 6117, True)
+    assert candidate is not None
+    result = engine._process_single_candidate(REPO, candidate, origin="durable-invalidation-worker")
+    assert checks == [(REPO, 6117, None)]
+    assert result.target_reason == "PR author is not in the allowlist"
+    assert CodexPrAttributionRepository(REPO).get(6117).disposition is AttributionDisposition.UNRESOLVED
+    assert WorkflowPrBindingRepository(REPO).get_by_pr(6117).disposition is WorkflowBindingDisposition.NOT_FOUND
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_single_link_cannot_retarget_managed_publication(managed_app, retained):
+    client, native, run, runs, metadata, _ = managed_app
+    metadata["user"] = {"login": "alice", "id": 71001}
+    bindings = CodexPrAttributionRepository(REPO)
+    ledger = WorkflowPrBindingRepository(REPO)
+    if retained:
+        assert resolve_codex_pr_origin(REPO, metadata, runs, bindings, github_client=client).disposition is AttributionDisposition.VERIFIED
+    before = bindings.get(6107)
+    role = ledger.get_active(6106, WorkflowPrPurpose.IMPLEMENTATION)
+    assert role.disposition is (WorkflowBindingDisposition.CONFIRMED if retained else WorkflowBindingDisposition.RESERVED)
+    metadata["body"] += f"\nhttps://chatgpt.com/remote/{run.task_id}"
+    metadata["head"]["ref"] = "human-topic"
+    native.offline.add(6106)
+    observed = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, 6107))
+    decision = evaluate_pr_ingress(client, REPO, observed, refresh_metadata=False)
+    assert decision.allow_ordinary_processing is (not retained)
+    assert "_verified_pr_origin" not in observed
+    assert pr_processor._resolve_cloud_task_origin(REPO, observed, client).origin is None
+    assert bindings.get(6107) == before
+    assert ledger.get_active(6106, WorkflowPrPurpose.IMPLEMENTATION) == role

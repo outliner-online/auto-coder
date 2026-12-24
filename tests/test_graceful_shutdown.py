@@ -489,7 +489,7 @@ def test_stale_parent_and_refill_do_not_schedule_historical_validation(monkeypat
     dispatch = MagicMock()
     monkeypatch.setattr(engine, "_process_single_candidate_reserved", dispatch)
 
-    assert engine._authorize_stale_jules_dispatch(repository, 1, parent) is None
+    assert engine._authorize_issue_dispatch(repository, 1, parent) is None
     candidate = Candidate("issue", child, 0, issue_number=22)
     result = engine._process_single_candidate_unified(repository, candidate, engine.config, generation_serialized=True, authoritative_parent_number=1, origin="capacity-refill")
     assert result.target_reason == SUBMIT_AGAIN and not result.success

@@ -17,7 +17,6 @@ from auto_coder.execution_trace import EventKind, Outcome, TraceCollector, get_t
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_review_rerun import RerunAuthorityUnavailable
 from auto_coder.issue_stage_routing import IssueStageRoutingStore
-from auto_coder.llm_backend_config import LLMBackendConfiguration
 from auto_coder.requirement_contract import NormativeIssueManifest, NormativeRequirement, build_normative_issue_manifest
 from auto_coder.specification_analyzer import (
     FindingDisposition,
@@ -34,10 +33,6 @@ from tests.objective_submission_fakes import record_owner_submission
 
 BODY = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Return the current value."
 FINDING = SpecificationFinding("material_ambiguity", ("REQ-001",), "The current value is undefined.", "Define its source.", "", "")
-
-
-def jules_ordinary_config():
-    return LLMBackendConfiguration.load_from_dict({"backend": {"order": ["jules"]}})
 
 
 def lifecycle(tmp_path, verdict, analyzer=None, policy="provider/model-a"):

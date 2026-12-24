@@ -23,11 +23,7 @@ execution wrappers preserve the composed task, so configured aliases and fallbac
 selection do not change the instruction.
 
 Label selection retains the policy of the originating operation even when a
-configured mapping selects a custom or otherwise non-governed template key. Jules
-pause recovery also attaches the current continuation policy immediately before
-the `sessions/:sendMessage` transport, so sessions created before a policy revision
-cannot resume under bootstrap guidance alone. Custom resume text is preserved and
-the current policy is appended.
+configured mapping selects a custom or otherwise non-governed template key.
 
 The automatic workspace-failure and test-stability repair prompts use the same
 composition path. Their task-specific instructions request only the explicit

@@ -2063,7 +2063,7 @@ def _get_config_value(
     """Helper to get a value from config.toml with standard lookup paths and repo overrides.
 
     Args:
-        section: TOML section name (e.g., 'jules')
+        section: TOML section name (e.g., 'github_action')
         key: Key name within section (e.g., 'enabled')
         default: Default value if not found
         config_path: Optional explicit path to config file
@@ -2136,33 +2136,6 @@ def get_specification_repository_conflict_from_config(config_path: Optional[str]
     return None
 
 
-def get_jules_enabled_from_config(
-    config_path: Optional[str] = None,
-    repo_name: Optional[str] = None,
-) -> bool:
-    """Check if Jules is enabled via [jules].enabled in config.toml.
-
-    This function reads from ~/.auto-coder/config.toml (or local .auto-coder/config.toml)
-    and checks for a [jules] section with an 'enabled' field, applying any repo-scoped override.
-
-    Args:
-        config_path: Optional explicit path to config.toml file. If not provided,
-                    will check standard locations.
-        repo_name: Optional GitHub repository name in 'owner/repo' format.
-
-    Returns:
-        True if Jules is enabled (default), False if explicitly disabled.
-    """
-    return _get_config_value(
-        section="jules",
-        key="enabled",
-        default=True,
-        config_path=config_path,
-        value_type=bool,
-        repo_name=repo_name,
-    )
-
-
 def get_auto_update_enabled_from_config(config_path: Optional[str] = None) -> bool:
     """Return whether automatic package updates are enabled in config.toml.
 
@@ -2178,107 +2151,10 @@ def get_auto_update_enabled_from_config(config_path: Optional[str] = None) -> bo
     )
 
 
-def is_jules_mode_enabled(repo_name: Optional[str] = None) -> bool:
-    """Return false for the retired provider compatibility query."""
-    del repo_name
-    return False
-
-
 def is_cloud_mode_enabled(repo_name: Optional[str] = None) -> bool:
     """Return whether ordinary Issue policy contains a supported cloud backend."""
     llm_config = get_llm_config(repo_name=repo_name)
     return any(BACKEND_DEFINITIONS[llm_config.resolve_backend_type(name)].cloud for group in llm_config.get_ordinary_priority_groups() for name in group)
-
-
-def get_jules_wait_timeout_hours_from_config(
-    config_path: Optional[str] = None,
-    repo_name: Optional[str] = None,
-) -> int:
-    """Get the Jules wait timeout in hours from config.toml.
-
-    Args:
-        config_path: Optional explicit path to config.toml file.
-        repo_name: Optional repository name in 'owner/repo' format.
-
-    Returns:
-        Timeout in hours (default: 2)
-    """
-    return _get_config_value(
-        section="jules",
-        key="wait_timeout_hours",
-        default=2,
-        config_path=config_path,
-        value_type=int,
-        repo_name=repo_name,
-    )
-
-
-def get_jules_issue_pr_timeout_hours_from_config(
-    config_path: Optional[str] = None,
-    repo_name: Optional[str] = None,
-) -> int:
-    """Get the maximum time Jules may work on an issue without opening a PR.
-
-    Args:
-        config_path: Optional explicit path to config.toml file.
-        repo_name: Optional repository name in 'owner/repo' format.
-
-    Returns:
-        Timeout in hours (default: 12)
-    """
-    return _get_config_value(
-        section="jules",
-        key="issue_pr_timeout_hours",
-        default=12,
-        config_path=config_path,
-        value_type=int,
-        repo_name=repo_name,
-    )
-
-
-def get_jules_speculative_parallelism_from_config(
-    config_path: Optional[str] = None,
-    repo_name: Optional[str] = None,
-) -> int:
-    """Return the number of Jules candidates for one Issue implementation.
-
-    Unlike timeout settings this value is deliberately not coerced.  TOML
-    booleans are subclasses of ``int`` in Python, and accepting ``true`` as a
-    width of one would hide an operator error at the dispatch boundary.
-    """
-    value = _get_config_value(
-        section="jules",
-        key="speculative_parallelism",
-        default=1,
-        config_path=config_path,
-        repo_name=repo_name,
-    )
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError("[jules].speculative_parallelism must be a positive integer (booleans are not valid)")
-    return value
-
-
-def get_jules_pr_ci_timeout_hours_from_config(
-    config_path: Optional[str] = None,
-    repo_name: Optional[str] = None,
-) -> int:
-    """Get the maximum time a Jules PR may stay open without passing CI.
-
-    Args:
-        config_path: Optional explicit path to config.toml file.
-        repo_name: Optional repository name in 'owner/repo' format.
-
-    Returns:
-        Timeout in hours (default: 12)
-    """
-    return _get_config_value(
-        section="jules",
-        key="pr_ci_timeout_hours",
-        default=12,
-        config_path=config_path,
-        value_type=int,
-        repo_name=repo_name,
-    )
 
 
 def get_ci_cancellation_recovery_from_config(
@@ -2367,25 +2243,6 @@ def get_github_action_log_max_length_from_config(
         section="github_action",
         key="max_log_length",
         default=50000,
-        config_path=config_path,
-        value_type=int,
-        repo_name=repo_name,
-    )
-
-
-def get_jules_session_expiration_days_from_config(
-    config_path: Optional[str] = None,
-    repo_name: Optional[str] = None,
-) -> int:
-    """Get the Jules session expiration in days from config.toml.
-
-    Looks for [jules] session_expiration_days in config.toml.
-    Default is 7 days.
-    """
-    return _get_config_value(
-        section="jules",
-        key="session_expiration_days",
-        default=7,
         config_path=config_path,
         value_type=int,
         repo_name=repo_name,

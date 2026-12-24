@@ -117,7 +117,6 @@ def merge_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda: wire)
     monkeypatch.setattr("auto_coder.merge_operation_state.get_merge_operation_store", lambda: fixture.store)
     monkeypatch.setattr(pr_processor, "_is_pr_review_thread_gate_enabled", lambda *args: False)
-    monkeypatch.setattr(pr_processor, "get_speculative_jules_lifecycle", lambda *args, **kwargs: None)
     monkeypatch.setattr(pr_processor, "_close_linked_issues", fixture.close_issues)
     yield fixture
     wire.close()

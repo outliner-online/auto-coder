@@ -38,6 +38,7 @@ class NativeRecoveryFixture:
     def __init__(self, admitted, pr):
         self.admitted = admitted
         self.pr = pr
+        self.expected_number = pr["number"]
         self.listed = [pr]
         self.permission = True
         self.native_reads = 0
@@ -60,7 +61,7 @@ class NativeRecoveryFixture:
         return copy.deepcopy(self.listed)
 
     def get_pr(self, owner, repo, number):
-        assert (owner, repo, number) == ("owner", "repo", 91)
+        assert (owner, repo, number) == ("owner", "repo", self.expected_number)
         self.native_reads += 1
         self.before_read()
         return copy.deepcopy(self.pr)

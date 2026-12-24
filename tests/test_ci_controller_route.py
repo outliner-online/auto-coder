@@ -119,7 +119,7 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
         participation.assert_called_once_with(repo, 17)
     else:
         participation.assert_not_called()
-    if case in _PARTIAL_AUTHORS or case in {"participating", "human", "human_no_origin", "retired", "dependabot", "renovate", "origin", "explicit", "explicit_absent", "explicit_blocked", "generation", "spec", "metadata", "guard", "head", "base", "closed"}:
+    if case in _PARTIAL_AUTHORS or case in {"participating", "human", "human_no_origin", "dependabot", "renovate", "origin", "explicit", "explicit_absent", "explicit_blocked", "generation", "spec", "metadata", "guard", "head", "base", "closed"}:
         identity.assert_not_called()
     else:
         identity.assert_called_once_with(repo)

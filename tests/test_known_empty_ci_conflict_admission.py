@@ -2,7 +2,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from auto_coder.automation_config import AutomationConfig, EmptyPRResult, StaleJulesPRResult
+from auto_coder.automation_config import AutomationConfig, EmptyPRResult
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.github_ci_observer import ci_read_phase
 from auto_coder.pr_processor import PRActionList, _handle_pr_merge

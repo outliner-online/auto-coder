@@ -402,3 +402,161 @@ def test_projection_without_verified_origin_never_guesses_from_issue_state(tmp_p
     assert result.status == "deferred"
     assert "UNRESOLVED" in result.diagnostic
     assert github.update_attempts == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy-other",
+        "full-other",
+        "fork-other",
+        "controller-other",
+        "numbered-other",
+        "retained-other",
+        "human",
+        "local",
+        "legacy",
+        "competing",
+        "both-unbound",
+        "both-heads",
+        "partial-other",
+        "link-inventory",
+        "partial",
+        "retained",
+        "associated",
+        "inventory",
+        "local-inventory",
+        "linked",
+        "retained-inventory",
+        "local-index",
+        "controller-index",
+        "partial-linked",
+        "missing-sha-inventory",
+    ],
+)
+def test_task_links_at_ordinary_ingress_and_merge_preflight(tmp_path, monkeypatch, case):
+    from auto_coder import pr_processor
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = "owner/repo"
+    runs = CloudRunRepository(repo)
+    registry = CodexPrAttributionRepository(repo)
+    first = accepted_run(9, 0, "task_e_First", "topic")
+    if case == "associated":
+        first = replace(first, issue_number=10, pull_request_numbers=[51])
+    if case == "fork-other":
+        first = replace(first, publication_head_repository="owner/fork")
+    elif case == "both-unbound" or case.endswith("-other"):
+        first = replace(first, publication_head_ref="previous-topic")
+    if case in {"partial", "partial-linked", "partial-other"}:
+        first = replace(first, adoption_id="incomplete")
+    if case == "full-other":
+        first = replace(first, adoption_id="adopted", base_branch="main", specification_repository="owner/spec", specification_branch="planning", implementation_attempt="attempt", implementation_incarnation="incarnation")
+    if case == "numbered-other":
+        first = replace(first, pull_request_numbers=[51])
+    if case.endswith("-other") or case in {"legacy", "competing", "both-unbound", "both-heads", "partial-other", "partial", "retained", "associated", "retained-inventory", "partial-linked"}:
+        assert runs.save(first)
+    if case in {"competing", "both-unbound", "both-heads"}:
+        assert runs.save(accepted_run(9, 1, "task_e_Second", "topic" if case == "both-heads" else "other"))
+    if case in {"retained", "retained-inventory"}:
+        assert resolve_codex_pr_origin(repo, pr(51, 9, "topic"), runs, registry).disposition is AttributionDisposition.VERIFIED
+    if case == "retained-other":
+        assert resolve_codex_pr_origin(repo, pr(51, 9, first.publication_head_ref), runs, registry).disposition is AttributionDisposition.VERIFIED
+    before = registry.get(51)
+    links = "https://chatgpt.com/remote/task_e_First https://chatgpt.com/remote/task_e_Second"
+    failed_reads = []
+
+    def unavailable(*args):
+        failed_reads.append(args)
+        raise OSError("offline optional history")
+
+    if case.endswith("inventory"):
+        monkeypatch.setattr(CloudRunRepository, "list_codex_attribution_runs", unavailable)
+    if case in {"linked", "partial-linked"}:
+        monkeypatch.setattr(CloudRunRepository, "list_for_issue", unavailable)
+    if case.endswith("index"):
+        from auto_coder.local_job_handoff import LocalJobStore
+
+        LocalJobStore()
+        monkeypatch.setattr("auto_coder.cloud_pr_followup.has_unbound_publication", unavailable)
+    if case.endswith(("inventory", "index", "linked")):
+        links = ""
+    if case.endswith("-other") or case == "link-inventory":
+        links = "https://chatgpt.com/remote/task_e_First"
+    if case in {"local", "local-inventory"}:
+        links += "\n<!-- auto-coder:local-llm -->"
+    metadata = dict(pr(51, 9, "topic", links), state="open", user={"login": "alice"}, changed_files=1, base={"ref": "main", "sha": "b" * 40})
+    metadata["head"]["sha"] = "a" * 40
+    if case == "inventory":
+        metadata["body"] = "Update documentation"
+    if case == "missing-sha-inventory":
+        metadata["head"].pop("sha")
+    if case in {"controller-index", "controller-other"}:
+        metadata["user"]["login"] = "controller[bot]"
+
+    reads = []
+
+    class ReadOnlyClient:
+        token = None
+        _auth_provider = None
+
+        def get_authenticated_user_login(self):
+            return "fixture-controller"
+
+        def get_pr_review_threads_strict(self, repository, number):
+            reads.append((repository, number))
+            return []
+
+        def get_pull_request_metadata_strict(self, repository, number):
+            assert (repository, number) == (repo, 51)
+            return dict(metadata)
+
+    client = ReadOnlyClient()
+    install_pr_history(client, "a" * 40)
+    config = AutomationConfig()
+    allowed = case in {"legacy-other", "full-other", "fork-other", "competing", "both-unbound", "partial-other", "link-inventory", "human", "local", "legacy", "inventory", "local-inventory", "linked", "local-index"}
+    observed = {"number": 51, "_verified_codex_pr_origin": "forged"}
+    decision = pr_processor.evaluate_pr_ingress(client, repo, observed)
+    assert decision.allow_ordinary_processing is allowed, decision
+    if case.endswith(("inventory", "index")) or case == "linked":
+        assert failed_reads
+        if allowed and case != "link-inventory":
+            assert "_codex_pr_attribution_required" not in observed
+    assert "_verified_pr_origin" not in observed and "_verified_codex_pr_origin" not in observed
+    if case.endswith("-other") or case in {"competing", "both-unbound", "both-heads", "link-inventory"}:
+        assert observed["_codex_pr_attribution_required"] is True
+        correlation = resolve_codex_pr_origin(repo, observed, runs, registry, github_client=client)
+        assert correlation.disposition is (AttributionDisposition.UNAVAILABLE if case == "link-inventory" else AttributionDisposition.CONFLICT)
+        assert correlation.origin is None
+    assert pr_processor._resolve_cloud_task_origin(repo, observed, client).origin is None
+
+    from tests.ci_observation_fakes import authoritative_ci_status
+
+    monkeypatch.setattr(pr_processor, "_get_mergeable_state", lambda *_: {"mergeable": True, "merge_state_status": "clean"})
+    monkeypatch.setattr(pr_processor, "_check_github_actions_status", authoritative_ci_status(success=True, ids=[1]))
+    monkeypatch.setattr(pr_processor, "check_github_actions_and_exit_if_in_progress", lambda **_: True)
+    config.AUTO_MERGE = False
+    config.review_without_merge_pr_url = "https://github.com/owner/repo/pull/51"
+    with patch.object(pr_processor, "_close_empty_pr", return_value=MagicMock(closed=False)), patch.object(pr_processor, "LabelManager") as labels:
+        labels.return_value.__enter__.return_value = True
+        result = process_pull_request(client, config, repo, {"number": 51})
+        if allowed:
+            assert (repo, 51) in reads, result
+        else:
+            assert result.outcome.value == "deferred"
+            assert reads == []
+            labels.assert_not_called()
+
+    config = AutomationConfig()
+    # Stop immediately after the final origin gate, before any mutation.
+    api = MagicMock()
+    api.pulls.get.return_value = dict(metadata)
+    with patch("auto_coder.util.gh_cache.get_ghapi_client", return_value=api), patch.object(pr_processor, "_is_pr_review_thread_gate_enabled", return_value=False), patch.object(pr_processor, "check_pr_repair_exhaustion", side_effect=RuntimeError("stop at allowance read")) as allowance:
+        assert pr_processor._merge_pr(repo, 51, {}, config, github_client=client) is False
+        if case in {"retained", "retained-inventory", "retained-other"}:
+            api.pulls.get.assert_not_called()
+        else:
+            api.pulls.get.assert_called_once_with("owner", "repo", 51)
+        assert allowance.call_count == int(allowed)
+        api.pulls.merge.assert_not_called()
+    assert registry.get(51) == before

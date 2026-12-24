@@ -35,7 +35,7 @@ def worker(ordinary_ci, monkeypatch):
     wire.pr.update(state.pr, merged=False, draft=False, id=17, mergeable_state="clean")
     wire.pr["user"]["id"] = 401
     hooks = boundary_hooks()
-    engine = AutomationEngine(client, AutomationConfig(jules_mode=False))
+    engine = AutomationEngine(client, AutomationConfig(cloud_mode=False))
     configure_github_request_boundary(*hooks)
     get_trace_collector().clear()
     unexpected = []

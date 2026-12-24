@@ -7,8 +7,7 @@ real ``ImplementationSlotRepository``/``IssueStageRoutingStore`` instances
 branch cheaply and precisely.
 
 Part 2 drives the real production admission boundary
-(``AutomationEngine._process_single_candidate_unified`` and
-``issue_processor.handle_stale_jules_issue_sessions``) so the REQ-010
+(``AutomationEngine._process_single_candidate_unified``) so the REQ-010
 regressions demonstrate the handoff crossing its actual supported origins
 rather than directly constructing an owned routing record.
 """
@@ -50,7 +49,6 @@ from auto_coder.issue_implementation_service import IssueImplementationService
 from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationEvidence
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authorization_ports
-from auto_coder.issue_processor import handle_stale_jules_issue_sessions
 from auto_coder.issue_stage_routing import IssueStageRoutingStore
 from auto_coder.llm_backend_config import LLMBackendConfiguration
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobState, LocalJobStore
@@ -58,7 +56,6 @@ from auto_coder.local_job_runner import LocalJobExecutionResult, LocalJobRunner
 from auto_coder.retry_dispatch import RetryDispatchRepository
 from auto_coder.specification_analyzer import SpecificationAnalysisResult
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
-from auto_coder.stale_jules_recovery import recovery_request_id
 from auto_coder.util.gh_cache import GitHubClient
 from tests.objective_submission_fakes import record_owner_submission
 from tests.pr_automation_fakes import install_pr_history
@@ -1219,9 +1216,9 @@ def test_retired_jules_history_and_manual_retry_through_restarted_admission(tmp_
     engine.issue_stage_routing.record_implementation_owned(REPO, 1, generation)
     engine.implementation_slots.finish_execution(owner, execution)
 
-    accepted_id = recovery_request_id(REPO, 1, 9001)
-    pending_id = recovery_request_id(REPO, 1, 9002)
-    uncertain_id = recovery_request_id(REPO, 1, 9003)
+    accepted_id = "stale-jules-recovery-9001"
+    pending_id = "stale-jules-recovery-9002"
+    uncertain_id = "stale-jules-recovery-9003"
     routing = engine.issue_stage_routing
     routing.accept_retry_request(accepted_id, REPO, 1, generation)
     routing.capture_retry_predecessor(accepted_id, None, None, None)

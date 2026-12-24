@@ -17,7 +17,7 @@ normal retry after its deadline.
 
 Changed or incomplete target evidence, unknown mergeability, and non-conflicting
 states defer without cloud delivery or local checkout. Local, dependency-bot,
-Jules, unsupported-owner, quota, receipt, and merge gates keep their existing
+Unsupported-owner, quota, receipt, and merge gates keep their existing
 paths. The change is observability-neutral: it reuses the existing remediation
 and typed repair outcomes and introduces no new trace event or dashboard schema.
 

@@ -145,7 +145,7 @@ one-time selective retry still runs first, and a repeated proven deadline can
 then reach repair; the native cancelled result remains non-success for merging. For configured workflows,
 fresh native evidence separates interrupted roots and their pure aggregate gates
 from independently failed tests. An independent failure still reaches the normal
-exact-head repair authority, including durable local-job restart, Jules and Codex
+exact-head repair authority, including durable local-job restart, Codex
 Cloud routes. An unrelated optional cancellation cannot exempt an independently
 failed aggregate. The immutable observation keeps every native conclusion for
 merge decisions; `repair_trigger` changes only repair admission.

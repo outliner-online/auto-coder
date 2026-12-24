@@ -36,7 +36,7 @@ record.
 
 The remote cases hold an actual dispatch claim at an observable barrier and
 prove that competing cloud and local work cannot enter. Normal cloud admission
-also traverses common-candidate generation acquisition and selected Jules
+also traverses common-candidate generation acquisition and supported cloud
 dispatch, then reopens both the dispatch journal and ownership store to observe
 the exact accepted attempt/session and retained provider membership after the
 controller execution has ended. The local cases assert that

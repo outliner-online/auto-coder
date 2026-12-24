@@ -9,13 +9,6 @@ from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cloud_manager import CloudManager
 
 
-def _forbid_jules_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make every retired provider operation fail loudly if it is reached."""
-    forbidden = AssertionError("retired Jules maintenance was invoked")
-    monkeypatch.setattr("auto_coder.issue_processor.handle_stale_jules_issue_sessions", MagicMock(side_effect=forbidden))
-    monkeypatch.setattr("auto_coder.speculative_jules_lifecycle.consume_due_speculative_work", MagicMock(side_effect=forbidden))
-
-
 def test_producer_wake_keeps_neutral_maintenance_without_jules_replay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A legacy Jules state cannot gate, replay, or spin the production producer."""
     prompts = tmp_path / ".auto-coder" / "prompts"
@@ -26,7 +19,6 @@ def test_producer_wake_keeps_neutral_maintenance_without_jules_replay(monkeypatc
     assert history.add_session(42, "accepted-session", provider="jules")
     before = history.cloud_file_path.read_bytes()
     monkeypatch.chdir(tmp_path)
-    _forbid_jules_maintenance(monkeypatch)
     codex_send = MagicMock(side_effect=AssertionError("legacy prompt converted to Codex"))
     claude_send = MagicMock(side_effect=AssertionError("legacy prompt converted to Claude"))
     monkeypatch.setattr("auto_coder.codex_cloud_client.CodexCloudClient.submit_task", codex_send)
@@ -62,7 +54,6 @@ def test_producer_wake_keeps_neutral_maintenance_without_jules_replay(monkeypatc
 
 
 def test_explicit_batch_loop_does_not_run_jules_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
-    _forbid_jules_maintenance(monkeypatch)
     engine = AutomationEngine(MagicMock(), AutomationConfig())
     monkeypatch.setattr(engine, "_check_and_handle_closed_branch", lambda *_: True)
     monkeypatch.setattr(
@@ -82,7 +73,6 @@ def test_explicit_batch_loop_does_not_run_jules_maintenance(monkeypatch: pytest.
 
 
 def test_pr_notification_wakes_producer_once_without_spinning(monkeypatch: pytest.MonkeyPatch) -> None:
-    _forbid_jules_maintenance(monkeypatch)
     engine = AutomationEngine(MagicMock(), AutomationConfig())
     engine._next_local_job_workspace_reclamation = float("inf")
     monkeypatch.setattr(engine, "_check_and_handle_closed_branch", lambda *_: True)

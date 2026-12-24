@@ -2,7 +2,7 @@
 Base abstraction for asynchronous cloud coding tasks.
 
 This module defines common interfaces and state models for cloud tasks
-executed by providers such as Jules, Claude Routine, and Codex Cloud.
+executed by providers such as Claude Routine, and Codex Cloud.
 """
 
 from abc import abstractmethod

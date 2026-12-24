@@ -208,12 +208,8 @@ def test_other_authors_do_not_inherit_dependabot_publication_or_slotless_authori
         flow.pr["body"] = "<!-- auto-coder:local-llm -->"
     result = flow.run()
     assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    if author == "human":
-        assert result.capacity_deferred is True
-        assert "logical implementation limit" in " ".join(result.actions)
-    else:
-        assert result.capacity_deferred is False
-        assert "unknown artifact fenced" in " ".join(result.actions)
+    assert result.capacity_deferred is True
+    assert "logical implementation limit" in " ".join(result.actions)
     assert not any(request.method != "GET" for request in flow.requests)
 
 

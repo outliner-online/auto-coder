@@ -1,12 +1,12 @@
 """Evidence collection for terminal PR-backed implementation slot retirement.
 
 Derives authoritative ImplementationRetirementObservation from fresh GitHub PR
- metadata, durable CloudManager/CloudRun bindings, optional legacy Jules reads, and
+metadata, durable CloudManager/CloudRun bindings, and
 local execution liveness checks (Issue #2147).
 
-Retirement scope: ordinary Issue-owned reservations with Jules or local work.
+Retirement scope: ordinary Issue-owned reservations with local work.
 This module is strictly read-only — it does not close/reopen/merge Issues or
-PRs, send Jules messages, approve plans, or perform any write operations.
+PRs, or perform any write operations.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .implementation_retirement import (
@@ -32,7 +32,6 @@ from .implementation_retirement import (
 from .implementation_slots import (
     ImplementationOwner,
     ImplementationSlotRepository,
-    ImplementationSlotUnavailable,
 )
 from .issue_context import (
     extract_lifecycle_branch_issue_number,
@@ -40,265 +39,7 @@ from .issue_context import (
 )
 from .logger_config import get_logger
 
-if TYPE_CHECKING:
-    from .cloud_manager import CloudManager
-    from .cloud_run import CloudRunRepository
-
 logger = get_logger(__name__)
-
-# ---------------------------------------------------------------------------
-# Jules active states — REQ-005: these retain capacity as ACTIVE.
-# ---------------------------------------------------------------------------
-_JULES_ACTIVE_STATES = frozenset(
-    {
-        "QUEUED",
-        "PLANNING",
-        "IN_PROGRESS",
-        "PAUSED",
-        "AWAITING_PLAN_APPROVAL",
-        "AWAITING_USER_FEEDBACK",
-        "AWAITING_COMMENT",
-        "AWAITING_COMMENTS",
-    }
-)
-
-# ---------------------------------------------------------------------------
-# Jules terminal states — COMPLETED and FAILED are *candidates* only; they
-# must also have established publication (REQ-005).
-# ---------------------------------------------------------------------------
-_JULES_TERMINAL_STATES = frozenset({"COMPLETED", "FAILED"})
-
-
-# ---------------------------------------------------------------------------
-# PR output extraction — REQ-005 (Issue #2147): preserve EVERY
-# pullRequest/pull_request output in both mapping and list payloads; never
-# flatten away an additional output entry.
-#
-# Issue #2284 REQ-001/REQ-002: a `pullRequest`/`pull_request` output entry
-# whose ``number`` field is absent or null (the official Jules Get Session
-# example only ever supplies url/title/description) must still establish the
-# exact repository/PR identity from a strictly validated `url`/`html_url`
-# field, without synthesizing a number. Any identity signal present
-# (url, html_url, number, repository.full_name, base.repo.full_name) must
-# agree with every other signal present on the same entry; a malformed,
-# inconsistent, or foreign-repository entry marks discovery incomplete
-# rather than being silently dropped or silently trusted.
-# ---------------------------------------------------------------------------
-
-# Output keys recognized as carrying a pull-request payload (case-insensitive).
-_PR_OUTPUT_KEYS = frozenset({"pullrequest", "pull_request"})
-
-
-def _is_pr_output_key(key: Any) -> bool:
-    """Return True if *key* names a pull-request output entry.
-
-    Unrelated output keys (e.g. a sibling "title"/"description" output, or
-    any other output kind) are never treated as PR evidence even when their
-    value happens to look URL-shaped (Issue #2284 AS-002).
-    """
-    return isinstance(key, str) and key.lower() in _PR_OUTPUT_KEYS
-
-
-def _iter_output_entries(raw_outputs: Any) -> List[Tuple[Any, Any]]:
-    """Yield (key, value) pairs from a Jules session's raw ``outputs``.
-
-    Supports the three shapes the Jules API and existing fixtures use: a
-    mapping, a list of single-entry mappings, or a list of [key, value]
-    pairs.
-    """
-    if isinstance(raw_outputs, dict):
-        return list(raw_outputs.items())
-    if isinstance(raw_outputs, list):
-        pairs: List[Tuple[Any, Any]] = []
-        for item in raw_outputs:
-            if isinstance(item, dict):
-                pairs.extend(item.items())
-            elif isinstance(item, (list, tuple)) and len(item) == 2:
-                pairs.append((item[0], item[1]))
-        return pairs
-    return []
-
-
-def _extract_all_pr_numbers_from_outputs(raw_outputs: Any, expected_repo: str) -> Tuple[List[int], bool]:
-    """Return all local PR numbers found in a Jules session's raw outputs.
-
-    Reads the full raw payload directly (not the flattened single-PR view from
-    ``normalize_session_outputs``) to preserve every PR output entry.
-
-    Returns (pr_numbers, discovery_incomplete). discovery_incomplete is True
-    when at least one PR-shaped output entry could not be safely resolved
-    (foreign repository, malformed shape, or inconsistent identity fields) —
-    such an entry must never be silently dropped as if it simply did not
-    exist (Issue #2284 REQ-002).
-    """
-    pr_numbers: List[int] = []
-    seen: set[int] = set()
-    discovery_incomplete = False
-
-    for key, value in _iter_output_entries(raw_outputs):
-        if not _is_pr_output_key(key):
-            continue
-        number, incomplete = _resolve_pr_output_entry(value, expected_repo)
-        if incomplete:
-            discovery_incomplete = True
-        if number is not None and number not in seen:
-            seen.add(number)
-            pr_numbers.append(number)
-
-    return pr_numbers, discovery_incomplete
-
-
-def _resolve_pr_output_entry(entry: Any, expected_repo: str) -> Tuple[Optional[int], bool]:
-    """Resolve one ``pullRequest``/``pull_request`` output value to (pr_number, incomplete).
-
-    Returns (None, False) when the entry carries no PR-number evidence at all
-    (e.g. a genuinely empty publication with only title/description, or a
-    null value) — this is not an error, just "no PR yet".
-
-    Returns (None, True) when the entry is malformed, internally
-    inconsistent (its url/html_url/number/repository fields disagree), or
-    resolves to a different repository — discovery must be treated as
-    incomplete rather than silently empty (Issue #2284 REQ-002).
-
-    Returns (number, False) once every identity signal present on the entry
-    agrees and resolves to *expected_repo*.
-    """
-    if entry is None:
-        return None, False
-
-    if isinstance(entry, str):
-        parsed = _parse_github_pr_url(entry)
-        if parsed[0] is None:
-            # Not a string we can resolve. A string that merely mentions
-            # "github.com" without being a valid strict PR URL is a
-            # malformed PR entry, not silently empty evidence.
-            return (None, True) if "github.com" in entry else (None, False)
-        number, repo_name = parsed
-        if repo_name is not None and repo_name.lower() != expected_repo.lower():
-            return None, True
-        return number, False
-
-    if not isinstance(entry, dict):
-        # An unexpected shape under a PR output key (e.g. an int or list)
-        # is malformed, never treated as complete empty discovery.
-        return None, True
-
-    number_signals: List[int] = []
-    repo_signals: List[str] = []
-
-    number_raw = entry.get("number")
-    if number_raw is not None:
-        if isinstance(number_raw, bool) or not isinstance(number_raw, int) or number_raw <= 0:
-            return None, True
-        number_signals.append(number_raw)
-
-    for url_key in ("url", "html_url"):
-        url_val = entry.get(url_key)
-        if url_val is None:
-            continue
-        if not isinstance(url_val, str):
-            return None, True
-        url_number, url_repo = _parse_github_pr_url(url_val)
-        if url_number is None or url_repo is None:
-            return None, True
-        number_signals.append(url_number)
-        repo_signals.append(url_repo)
-
-    for repo_val in (_explicit_repo_field(entry, "repository"), _explicit_repo_field(entry, "base")):
-        if repo_val is not None:
-            repo_signals.append(repo_val)
-
-    if repo_signals:
-        first_repo = repo_signals[0]
-        if any(r.lower() != first_repo.lower() for r in repo_signals[1:]):
-            return None, True
-
-    if number_signals:
-        first_number = number_signals[0]
-        if any(n != first_number for n in number_signals[1:]):
-            return None, True
-
-    if not number_signals:
-        # No PR-number evidence at all (e.g. only a repository field, or
-        # only title/description) — nothing resolvable, but not malformed.
-        return None, False
-
-    resolved_repo = repo_signals[0] if repo_signals else expected_repo
-    if resolved_repo.lower() != expected_repo.lower():
-        return None, True
-
-    return number_signals[0], False
-
-
-def _explicit_repo_field(pr_dict: Dict[str, Any], key: str) -> Optional[str]:
-    """Extract an explicit (non-URL-derived) repository full_name field.
-
-    Reads ``repository.full_name``/``repository.name`` when *key* is
-    "repository", or ``base.repo.full_name``/``base.repo.name`` when *key*
-    is "base" — kept as a distinct signal from any url/html_url-derived
-    identity so the two can be cross-validated (Issue #2284 REQ-002).
-    """
-    val = pr_dict.get(key)
-    if key == "base" and isinstance(val, dict):
-        val = val.get("repo")
-    if isinstance(val, dict):
-        full_name = val.get("full_name") or val.get("name")
-        if isinstance(full_name, str) and full_name:
-            return full_name
-    return None
-
-
-def _extract_repo_from_pr_dict(pr_dict: Dict[str, Any]) -> Optional[str]:
-    """Extract repository full_name from a PR API response dict, if present."""
-    repo_name = _explicit_repo_field(pr_dict, "repository") or _explicit_repo_field(pr_dict, "base")
-    if repo_name is not None:
-        return repo_name
-    url = pr_dict.get("url") or pr_dict.get("html_url")
-    if isinstance(url, str):
-        _, repo_name = _parse_github_pr_url(url)
-        return repo_name
-    return None
-
-
-def _parse_github_pr_url(url: str) -> Tuple[Optional[int], Optional[str]]:
-    """Strictly parse a GitHub PR URL into (pr_number, repo_full_name).
-
-    Accepts only ``https://github.com/<owner>/<repo>/pull/<positive-decimal>``
-    (host matched exactly, case-insensitively), with no user-info and no
-    non-default port; a trailing slash, query string, or fragment does not
-    change identity. Rejects host look-alikes (e.g. a "github.com" substring
-    embedded in a different host or path), extra path segments, and
-    boolean/zero/negative-shaped numbers — a partial/loose match must never
-    authorize a PR identity (Issue #2284 REQ-002).
-    """
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return None, None
-
-    if parsed.scheme.lower() != "https":
-        return None, None
-    if parsed.username is not None or parsed.password is not None:
-        return None, None
-    hostname = parsed.hostname
-    if hostname is None or hostname.lower() != "github.com":
-        return None, None
-    if parsed.port is not None and parsed.port != 443:
-        return None, None
-
-    m = re.fullmatch(r"/([^/]+)/([^/]+)/pull/(\d+)/?", parsed.path)
-    if not m:
-        return None, None
-
-    owner, repo, number_str = m.group(1), m.group(2), m.group(3)
-    try:
-        number = int(number_str)
-    except ValueError:
-        return None, None
-    if number <= 0:
-        return None, None
-    return number, f"{owner}/{repo}"
-
 
 # ---------------------------------------------------------------------------
 # PR candidate set construction — REQ-002
@@ -332,7 +73,6 @@ def _build_pr_candidate_set(
     owner: ImplementationOwner,
     slots: ImplementationSlotRepository,
     github_client: Any,
-    jules_session_raws: Dict[str, Dict[str, Any]],
     expected_repo: str,
 ) -> _PRCandidateSet:
     """Collect all PR candidates that must participate in the terminality check.
@@ -340,7 +80,6 @@ def _build_pr_candidate_set(
     Sources (REQ-002):
     1. Durable implementation PR membership from the slot store.
     2. Complete native GitHub Development/closing associations to the source Issue.
-    3. Every PR output of each positively bound Jules session.
     4. Current open PR discovery with restricted attribution.
     """
     result = _PRCandidateSet()
@@ -370,17 +109,6 @@ def _build_pr_candidate_set(
     except Exception as exc:
         logger.debug(f"Cannot enumerate native GitHub associations for {owner.key}: {exc}; " "marking discovery incomplete")
         result.mark_incomplete("github-native-associations")
-
-    # 3. Every PR output from each bound Jules session
-    for session_id, raw_session in jules_session_raws.items():
-        raw_outputs = raw_session.get("outputs", {})
-        pr_nums, discovery_incomplete = _extract_all_pr_numbers_from_outputs(raw_outputs, expected_repo)
-        for n in pr_nums:
-            _add(n)
-        if discovery_incomplete:
-            logger.debug(f"Session {session_id} has an unresolvable or foreign-repository PR output; " "marking discovery incomplete")
-            # Do not add the unresolved/foreign number to local_prs; mark investigation incomplete
-            result.mark_incomplete(f"jules-output:{session_id}")
 
     # 4. Open PR discovery with restricted attribution
     try:
@@ -632,13 +360,13 @@ def _observe_pr(github_client: Any, repo_name: str, pr_number: int) -> Implement
 
 
 # ---------------------------------------------------------------------------
-# Jules session ownership resolution — REQ-004
+# provider session ownership resolution — REQ-004
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class _JulesOwnershipResolution:
-    """Outcome of resolving Jules session ownership for one owner."""
+class _ProviderOwnershipResolution:
+    """Outcome of resolving provider session ownership for one owner."""
 
     # Session IDs positively attributed to this owner (via CloudManager/CloudRun)
     attributed_sessions: List[str] = field(default_factory=list)
@@ -687,21 +415,21 @@ def _read_retry_provider_evidence(owner: ImplementationOwner, slots: Implementat
     return _RetryProviderEvidence(tuple(sessions.values()), tuple(reasons))
 
 
-def _resolve_jules_session_ownership(
+def _resolve_provider_session_ownership(
     owner: ImplementationOwner,
     slots: ImplementationSlotRepository,
     cloud_manager: Optional[Any],
     cloud_run_store: Optional[Any],
     expected_repo: str,
     cloud_provider_stores_available: bool = True,
-) -> _JulesOwnershipResolution:
-    """Resolve all Jules sessions positively attributed to *owner* (REQ-004).
+) -> _ProviderOwnershipResolution:
+    """Resolve all provider sessions positively attributed to *owner* (REQ-004).
 
     Uses durable launch/provider bindings from CloudManager and CloudRun,
     corroborated by repository/source context. Does not guess from numeric
     session IDs or PR URLs.
     """
-    resolution = _JulesOwnershipResolution()
+    resolution = _ProviderOwnershipResolution()
 
     # 1. Slot's own provider_sessions list
     with slots._state_lock():
@@ -732,10 +460,10 @@ def _resolve_jules_session_ownership(
         resolution.blocked_reason = "Retained retry ownership is unavailable"
         resolution.collection_reason = retry_evidence.collection_reasons[0]
     for session in retry_evidence.sessions:
-        if session.provider != "jules" and not resolution.blocked:
+        if not resolution.blocked:
             resolution.blocked = True
             resolution.blocked_reason = f"Unsupported retry provider {session.provider!r} for owner {owner.key}"
-            resolution.collection_reason = RetirementCollectionReason(CollectionReasonKind.UNSUPPORTED_PROVIDER, "retry-dispatch-binding", session.provider)
+            resolution.collection_reason = RetirementCollectionReason(CollectionReasonKind.UNSUPPORTED_PROVIDER, f"retry-dispatch-binding:{session.session_id}", session.provider)
 
     if not cloud_provider_stores_available:
         resolution.blocked = True
@@ -756,8 +484,8 @@ def _resolve_jules_session_ownership(
                     resolution.attributed_providers[binding.task_id] = binding.provider or "unknown"
                     if binding.task_id not in resolution.attributed_sessions:
                         resolution.attributed_sessions.append(binding.task_id)
-                if binding.provider and binding.provider.lower() not in ("jules", ""):
-                    # Non-Jules provider: blocks this early-release path (REQ-004)
+                if binding.provider and not resolution.blocked:
+                    # Remote provider: blocks this early-release path (REQ-004)
                     resolution.blocked = True
                     resolution.blocked_reason = f"Unsupported provider {binding.provider!r} in CloudManager " f"for owner {owner.key}"
                     resolution.collection_reason = RetirementCollectionReason(CollectionReasonKind.UNSUPPORTED_PROVIDER, "cloud-manager-binding", str(binding.provider))
@@ -769,7 +497,7 @@ def _resolve_jules_session_ownership(
             resolution.collection_reason = RetirementCollectionReason(CollectionReasonKind.UNAVAILABLE_EVIDENCE, "cloud-manager-binding")
             return resolution
 
-    # 3. CloudRun records (non-Jules provider detection)
+    # 3. CloudRun records (remote provider detection)
     if cloud_run_store is not None:
         try:
             runs = _get_cloud_runs_for_issue(cloud_run_store, expected_repo, owner.number)
@@ -780,9 +508,9 @@ def _resolve_jules_session_ownership(
                     resolution.attributed_providers[task_id] = provider or "unknown"
                     if task_id not in resolution.attributed_sessions:
                         resolution.attributed_sessions.append(task_id)
-                if provider.lower() not in ("jules", ""):
+                if provider and not resolution.blocked:
                     resolution.blocked = True
-                    resolution.blocked_reason = f"Non-Jules provider {provider!r} found in CloudRun " f"for owner {owner.key}"
+                    resolution.blocked_reason = f"Remote provider {provider!r} found in CloudRun " f"for owner {owner.key}"
                     resolution.collection_reason = RetirementCollectionReason(CollectionReasonKind.UNSUPPORTED_PROVIDER, "cloud-run-provider", str(provider))
                 # Include pending CloudRun sessions not yet in slot's session array
                 if task_id and task_id not in slot_sessions:
@@ -809,7 +537,7 @@ def _get_cloud_runs_for_issue(cloud_run_store: Any, repo_name: str, issue_number
     (issue-scoped, preferred) and ``list_all`` — there is no
     ``get_runs_for_issue``/``list_runs`` method on the real class. Calling a
     nonexistent method would silently return an empty list via ``getattr``
-    and make accepted/unresolved Jules work recorded only in CloudRunRepository
+    and make accepted/unresolved provider work recorded only in CloudRunRepository
     invisible to retirement evidence (REQ-004).
     """
     issue_getter = getattr(cloud_run_store, "list_for_issue", None)
@@ -820,245 +548,6 @@ def _get_cloud_runs_for_issue(cloud_run_store: Any, repo_name: str, issue_number
     if callable(lister):
         return [r for r in (lister() or []) if getattr(r, "issue_number", None) == issue_number]
     return []
-
-
-# ---------------------------------------------------------------------------
-# Jules session liveness — REQ-005, REQ-006
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class _JulesSessionEvidence:
-    """Evidence for one Jules session's lifecycle."""
-
-    session_id: str
-    state: SessionTerminalState
-    latest_activity_ended: bool = True
-    # Whether we have established PR publication for this session
-    established_pr_outputs: List[int] = field(default_factory=list)
-    # Whether publication is not yet established (COMPLETED without outputs)
-    publication_pending: bool = False
-
-
-def _observe_jules_session(
-    session_id: str,
-    jules_client: Any,
-    expected_repo: str,
-    activity_revision: int,
-    owner_key: str,
-) -> _JulesSessionEvidence:
-    """Observe one Jules session individually (REQ-005).
-
-    Reads the session directly, not from the cached full-session list.
-    COMPLETED/FAILED are terminal candidates only when publication is established
-    and the latest admitted activity has positively ended (REQ-005, REQ-006).
-    """
-    try:
-        raw_session = jules_client.get_session(session_id)
-    except Exception as exc:
-        logger.debug(f"Cannot read Jules session {session_id} for {owner_key}: {exc} → UNKNOWN")
-        return _JulesSessionEvidence(session_id=session_id, state=SessionTerminalState.UNKNOWN)
-
-    if not isinstance(raw_session, dict):
-        logger.debug(f"Malformed Jules session {session_id} for {owner_key}: " f"expected dict, got {type(raw_session).__name__} → UNKNOWN")
-        return _JulesSessionEvidence(session_id=session_id, state=SessionTerminalState.UNKNOWN)
-
-    raw_state = raw_session.get("state")
-    if not isinstance(raw_state, str):
-        logger.debug(f"Jules session {session_id} for {owner_key}: missing/invalid state → UNKNOWN")
-        return _JulesSessionEvidence(session_id=session_id, state=SessionTerminalState.UNKNOWN)
-
-    # Explicitly supported active states retain capacity immediately (REQ-005).
-    # Any AWAITING_* variant NOT in the supported contract (_JULES_ACTIVE_STATES)
-    # must fall through to UNKNOWN below, never be implicitly treated as ACTIVE
-    # merely because it happens to start with "AWAITING_".
-    if raw_state in _JULES_ACTIVE_STATES:
-        return _JulesSessionEvidence(
-            session_id=session_id,
-            state=SessionTerminalState.ACTIVE,
-            latest_activity_ended=False,
-        )
-
-    if raw_state not in _JULES_TERMINAL_STATES:
-        # Unsupported/unknown state (including an unknown AWAITING_* variant
-        # not in the supported contract) → UNKNOWN, never implicitly ACTIVE.
-        logger.debug(f"Jules session {session_id} for {owner_key}: " f"unsupported state {raw_state!r} → UNKNOWN")
-        return _JulesSessionEvidence(session_id=session_id, state=SessionTerminalState.UNKNOWN)
-
-    # raw_state is COMPLETED or FAILED — extract PR publication evidence.
-    # A per-session unresolved/foreign entry is not re-checked here: the
-    # owner-level candidate set (`_build_pr_candidate_set`) independently
-    # derives the same discovery-incomplete signal from this session's raw
-    # outputs and blocks retirement on it.
-    raw_outputs = raw_session.get("outputs", {})
-    pr_numbers, _discovery_incomplete = _extract_all_pr_numbers_from_outputs(raw_outputs, expected_repo)
-    established_prs = [n for n in pr_numbers if n > 0]
-
-    if raw_state == "COMPLETED" and not established_prs:
-        # COMPLETED without established publication → waiting-for-publication (REQ-005)
-        logger.debug(f"Jules session {session_id} COMPLETED without established PR outputs; " "retaining as publication pending")
-        return _JulesSessionEvidence(
-            session_id=session_id,
-            state=SessionTerminalState.ACTIVE,
-            latest_activity_ended=False,
-            publication_pending=True,
-        )
-
-    # COMPLETED with PRs or FAILED with established terminal PRs:
-    # Check activity causality (REQ-006)
-    activity_ended = _check_activity_causality(session_id, jules_client, owner_key, activity_revision, raw_session)
-
-    return _JulesSessionEvidence(
-        session_id=session_id,
-        state=SessionTerminalState.ENDED if activity_ended else SessionTerminalState.UNKNOWN,
-        latest_activity_ended=activity_ended,
-        established_pr_outputs=established_prs,
-    )
-
-
-def _check_activity_causality(
-    session_id: str,
-    jules_client: Any,
-    owner_key: str,
-    activity_revision: int,
-    raw_session: Dict[str, Any],
-) -> bool:
-    """Determine whether the observed terminal state is attributable to the
-    current admitted activity (REQ-006).
-
-    A terminal result captured before a later resume/repair/plan-approval must
-    not settle the newer activity. Without a later assignment, a fresh complete
-    confirmation may establish terminality.
-
-    When activities are not available or ambiguous, returns False (UNKNOWN).
-    """
-    activities_getter = getattr(jules_client, "get_session_activities", None)
-    if not callable(activities_getter):
-        # No activities support at all. REQ-006/Issue #2147 item 4: absence of
-        # contrary evidence is NOT proof the latest admitted activity ended,
-        # so this must be UNKNOWN rather than a conservative terminal accept.
-        logger.debug(f"Jules session {session_id}: activities API not available → UNKNOWN causality")
-        return False
-
-    try:
-        activities = activities_getter(session_id)
-    except Exception as exc:
-        logger.debug(f"Cannot fetch activities for Jules session {session_id}: {exc} → UNKNOWN causality")
-        return False
-
-    if not isinstance(activities, (list, tuple)):
-        logger.debug(f"Malformed activities payload for Jules session {session_id} " f"(expected list, got {type(activities).__name__}) → UNKNOWN causality")
-        return False
-
-    # Look for sessionCompleted/sessionFailed event preceded by a
-    # user-message or plan-approval event that would confirm current activity.
-    # The activity_revision tells us how many admitted activity events the
-    # local store has registered; if the activities list shows a completion
-    # event that post-dates the most recent user-message/plan event, the
-    # terminal state is causally attributable to the current activity.
-    completion_events = [a for a in activities if isinstance(a, dict) and _activity_kind(a) in ("session_completed", "session_failed")]
-    user_events = [a for a in activities if isinstance(a, dict) and _activity_kind(a) in ("user_message", "plan_approval")]
-
-    if not completion_events:
-        return False
-
-    # Simplest valid causality: a completion event exists and no later
-    # user/plan events follow it (no newer admitted activity).
-    latest_completion = _max_activity_time(completion_events)
-    latest_user = _max_activity_time(user_events)
-
-    if latest_completion is None:
-        return False
-
-    if latest_user is not None and latest_user > latest_completion:
-        # A user/plan event occurred after the completion — indicates newer
-        # admitted activity that this terminal observation does not settle.
-        logger.debug(f"Jules session {session_id}: user/plan event after completion → UNKNOWN causality")
-        return False
-
-    return True
-
-
-# Real Jules Activity payloads (jules.google/docs/api/reference/activities/)
-# represent the event kind as a "oneof"-style field: exactly one of these keys
-# holds the event's own (possibly empty) object, rather than a synthetic
-# top-level "type" string. Some historical/test fixtures use the latter
-# convention directly; both are normalized to the same canonical kind so
-# causality checks do not depend on which shape the payload used.
-_ACTIVITY_KIND_ONEOF_KEYS: Dict[str, str] = {
-    "userMessage": "user_message",
-    "user_message": "user_message",
-    "planApproval": "plan_approval",
-    "plan_approval": "plan_approval",
-    "planApprovalActivity": "plan_approval",
-    "sessionCompleted": "session_completed",
-    "session_completed": "session_completed",
-    "sessionCompletedActivity": "session_completed",
-    "sessionFailed": "session_failed",
-    "session_failed": "session_failed",
-    "sessionFailedActivity": "session_failed",
-}
-
-_ACTIVITY_KIND_TYPE_ALIASES: Dict[str, str] = {
-    "userMessage": "user_message",
-    "user_message": "user_message",
-    "planApproval": "plan_approval",
-    "plan_approval": "plan_approval",
-    "sessionCompleted": "session_completed",
-    "session_completed": "session_completed",
-    "sessionFailed": "session_failed",
-    "session_failed": "session_failed",
-}
-
-
-def _activity_kind(activity: Dict[str, Any]) -> Optional[str]:
-    """Return the canonical kind of one Jules activity event, or None.
-
-    Canonical kinds: "user_message", "plan_approval", "session_completed",
-    "session_failed". Supports both a synthetic ``type`` string field (used
-    by some historical fixtures) and the real oneof-style payload shape where
-    the event kind is expressed as the presence of one specific field (e.g.
-    ``sessionCompleted``) holding the event's own object. Reject ambiguous
-    entries (more than one oneof key present) conservatively by returning
-    None rather than guessing.
-    """
-    raw_type = activity.get("type")
-    if isinstance(raw_type, str) and raw_type in _ACTIVITY_KIND_TYPE_ALIASES:
-        return _ACTIVITY_KIND_TYPE_ALIASES[raw_type]
-
-    found: List[str] = []
-    for key, kind in _ACTIVITY_KIND_ONEOF_KEYS.items():
-        if key in activity and activity.get(key) is not None:
-            if kind not in found:
-                found.append(kind)
-    if len(found) == 1:
-        return found[0]
-    return None
-
-
-def _max_activity_time(activities: List[Dict[str, Any]]) -> Optional[float]:
-    """Return the maximum timestamp from a list of activity dicts, or None."""
-    times: List[float] = []
-    for a in activities:
-        ts = a.get("createTime") or a.get("timestamp") or a.get("eventTime")
-        if ts is None:
-            continue
-        if isinstance(ts, (int, float)):
-            times.append(float(ts))
-        elif isinstance(ts, str):
-            try:
-                from dateutil import parser as dateutil_parser
-
-                dt = dateutil_parser.parse(ts)
-                times.append(dt.timestamp())
-            except Exception:
-                pass
-    return max(times) if times else None
-
-
-# ---------------------------------------------------------------------------
-# Local execution liveness — REQ-001, REQ-010
-# ---------------------------------------------------------------------------
 
 
 def _observe_local_executions(
@@ -1175,7 +664,6 @@ def collect_retirement_observation(
     owner: ImplementationOwner,
     slots: ImplementationSlotRepository,
     github_client: Any,
-    jules_client: Optional[Any] = None,
     cloud_manager: Optional[Any] = None,
     cloud_run_store: Optional[Any] = None,
     cloud_provider_stores_available: bool = True,
@@ -1236,7 +724,7 @@ def collect_retirement_observation(
         )
 
     # Check for unsupported provider conditions (REQ-004)
-    jules_resolution = _resolve_jules_session_ownership(
+    resolution = _resolve_provider_session_ownership(
         owner,
         slots,
         cloud_manager,
@@ -1244,22 +732,22 @@ def collect_retirement_observation(
         expected_repo,
         cloud_provider_stores_available,
     )
-    if jules_resolution.blocked:
-        logger.debug(f"Provider ownership resolution blocked for {owner.key}: " f"{jules_resolution.blocked_reason}")
+    if resolution.blocked:
+        logger.debug(f"Provider ownership resolution blocked for {owner.key}: " f"{resolution.blocked_reason}")
         stored_prs = record.get("implementation_prs", [])
         known_prs = tuple(ImplementationPRObservation(number, PRTerminalState.UNKNOWN) for number in stored_prs if isinstance(number, int) and not isinstance(number, bool) and number > 0) if isinstance(stored_prs, list) else ()
-        reason = jules_resolution.collection_reason or RetirementCollectionReason(CollectionReasonKind.AMBIGUOUS_ATTRIBUTION, "provider-ownership")
+        reason = resolution.collection_reason or RetirementCollectionReason(CollectionReasonKind.AMBIGUOUS_ATTRIBUTION, "provider-ownership")
         known_sessions = (
             tuple(
                 ProviderSessionObservation(
                     session_id=session_id,
-                    provider=jules_resolution.attributed_providers.get(session_id, reason.provider or "unknown"),
+                    provider=resolution.attributed_providers.get(session_id, reason.provider or "unknown"),
                     state=SessionTerminalState.UNKNOWN,
                 )
-                for session_id in jules_resolution.attributed_sessions
-                if session_id not in {session.session_id for session in jules_resolution.retry_sessions}
+                for session_id in resolution.attributed_sessions
+                if session_id not in {session.session_id for session in resolution.retry_sessions}
             )
-            + jules_resolution.retry_sessions
+            + resolution.retry_sessions
         )
         return ImplementationRetirementObservation(
             repository=expected_repo,
@@ -1273,43 +761,18 @@ def collect_retirement_observation(
             collection_reasons=(reason,),
         )
 
-    attributed_sessions = jules_resolution.attributed_sessions
-
-    # A live Jules client is deliberately optional.  Scheduled reclamation does
-    # not construct one: durable membership remains visible below as UNKNOWN,
-    # while strict GitHub discovery can still settle an independent local owner.
-    # The seam is retained for explicit legacy diagnostics only.
-    jules_session_raws: Dict[str, Dict[str, Any]] = {}
-    session_collection_reasons: List[RetirementCollectionReason] = []
-    if jules_client is not None:
-        for session_id in attributed_sessions:
-            try:
-                raw = jules_client.get_session(session_id)
-                if isinstance(raw, dict):
-                    jules_session_raws[session_id] = raw
-                else:
-                    session_collection_reasons.append(
-                        RetirementCollectionReason(
-                            CollectionReasonKind.UNAVAILABLE_EVIDENCE,
-                            f"jules-session:{session_id}",
-                            "jules",
-                        )
-                    )
-            except Exception as exc:
-                logger.debug(f"Cannot pre-fetch Jules session {session_id} for " f"PR candidate construction: {exc}")
-                session_collection_reasons.append(RetirementCollectionReason(CollectionReasonKind.UNAVAILABLE_EVIDENCE, f"jules-session:{session_id}", "jules"))
+    attributed_sessions = resolution.attributed_sessions
 
     # Build PR candidate set (REQ-002)
-    candidate_set = _build_pr_candidate_set(owner, slots, github_client, jules_session_raws, expected_repo)
-    if jules_client is None:
-        session_collection_reasons.extend(
-            RetirementCollectionReason(
-                CollectionReasonKind.UNAVAILABLE_EVIDENCE,
-                f"jules-session:{session_id}",
-                "jules",
-            )
-            for session_id in attributed_sessions
+    candidate_set = _build_pr_candidate_set(owner, slots, github_client, expected_repo)
+    session_collection_reasons = list(
+        RetirementCollectionReason(
+            CollectionReasonKind.UNAVAILABLE_EVIDENCE,
+            f"provider-session:{session_id}",
+            resolution.attributed_providers.get(session_id, "unknown"),
         )
+        for session_id in attributed_sessions
+    )
 
     # Observe each PR individually (REQ-003)
     pr_observations: List[ImplementationPRObservation] = []
@@ -1320,28 +783,6 @@ def collect_retirement_observation(
     # Contradicted PRs → UNKNOWN blocker (REQ-002)
     for pr_num in candidate_set.contradicted_prs:
         pr_observations.append(ImplementationPRObservation(pr_num, PRTerminalState.UNKNOWN))
-
-    # Observe each Jules session individually (REQ-005)
-    session_observations: List[ProviderSessionObservation] = []
-    for session_id in attributed_sessions:
-        if jules_client is None:
-            session_observations.append(
-                ProviderSessionObservation(
-                    session_id=session_id,
-                    provider="jules",
-                    state=SessionTerminalState.UNKNOWN,
-                )
-            )
-            continue
-        evidence = _observe_jules_session(session_id, jules_client, expected_repo, activity_revision, owner.key)
-        session_observations.append(
-            ProviderSessionObservation(
-                session_id=session_id,
-                provider="jules",
-                state=evidence.state,
-                latest_activity_ended=evidence.latest_activity_ended,
-            )
-        )
 
     # Observe local executions (REQ-010)
     local_exec_observations = _observe_local_executions(slots, owner)
@@ -1355,7 +796,7 @@ def collect_retirement_observation(
         reservation_incarnation=incarnation,
         activity_revision=activity_revision,
         implementation_prs=tuple(pr_observations),
-        provider_sessions=tuple(session_observations),
+        provider_sessions=tuple(ProviderSessionObservation(sid, resolution.attributed_providers.get(sid, "unknown"), SessionTerminalState.UNKNOWN) for sid in attributed_sessions),
         local_executions=tuple(local_exec_observations),
         continuing_obligations=obligations,
         collection_reasons=tuple(candidate_set.collection_reasons + session_collection_reasons),
@@ -1377,101 +818,71 @@ def _read_continuing_obligations(record: Dict[str, Any]) -> ContinuingObligation
     )
 
 
-# ---------------------------------------------------------------------------
-# Retirement guard for Jules outbound boundaries — REQ-007, REQ-009
-# ---------------------------------------------------------------------------
+def _explicit_repo_field(pr_dict: Dict[str, Any], key: str) -> Optional[str]:
+    """Extract an explicit (non-URL-derived) repository full_name field.
 
-
-def guard_retired_session_reuse(
-    session_id: str,
-    slots: ImplementationSlotRepository,
-) -> bool:
-    """Return True if *session_id* is retired and must not be reused (REQ-009).
-
-    A retired session must not be automatically resumed, sent repair/publication
-    instructions, recreated as a replacement session, or adopted as a new slot
-    merely because maintenance or an old provider list reports it again.
+    Reads ``repository.full_name``/``repository.name`` when *key* is
+    "repository", or ``base.repo.full_name``/``base.repo.name`` when *key*
+    is "base" — kept as a distinct signal from any url/html_url-derived
+    identity so the two can be cross-validated (Issue #2284 REQ-002).
     """
-    return slots.has_retired_session(session_id)
+    val = pr_dict.get(key)
+    if key == "base" and isinstance(val, dict):
+        val = val.get("repo")
+    if isinstance(val, dict):
+        full_name = val.get("full_name") or val.get("name")
+        if isinstance(full_name, str) and full_name:
+            return full_name
+    return None
 
 
-def guard_retired_pr_reuse(
-    pr_number: int,
-    slots: ImplementationSlotRepository,
-) -> bool:
-    """Return True if *pr_number* is from a retired slot and must not be reused (REQ-009)."""
-    return slots.has_retired_pr(pr_number)
+def _extract_repo_from_pr_dict(pr_dict: Dict[str, Any]) -> Optional[str]:
+    """Extract repository full_name from a PR API response dict, if present."""
+    repo_name = _explicit_repo_field(pr_dict, "repository") or _explicit_repo_field(pr_dict, "base")
+    if repo_name is not None:
+        return repo_name
+    url = pr_dict.get("url") or pr_dict.get("html_url")
+    if isinstance(url, str):
+        _, repo_name = _parse_github_pr_url(url)
+        return repo_name
+    return None
 
 
-def register_outbound_jules_activity(
-    owner: ImplementationOwner,
-    slots: ImplementationSlotRepository,
-    session_id: str,
-) -> bool:
-    """Durably register Jules outbound activity before the actual send (REQ-007).
+def _parse_github_pr_url(url: str) -> Tuple[Optional[int], Optional[str]]:
+    """Strictly parse a GitHub PR URL into (pr_number, repo_full_name).
 
-    Must be called before sending resume, feedback, plan-approval,
-    replacement-session, or publication work. Uses
-    ``ImplementationSlotRepository.admit_outbound_provider_activity``, which
-    unconditionally advances ``activity_revision`` for the owner's current
-    incarnation — even when *session_id* is already a known provider session
-    (same-session continuation) — unlike ``record_provider_session``, whose
-    membership recording is idempotent and therefore does not by itself
-    advance the revision for an unchanged session id.
-
-    This ensures any retirement observation collected before this call
-    becomes stale: a subsequent ``retire_implementation_slot`` call using
-    that older observation will detect the activity_revision mismatch and
-    return STALE_OBSERVATION rather than releasing capacity prematurely.
-
-    Returns True if the admission succeeded, False if the owner is no
-    longer active (indicating retirement has already occurred) — in which
-    case the caller MUST NOT send the outbound mutation (REQ-009).
+    Accepts only ``https://github.com/<owner>/<repo>/pull/<positive-decimal>``
+    (host matched exactly, case-insensitively), with no user-info and no
+    non-default port; a trailing slash, query string, or fragment does not
+    change identity. Rejects host look-alikes (e.g. a "github.com" substring
+    embedded in a different host or path), extra path segments, and
+    boolean/zero/negative-shaped numbers — a partial/loose match must never
+    authorize a PR identity (Issue #2284 REQ-002).
     """
-    return slots.admit_outbound_provider_activity(owner, session_id)
-
-
-def admit_or_block_outbound_jules_send(
-    session_id: str,
-    issue_number: Optional[int],
-    slots: Optional[ImplementationSlotRepository],
-) -> bool:
-    """Guard + durably admit one outbound Jules mutation (REQ-007, REQ-009).
-
-    Shared boundary helper for every real outbound Jules production caller
-    (periodic maintenance resume/plan-approval/replacement-session, PR
-    repair/recovery feedback, explicit --only/--force paths, etc). Must be
-    called immediately before sending the outbound provider mutation.
-
-    Returns True when the caller may proceed with the outbound mutation.
-    Returns False when the caller MUST NOT send it: either the session
-    already belongs to a durably retired slot, or durable admission of the
-    new activity failed because the owner's slot retired concurrently, or
-    the guard/admission check itself failed (a failure here must block the
-    send, never be silently treated as permission to proceed).
-
-    When *slots* is None (no repository/slot-store context available) or
-    *issue_number* does not resolve to an ordinary Issue owner, this is a
-    no-op returning True: non-Jules-retirement-tracked callers and code
-    paths untouched by Issue #2147 behave exactly as before.
-    """
-    if slots is None:
-        return True
     try:
-        if guard_retired_session_reuse(session_id, slots):
-            logger.info(f"Jules session {session_id} belongs to a durably retired implementation slot; " "refusing outbound mutation (REQ-009)")
-            return False
+        parsed = urlsplit(url)
+    except ValueError:
+        return None, None
 
-        if not isinstance(issue_number, int) or isinstance(issue_number, bool) or issue_number <= 0:
-            # No resolvable ordinary Issue owner for this session — nothing to
-            # admit against, and the retired-session guard above already ran.
-            return True
+    if parsed.scheme.lower() != "https":
+        return None, None
+    if parsed.username is not None or parsed.password is not None:
+        return None, None
+    hostname = parsed.hostname
+    if hostname is None or hostname.lower() != "github.com":
+        return None, None
+    if parsed.port is not None and parsed.port != 443:
+        return None, None
 
-        owner = ImplementationOwner("issue", issue_number)
-        if not register_outbound_jules_activity(owner, slots, session_id):
-            logger.info(f"Jules session {session_id} owner #{issue_number} has already retired; " "refusing outbound mutation (REQ-007/REQ-009)")
-            return False
-        return True
-    except Exception as exc:
-        logger.error(f"Retirement guard/admission failed for Jules session {session_id}: {exc}; " "blocking outbound mutation")
-        return False
+    m = re.fullmatch(r"/([^/]+)/([^/]+)/pull/(\d+)/?", parsed.path)
+    if not m:
+        return None, None
+
+    owner, repo, number_str = m.group(1), m.group(2), m.group(3)
+    try:
+        number = int(number_str)
+    except ValueError:
+        return None, None
+    if number <= 0:
+        return None, None
+    return number, f"{owner}/{repo}"

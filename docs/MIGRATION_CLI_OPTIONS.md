@@ -131,28 +131,6 @@ options = ["--print"]
 options_for_noedit = ["--print"]
 ```
 
-#### Jules Backend
-
-**Before (Hardcoded):**
-```toml
-[backends.jules]
-model = "jules"
-# Session-based, no hardcoded options
-```
-
-**After (Session-Based Configuration):**
-```toml
-[backends.jules]
-# Session-based, minimal options required
-options = []
-options_for_noedit = []
-```
-
-**Notes:**
-- Jules is session-based and doesn't require complex CLI options
-- The backend_type should be set to "jules"
-- OAuth authentication is used automatically
-
 ### Step 3: Update Code References
 
 #### Python API Changes
@@ -285,12 +263,6 @@ usage_limit_retry_count = 1
 usage_limit_retry_wait_seconds = 120
 options = ["--print"]
 options_for_noedit = ["--print"]
-
-[backends.jules]
-enabled = true
-backend_type = "jules"
-options = []
-options_for_noedit = []
 ```
 
 ## Troubleshooting

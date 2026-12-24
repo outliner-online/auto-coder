@@ -1,33 +1,26 @@
 """Provider-scoped initial-instruction composition with lossless task preservation.
 
 This module defines a pure configuration/composition boundary: independently
-editable initial-instruction slots for each supported cloud provider (Jules,
-Claude Routine, Codex Cloud), and a function that composes at most one
+editable initial-instruction slots for each supported cloud provider (Claude Routine, Codex Cloud), and a function that composes at most one
 Auto-Coder-owned instruction component onto a raw task string without ever
 mutating the original task bytes.
 
 Scope note: this module does not perform any provider dispatch, transport, or
 session-lifecycle work. It never talks to GitHub or a cloud provider. Startup
-and recovery call sites (`JulesClient`, `ClaudeRoutineClient`,
-`CodexCloudClient`) are wired to this boundary. The shipped Jules entry
-carries non-empty autonomous-execution/checkpoint/recovery guidance text
-(Issue #2092); the Claude Routine and Codex Cloud entries remain empty by
-design, so composing a prompt through this module for either of them is
-still a no-op that returns the original task unchanged.
+and recovery call sites (`ClaudeRoutineClient`,
+`CodexCloudClient`) are wired to this boundary.
 
 Configuration
 -------------
 Initial instruction text is read from ``src/auto_coder/prompts.yaml`` under::
 
     cloud_provider_instructions:
-      jules:
-        initial: ""
       claude-routine:
         initial: ""
       codex-cloud:
         initial: ""
 
-An equivalent flat dotted key (e.g. ``"cloud_provider_instructions.jules.initial"``
+An equivalent flat dotted key (e.g. ``"cloud_provider_instructions.claude-routine.initial"``
 as a single top-level mapping key) is also supported and takes precedence over
 the nested form when present, mirroring `prompt_loader._traverse`'s existing
 flat-key-first precedence. A present flat key wins even when its value is
@@ -50,9 +43,7 @@ to).
 
 When a component applies, it is appended after the complete original task,
 never prepended, so any leading YAML frontmatter in the original task stays
-at the very start of the outgoing prompt (frontmatter consumers such as
-`jules_engine._parse_prompt_file_content` only recognize a frontmatter block
-anchored at position 0).
+at the very start of the outgoing prompt.
 """
 
 from __future__ import annotations

@@ -52,7 +52,7 @@ sequenceDiagram
     end
 ```
 
-This is a logical sequence, not a claim that all stores commit atomically. Ordinary provider dispatch has provider-specific ordering; do not apply this retry-journal sequence to every Jules/Claude start. See [provider dispatch](issue-provider-dispatch.md).
+This is a logical sequence, not a claim that all stores commit atomically. Ordinary provider dispatch has provider-specific ordering; do not apply this retry-journal sequence to every Claude start. See [provider dispatch](issue-provider-dispatch.md).
 
 ## T3. Local recovery depends on the entry checkpoint
 

@@ -43,8 +43,6 @@ retry loops.
 
 Stored provider-session membership is ownership evidence, not a liveness signal.
 Membership alone remains an observable deferral with no timed retry or deletion.
-The existing `finish_provider_session` caller settles stopped Jules work for an
-Issue owner; it does not independently settle standalone PR-owned membership.
 Generic PR reconciliation retains an open PR and only retires its owner after
 authoritative terminal evidence. Consequently, old PR provider membership can
 continue blocking admission pending independently authorized lifecycle settlement

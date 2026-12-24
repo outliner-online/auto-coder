@@ -10,9 +10,6 @@ from auto_coder.llm_backend_config import (
     get_github_action_log_max_length_from_config,
     get_isolate_single_test_on_failure_from_config,
     get_issue_allowlist_from_config,
-    get_jules_issue_pr_timeout_hours_from_config,
-    get_jules_pr_ci_timeout_hours_from_config,
-    get_jules_wait_timeout_hours_from_config,
     get_pr_allowlist_from_config,
     get_pr_review_allowlist_from_config,
     get_review_adjudicator_allowlist_from_config,
@@ -48,7 +45,7 @@ def test_inherited_specification_repository_conflict_is_detected(tmp_path: Path)
 
 def test_auto_update_enabled_defaults_to_true(tmp_path: Path):
     config_path = tmp_path / "config.toml"
-    config_path.write_text("[jules]\nenabled = false\n", encoding="utf-8")
+    config_path.write_text("[github_action]\nenabled = false\n", encoding="utf-8")
 
     assert get_auto_update_enabled_from_config(config_path=str(config_path)) is True
 
@@ -70,11 +67,11 @@ class TestLoadAppConfigData:
     def test_load_base_config_only(self, tmp_path: Path):
         config_path = tmp_path / "config.toml"
         config_path.write_text(
-            "[jules]\nwait_timeout_hours = 5\n\n[github]\nissue_allowlist = [123, 456]\n",
+            "[github_action]\nmax_log_length = 5\n\n[github]\nissue_allowlist = [123, 456]\n",
             encoding="utf-8",
         )
         data = load_app_config_data(config_path=str(config_path), repo_name=None)
-        assert data.get("jules", {}).get("wait_timeout_hours") == 5
+        assert data.get("github_action", {}).get("max_log_length") == 5
         assert data.get("github", {}).get("issue_allowlist") == [123, 456]
 
     def test_load_with_repo_override(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -83,7 +80,7 @@ class TestLoadAppConfigData:
         auto_coder_dir.mkdir(parents=True)
         base_config = auto_coder_dir / "config.toml"
         base_config.write_text(
-            "[jules]\nwait_timeout_hours = 2\nissue_pr_timeout_hours = 12\n\n[test]\nisolate_single_test_on_failure = false\n",
+            "[github_action]\nmax_log_length = 2\nother_setting = 12\n\n[test]\nisolate_single_test_on_failure = false\n",
             encoding="utf-8",
         )
 
@@ -91,15 +88,15 @@ class TestLoadAppConfigData:
         repo_override_dir.mkdir(parents=True)
         repo_config = repo_override_dir / "config.toml"
         repo_config.write_text(
-            "[jules]\nwait_timeout_hours = 8\n\n[test]\nisolate_single_test_on_failure = true\n",
+            "[github_action]\nmax_log_length = 8\n\n[test]\nisolate_single_test_on_failure = true\n",
             encoding="utf-8",
         )
 
         monkeypatch.setenv("HOME", str(home_dir))
 
         data = load_app_config_data(config_path=str(base_config), repo_name="owner/repo")
-        assert data.get("jules", {}).get("wait_timeout_hours") == 8
-        assert data.get("jules", {}).get("issue_pr_timeout_hours") == 12  # Inherited from base
+        assert data.get("github_action", {}).get("max_log_length") == 8
+        assert data.get("github_action", {}).get("other_setting") == 12  # Inherited from base
         assert data.get("test", {}).get("isolate_single_test_on_failure") is True
 
     def test_repo_isolation(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -107,15 +104,15 @@ class TestLoadAppConfigData:
         auto_coder_dir = home_dir / ".auto-coder"
         auto_coder_dir.mkdir(parents=True)
         base_config = auto_coder_dir / "config.toml"
-        base_config.write_text("[jules]\nwait_timeout_hours = 2\n", encoding="utf-8")
+        base_config.write_text("[github_action]\nmax_log_length = 2\n", encoding="utf-8")
 
         repo_a_dir = auto_coder_dir / "owner" / "repo-a"
         repo_a_dir.mkdir(parents=True)
-        (repo_a_dir / "config.toml").write_text("[jules]\nwait_timeout_hours = 10\n", encoding="utf-8")
+        (repo_a_dir / "config.toml").write_text("[github_action]\nmax_log_length = 10\n", encoding="utf-8")
 
         repo_b_dir = auto_coder_dir / "owner" / "repo-b"
         repo_b_dir.mkdir(parents=True)
-        (repo_b_dir / "config.toml").write_text("[jules]\nwait_timeout_hours = 20\n", encoding="utf-8")
+        (repo_b_dir / "config.toml").write_text("[github_action]\nmax_log_length = 20\n", encoding="utf-8")
 
         monkeypatch.setenv("HOME", str(home_dir))
 
@@ -123,9 +120,9 @@ class TestLoadAppConfigData:
         data_b = load_app_config_data(config_path=str(base_config), repo_name="owner/repo-b")
         data_none = load_app_config_data(config_path=str(base_config), repo_name=None)
 
-        assert data_a.get("jules", {}).get("wait_timeout_hours") == 10
-        assert data_b.get("jules", {}).get("wait_timeout_hours") == 20
-        assert data_none.get("jules", {}).get("wait_timeout_hours") == 2
+        assert data_a.get("github_action", {}).get("max_log_length") == 10
+        assert data_b.get("github_action", {}).get("max_log_length") == 20
+        assert data_none.get("github_action", {}).get("max_log_length") == 2
 
 
 class TestAutomationConfigRepoScoping:
@@ -138,11 +135,6 @@ class TestAutomationConfigRepoScoping:
         base_config = auto_coder_dir / "config.toml"
         base_config.write_text(
             """
-[jules]
-wait_timeout_hours = 2
-issue_pr_timeout_hours = 12
-pr_ci_timeout_hours = 12
-
 [github_action]
 max_log_length = 50000
 
@@ -161,9 +153,6 @@ pr_review_allowlist = [199175422]
         repo_dir.mkdir(parents=True)
         (repo_dir / "config.toml").write_text(
             """
-[jules]
-wait_timeout_hours = 6
-
 [github_action]
 max_log_length = 100000
 
@@ -179,9 +168,6 @@ pr_review_allowlist = [123456789]
 
         monkeypatch.setenv("HOME", str(home_dir))
 
-        assert get_jules_wait_timeout_hours_from_config(config_path=str(base_config), repo_name="owner/repo") == 6
-        assert get_jules_issue_pr_timeout_hours_from_config(config_path=str(base_config), repo_name="owner/repo") == 12
-        assert get_jules_pr_ci_timeout_hours_from_config(config_path=str(base_config), repo_name="owner/repo") == 12
         assert get_github_action_log_max_length_from_config(config_path=str(base_config), repo_name="owner/repo") == 100000
         assert get_isolate_single_test_on_failure_from_config(config_path=str(base_config), repo_name="owner/repo") is True
         assert get_issue_allowlist_from_config(config_path=str(base_config), repo_name="owner/repo") == [999]
@@ -195,9 +181,6 @@ pr_review_allowlist = [123456789]
         base_config = auto_coder_dir / "config.toml"
         base_config.write_text(
             """
-[jules]
-wait_timeout_hours = 2
-
 [test]
 isolate_single_test_on_failure = false
 """,
@@ -208,9 +191,6 @@ isolate_single_test_on_failure = false
         repo_dir.mkdir(parents=True)
         (repo_dir / "config.toml").write_text(
             """
-[jules]
-wait_timeout_hours = 9
-
 [test]
 isolate_single_test_on_failure = true
 """,
@@ -221,7 +201,6 @@ isolate_single_test_on_failure = true
 
         config = AutomationConfig(env_override=False, repo_name="owner/repo")
         assert config.repo_name == "owner/repo"
-        assert config.JULES_WAIT_TIMEOUT_HOURS == 9
         assert config.ISOLATE_SINGLE_TEST_ON_FAILURE is True
 
 

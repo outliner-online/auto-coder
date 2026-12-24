@@ -362,7 +362,6 @@ Each backend has specific required options that **must** be included in the `opt
 | `gemini` | `--dangerously-skip-permissions` | Yes |
 | `auggie` | `--print` | Yes |
 | `qwen` | `-y` | Yes |
-| `jules` | None | N/A |
 | `codex-mcp` | None | N/A |
 
 **Note**: The system automatically adds these required options during execution. You only need to specify additional custom options.

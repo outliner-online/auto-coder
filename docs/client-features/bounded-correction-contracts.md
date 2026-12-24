@@ -156,7 +156,7 @@ bundle context without changing their admission or delivery rules.
 
 The bounded bundle contract governs all repair and rereview pathways:
 - Local test-fix and repair prompts
-- Codex Cloud, Jules, and Claude task follow-ups
+- Codex Cloud, and Claude task follow-ups
 - Ordinary review-repair routing of canonical findings
 - Cached report replay and audit inspection
 - Incremental reviewer prompt assembly

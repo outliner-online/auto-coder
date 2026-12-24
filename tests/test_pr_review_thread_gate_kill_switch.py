@@ -25,7 +25,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from auto_coder.adversarial_validator import adversarial_validation_comment_marker
-from auto_coder.automation_config import AutomationConfig, EmptyPRResult, PRProcessingOutcome, StaleJulesPRResult
+from auto_coder.automation_config import AutomationConfig, EmptyPRResult, PRProcessingOutcome
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.github_controller_auth import ControllerCredential, ControllerIdentity
 from auto_coder.llm_backend_config import (

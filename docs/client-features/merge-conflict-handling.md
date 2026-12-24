@@ -52,9 +52,7 @@ must not appear as a successful repair. Runnable regressions are in
     implementation: "check_mergeability_with_llm in src/auto_coder/conflict_resolver.py"
     behavior:
       - "Local LLM PRs bypass this analysis-only check and perform safety assessment and repair in the same editable execution."
-      - "The legacy Jules path uses SAFE_TO_MERGE or DEGRADING_MERGE; unclear or missing answers are treated as unsafe."
       - "Dependency-bot PRs never reach this check because their conflicts are not resolved at all (see dependency_bot_conflict_skip)."
-      - "Jules PRs (google-labs-jules[bot]) are not treated as dependency bots and still go through the LLM check."
 
   dependency_bot_conflict_skip:
     description: "Merge conflicts of dependency-bot PRs are never resolved by auto-coder."
@@ -67,4 +65,3 @@ must not appear as a successful repair. Runnable regressions are in
       - "_resolve_pr_merge_conflicts fetches the PR details first and returns False for dependency-bot PRs before checking out the PR branch."
       - "_merge_pr does not attempt conflict resolution when an unmergeable PR is authored by a dependency bot."
       - "Rationale: dependency bots recreate or rebase their PRs against the updated base branch themselves, so resolving conflicts locally only wastes LLM calls and can clobber the bot's own update."
-      - "Jules PRs (google-labs-jules[bot]) are not treated as dependency bots and keep their existing conflict handling."

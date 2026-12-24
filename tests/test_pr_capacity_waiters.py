@@ -449,7 +449,7 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
 
     with (
         patch("auto_coder.pr_processor._close_empty_pr", return_value=SimpleNamespace(closed=False)),
-        patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=SimpleNamespace(allow_ordinary_processing=True)),
+        patch("auto_coder.pr_processor.evaluate_pr_ingress", return_value=SimpleNamespace(allow_ordinary_processing=True)),
         patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
         patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
         patch("auto_coder.util.github_action._ci_api_for", return_value=ci_api),

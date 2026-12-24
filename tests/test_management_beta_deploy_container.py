@@ -90,7 +90,7 @@ def test_authenticated_beta_source_installs_real_version_and_reconciles_after_lo
     for folder in (runtime, workspace, routing, runtime / "home", runtime / "logs"):
         folder.mkdir()
     (routing / "ownership.json").write_text(json.dumps({"fixture/beta": "beta"}), encoding="utf-8")
-    (runtime / "llm_config.toml").write_text('[backend]\norder = ["jules"]\n\n[backends.jules]\nbackend_type = "jules"\nenabled = true\napi_key = "ci-offline-unused"\n', encoding="utf-8")
+    (runtime / "llm_config.toml").write_text('[backend]\norder = ["codex"]\n\n[backends.codex]\nbackend_type = "codex"\nenabled = true\napi_key = "ci-offline-unused"\n', encoding="utf-8")
     secret_bytes = os.urandom(48)
     (runtime / "bridge-secret").write_bytes(base64.b64encode(secret_bytes) + b"\n")
     fixtures = Path(__file__).parent / "fixtures"

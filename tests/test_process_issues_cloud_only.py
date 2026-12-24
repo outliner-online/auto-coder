@@ -112,7 +112,7 @@ def test_process_issues_only_passes_configured_cloud_mode(mode):
         )
 
     assert result.exit_code == 0
-    assert "Jules mode" not in result.output
+    assert "cloud mode" not in result.output
     assert "Cloud mode" in result.output
     if not resume:
         assert "codex-cloud-spark" in result.output
@@ -127,7 +127,7 @@ def test_process_issues_only_passes_configured_cloud_mode(mode):
         repo_name,
         "issue",
         1591,
-        jules_mode=True,
+        cloud_mode=True,
         explicit_only=True,
         force=retry,
         **({"retry": True} if retry else {}),
@@ -135,7 +135,7 @@ def test_process_issues_only_passes_configured_cloud_mode(mode):
     )
 
 
-def test_process_issues_only_rejects_removed_no_jules_mode_cli_flag():
+def test_process_issues_only_rejects_removed_no_cloud_mode_cli_flag():
     parent = click.Context(click.Command("auto-coder"))
     parent.params["force"] = False
     repo_name = "owner/repo"
@@ -201,7 +201,7 @@ def test_process_issues_only_rejects_removed_no_jules_mode_cli_flag():
     engine.process_single.assert_not_called()
 
 
-def test_process_issues_only_rejects_removed_jules_mode_cli_flag():
+def test_process_issues_only_rejects_removed_cloud_mode_cli_flag():
     parent = click.Context(click.Command("auto-coder"))
     parent.params["force"] = False
     repo_name = "owner/repo"
