@@ -282,6 +282,11 @@ async def test_submission_through_periodic_review_merge_and_fork_join_handoffs(t
         reserved = finalization.reserve(f"complete-{n}", proof.verification_id)
         assert finalization.reconcile(reserved.request_id, reserved.token).kind == "delivered"
         await env.engine._reconcile_managed_families(PRODUCT)
+        # Delivery alone does not close the native prerequisite in this fixture.
+        assert env.github.issues[n]["state"] == "open"
+        assert routing.get(PRODUCT, "implementation", 17) is None
+        env.github.issues[n].update(state="closed", state_reason="completed")
+        await env.engine._reconcile_managed_families(PRODUCT)
         assert bool(routing.get(PRODUCT, "implementation", 17)) == (n == 23)
     run(17)
     await env.engine._reconcile_managed_families(PRODUCT)
