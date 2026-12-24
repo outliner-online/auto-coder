@@ -73,8 +73,21 @@ policy, including the existing Dependabot compatibility repair.
 
 When CI has an actionable failure, the existing Cloud route revalidates the
 publication and original implementation thread before admitting a durable
-repair on the current head and base. The repair targets the configured Cloud
-backend and original thread. The existing `pr.origin-validation`,
+repair on the current head and base. If the native metadata refresh replaces
+the attributed snapshot, the failed-CI selector verifies the Controller
+author against that fresh snapshot and the recovered Cloud publication. The
+durable offer repeats the publication and author checks against its final
+strict read. The repair targets the verified Cloud backend and original
+thread. For a Controller-bot publication, the runner reads the native PR
+again and independently verifies the Controller login and account ID, the
+same publication route and backend, the adopted contract, and the CI
+failure on the exact admitted head and base. Older offers without a captured
+actor must also supply a complete native REST actor. A native User can retain
+the existing advanced-head behavior through the ordinary local-origin or
+explicit checkout lane. Unknown and contradictory actor metadata defer the
+offer. A refusal before the entry
+checkpoint leaves the job pending. The runner rechecks the route when it
+claims the original thread for the send. The existing `pr.origin-validation`,
 `pr.dependency-bot-admission` and `pr.repair-delegation` stages report these
 decisions. Regression coverage replays Outliner #6282 in
 `tests/test_cloud_pr_followup.py::test_outliner_6282_ordinary_ci_admission`.

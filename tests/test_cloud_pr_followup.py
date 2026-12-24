@@ -1,6 +1,7 @@
 """Offline synchronous publication, ordinary correction and provider transport."""
 
 import copy
+import hashlib
 import json
 import shutil
 from contextlib import nullcontext
@@ -10,7 +11,6 @@ from types import SimpleNamespace
 import pytest
 
 from auto_coder import pr_processor
-from auto_coder.ci_observation import CheckExecutionIdentity, CheckObservation, CIConclusion
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationSlotRepository
@@ -22,6 +22,7 @@ from auto_coder.local_review_repair import LocalReviewRepairStore, local_review_
 from auto_coder.muse_background_observation import bind_muse_job_observation
 from auto_coder.pr_correction_job import PRCorrectionJobAdapter
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
+from auto_coder.pr_processor import _check_github_actions_status
 from auto_coder.pr_repair_dispatch import RepairKind
 from auto_coder.utils import CommandExecutor
 from auto_coder.worktree_utils import isolated_local_llm_worktree
@@ -129,7 +130,7 @@ def published(tmp_path, monkeypatch, client, request):
         pr["head"]["sha"] = git(remote, "rev-parse", job.work_branch)
         if not failed_ci_incident:
             pr["body"] += "\n<!-- auto-coder:local-llm -->"
-        pr.update(state="open", user={"login": "fixture"}, author="fixture")
+        pr.update(state="open", user={"login": "fixture", "id": 100, "type": "User"}, author="fixture")
         created.append(pr)
 
     finalizer = _finalizer(store, current, lambda *_: created[0] if created else None, create)
@@ -1363,35 +1364,75 @@ def test_controller_publication_ordinary_review_ingress(published, monkeypatch, 
 
 
 @pytest.mark.parametrize("published", ["outliner-6282"], indirect=True)
-@pytest.mark.parametrize("case", ["current", "wrong-id", "wrong-login", "unknown", "foreign-bot", "stale", "closed"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "current",
+        "runner",
+        "runner-legacy",
+        "runner-legacy-missing-actor",
+        "runner-legacy-malformed-actor",
+        "runner-legacy-missing-type",
+        "runner-legacy-missing-id",
+        "runner-legacy-contradictory-type",
+        "runner-legacy-rebound-actor",
+        "runner-legacy-human-rebound",
+        "runner-wrong-id",
+        "runner-human",
+        "runner-missing-actor",
+        "runner-unknown",
+        "runner-base",
+        "runner-rate-limit",
+        "runner-ci",
+        "runner-missing-proof",
+        "runner-missing-origin",
+        "runner-rebound",
+        "runner-late-id",
+        "wrong-id",
+        "wrong-login",
+        "unknown",
+        "foreign-bot",
+        "stale",
+        "closed",
+        "late-id",
+        "late-base",
+        "late-proof",
+    ],
+)
 def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
-    """Replay native PR/check facts with isolated publication ownership and no provider send."""
+    """Replay PR/CI admission and, for runner cases, stop at simulated Cloud transport."""
     from unittest.mock import patch
 
+    from auto_coder import local_pr_repair_job
     from auto_coder.automation_engine import AutomationEngine, Candidate
-    from tests.test_local_pr_repair_engine_entry import _production_scope
+    from auto_coder.util.gh_cache import GitHubClient
 
     f = published
     source = f.case.record
     pr = f.native.pr
-    sha = "54efd05f6d07259fa73f22e3b952afdce22b5303"
+    runner_case = case.startswith("runner")
+    sha = pr["head"]["sha"] if runner_case else "54efd05f6d07259fa73f22e3b952afdce22b5303"
     login = "autocoder-controller[bot]"
     account_id = 361397398
     assert (pr["number"], source.target_number, source.work_branch) == (6282, 6239, "issue-6239-attempt-0")
     pr.update(
         merged=False,
         author=login,
-        user={"login": login, "id": account_id},
+        user={"login": login, "id": account_id, "type": "Bot"},
         body="<!-- auto-coder-publication-attempt:v1:c47d8962a8dc2cd3f6bdfb9544692234f1c66505ac944fa06fbf5982afdda901 -->\n\nCloses #6239",
     )
     pr["head"]["sha"] = sha
-    pr["base"]["sha"] = "01aa277fa76c16213506a7d1e984a70b01ae4a7b"
+    if not runner_case:
+        pr["base"]["sha"] = "01aa277fa76c16213506a7d1e984a70b01ae4a7b"
     assert not pr_processor._has_local_implementation_origin(pr)
     with f.store._connect() as db:
         assert db.execute("UPDATE local_job_effects SET evidence=? WHERE job_id=? AND name IN ('commit','push') AND state='completed'", (sha, source.job_id)).rowcount == 2
     identity = ControllerIdentity("other-controller[bot]" if case == "wrong-login" else login, account_id + (case == "wrong-id"))
     f.native.get_authenticated_controller_identity = lambda _: None if case == "unknown" else identity
     f.native.get_issue = lambda _, number: {"number": number, "state": "open"}
+    f.native.get_issue_details = lambda *_a, **_k: {"number": 6239, "state": "open"}
+    f.native.get_issue_strict = f.native.get_issue
+    f.native.get_connected_prs = lambda *_a, **_k: [6282]
     if case == "foreign-bot":
         pr.update(author="unrelated[bot]", user={"login": "unrelated[bot]", "id": 42})
     elif case == "stale":
@@ -1399,59 +1440,232 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
     elif case == "closed":
         pr["state"] = "closed"
 
+    def get_native_pr(method, url, **_kwargs):
+        assert (method, url) == ("GET", "https://api.github.com/repos/owner/repo/pulls/6282")
+        metadata = copy.deepcopy(pr)
+        metadata.pop("author", None)
+        assert "_verified_pr_origin" not in metadata
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: metadata)
+
+    f.native._credential_for = lambda *_: SimpleNamespace(token="fixture-token")
+    f.native.get_pull_request_metadata_strict = GitHubClient.get_pull_request_metadata_strict.__get__(f.native)
+    monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", get_native_pr)
+
+    run = {"id": 51611096476, "workflow_id": 219345642, "run_attempt": 1, "head_sha": sha, "event": "pull_request", "name": "CI", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-24T15:25:23Z"}
     failures = [
         {"name": "integration-test / integration-test", "id": 159524617854},
         {"name": "unit-test / unit shard 1 of 2", "id": 159524617921},
     ]
-    observation = snapshot()
-    failures_at_head = replace(
-        observation,
-        subject=replace(observation.subject, pr_number=6282, head_sha=sha),
-        facts=tuple(CheckObservation(CheckExecutionIdentity("1", str(item["id"])), CIConclusion.FAILURE, item["name"]) for item in failures),
+
+    def workflow_runs(owner, repository, head_sha, **_kwargs):
+        assert (f"{owner}/{repository}", head_sha) == ("owner/repo", sha)
+        return {"workflow_runs": [dict(run)], "total_count": 1}
+
+    def workflow_jobs(_owner, _repository, run_id, **_kwargs):
+        assert run_id == run["id"]
+        return {"jobs": [dict(item, conclusion="failure", status="completed") for item in failures], "total_count": len(failures)}
+
+    api = SimpleNamespace(
+        checks=SimpleNamespace(list_for_ref=lambda *_a, **_k: {"check_runs": [], "total_count": 0}),
+        actions=SimpleNamespace(list_workflow_runs_for_repo=workflow_runs, get_workflow_run=lambda *_: dict(run), list_jobs_for_workflow_run=workflow_jobs),
     )
+    api_for = f.native.api_for
+    f.native.api_for = lambda *args, **kwargs: api if "actions" in kwargs.get("required_permissions", {}) else api_for(*args, **kwargs)
+    monkeypatch.setattr(type(f.native), "authority_key_for", lambda *_a, **_k: "offline", raising=False)
+    monkeypatch.setattr(pr_processor, "_check_github_actions_status", _check_github_actions_status)
 
-    def current_failure(_client, repository, number, head, **_kwargs):
-        assert (repository, number, head) == ("owner/repo", 6282, sha)
-        return nullcontext(CIRepairAuthority(True, "replayed terminal failure", sha, failures_at_head))
+    routes = []
+    select_route = pr_processor._select_recovered_review_repair_route
 
-    monkeypatch.setattr(pr_processor, "current_ci_failure_authority", current_failure)
-    monkeypatch.setattr(pr_processor, "_check_github_actions_status", support.authoritative_ci_status(success=False, ids=[item["id"] for item in failures]))
-    monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", lambda *_a, **_k: SimpleNamespace(failed_checks=failures))
-    monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Replayed failing integration and unit checks")
+    def observe_route(repository, metadata, *args, **kwargs):
+        route = select_route(repository, metadata, *args, **kwargs)
+        if kwargs.get("ci"):
+            routes.append((metadata.get("_verified_pr_origin"), route))
+        return route
+
+    monkeypatch.setattr(pr_processor, "_select_recovered_review_repair_route", observe_route)
+    if case.startswith("runner-legacy"):
+        offer = local_pr_repair_job.offer_local_pr_repair_job
+
+        def offer_legacy(request, *args, **kwargs):
+            # The old envelope omitted the actor pin before durable identity was derived.
+            detail = json.loads(request.invocation_input)
+            assert detail.pop("controller_ci_author") == [login, account_id]
+            return offer(replace(request, invocation_input=json.dumps(detail, sort_keys=True)), *args, **kwargs)
+
+        monkeypatch.setattr(local_pr_repair_job, "offer_local_pr_repair_job", offer_legacy)
+    if case.startswith("late-"):
+        offer = local_pr_repair_job.offer_local_pr_repair_job
+        strict_metadata = f.native.get_pull_request_metadata_strict
+
+        def changed_metadata(*args, **kwargs):
+            metadata = strict_metadata(*args, **kwargs)
+            if case == "late-id":
+                metadata["user"]["id"] += 1
+            elif case == "late-base":
+                metadata["base"]["sha"] = "b" * 40
+            return metadata
+
+        def offer_with_changed_evidence(*args, **kwargs):
+            if case == "late-proof":
+                with f.store._connect() as db:
+                    assert db.execute("DELETE FROM local_job_effects WHERE job_id=? AND name='pr_dispatch'", (source.job_id,)).rowcount == 1
+            with monkeypatch.context() as final_read:
+                final_read.setattr(f.native, "get_pull_request_metadata_strict", changed_metadata)
+                return offer(*args, **kwargs)
+
+        monkeypatch.setattr(local_pr_repair_job, "offer_local_pr_repair_job", offer_with_changed_evidence)
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("Provider submission is outside this admission replay")
 
     monkeypatch.setattr(pr_processor, "_send_followup_with_quota_admission", forbidden)
     f.config.AUTO_MERGE_DEPENDABOT_PRS = True
+    f.config.review_without_merge_pr_url = None
+    monkeypatch.chdir(f.root)
     engine = AutomationEngine(f.native, f.config)
     engine.local_job_store = f.store
     engine._check_and_handle_closed_branch = lambda *_: True
-    admission = pr_processor.evaluate_dependency_bot_admission
     collector = support.get_trace_collector()
     collector.clear()
-    with _production_scope(engine), patch.object(pr_processor, "LabelManager") as labels, patch.object(pr_processor, "evaluate_dependency_bot_admission", admission):
+    with patch.object(pr_processor, "LabelManager") as labels, patch("auto_coder.automation_engine.LabelManager") as outer_labels:
         labels.return_value.__enter__.return_value = True
+        outer_labels.return_value.__enter__.return_value = True
         result = engine._process_single_candidate("owner/repo", Candidate("pr", copy.deepcopy(pr), 0))
 
     assert f.store.get_dependabot_repair_participation_strict("owner/repo", 6282) is None
     events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=6282).events
-    if case == "current":
-        assert result.repair_result and result.repair_result.local_handoff, (result.actions, result.error, result.target_reason)
-        (job,) = f.store.discover_unsettled_strict()
-        assert (job.target_number, job.kind, job.backend_name, job.provider_entered) == (6282, LocalJobKind.PR_CI_FAILURE, "hosted", False)
-        claim = f.store.get_pr_repair_claim(job.job_id)
+    if case == "current" or runner_case or case.startswith("late-"):
+        assert routes and routes[0][0] is None, (result.actions, result.error, result.target_reason)
+        assert routes[0][1].recovered_origin == f"cloud-publication:{THREAD_ID}:{source.job_id}"
+    if case == "current" or runner_case:
+        assert result.repair_result and result.repair_result.local_handoff, (result.actions, result.error, result.target_reason, [(event.stage_id, (event.facts or {}).get("reason")) for event in events])
+        reopened = LocalJobStore()
+        (job,) = reopened.discover_unsettled_strict()
+        assert job.state.value == "pending"
+        assert (job.repository, job.target_number, job.kind, job.backend_name, job.provider_entered) == ("owner/repo", 6282, LocalJobKind.PR_CI_FAILURE, "hosted", False)
+        claim = reopened.get_pr_repair_claim(job.job_id)
         assert claim and (claim.head_ref, claim.head_sha, claim.base_ref, claim.base_identity) == (source.work_branch, sha, "main", pr["base"]["sha"])
         payload = json.loads(job.invocation_input)
         assert payload["recovered_origin"] == f"cloud-publication:{THREAD_ID}:{source.job_id}"
         assert payload["adopted_specification_id"] == source.adopted_specification_id
         detail = json.loads(payload["invocation_input"])
-        assert detail["failed_checks"] == failures
+        assert {item["job_id"] for item in detail["failed_checks"]} == {item["id"] for item in failures}
         assert detail["ci_tested_sha"] == sha
-        assert claim.failed_check_identities == ("check:1:159524617854", "check:1:159524617921")
+        assert detail["failed_ci_urls"] == ["https://github.com/owner/repo/actions/runs/51611096476/attempts/1"]
+        assert claim.failed_check_identities == ("workflow:219345642:run:51611096476:attempt:1",)
         assert result.repair_result.local_handoff.job_id == job.job_id
-        assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("job_id") == job.job_id for event in events)
+        assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("admission_status") == "admitted" and event.facts.get("job_id") == job.job_id for event in events)
         assert not any(event.stage_id == "pr.dependency-bot-admission" for event in events)
+        if runner_case:
+            if case.startswith("runner-legacy"):
+                assert "controller_ci_author" not in detail
+                assert job.input_identity == hashlib.sha256(job.invocation_input.encode()).hexdigest()
+            if case == "runner-legacy-missing-actor":
+                pr.pop("user")
+                pr.pop("author")
+            elif case == "runner-legacy-malformed-actor":
+                pr["user"] = {"login": "invalid login", "type": "User", "id": True}
+            elif case == "runner-legacy-missing-type":
+                del pr["user"]["type"]
+            elif case == "runner-legacy-missing-id":
+                del pr["user"]["id"]
+            elif case == "runner-legacy-contradictory-type":
+                pr["user"]["type"] = "User"
+            elif case == "runner-legacy-human-rebound":
+                pr["user"] = {"login": "unrelated", "type": "User", "id": 42}
+            elif case in {"runner-wrong-id", "runner-legacy-rebound-actor"}:
+                pr["user"]["id"] += 1
+            elif case == "runner-human":
+                pr["user"] = {"login": "unrelated", "id": 42}
+            elif case == "runner-missing-actor":
+                pr.pop("user")
+                pr.pop("author")
+            elif case == "runner-unknown":
+                f.native.get_authenticated_controller_identity = lambda _: None
+            elif case == "runner-base":
+                pr["base"]["sha"] = "b" * 40
+            elif case == "runner-rate-limit":
+                from auto_coder.github_request_governor import GitHubRequestDeferred
+                from auto_coder.util.github_request_outcome import GitHubRequestContext
+
+                context = GitHubRequestContext("op", "attempt", "github-ci-observer", "https://api.github.com", "GET", "read", "/repos/{repo}/pulls/{number}", "owner/repo", "pr:6282", strict_read=True)
+
+                native_reads = 0
+
+                def deferred_read(*args, **kwargs):
+                    nonlocal native_reads
+                    native_reads += 1
+                    # Allow prompt input and current CI authority. Defer the strict runner route read.
+                    if native_reads <= 2:
+                        return get_native_pr(*args, **kwargs)
+                    raise GitHubRequestDeferred(context, "rate_limit_cooldown", retry_at=1893456000.0)
+
+                monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", deferred_read)
+            elif case == "runner-ci":
+                run["run_attempt"] = 2
+            elif case == "runner-missing-proof":
+                with reopened._connect() as db:
+                    assert db.execute("DELETE FROM local_job_effects WHERE job_id=? AND name='pr_dispatch'", (source.job_id,)).rowcount == 1
+            elif case in {"runner-rebound", "runner-missing-origin"}:
+                if case == "runner-missing-origin":
+                    del payload["recovered_origin"]
+                else:
+                    payload["recovered_origin"] = f"cloud-publication:55555555-5555-4555-8555-555555555555:{source.job_id}"
+                with reopened._connect() as db:
+                    assert db.execute("UPDATE local_jobs SET invocation_input=? WHERE job_id=?", (json.dumps(payload), job.job_id)).rowcount == 1
+                job = reopened.get(job.job_id)
+            elif case == "runner-late-id":
+                from auto_coder import cloud_pr_followup
+
+                claim_correction = cloud_pr_followup.claim_correction
+
+                def late_author_change(*args, **kwargs):
+                    pr["user"]["id"] += 1
+                    return claim_correction(*args, **kwargs)
+
+                monkeypatch.setattr(cloud_pr_followup, "claim_correction", late_author_change)
+
+            monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Fixture CI failure")
+            original = CommandExecutor.run_command
+
+            def command(argv, *args, **kwargs):
+                if argv[0] != "fixture-codex":
+                    return original(argv, *args, **kwargs)
+                f.calls.append((argv, kwargs["stdin_text"]))
+                reply = "CANNOT_FIX"
+                f.history("repair", kwargs["stdin_text"], reply)
+                output = _result(THREAD, START, _message(reply), DONE)
+                kwargs["stdout_observer"](output.stdout.encode())
+                boundary = get_current_local_execution_boundary()
+                boundary.record_direct_process_completion(boundary.binding.invocation_id)
+                boundary.record_violation_observation(boundary.binding.invocation_id)
+                return output
+
+            monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(command))
+            run_job(f, job)
+            completed = reopened.get(job.job_id)
+            if case in {"runner", "runner-legacy"}:
+                ((argv, prompt),) = f.calls
+                assert argv == ["fixture-codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]
+                assert f"Tested SHA: {sha}" in prompt and detail["failed_ci_urls"][0] in prompt
+                assert completed.provider_entered and completed.invocation_outcome is InvocationOutcome.FAILED
+            else:
+                assert not f.calls, completed.diagnostic
+                if case != "runner-late-id":
+                    assert completed.state.value == "pending" and not completed.provider_entered
+                    if case == "runner-rate-limit":
+                        assert "rate_limit_cooldown" in completed.diagnostic
+                else:
+                    assert completed.provider_entered and completed.invocation_outcome is InvocationOutcome.FAILED
+                with reopened._connect() as db:
+                    assert db.execute("SELECT COUNT(*) FROM codex_cloud_starts WHERE job_id=?", (job.job_id,)).fetchone()[0] == 0
+    elif case.startswith("late-"):
+        assert result.repair_result and result.repair_result.local_handoff is None
+        reason = "PR head/base identity changed" if case == "late-base" else "ownership or repair allowance"
+        assert reason in result.repair_result.reason
+        assert LocalJobStore().discover_unsettled_strict() == ()
+        assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("admission_status") == "deferred" and reason in event.facts.get("reason", "") for event in events)
     else:
         if case == "stale":
             reason = "Manual publication ingress observation is stale"
