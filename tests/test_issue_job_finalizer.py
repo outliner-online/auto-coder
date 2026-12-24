@@ -89,6 +89,7 @@ def _completed_job(
     specification_pair: bool = True,
     backend_name: str = "codex",
     destination: str = "main",
+    work_branch: str = "",
     provider=None,
 ):
     source, head = repository(tmp_path)
@@ -151,7 +152,7 @@ def _completed_job(
         return "ACTION_SUMMARY: implemented exact result"
 
     assert store.mark_provider_entered(acquired)
-    checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, destination, f"issue-{number}"), edit)
+    checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, destination, work_branch or f"issue-{number}"), edit)
     return source, remote, store, slots, checkpoint
 
 

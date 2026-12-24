@@ -60,6 +60,25 @@ interrupted release by its recorded identity. Replaying an already released
 execution leaves a successor untouched. The current PR then follows normal CI
 and review gates. Private checkout permissions remain outside this change (#3235).
 
+## Controller-published Cloud PR admission (#3457)
+
+Ordinary PR ingress reconstructs Cloud publication provenance from the
+confirmed product role, settled dispatch and publication receipts, current
+implementation owner and adopted specification, and the current open PR.
+The Cloud publication's bot author must match the repository's authenticated
+Controller login and positive native account ID. The dependency-bot prefilter
+and common admission gate then allow the PR to reach ordinary CI handling
+without a local-origin marker. Dependabot and Renovate retain their dependency
+policy, including the existing Dependabot compatibility repair.
+
+When CI has an actionable failure, the existing Cloud route revalidates the
+publication and original implementation thread before admitting a durable
+repair on the current head and base. The repair targets the configured Cloud
+backend and original thread. The existing `pr.origin-validation`,
+`pr.dependency-bot-admission` and `pr.repair-delegation` stages report these
+decisions. Regression coverage replays Outliner #6282 in
+`tests/test_cloud_pr_followup.py::test_outliner_6282_ordinary_ci_admission`.
+
 ## Same-target CI route upgrade (#3386)
 
 An ordinary observation can replace an original CI offer captured without
