@@ -5,12 +5,25 @@ editing-client call boundary, Auto-Coder posts a GitHub Issue comment identifyin
 the selected backend alias, selected model (or `unknown`), and the durable local
 job ID. The comment explicitly describes controller dispatch rather than model
 success, edits, tests, publication, or completion. Read-only calls, PR work,
-cloud dispatch, admission, workspace preparation, backend construction, and the
+legacy Cloud task dispatch, admission, workspace preparation, backend construction, and the
 earlier `provider_entered` checkpoint do not produce this comment.
 Both durable runner handoffs and the supported synchronous ordinary-Issue path
 bind the same actual client boundary. The synchronous path derives its stable
 identity from the dispatch guard's implementation attempt and retains delivery
 in the shared local-job database without requiring a model reinvocation.
+
+The native `codex-exec-cloud` client uses the same delivery marker and identifies
+the dispatch as Codex Cloud, including when the configured alias has another name.
+It queues the notice when the client call unwinds. This gives the stdout observer
+time to reject an incomplete stream or a conflicting start before the one notice
+is sent. A verified native receipt for the exact execution, workspace invocation,
+and durable job owner supplies its Codex app thread URL
+(`codex://threads/<uuid>?hostId=durable`),
+including when the final answer is `CANNOT_FIX` or the CLI exits unsuccessfully.
+Missing or ambiguous proof produces a Cloud dispatch notice without a URL.
+The saved notice carries the same URL and marker through delivery recovery.
+A crash before the notice is queued can leave no notice. Recovery never derives
+a URL from an in-progress receipt or submits another invocation for a notice.
 
 The local job database retains the observed start and its delivery state
 independently of job completion. A deterministic hidden marker derived from the
@@ -39,6 +52,9 @@ exercises the actual local-client observation boundary, negative read-only and
 pre-boundary cases, exact-marker ambiguity reconciliation, unavailable reads,
 post-settlement recovery, attempt-parser isolation, and a barrier-synchronized
 transactional publisher contest.
+The ordinary controller and durable runner replay in
+`tests/test_cloud_issue_start_notification.py` uses a synthetic Cloud transport
+and local Git fixture for an admitted managed push on Issue number 6240.
 
 Indeterminate comment readbacks reserve a per-notification 60-second eligibility
 window in the authoritative local-job SQLite row before strict GitHub I/O. A

@@ -177,6 +177,7 @@ def test_concurrent_legacy_store_migration_preserves_eligible_notification(tmp_p
     assert store.set_start_notification_state(job.job_id, StartNotificationState.INDETERMINATE, StartNotificationState.INDETERMINATE, "retained delivery evidence")
     with sqlite3.connect(path) as connection:
         connection.execute("ALTER TABLE local_start_notifications DROP COLUMN reconcile_after")
+        connection.execute("ALTER TABLE local_start_notifications DROP COLUMN cloud_thread")
         original_row = connection.execute("SELECT * FROM local_start_notifications").fetchone()
 
     contenders = Barrier(2)
@@ -215,10 +216,11 @@ def test_concurrent_legacy_store_migration_preserves_eligible_notification(tmp_p
         assert notification.diagnostic == "retained delivery evidence"
         assert notification.marker == notification_marker(job.job_id)
         assert notification.reconcile_after == 0.0
+        assert notification.cloud_thread is None
         assert caller.recoverable_start_notifications() == (notification,)
     with connect(path) as connection:
         migrated_row = connection.execute("SELECT * FROM local_start_notifications").fetchone()
-        assert migrated_row == (*original_row, 0.0)
+        assert migrated_row == (*original_row, 0.0, None)
 
 
 def test_readback_migration_propagates_database_errors_and_rolls_back(tmp_path, monkeypatch):

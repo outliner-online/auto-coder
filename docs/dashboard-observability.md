@@ -1577,6 +1577,12 @@ existing `llm.local-execution` production-to-view contract and its runnable
 dashboard tests remain the authoritative visual observability coverage; focused
 comment/outbox regressions live in
 `tests/test_local_issue_start_notification.py`.
+The Codex Cloud Issue start comment (#3464) waits for the native client call to
+unwind before delivery so the exact stdout receipt can supply its thread URL.
+This timing and the URL affect only the GitHub notice. Production trace
+emissions, event fields and dashboard projections use the existing client
+boundary. Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_start_notification.py`
+for the ordinary runner replay with synthetic Cloud and GitHub transport.
 Indeterminate readback pacing (#3184) adds only a durable eligibility deadline
 inside that notification side effect. It changes no processing admission,
 provider execution, settlement outcome or structured trace field, so production

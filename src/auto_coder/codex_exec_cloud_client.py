@@ -22,6 +22,7 @@ from .llm_backend_config import get_llm_config
 from .llm_client_base import LLMClientBase
 from .local_execution_boundary import get_current_local_execution_boundary
 from .local_job_handoff import LocalJobKind
+from .local_llm_observability import observe_verified_cloud_issue_thread
 from .local_session_continuation import LocalContinuationError
 from .logger_config import get_logger
 from .muse_background_observation import current_muse_job_observation
@@ -284,6 +285,19 @@ class CodexExecCloudClient(LLMClientBase):
         if receipt is None or observer.error:
             receipt = CloudStartReceipt(identity, status="unavailable")
         logger.info("Codex Cloud start observation for execution {}: {}", identity.execution_id, receipt.conclusion())
+        thread = thread_uuid(receipt.thread_id)
+        if (
+            not noedit
+            and result.stdout_complete is True
+            and (result.direct_process_complete is True or result.writer_settled is True)
+            and observer.seen
+            and not (observer.invalid or observer.error or observer.buffer.strip())
+            and receipt.identity == identity
+            and receipt.status == "observed"
+            and thread
+            and (thread == session_id if session_id is not None else thread not in self._sessions)
+        ):
+            observe_verified_cloud_issue_thread(store, receipt)
         # A wrapper exit or missing thread cannot establish non-delivery.
         # Use only consistent prelaunch facts for this exact managed Issue turn.
         observation = result.process_observation

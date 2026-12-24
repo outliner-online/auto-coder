@@ -470,6 +470,7 @@ class CommandResult:
     writer_settled: Optional[bool] = None
     direct_process_complete: Optional[bool] = None
     process_observation: Optional[CommandProcessObservation] = None
+    stdout_complete: Optional[bool] = None
 
 
 class CommandExecutor:
@@ -1166,6 +1167,7 @@ class CommandExecutor:
                         else "timed_out" if result.outcome is InvocationOutcome.TIMED_OUT else "interrupted" if result.outcome is InvocationOutcome.CANCELLED or (result.returncode is not None and result.returncode < 0) else "completed" if result.returncode is not None else "unknown"
                     ),
                 ),
+                stdout_complete=result.stdout_complete,
             )
 
         process_observation = CommandProcessObservation()

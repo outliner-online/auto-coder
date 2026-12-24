@@ -27,11 +27,18 @@ def notification_marker(job_id: str) -> str:
 
 
 def notification_body(notification: LocalStartNotification) -> str:
+    start = "Auto-Coder started a local Issue implementation client dispatch."
+    thread = ""
+    if notification.cloud_thread is not None:
+        start = "Auto-Coder started a Codex Cloud Issue implementation client dispatch."
+        if notification.cloud_thread:
+            thread = f"- Codex thread URL: `codex://threads/{notification.cloud_thread}?hostId=durable`\n"
     return (
-        "Auto-Coder started a local Issue implementation client dispatch.\n\n"
+        f"{start}\n\n"
         f"- Backend: `{notification.backend_name}`\n"
         f"- Model: `{notification.model_name or 'unknown'}`\n"
-        f"- Implementation attempt: `{notification.job_id}`\n\n"
+        f"- Implementation attempt: `{notification.job_id}`\n"
+        f"{thread}\n"
         "This reports dispatch only; it does not indicate completed edits, passing tests, or a published pull request.\n\n"
         f"{notification.marker}"
     )
@@ -44,9 +51,9 @@ class LocalIssueStartNotifier:
         self._store = store
         self._github = github_client
 
-    def observe_and_publish(self, job: LocalJobRecord, *, backend: str, model: str) -> None:
+    def observe_and_publish(self, job: LocalJobRecord, *, backend: str, model: str, cloud_thread: str | None = None) -> None:
         marker = notification_marker(job.job_id)
-        retained = self._store.observe_issue_start(job, backend_name=backend, model_name=model or "unknown", marker=marker)
+        retained = self._store.observe_issue_start(job, backend_name=backend, model_name=model or "unknown", marker=marker, cloud_thread=cloud_thread)
         if retained is None:
             logger.warning("Could not retain local Issue start notification for {}", job.job_id)
             return
@@ -156,7 +163,7 @@ def bind_synchronous_issue_start_notification(
         provider_entered=True,
     )
     notifier = LocalIssueStartNotifier(store or LocalJobStore(), github_client)
-    token = bind_local_llm_start_callback(lambda start: notifier.observe_and_publish(job, backend=start.backend, model=start.model))
+    token = bind_local_llm_start_callback(lambda start: notifier.observe_and_publish(job, backend=start.backend, model=start.model, cloud_thread=start.cloud_thread))
     try:
         yield
     finally:

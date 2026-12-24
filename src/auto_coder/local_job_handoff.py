@@ -353,6 +353,7 @@ class LocalStartNotification:
     state: StartNotificationState
     diagnostic: str = ""
     reconcile_after: float = 0.0
+    cloud_thread: str | None = None
 
 
 def default_local_job_db_path() -> Path:
@@ -489,15 +490,17 @@ class LocalJobStore:
                 issue_number INTEGER NOT NULL, backend_name TEXT NOT NULL,
                 model_name TEXT NOT NULL, marker TEXT NOT NULL UNIQUE,
                 state TEXT NOT NULL, diagnostic TEXT NOT NULL DEFAULT '',
-                updated_at REAL NOT NULL)""")
+                updated_at REAL NOT NULL, cloud_thread TEXT, reconcile_after REAL NOT NULL DEFAULT 0)""")
             notification_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(local_start_notifications)")}
-            if "reconcile_after" not in notification_columns:
+            if {"reconcile_after", "cloud_thread"} - notification_columns:
                 # Mature stores need no writer lock. On upgrade, recheck after
                 # acquiring it because another constructor may have migrated.
                 connection.execute("BEGIN IMMEDIATE")
                 notification_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(local_start_notifications)")}
                 if "reconcile_after" not in notification_columns:
                     connection.execute("ALTER TABLE local_start_notifications ADD COLUMN reconcile_after REAL NOT NULL DEFAULT 0")
+                if "cloud_thread" not in notification_columns:
+                    connection.execute("ALTER TABLE local_start_notifications ADD COLUMN cloud_thread TEXT")
                 connection.commit()
             connection.execute("""CREATE TABLE IF NOT EXISTS local_job_continuations (
                 job_id TEXT PRIMARY KEY, execution_incarnation TEXT NOT NULL,
@@ -540,9 +543,10 @@ class LocalJobStore:
             state=StartNotificationState(str(row["state"])),
             diagnostic=str(row["diagnostic"]),
             reconcile_after=float(row["reconcile_after"]),
+            cloud_thread=row["cloud_thread"],
         )
 
-    def observe_issue_start(self, job: LocalJobRecord, *, backend_name: str, model_name: str, marker: str) -> Optional[LocalStartNotification]:
+    def observe_issue_start(self, job: LocalJobRecord, *, backend_name: str, model_name: str, marker: str, cloud_thread: str | None = None) -> Optional[LocalStartNotification]:
         """Persist the actual client-dispatch fact without depending on job settlement."""
         if job.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or not marker:
             return None
@@ -550,8 +554,8 @@ class LocalJobStore:
             with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
-                    "INSERT OR IGNORE INTO local_start_notifications " "(job_id, repository, issue_number, backend_name, model_name, marker, state, diagnostic, updated_at) " "VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)",
-                    (job.job_id, job.repository, job.target_number, backend_name, model_name or "unknown", marker, StartNotificationState.PENDING.value, time.time()),
+                    "INSERT OR IGNORE INTO local_start_notifications " "(job_id, repository, issue_number, backend_name, model_name, marker, state, diagnostic, updated_at, cloud_thread) " "VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
+                    (job.job_id, job.repository, job.target_number, backend_name, model_name or "unknown", marker, StartNotificationState.PENDING.value, time.time(), cloud_thread),
                 )
                 row = connection.execute("SELECT * FROM local_start_notifications WHERE job_id=?", (job.job_id,)).fetchone()
                 connection.commit()
