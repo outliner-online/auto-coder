@@ -572,134 +572,116 @@ def test_production_delegate_rejects_foreign_head_before_allowance_or_job_accept
 
 def test_single_pr_worker_hands_off_second_correction_while_first_backend_is_blocked(tmp_path: Path, monkeypatch) -> None:
     """One production PR worker reaches the real delegate twice without waiting for model completion."""
+    from auto_coder.local_job_handoff import LocalJobRecord
+    from auto_coder.local_review_repair import local_review_repair_db_path
+    from auto_coder.pr_processor import _delegate_cloud_review_thread_repair, _review_feedback_identity
+
+    repository = "owner/repo"
+    local_marker = "<!-- auto-coder:local-llm -->"
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
-    repairs = LocalReviewRepairStore(tmp_path / "repairs.sqlite3")
-    ledger = RepairAllowanceLedger(tmp_path / "allowance.sqlite3")
-    entered = threading.Event()
+    jobs = LocalJobStore()
+    repairs = LocalReviewRepairStore(local_review_repair_db_path(repository))
+    ledger = RepairAllowanceLedger()
     release = threading.Event()
     github = MagicMock()
 
-    def request(number: int) -> LocalReviewRepairRequest:
-        return LocalReviewRepairRequest("owner/repo", number, "owner/repo", f"repair-{number}", f"head-{number}", (f"root-{number}",), f"prompt-{number}")
+    targets = {number: PullRequestRoutingMetadata("https://api.github.com", repository, number, "open", local_marker, repository, f"repair-{number}", f"head-{number}") for number in (41, 42)}
+    threads = {number: ReviewThread(id=f"thread-{number}", comments=[ReviewThreadComment(database_id=number, author_login="reviewer", body=f"fix-{number}")]) for number in targets}
+    github.get_pull_request_routing_metadata_strict.side_effect = lambda _repo, number: targets[number]
+    github.get_pr_review_threads_strict.side_effect = lambda _repo, number: [threads[number]]
+    github.get_pr_automation_history_strict.side_effect = lambda _repo, number: PRCommitHistory(targets[number].head_sha, 1, (PRCommit(targets[number].head_sha, "Existing candidate"),))
+    offered: dict[int, LocalJobRecord | None] = {}
 
-    offered: dict[int, object] = {}
+    def offer(request: LocalReviewRepairRequest, backend: str) -> LocalJobRecord | None:
+        accepted = offer_pr_correction_job(request, backend)
+        assert request.pr_number not in offered, f"Repeated local offer for PR #{request.pr_number}"
+        offered[request.pr_number] = accepted
+        return accepted
 
-    def delegate_for(candidate: Candidate) -> CandidateProcessingResult:
-        from auto_coder.pr_processor import _delegate_cloud_review_thread_repair
-
-        number = int(candidate.data["number"])
-        req = request(number)
-        route = ReviewRepairRouteDecision(
-            ReviewRepairRouteDisposition.LOCAL_REQUIRED,
-            "explicit local",
-            PullRequestRoutingMetadata("https://api.github.com", "owner/repo", number, "open", "<!-- auto-coder:local-llm -->", "owner/repo", req.head_ref, req.head_sha),
-        )
-        thread = ReviewThread(id=f"thread-{number}", comments=[ReviewThreadComment(database_id=number, body=f"fix-{number}")])
-
-        def offer(actual: LocalReviewRepairRequest, backend: str):
-            accepted = offer_pr_correction_job(actual, backend, store=jobs, repair_store=repairs, allowance_ledger=ledger)
-            offered[number] = accepted
-            return accepted
-
-        with (
-            patch("auto_coder.pr_processor._select_review_repair_route", return_value=route),
-            patch("auto_coder.pr_processor._revalidate_local_review_repair_route", return_value=route),
-            patch("auto_coder.pr_processor.resolve_existing_pr_repair_target", return_value=SimpleNamespace(head_ref=req.head_ref, head_sha=req.head_sha)),
-            patch("auto_coder.pr_processor.retain_external_review_feedback", return_value=()),
-            patch("auto_coder.pr_processor.get_linked_issues_context", return_value="REQ-010: retain worker capacity"),
-            patch("auto_coder.pr_processor.render_prompt", return_value=req.prompt),
-            patch("auto_coder.pr_processor.build_existing_pr_repair_prompt", return_value=req.prompt),
-            patch("auto_coder.local_review_repair.admit_local_repair_allowance", side_effect=lambda actual: admit_local_repair_allowance(actual, ledger)),
-            patch("auto_coder.local_review_repair.select_local_review_repair_candidates", return_value=["codex"]),
-            patch("auto_coder.pr_correction_job.offer_pr_correction_job", side_effect=offer),
-        ):
-            result = _delegate_cloud_review_thread_repair(
-                "owner/repo",
-                candidate.data,
-                github,
-                (thread,),
-                AutomationConfig(),
-            )
-        assert result.deferred and result.local_phase == "pending"
-        return CandidateProcessingResult(type="pr", number=number, success=True)
-
+    monkeypatch.setattr("auto_coder.pr_correction_job.offer_pr_correction_job", offer)
+    monkeypatch.setattr("auto_coder.local_review_repair.select_local_review_repair_candidates", lambda *_: ["codex"])
+    monkeypatch.setattr("auto_coder.automation_engine.is_item_closed_on_github", lambda *_: False)
     engine = AutomationEngine(github, AutomationConfig())
-    monkeypatch.setattr(engine, "_process_single_candidate", lambda _repo, candidate, **_kwargs: delegate_for(candidate))
-    monkeypatch.setattr("auto_coder.automation_engine.is_item_closed_on_github", lambda *_args: False)
-
-    def barrier_executor(_request: LocalReviewRepairRequest, _worktree: str) -> str:
-        entered.set()
-        assert release.wait(5)
-        return "ACTION_SUMMARY: corrected"
-
-    class BarrierAdapter(PRCorrectionJobAdapter):
-        def authorize_provider_entry(self, job) -> bool:
-            with self._executor_lock:
-                self._executors[job.job_id] = barrier_executor
-            return True
-
-    def execute_at_provider_entry(actual, *, executor, **_kwargs):
-        executor(actual, "/tmp/held-local-backend")
-        return LocalReviewRepairOutcome("awaiting_validation", "published", executed=True, published=True)
-
-    runner = LocalJobRunner(
-        jobs,
-        InvocationAdmissionGate(),
-        repository="owner/repo",
-        capacity=1,
-        adapters={LocalJobKind.PR_REVIEW_CORRECTION: BarrierAdapter(github, lambda *_args: barrier_executor)},
-    )
 
     async def scenario() -> None:
-        worker = asyncio.create_task(engine._worker_loop("owner/repo", 0, "pr"))
+        loop = asyncio.get_running_loop()
+        processed: dict[int, asyncio.Future[None]] = {number: loop.create_future() for number in targets}
+        entered = asyncio.Event()
+
+        def delegate(_repo, candidate: Candidate, **_kwargs) -> CandidateProcessingResult:
+            number = int(candidate.data["number"])
+            try:
+                result = _delegate_cloud_review_thread_repair(repository, candidate.data, github, (threads[number],), AutomationConfig())
+                assert result.deferred and result.local_phase == "pending", list(result)
+            except Exception as exc:
+                loop.call_soon_threadsafe(processed[number].set_exception, exc)
+                raise
+            loop.call_soon_threadsafe(processed[number].set_result, None)
+            return CandidateProcessingResult(type="pr", number=number, success=True)
+
+        def barrier_executor(request: LocalReviewRepairRequest, _worktree: str) -> str:
+            assert request.pr_number == 41
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10), "Test did not release the first backend"
+            return "ACTION_SUMMARY: corrected"
+
+        def execute_at_provider_entry(actual, *, executor, provider_entry_authorizer, provider_entry_checkpoint, **_kwargs):
+            assert provider_entry_authorizer()
+            assert provider_entry_checkpoint()
+            executor(actual, str(tmp_path))
+            return LocalReviewRepairOutcome("awaiting_validation", "published", executed=True, published=True)
+
+        monkeypatch.setattr(engine, "_process_single_candidate", delegate)
+        monkeypatch.setattr("auto_coder.pr_correction_job.execute_local_review_repair", execute_at_provider_entry)
+        runner = LocalJobRunner(
+            jobs,
+            InvocationAdmissionGate(),
+            repository=repository,
+            capacity=1,
+            adapters={LocalJobKind.PR_REVIEW_CORRECTION: PRCorrectionJobAdapter(github, lambda *_: barrier_executor, jobs)},
+        )
+        worker = asyncio.create_task(engine._worker_loop(repository, 0, "pr"))
         try:
-            execution_patch = patch("auto_coder.pr_correction_job.execute_local_review_repair", side_effect=execute_at_provider_entry)
-            repair_store_patch = patch("auto_coder.pr_correction_job.LocalReviewRepairStore", return_value=repairs)
-            ledger_patch = patch("auto_coder.pr_correction_job.RepairAllowanceLedger", return_value=ledger)
-            execution_patch.start()
-            repair_store_patch.start()
-            ledger_patch.start()
-            for number in (41, 42):
+            for number, target in targets.items():
                 await engine.queue.put(
                     Candidate(
                         type="pr",
-                        data={
-                            "number": number,
-                            "state": "open",
-                            "body": "<!-- auto-coder:local-llm -->",
-                            "head": {"ref": f"repair-{number}", "sha": f"head-{number}"},
-                            "base": {"ref": "main"},
-                        },
+                        data={"number": number, "state": "open", "body": local_marker, "head": {"ref": target.head_ref, "sha": target.head_sha}, "base": {"ref": "main"}},
                         priority=0,
                     )
                 )
+                await asyncio.wait_for(asyncio.shield(processed[number]), 5)
                 if number == 41:
-                    while number not in offered:
-                        await asyncio.sleep(0.01)
                     assert runner.poll() == 1
-                    assert await asyncio.to_thread(entered.wait, 2)
-            await asyncio.wait_for(engine.queue.join(), 2)
+                    await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(engine.queue.join(), 5)
             assert set(offered) == {41, 42}
             first = offered[41]
             second = offered[42]
             assert first is not None and second is not None
-            assert jobs.get(first.job_id).state is LocalJobState.RUNNING  # type: ignore[union-attr]
-            assert jobs.get(second.job_id).state is LocalJobState.PENDING  # type: ignore[union-attr]
-            first_request = PRCorrectionJobAdapter._request(first)  # type: ignore[arg-type]
-            first_repair = repairs.get(first_request)
-            assert first_repair is not None and first_repair.local_job_id == first.job_id  # type: ignore[union-attr]
-            assert first.owner_generation is not None  # type: ignore[union-attr]
-            replay = offer_pr_correction_job(request(41), "codex", store=jobs, repair_store=repairs, allowance_ledger=ledger)
-            assert replay is not None and replay.job_id == first.job_id  # type: ignore[union-attr]
+            running = jobs.get(first.job_id)
+            pending = jobs.get(second.job_id)
+            assert running is not None and running.state is LocalJobState.RUNNING and running.provider_entered
+            assert pending is not None and pending.state is LocalJobState.PENDING and not pending.provider_entered
+            assert not release.is_set()
+            for offer_record in (first, second):
+                request = PRCorrectionJobAdapter._request(offer_record)
+                identity = _review_feedback_identity(f"{repository}#{request.pr_number}:local:", threads[request.pr_number], 0)
+                assert request.feedback_identities == (identity,)
+                repair = repairs.get(request)
+                assert repair is not None and repair.local_job_id == offer_record.job_id
+                generation = ledger.get_snapshot("https://api.github.com", repository, request.pr_number).get_outstanding_generation()
+                assert generation is not None and generation.generation_id == offer_record.owner_generation
+                assert generation.bundle_reference == request.attempt_id
+            replay = offer_pr_correction_job(PRCorrectionJobAdapter._request(first), "codex")
+            assert replay is not None and replay.job_id == first.job_id
             assert len([record for record in jobs.discover_unsettled() if record.target_number == 41]) == 1
         finally:
             release.set()
-            execution_patch.stop()
-            repair_store_patch.stop()
-            ledger_patch.stop()
             worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
-            runner.close(wait=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 5)
+            finally:
+                runner.close(wait=True)
 
     asyncio.run(scenario())
