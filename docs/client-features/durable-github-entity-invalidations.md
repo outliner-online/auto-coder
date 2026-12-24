@@ -1,5 +1,11 @@
 # Durable GitHub Entity Invalidations
 
+A claimed PR invalidation or pending PR evaluation passes its uncached REST
+response directly to initial admission once. The repository, PR number and
+commit history head must agree, and the same native metadata and publication
+checks apply. A list or queue snapshot cannot substitute for that response.
+Dependency readiness and reserved dispatch retain their independent refreshes.
+
 A typed GitHub failure while verifying a PR closing directive or Issue-bearing
 branch during startup ownership discovery is retained unchanged under the
 repository's `startup-reconciliation` pending-work identity. The daemon remains

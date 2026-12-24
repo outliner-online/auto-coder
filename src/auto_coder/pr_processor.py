@@ -11728,6 +11728,24 @@ def _is_unsafe_codex_cloud_branch(pr_data: Dict[str, Any]) -> bool:
     return remote_head == "work" and _is_codex_pr(pr_data)
 
 
+def _strict_pr_metadata_error(refreshed: object) -> Optional[str]:
+    """Apply the same safety requirements to fresh and handed-off REST responses."""
+    if not isinstance(refreshed, dict):
+        return "GitHub returned malformed PR metadata"
+    refreshed_head = refreshed.get("head")
+    refreshed_author = refreshed.get("author", refreshed.get("user"))
+    if (
+        not isinstance(refreshed_head, dict)
+        or not isinstance(refreshed_head.get("ref"), str)
+        or "body" not in refreshed
+        or not (refreshed.get("body") is None or isinstance(refreshed.get("body"), str))
+        or not (isinstance(refreshed_author, str) or (isinstance(refreshed_author, dict) and isinstance(refreshed_author.get("login"), str)))
+        or not isinstance(refreshed.get("state"), str)
+    ):
+        return "GitHub returned incomplete PR safety metadata"
+    return None
+
+
 def _resolve_pr_safety_metadata(
     github_client: Any,
     repo_name: str,
@@ -11750,19 +11768,9 @@ def _resolve_pr_safety_metadata(
             require_admitted_pr_read(repo_name, int(pr_data["number"]), refreshed)
         except Exception as exc:
             return pr_data, str(exc)
-        if not isinstance(refreshed, dict):
-            return pr_data, "GitHub returned malformed PR metadata"
-        refreshed_head = refreshed.get("head")
-        refreshed_author = refreshed.get("author", refreshed.get("user"))
-        if (
-            not isinstance(refreshed_head, dict)
-            or not isinstance(refreshed_head.get("ref"), str)
-            or "body" not in refreshed
-            or not (refreshed.get("body") is None or isinstance(refreshed.get("body"), str))
-            or not (isinstance(refreshed_author, str) or (isinstance(refreshed_author, dict) and isinstance(refreshed_author.get("login"), str)))
-            or not isinstance(refreshed.get("state"), str)
-        ):
-            return pr_data, "GitHub returned incomplete PR safety metadata"
+        error = _strict_pr_metadata_error(refreshed)
+        if error:
+            return pr_data, error
         return refreshed, None
 
     head = pr_data.get("head")

@@ -452,6 +452,13 @@ class _StartupReconciliationHandler:
         return StageOutcome(completed_effects=(STARTUP_RECONCILIATION_EFFECT,))
 
 
+@dataclasses.dataclass
+class _ObservedPRCandidate(Candidate):
+    """One uncached PR response for immediate admission, never a queue payload."""
+
+    observation: Optional[tuple[str, int, dict]] = dataclasses.field(default=None, repr=False, compare=False)
+
+
 def _strict_pr_observation(engine: "AutomationEngine", repository: str, number: int) -> tuple[Any, ReadyTarget | None]:
     """Share revocation on existing strict reads, including early resumption exits."""
     readiness = engine.invalidations.readiness if ci_ready_enabled() else None
@@ -563,7 +570,7 @@ class _PrProcessingStageHandler:
                 {"expected_head": obligation.identity.revision, "current_head": current_head},
             )
             return StageOutcome(superseded=True), None
-        result = engine._process_single_candidate(self._repo_name, Candidate(type="pr", data=pr_data, priority=0), origin="pr-pending-work-resumption")
+        result = engine._process_single_candidate(self._repo_name, _ObservedPRCandidate(type="pr", data=pr_data, priority=0, observation=(self._repo_name, pr_number, raw_pr)), origin="pr-pending-work-resumption")
         if result.target_outcome is ExplicitTargetOutcome.DEFERRED:
             # The resumed evaluation hit another operational failure and has
             # already re-persisted its own obligation through the same defer
@@ -6830,7 +6837,7 @@ class AutomationEngine:
             result.error = f"Item number is missing for {candidate.type} #{candidate.data.get('number', 'N/A')}"
             return result
         if candidate.type == "pr":
-            from .pr_processor import _pr_automation_decision, evaluate_pr_ingress
+            from .pr_processor import _defer_origin, _pr_automation_decision, _strict_pr_metadata_error, evaluate_pr_ingress
 
             guard = _pr_automation_decision(self.github, repo_name, item_number)
             if not guard.allowed:
@@ -6844,7 +6851,22 @@ class AutomationEngine:
                     result.retry_not_before = time.time() + 60
                 return result
 
-            authority = evaluate_pr_ingress(self.github, repo_name, candidate.data, refresh_metadata=automatic_pr, automatic=automatic_pr)
+            # A claimed invalidation and pending-work resumption already read the
+            # uncached REST record. Consume it once, before any adjudication.
+            # Keep the independent refresh at reserved dispatch.
+            refresh = automatic_pr
+            observation_error = None
+            if automatic_pr and isinstance(candidate, _ObservedPRCandidate) and candidate.observation is not None:
+                repository, number, raw = candidate.observation
+                candidate.observation = None
+                observation_error = _strict_pr_metadata_error(raw)
+                if not observation_error:
+                    if repository != repo_name or number != item_number or raw.get("number") != number or not guard.head_sha or raw["head"].get("sha") != guard.head_sha:
+                        observation_error = "Strict PR observation differs from current automation identity"
+                    else:
+                        candidate.data = raw.copy()
+                        refresh = False
+            authority = _defer_origin(item_number, observation_error) if observation_error else evaluate_pr_ingress(self.github, repo_name, candidate.data, refresh_metadata=refresh, automatic=automatic_pr)
             if not authority.allow_ordinary_processing:
                 result.outcome = PRProcessingOutcome.DEFERRED
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
@@ -9487,7 +9509,8 @@ class AutomationEngine:
                 if pr_body:
                     related_issues = extract_linked_issues_from_pr_body(pr_body)
 
-                return Candidate(
+                return _ObservedPRCandidate(
+                    observation=(repo_name, number, pr) if propagate_errors else None,
                     type="pr",
                     data=pr_data,
                     priority=0,  # Single processing doesn't need priority

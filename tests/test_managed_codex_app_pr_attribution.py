@@ -307,6 +307,7 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, nati
 @pytest.mark.asyncio
 async def test_durable_worker_early_wake_retains_generation_until_governor_allows_http(managed_app, monkeypatch, tmp_path):
     client, _, _, _, metadata, _ = managed_app
+    metadata["user"] = {"login": "fixture-author", "id": 71001}
     epoch = 1_800_000_000.0
     elapsed = 0.0
     governor = GitHubRequestGovernor(monotonic=lambda: elapsed, wall_time=lambda: epoch + elapsed, store_path=tmp_path / "governor.sqlite3")
