@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from .specification_product_merge import ProductMergeOutcome
 
 from . import fix_to_pass_tests_runner as fix_to_pass_tests_runner_module
+from .adopted_specification_section import issue_author_text
 from .adversarial_validation_scheduler import AdversarialValidationScheduler
 from .automation_config import AutomationConfig, Candidate, CandidateProcessingResult, ExplicitTargetOutcome, ProcessResult, PRProcessingOutcome
 from .backend_manager import LLMBackendManager, get_llm_backend_manager, run_llm_prompt
@@ -302,7 +303,7 @@ def _issue_content_revision(issue_data: Dict[str, Any]) -> str:
     observations that were current for a different revision of the Issue.
     """
     title = str(issue_data.get("title") or "")
-    body = str(issue_data.get("body") or "")
+    body = issue_author_text(str(issue_data.get("body") or ""))
     return hashlib.sha256(f"{title}\x1f{body}".encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -1684,7 +1685,7 @@ class AutomationEngine:
 
     def _reject_sibling_dependency(self, repo_name: str, issue_number: int, parent_number: int, body: str, reason: str) -> None:
         """Finish every still-current rejection effect independently."""
-        digest = hashlib.sha256(f"{body}\0{parent_number}\0{reason}".encode()).hexdigest()
+        digest = hashlib.sha256(f"{issue_author_text(body)}\0{parent_number}\0{reason}".encode()).hexdigest()
         marker = f"<!-- {INVALID_DEPENDENCY_MARKER_PREFIX}:{digest} -->"
         failures: list[str] = []
         try:
@@ -2588,6 +2589,7 @@ class AutomationEngine:
         # Maintenance and GitHub work have independent scheduling paths.
         producer_task = asyncio.create_task(self._producer_loop(repo_name), name="producer")
         specification_task = asyncio.create_task(self._specification_progression_loop(repo_name), name="specification-progression")
+        specification_display_task = asyncio.create_task(self._specification_display_loop(repo_name), name="adopted-specification-display")
         invalidation_task = asyncio.create_task(self._invalidation_loop(repo_name), name="github-invalidations")
         # Accepted Codex runs are durable and therefore need no webhook to
         # resume initial-PR recovery after registration or process restart.
@@ -2632,7 +2634,7 @@ class AutomationEngine:
         # Reserve worker capacity for each type so either lane can make progress.
         workers = [asyncio.create_task(self._worker_loop(repo_name, offset * concurrency + i, item_type), name=f"{item_type}-worker-{i}") for offset, item_type in enumerate(("issue", "pr")) for i in range(concurrency)]
 
-        all_loop_tasks = [producer_task, specification_task, invalidation_task, pending_work_task, merge_operation_task, claude_followup_recovery_task, local_job_task, *workers]
+        all_loop_tasks = [producer_task, specification_task, specification_display_task, invalidation_task, pending_work_task, merge_operation_task, claude_followup_recovery_task, local_job_task, *workers]
         if codex_recovery_task is not None:
             all_loop_tasks.append(codex_recovery_task)
         if capacity_task is not None:
@@ -3741,6 +3743,21 @@ class AutomationEngine:
             except Exception as exc:
                 logger.warning("Specification cleanup for {}#{} remains pending: {}", repo_name, item.issue_number, exc)
 
+    async def _reconcile_adopted_specification_mirrors(self, repo_name: str) -> None:
+        from .adopted_specification_mirror import reconcile_adopted_specification_mirrors
+
+        await self._run_local_critical("adopted specification display", reconcile_adopted_specification_mirrors, self.github, repo_name, skip_unentered_on_drain=True)
+
+    async def _specification_display_loop(self, repo_name: str) -> None:
+        while not self.is_draining:
+            try:
+                await self._reconcile_adopted_specification_mirrors(repo_name)
+            except Exception as exc:
+                logger.warning("Adopted specification display reconciliation pending for {}: {}", repo_name, type(exc).__name__)
+            if self.is_draining:
+                return
+            await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
+
     async def _specification_progression_loop(self, repo_name: str) -> None:
         """Drive registered specification work independently of product dispatch.
 
@@ -4038,7 +4055,7 @@ class AutomationEngine:
             raise ParentOperationalError("authoritative Issue snapshot omitted its number")
         stable_id = snapshot.get("id")
         issue_id = stable_id if isinstance(stable_id, int) and not isinstance(stable_id, bool) else number
-        return ContractIdentity(repo_name, number, issue_id, str(snapshot.get("title") or ""), str(snapshot.get("body") or ""), role)
+        return ContractIdentity(repo_name, number, issue_id, str(snapshot.get("title") or ""), issue_author_text(str(snapshot.get("body") or "")), role)
 
     def _managed_dispatch_snapshot(self, repository: str, number: int, admission: FamilyAdmission, *, check_author: bool = True) -> Optional[Dict[str, Any]]:
         if not admission.eligible:

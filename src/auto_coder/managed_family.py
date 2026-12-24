@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
+from .adopted_specification_section import issue_author_text
 from .markdown_regions import authored_markdown_lines
 from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, ObjectiveExtraction, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
@@ -476,6 +477,7 @@ class _FamilyObservation:
 
 def declared_children(body: str) -> tuple[int, ...]:
     """Only an explicit direct checklist names members outside native links."""
+    body = issue_author_text(body)
     if "children" not in body.casefold():
         return ()
     children: list[int] = []
@@ -771,9 +773,10 @@ class ManagedFamilyAuthority:
             submission = None
             if capture_request is not None:
                 source = submission_source_identity({"id": raw.native_id, "updated_at": raw.updated_at}, f"managed-family-submission:{capture_request}")
-                anchors.capture_submission(raw.number, raw.body, source)
+                body = issue_author_text(raw.body)
+                anchors.capture_submission(raw.number, body, source)
                 assert raw.title is not None
-                submission = SubmittedIssueText(repo, raw.number, raw.native_id, source, raw.title, raw.body)
+                submission = SubmittedIssueText(repo, raw.number, raw.native_id, source, raw.title, body)
             anchor = anchors.require_confirmed_submission(raw.number, raw.body)
             if not anchor.original_text or anchor.current.text != anchor.original_text or submitted_native_issue_id(anchor.source_identity) not in (None, raw.native_id):
                 raise FamilyBlocked(f"Current Objective or native Issue identity differs from the submitted one for #{raw.number}")

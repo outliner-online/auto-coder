@@ -6451,3 +6451,18 @@ job handoff does not establish remote failure. Correlate the operator result
 with the exact job and Cloud receipt. Only confirmed prelaunch refusal gives
 `provider_not_started`. Nonzero exit, timeout, empty or malformed output and
 an observed thread followed by failure give `provider_unknown`.
+
+### Adopted specification Issue display (#3467)
+
+A newly recorded adoption schedules an independent display update for its
+original Issue. The controller log message `Adopted specification display
+pending` identifies the repository, Issue and failure category. A readback
+receipt records successful publication independently of the adoption. Display
+status does not change any existing intake, approval, dispatch, delivery or
+cleanup stage or dashboard rendering. The recovery record is for the display
+only. The runnable regression uses the production planning progression
+entry points and the repository's local GitHub boundary fixture.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_managed_specification_workflow.py -k adopted_issue_display
+```

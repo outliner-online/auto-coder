@@ -27,6 +27,7 @@ from hishel import Response as CacheResponse
 from hishel import SpecificationPolicy, SyncSqliteStorage
 from hishel.httpx import SyncCacheClient, SyncCacheTransport
 
+from ..adopted_specification_section import issue_author_text
 from ..logger_config import get_logger
 from .github_request_outcome import (
     AdmissionHook,
@@ -767,7 +768,7 @@ def parse_parent_issue_number(body: Optional[str], current_issue_number: Optiona
     if not body or not isinstance(body, str):
         return None
 
-    match = re.search(r"(?i)\bparent[-_ ]issue:\s*#?(\d+)\b", body)
+    match = re.search(r"(?i)\bparent[-_ ]issue:\s*#?(\d+)\b", issue_author_text(body))
     if match:
         try:
             parent_num = int(match.group(1))
@@ -1376,6 +1377,46 @@ class GitHubClient:
         except Exception as e:
             logger.error(f"Failed to get repository {repo_name}: {e}")
             raise
+
+    def get_repository_visibility_strict(self, repo_name: str) -> dict:
+        """Fetch repository metadata without redirects or cached visibility."""
+        response = self._specification_display_request("GET", repo_name, "", {"metadata": "read"})
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Repository visibility response was malformed")
+        return payload
+
+    def patch_issue_body_once(self, repo_name: str, issue_number: int, body: str) -> int:
+        """Send one Issue body PATCH without retrying or following a redirect."""
+        with self._issue_read_mutation(repo_name):
+            try:
+                response = self._specification_display_request("PATCH", repo_name, f"/issues/{issue_number}", {"issues": "write"}, json={"body": body})
+                return response.status_code
+            finally:
+                self.clear_open_issues_cache()
+
+    def _specification_display_request(self, method: str, repo_name: str, suffix: str, permissions: Mapping[str, str], **kwargs: Any) -> httpx.Response:
+        credential = self._credential_for(repo_name, permissions)
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "Cache-Control": "no-cache"}
+        if credential.token:
+            headers["Authorization"] = f"Bearer {credential.token}"
+        with ExitStack() as resources:
+            client = get_caching_client(subsystem="adopted-specification-display")
+            if any(hook is not None for hook in boundary_hooks()):
+                resources.callback(client.close)
+            return _caching_request(
+                client,
+                method,
+                f"https://api.github.com/repos/{repo_name}{suffix}",
+                headers=headers,
+                follow_redirects=False,
+                timeout=30,
+                path_template="/repos/{owner}/{repo}" + ("/issues/{number}" if suffix else ""),
+                subsystem="adopted-specification-display",
+                extensions={"auto_coder_invalidate_issue_read": True},
+                **kwargs,
+            )
 
     def get_repository_branch(self, repo_name: str, branch_name: str) -> Any:
         """Read branch metadata from the named repository without guessing."""

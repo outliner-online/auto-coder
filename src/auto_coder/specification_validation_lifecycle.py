@@ -13,6 +13,7 @@ from typing import Callable, Iterator, Optional
 
 from loguru import logger
 
+from .adopted_specification_section import issue_author_text
 from .github_pending_work import WorkIdentity, get_pending_work_store
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
 from .issue_review_publication import find_confirmed_publication
@@ -360,7 +361,7 @@ class IndividualReviewHistoryStore:
 
 def specification_digest(title: str, body: str) -> str:
     """Digest exact authoritative fields without ambiguous concatenation."""
-    encoded = json.dumps([title, body], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps([title, issue_author_text(body)], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 

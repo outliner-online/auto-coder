@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Optional
 
+from .adopted_specification_section import issue_author_text
 from .runtime_locks import ensure_lock_directory, lock_path
 
 OBJECTIVE_EVIDENCE_POLICY = "objective-anchor-v1"
@@ -83,7 +84,7 @@ def submitted_native_issue_id(source_identity: str) -> int | None:
 
 def extract_objective(body: str) -> ObjectiveExtraction:
     """Structurally extract an Objective without interpreting its prose."""
-    lines = body.replace("\r\n", "\n").split("\n")
+    lines = issue_author_text(body).replace("\r\n", "\n").split("\n")
     sections: list[str] = []
     current: Optional[list[str]] = None
     fence: Optional[str] = None
@@ -230,7 +231,7 @@ class ObjectiveAnchorStore:
             saved = record.get("objective_anchor")
             if saved is None:
                 baseline = record.get("baseline")
-                source_body = current_body
+                source_body = issue_author_text(current_body)
                 effective_source = source_identity
                 if baseline is not None:
                     if not isinstance(baseline, str):
@@ -281,6 +282,7 @@ class ObjectiveAnchorStore:
         """
         if not source_identity.strip():
             raise ValueError("Objective submission source identity is required")
+        submitted_body = issue_author_text(submitted_body)
         submitted = extract_objective(submitted_body)
         if submitted.status != "PRESENT" or submitted.text is None:
             raise ValueError("A submitted Issue requires exactly one non-empty Objective")

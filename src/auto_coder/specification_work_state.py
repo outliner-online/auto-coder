@@ -74,6 +74,13 @@ class AdoptedRevision:
 
 
 @dataclass(frozen=True)
+class SpecificationMirrorReceipt:
+    adoption: str
+    section_digest: str
+    body_digest: str
+
+
+@dataclass(frozen=True)
 class SpecOperation:
     binding: WorkflowPrBinding
     pair: ResolvedSpecificationPair
@@ -221,6 +228,10 @@ class WorkStateStore:
                     seq INTEGER PRIMARY KEY, adoption TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL,
                     pair_json TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, result_sha TEXT NOT NULL, path TEXT NOT NULL,
                     UNIQUE(repo, issue, adoption)
+                );
+                CREATE TABLE IF NOT EXISTS adopted_specification_mirrors (
+                    repo TEXT NOT NULL, issue INTEGER NOT NULL,
+                    confirmed TEXT, sending TEXT, PRIMARY KEY(repo, issue)
                 );
                 CREATE TABLE IF NOT EXISTS unsent_product_attempts (request TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS product_merge_approvals (
@@ -698,9 +709,46 @@ class WorkStateStore:
                     key = _key(b.implementation_repository, n)
                     db.execute("INSERT INTO adoptions(adoption,repo,issue,pair_json,pr,head_sha,result_sha,path) VALUES(?,?,?,?,?,?,?,?)", (binding_id, *key, _encoded(asdict(op.pair)), b.pr_number, ticket.identity.head_sha, result_sha, canonical_specification_path(n)))
                     db.execute("UPDATE work SET adoption=?, hold=NULL, generation=generation+1 WHERE repo=? AND issue=?", (binding_id, *key))
+                    db.execute("INSERT OR IGNORE INTO adopted_specification_mirrors(repo,issue) VALUES(?,?)", key)
                 db.execute("UPDATE specifications SET state='adopted',result_sha=?,reason='' WHERE id=?", (result_sha, binding_id))
                 db.execute("UPDATE specification_merge_attempts SET state='retired' WHERE binding=? AND state='possible'", (binding_id,))
             return tuple(_revision(row) for row in db.execute("SELECT * FROM adoptions WHERE adoption=? ORDER BY issue", (binding_id,)))
+
+    def pending_specification_mirrors(self, repository: str) -> tuple[int, ...]:
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT m.issue, m.confirmed, m.sending, w.adoption FROM adopted_specification_mirrors m " "JOIN work w USING(repo, issue) WHERE m.repo=? ORDER BY m.issue",
+                (repository.casefold(),),
+            )
+            return tuple(row["issue"] for row in rows if row["sending"] or not row["confirmed"] or json.loads(row["confirmed"])["adoption"] != row["adoption"])
+
+    def specification_mirror_receipts(self, repository: str, issue: int) -> tuple[SpecificationMirrorReceipt | None, SpecificationMirrorReceipt | None]:
+        with self._transaction() as db:
+            row = db.execute("SELECT confirmed, sending FROM adopted_specification_mirrors WHERE repo=? AND issue=?", _key(repository, issue)).fetchone()
+            if row is None:
+                raise WorkConflict("No adopted specification display is scheduled")
+            confirmed = SpecificationMirrorReceipt(**json.loads(row["confirmed"])) if row["confirmed"] else None
+            sending = SpecificationMirrorReceipt(**json.loads(row["sending"])) if row["sending"] else None
+            return confirmed, sending
+
+    def prepare_specification_mirror(self, revision: AdoptedRevision, receipt: SpecificationMirrorReceipt) -> None:
+        key = _key(revision.repository, revision.issue_number)
+        with self._transaction(write=True) as db:
+            if self._work(db, *key).adopted != revision:
+                raise WorkConflict("A newer specification adoption won before display publication")
+            if db.execute("UPDATE adopted_specification_mirrors SET sending=? WHERE repo=? AND issue=? AND sending IS NULL", (_encoded(asdict(receipt)), *key)).rowcount != 1:
+                raise WorkConflict("The display already has an unresolved publication")
+
+    def settle_specification_mirror(self, repository: str, issue: int, receipt: SpecificationMirrorReceipt, *, delivered: bool) -> None:
+        with self._transaction(write=True) as db:
+            if (
+                db.execute(
+                    "UPDATE adopted_specification_mirrors SET sending=NULL, confirmed=CASE WHEN ? THEN sending ELSE confirmed END " "WHERE repo=? AND issue=? AND sending=?",
+                    (delivered, *_key(repository, issue), _encoded(asdict(receipt))),
+                ).rowcount
+                != 1
+            ):
+                raise WorkConflict("The display publication receipt changed during confirmation")
 
     def withdraw(self, binding_id: str, reason: str, *, rejected: bool = False) -> bool:
         if not reason.strip():

@@ -7,6 +7,7 @@ import re
 import time
 from datetime import datetime, timezone
 
+from .adopted_specification_section import issue_author_text
 from .objective_evidence import ObjectiveAnchorStore, ObjectiveScopeReceipt, ObjectiveScopeSelection, extract_objective
 
 OBJECTIVE_SCOPE_COMMAND = re.compile(r"/auto-coder objective-(preflight|confirm) ([A-Za-z0-9_-]{1,80}) ([0-9a-f]{64})(?: (objective-preflight:[0-9a-f]{32}))?")
@@ -28,6 +29,7 @@ def handle_objective_scope_command(store: ObjectiveAnchorStore, snapshot: dict[s
     body = snapshot.get("body")
     if not isinstance(body, str):
         raise ValueError("Selected Issue body is unavailable")
+    body = issue_author_text(body)
     extracted = extract_objective(body)
     if extracted.status != "PRESENT" or extracted.text != objective:
         raise ValueError("The explicitly selected Objective must equal the identified Issue revision")

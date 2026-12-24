@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from .adopted_specification_section import issue_author_text
+
 REQUIREMENT_CONTRACT_PARSER_VERSION = "v1"
 
 _MARKDOWN_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -74,7 +76,7 @@ def parse_requirement_contract(issue_number: int, body: str) -> RequirementContr
     section_lines: List[str] = []
     in_section = False
     found = False
-    for line in body.splitlines():
+    for line in issue_author_text(body).splitlines():
         heading = _MARKDOWN_HEADING.match(line)
         if heading:
             if in_section:
