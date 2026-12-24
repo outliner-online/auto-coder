@@ -620,12 +620,15 @@ def test_native_publication_before_process_crash_is_not_posted_again(flow_env: E
         flow.merge.assert_not_called()
 
 
-def test_resume_named_hosted(flow_env, monkeypatch):
+def test_resume_named_hosted(flow_env, monkeypatch, tmp_path):
     """Drive the public PR path with an adopted local publication and read-only native API."""
     from unittest.mock import Mock
 
     from auto_coder.deferred_pr_validation import DeferredPRValidationStore
-    from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobStore
+    from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+    from auto_coder.issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+    from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobStore
+    from auto_coder.specification_repository import specification_pair_identity
     from auto_coder.specification_work_state import WorkStateStore
     from auto_coder.util.github_action import _check_github_actions_status
     from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -642,11 +645,40 @@ def test_resume_named_hosted(flow_env, monkeypatch):
     api.actions.list_workflow_runs_for_repo = Mock(wraps=api.list_workflow_runs_for_repo)
     api.checks.list_for_ref = Mock(wraps=api.checks.list_for_ref)
     name = api.jobs[0]["name"]
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, REPO, 2401, "retry", "hosted", "implement", cloud_predecessor="f" * 64, cloud_hosted_check=api.run["path"] + "::" + name)
     flow = make_flow(flow_env, monkeypatch, 9444, "local", saved_status=None)
     initial = flow.specifications.resolve(flow.client, REPO, flow.pr_data()).managed_contract
     admitted = adopt_issue(REPO, 2401, pair=initial.adoption.pair, document=initial.artifact.text)
-    admitted.provider(offer.job_id)
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        REPO,
+        2401,
+        "retry",
+        "hosted",
+        "implement",
+        specification_repository=admitted.pair.specification.canonical_name,
+        specification_branch=admitted.pair.specification.target_branch,
+        specification_pair_identity=specification_pair_identity(admitted.pair),
+        adopted_specification_id=admitted.adoption.adoption_id,
+        cloud_predecessor="f" * 64,
+        cloud_hosted_check=api.run["path"] + "::" + name,
+    )
+    # A hosted retry binds dispatch to the upstream attempt and publication to
+    # the resulting job. Both must survive reconstruction of the review flow.
+    admitted.provider(offer.upstream_attempt, offer.backend_name, "codex-exec-cloud")
+    store = LocalJobStore()
+    identity = IssueAttemptIdentity(*REPO.split("/"), 2401, offer.upstream_attempt)
+    assert store.offer_issue(offer, identity, IssueDispatchGuard())
+    claim = store.claim(offer.job_id)
+    assert claim and claim.acquired
+    slots = ImplementationSlotRepository(REPO, 1)
+    owner = ImplementationOwner("issue", 2401)
+    assert slots.reserve(owner, implementation_pr=flow.pr)
+    assert store.bind_workspace(claim, workspace_path=tmp_path, source_commit=flow.env.base, source_ref="main", work_branch="feature-branch", publication_remote="origin", owner_incarnation=slots.owner_incarnation(owner), owner_generation=slots.implementation_generation(owner))
+    assert store.mark_provider_entered(claim)
+    output = json.dumps(dict(source_commit=flow.env.base, work_branch="feature-branch", workspace=str(tmp_path), workspace_files={}, changed_files={}))
+    artifact = store.persist_result_artifact(claim, InvocationOutcome.COMPLETED, output)
+    assert artifact and store.record_result(claim, InvocationOutcome.COMPLETED, artifact.artifact_id)
+    assert store.mark_downstream_pending(claim)
     for method in ("api_for", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_issue_dispatch_snapshot_strict"):
         getattr(flow.client, method).side_effect = getattr(admitted.github, method)
     ledger = WorkflowPrBindingRepository(REPO)
@@ -665,12 +697,12 @@ def test_resume_named_hosted(flow_env, monkeypatch):
     flow.model_responses = [json.dumps(payload)]
     contract = flow.specifications.resolve(flow.client, REPO, flow.pr_data()).managed_contract
     assert contract.binding.publication_attempt == offer.job_id
-    store = LocalJobStore()
-    with store._operation_connection() as db:
-        store._insert(db, offer, "original")
-        db.execute("UPDATE local_jobs SET state='settled',execution_incarnation='exec',work_branch='feature-branch',adopted_specification_id=? WHERE job_id=?", (contract.adoption.adoption_id, offer.job_id))
-        for key, value in (("commit", flow.head), ("push", flow.head), ("association", str(flow.pr))):
-            db.execute("INSERT INTO local_job_effects VALUES(?,?,?,?,?,?)", (offer.job_id, "exec", key, "completed", value, 1))
+    for key, value in (("commit", flow.head), ("push", flow.head), ("pr_dispatch", f"accepted:{flow.pr}"), ("pr", str(flow.pr)), ("association", str(flow.pr))):
+        assert store.record_effect(claim, key, "completed", value)
+    assert store.settle(claim, f"pr:{flow.pr}")
+    original_pr = flow.pr_data
+    monkeypatch.setattr(flow, "pr_data", lambda: dict(original_pr(), state="open"))
+    flow.client.get_issue_publication_pr_strict.side_effect = lambda *_: flow.pr_data()
     flow.client.get_pull_request_head_sha_strict = HeadEndpoint()
     api.run.update(head_sha=flow.head, head_repository={"full_name": REPO}, pull_requests=[{"number": flow.pr, "head": {"sha": flow.head}}])
     stamp = "2026-12-11T02:33:14Z"

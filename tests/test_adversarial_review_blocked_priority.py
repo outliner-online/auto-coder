@@ -191,6 +191,9 @@ class TestAdversarialReviewBlockedPriorityIntegration:
             (101, "auto-coder[bot]", 101),
             (102, "former-controller", 202),
             (103, "unrelated[bot]", 303),
+            (104, "auto-coder[bot]", 404),
+            (105, "unrelated[bot]", 101),
+            (106, "auto-coder[bot]", None),
         ):
             head_sha = str(number)[-1] * 40
             pr_data = _pr_data(number, head_sha)
@@ -201,12 +204,15 @@ class TestAdversarialReviewBlockedPriorityIntegration:
                     "head": {"ref": f"issue-{number}", "sha": head_sha},
                 }
             )
+            if number == 105:
+                pr_data["body"] += "\nhttps://chatgpt.com/codex/tasks/task_" + "a" * 32
+                pr_data["_verified_pr_origin"] = "forged"
             mock_github_client.get_open_prs_json.return_value = [pr_data]
             mock_github_client.get_pr_details.return_value = pr_data
             mock_github_client.get_pr_reviews_strict.return_value = [_adversarial_review(head_sha, "NEEDS_FIX")]
 
             candidates = AutomationEngine(mock_github_client)._get_candidates(test_repo_name, max_items=10)
-            if login == "unrelated[bot]":
+            if number in {103, 104, 105, 106}:
                 # An unrelated bot has no verified local publication identity.
                 assert candidates == []
             else:

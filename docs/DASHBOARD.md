@@ -1,5 +1,10 @@
 # Auto-Coder Dashboard
 
+Automatic discovery omits bot PRs without verified author or publication
+authority. These exclusions appear in the collector log and create no
+worker execution in the dashboard. If an already queued PR loses authority,
+its worker shows a deferred publication origin check before cleanup.
+
 Ordinary PR CI waiting remains `DEFERRED`. It retains a durable 300-second
 missed-event fallback from the last reconciliation attempt, including across
 restart. Relevant CI webhooks wake evaluation through the existing two-second

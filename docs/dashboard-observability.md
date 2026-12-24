@@ -1,5 +1,14 @@
 # Dashboard observability verification
 
+Collection excludes unverified bot authors before shared-branch cleanup.
+A durable worker encountering the same refusal projects the existing
+`pr.origin-validation` stage as `DEFERRED`, including when metadata changes
+at reserved dispatch. The event schema and author and dependency policy stages
+are unchanged. Verify both unattended entry points with
+`bash scripts/test.sh --ci-tests-only tests/test_codex_cloud_unsafe_branch.py tests/test_dependabot_slotless_admission.py::test_worker_rechecks_bot_before_reserved_cleanup`.
+Verify collection priority with
+`bash scripts/test.sh --ci-tests-only tests/test_adversarial_review_blocked_priority.py::TestAdversarialReviewBlockedPriorityIntegration::test_controller_local_pr_keeps_ordinary_blocked_priority_without_widening_bots tests/test_automation_engine.py::TestGetCandidates::test_get_candidates_keeps_unattributed_dependency_bots_fenced_when_ignore_disabled`.
+
 Ordinary same-thread Cloud correction recovery uses the existing
 `pr.repair-delegation` producer and stage-detail projection. Run
 `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py::test_disconnected_review`

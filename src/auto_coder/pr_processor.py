@@ -4362,7 +4362,7 @@ def _defer_origin(number: int, reason: str) -> PRIngressDecision:
     return PRIngressDecision(reason)
 
 
-def evaluate_pr_ingress(github_client: Any, repo_name: str, pr_data: Dict[str, Any], *, refresh_metadata: bool = True) -> PRIngressDecision:
+def evaluate_pr_ingress(github_client: Any, repo_name: str, pr_data: Dict[str, Any], *, refresh_metadata: bool = True, automatic: bool = False) -> PRIngressDecision:
     """Apply the same read-only origin fence before every PR ingress effect."""
     # Reduced queue/list snapshots are not enough to prove publication origin.
     # Reuse the existing uncached safety read before any policy may mutate the PR.
@@ -4376,7 +4376,10 @@ def evaluate_pr_ingress(github_client: Any, repo_name: str, pr_data: Dict[str, A
         if refreshed is not pr_data:
             pr_data.clear()
             pr_data.update(refreshed)
-    return _evaluate_pr_origin_authority(github_client, repo_name, pr_data)
+    decision = _evaluate_pr_origin_authority(github_client, repo_name, pr_data)
+    if automatic and decision.allow_ordinary_processing and not _has_candidate_authority(repo_name, pr_data, github_client):
+        return _defer_origin(pr_data["number"], "Automatic processing requires verified bot publication authority")
+    return decision
 
 
 def _evaluate_pr_origin_authority(github_client: Any, repo_name: str, pr_data: Dict[str, Any]) -> PRIngressDecision:
@@ -4671,6 +4674,63 @@ def _has_local_implementation_origin(pr_obj: Any) -> bool:
     if re.match(r"^issue-\d+(?:[_/]attempt-\d+)?$", str(head_branch)):
         return True
     return bool(re.search(r"\bThis PR addresses issue #\d+", body) or "Auto-Coder: Address issue #" in body)
+
+
+def _has_candidate_authority(repo_name: str, pr_data: dict, github_client: Any) -> bool:
+    """Filter automatic discovery after the native guard and publication checks."""
+    from .workflow_pr_binding import WorkflowPrPurpose
+
+    login = (get_pr_author_login(pr_data) or "").casefold()
+    user = pr_data.get("user") or {}
+    if not isinstance(user, dict):
+        return False
+    native_login = str(user.get("login") or login).casefold()
+    if not (login.endswith("[bot]") or native_login.endswith("[bot]") or user.get("type") == "Bot"):
+        return True
+    if not login or login != native_login:
+        return False
+    if _is_feature_slotless_dependabot_pr(pr_data) or pr_data.get("_verified_pr_origin"):
+        return True
+    # A local marker can describe the route only after native account proof.
+    author_id = user.get("id", pr_data.get("author_id"))
+    if type(author_id) is int and author_id > 0 and _has_local_implementation_origin(pr_data):
+        try:
+            controller = github_client.get_authenticated_controller_identity(repo_name)
+        except Exception:
+            controller = None
+        if controller and type(controller.account_id) is int and controller.account_id == author_id and is_same_github_login(login, controller.login):
+            return True
+    # The automation guard already validated the managed contract. A confirmed
+    # product role also covers managed providers without a Codex origin.
+    located = WorkflowPrBindingRepository(repo_name).get_by_pr(pr_data["number"])
+    if located.disposition is not WorkflowBindingDisposition.NOT_FOUND:
+        return located.disposition is WorkflowBindingDisposition.CONFIRMED and located.binding is not None and located.binding.purpose == WorkflowPrPurpose.IMPLEMENTATION.value
+
+    # Older Routine publications can predate product roles. Only durable
+    # PR-number associations count here, never an Issue or session in the body.
+    from .cloud_run import CloudRunRepository
+
+    number = pr_data["number"]
+    try:
+        direct = CloudManager(repo_name).read_bindings_strict().get(str(number))
+        runs = [run for run in CloudRunRepository(repo_name).list_all() if number in run.pull_request_numbers]
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+    if not runs:
+        return direct is not None and direct.provider == "claude-routine" and bool(direct.task_id)
+    if len(runs) != 1:
+        return False
+    run = runs[0]
+    head = pr_data.get("head") or {}
+    return (
+        run.repo_name == repo_name
+        and run.provider == "claude-routine"
+        and run.submission_outcome == "accepted"
+        and bool(run.task_id)
+        and (direct is None or (direct.provider, direct.task_id) == (run.provider, run.task_id))
+        and (not run.publication_head_repository or run.publication_head_repository == (head.get("repo") or {}).get("full_name"))
+        and (not run.publication_head_ref or run.publication_head_ref == head.get("ref"))
+    )
 
 
 def _is_dependency_bot_login(login: str) -> bool:

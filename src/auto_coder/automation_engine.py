@@ -6195,16 +6195,14 @@ class AutomationEngine:
                     guarded_open_pr_numbers.add(pr_number)
                     continue
 
-                authority = evaluate_pr_ingress(self.github, repo_name, pr_data)
+                authority = evaluate_pr_ingress(self.github, repo_name, pr_data, automatic=True)
                 if not authority.allow_ordinary_processing:
                     logger.info("PR #{} withheld at ingress: {}", pr_number, authority.reason)
                     withheld_open_pr_numbers.add(pr_number)
                     continue
 
-                # Branch identity is a safety invariant, not a normal PR
-                # processing decision. Reject unsafe Codex Cloud heads before
-                # even preloading CI, or author/label/CI gates can defer them
-                # indefinitely.
+                # Cleanup can close a PR, so it follows publication and bot
+                # authority checks but still precedes label and CI scheduling.
                 try:
                     unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, pr_data, self.config, refresh_metadata=False)
                 except PRAutomationRefused as exc:
@@ -6594,6 +6592,7 @@ class AutomationEngine:
         origin: str = "worker",
         retry: bool = False,
         retry_request_id: Optional[str] = None,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Open (or continue) an execution-scoped trace, then dispatch to the real implementation.
 
@@ -6634,6 +6633,7 @@ class AutomationEngine:
             origin,
             retry,
             retry_request_id,
+            automatic_pr,
         )
 
         def dispatch() -> CandidateProcessingResult:
@@ -6786,6 +6786,7 @@ class AutomationEngine:
         origin: str = "worker",
         retry: bool = False,
         retry_request_id: Optional[str] = None,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Unified function for processing single issue or PR candidate.
 
@@ -6843,7 +6844,7 @@ class AutomationEngine:
                     result.retry_not_before = time.time() + 60
                 return result
 
-            authority = evaluate_pr_ingress(self.github, repo_name, candidate.data, refresh_metadata=False)
+            authority = evaluate_pr_ingress(self.github, repo_name, candidate.data, refresh_metadata=automatic_pr, automatic=automatic_pr)
             if not authority.allow_ordinary_processing:
                 result.outcome = PRProcessingOutcome.DEFERRED
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
@@ -6975,7 +6976,7 @@ class AutomationEngine:
                     result.retry_not_before = time.time() + 60
                     return result
                 if participation is None:
-                    return self._process_slotless_dependabot(repo_name, candidate, config, cloud_mode, explicit_only, force, advance_issue_attempt)
+                    return self._process_slotless_dependabot(repo_name, candidate, config, cloud_mode, explicit_only, force, advance_issue_attempt, automatic_pr)
         try:
             owner = slots.resolve_owner(candidate.type, candidate.data, self.github)
         except ImplementationOwnerResolutionError as exc:
@@ -7447,6 +7448,8 @@ class AutomationEngine:
                     else:
                         if explicit_only and candidate.type == "issue":
                             result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, explicit_only=True)
+                        elif automatic_pr:
+                            result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, automatic_pr=True)
                         else:
                             result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode)
         finally:
@@ -7501,6 +7504,7 @@ class AutomationEngine:
         explicit_only: bool,
         force: bool,
         advance_issue_attempt: bool,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Hold existing per-PR mutation authority without a feature reservation.
 
@@ -7558,7 +7562,7 @@ class AutomationEngine:
             if self._get_local_job_store().unsettled_pr_repair(repo_name, number) is not None:
                 return defer("Dependabot PR has retained local repair ownership")
             _record_pr_stage_result(number, "pr.implementation-admission", f"pr#{number} implementation admission", Outcome.COMPLETED, {"owner": pr_owner.key, "capacity_class": "slotless-dependabot", "feature_slot_reserved": False})
-            return self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, force_adversarial_validation=explicit_only and force, advance_issue_attempt=advance_issue_attempt)
+            return self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, force_adversarial_validation=explicit_only and force, advance_issue_attempt=advance_issue_attempt, automatic_pr=automatic_pr)
 
     @staticmethod
     def _is_difficult_issue(candidate: Candidate) -> bool:
@@ -7575,6 +7579,7 @@ class AutomationEngine:
         manual_retry: bool = False,
         retry_authority: Optional[ImplementationRetryRequest] = None,
         explicit_only: bool = False,
+        automatic_pr: bool = False,
     ) -> CandidateProcessingResult:
         """Process a candidate under reserved execution or slotless PR serialization."""
         result = CandidateProcessingResult(
@@ -7617,7 +7622,7 @@ class AutomationEngine:
 
                 _require_pr_automation(self.github, repo_name, item_number)
 
-                authority = evaluate_pr_ingress(self.github, repo_name, candidate.data)
+                authority = evaluate_pr_ingress(self.github, repo_name, candidate.data, automatic=automatic_pr)
                 if not authority.allow_ordinary_processing:
                     result.outcome = PRProcessingOutcome.DEFERRED
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
@@ -8260,6 +8265,7 @@ class AutomationEngine:
                 self.config,
                 cloud_mode=cloud_mode,
                 origin=origin,
+                automatic_pr=candidate.type == "pr",
             )
 
     def _future_issue_admission_deferral(self, repo_name: str, issue_number: int) -> PendingObligation | None:

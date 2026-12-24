@@ -347,3 +347,54 @@ def test_production_wrappers_reject_before_label_or_progress(
     progress_stage.assert_not_called()
     merge_handler.assert_not_called()
     fix_handler.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", ["collection", "worker"])
+@pytest.mark.parametrize("proof", ["none", "issue-only", "wrong-head", "unknown", "direct", "numbered", "controller"])
+def test_automatic_authority_precedes_cleanup(github_client, entry, proof):
+    """Only an independently admitted bot may reach shared-branch cleanup."""
+    from auto_coder.automation_config import Candidate, ExplicitTargetOutcome
+    from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
+    from auto_coder.github_controller_auth import ControllerIdentity
+
+    repo = "owner/repo"
+    pr = codex_pr()
+    pr.update(user={"login": "unrelated[bot]", "id": 55}, created_at="2026-01-01", labels=[], _verified_pr_origin="forged")
+    pr["body"] += "\n<!-- auto-coder:local-llm -->\nhttps://claude.ai/code/session_Actual"
+    if proof == "controller":
+        pr["user"] = {"login": "controller[bot]", "id": 77}
+    if proof in {"issue-only", "direct"}:
+        assert CloudManager(repo).ensure_binding(161 if proof == "issue-only" else 162, CloudTaskBinding("claude-routine", "session_Actual"))
+    if proof in {"numbered", "wrong-head", "unknown"}:
+        run = CloudRun(repo, 161, 0, "claude-routine", task_id="session_Actual", pull_request_numbers=[162], publication_head_ref="other" if proof == "wrong-head" else "work", submission_outcome="unknown" if proof == "unknown" else "accepted")
+        assert CloudRunRepository(repo).save(run)
+    if proof in {"direct", "numbered"}:
+        pr["body"] = ""
+    github_client.get_authenticated_controller_identity.return_value = ControllerIdentity("controller[bot]", account_id=77)
+    github_client.get_open_prs_json.return_value = [pr]
+    github_client.get_open_issues_json.return_value = []
+    engine = AutomationEngine(github_client, AutomationConfig(cloud_mode=False))
+    allowed = proof in {"direct", "numbered", "controller"}
+    with (
+        patch("auto_coder.pr_processor._reject_unsafe_codex_cloud_pr", return_value=MagicMock(closed=True, actions=[])) as cleanup,
+        patch("auto_coder.pr_processor._close_empty_pr") as empty,
+        patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup") as send,
+        patch.object(engine, "refresh_review_adjudications", side_effect=RuntimeError("stop at admission")) as review,
+        patch.object(engine, "_get_implementation_slots") as slots,
+    ):
+        if entry == "collection":
+            assert engine._get_candidates(repo) == []
+            assert cleanup.call_count == int(allowed)
+            review.assert_not_called()
+        else:
+            result = engine._process_single_candidate(repo, Candidate(type="pr", data=pr, priority=0), origin="durable-invalidation-worker")
+            assert review.call_count == int(allowed)
+            if not allowed:
+                assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+                assert "verified bot publication authority" in result.target_reason
+            cleanup.assert_not_called()
+        slots.assert_not_called()
+        empty.assert_not_called()
+        send.assert_not_called()
+        github_client.close_pr.assert_not_called()
+        github_client.merge_pull_request.assert_not_called()
