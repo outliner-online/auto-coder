@@ -128,8 +128,8 @@ worker/scheduler/SQLite and dashboard-row regressions.
       - "CI deliveries retain only correlation identities and deduplicate by repository/delivery UUID. SHA-only obligations are correlated later with complete REST pagination and remain pending after lookup failure or restart."
       - "Known PR and unresolved SHA scopes advance durable observation epochs immediately, then coalesce with a two-second quiet window capped ten seconds after the first event; newer activity during an in-flight reevaluation is retained as one follow-up."
       - "Delivery UUID, event type, and action are retained with each affected entity for duplicate-delivery diagnostics, while signature verification and configured-repository scoping occur before invalidation."
-      - "Steady-state GitHub work discovery is event-driven: the maintenance scheduler never enumerates candidate Issues or pull requests, while invalidations wake a dedicated consumer. Workers may finish a known negative Issue admission from local evidence; every other evaluation fetches authoritative entity state, and cached evidence never authorizes execution."
-      - "Each process startup performs one fail-closed, cache-bypassing REST reconciliation of every currently open Issue and pull request before webhook-driven steady state begins. The scan emits stable identities through the same durable invalidation queue as webhooks and preserves the shared creation-anchored Issue stabilization deadline; it neither processes snapshots directly nor repeats on a timer. Partial enumeration keeps startup explicitly not reconciled and prevents steady-state loops from starting, while invalidation generations preserve newer concurrent webhook changes."
+      - "Steady-state Issue discovery is event-driven. After startup reconciliation, the ordinary product producer lists open PR identities at most hourly on its existing maintenance loop and registers previously unknown ones through the same durable queue. Workers fetch authoritative PR state and apply the normal admission rules."
+      - "Each process startup performs one fail-closed, cache-bypassing REST reconciliation of every currently open Issue and pull request before webhook-driven steady state begins. The scan emits stable identities through the same durable invalidation queue as webhooks and preserves the shared creation-anchored Issue stabilization deadline; it never processes snapshots directly. Periodic PR discovery is a separate, PR-only operation. Partial enumeration keeps startup explicitly not reconciled and prevents steady-state loops from starting, while invalidation generations preserve newer concurrent webhook changes."
       - "A typed, definitely-not-sent governor deferral during a worker's strict authoritative refresh is retained on the same durable entity identity with its reason, API origin, generation, and an independent retry lower bound. The bound is no earlier than one second after handling, the governor deadline, the existing retry guard, or Issue stabilization; webhook and generic wakes cannot bypass it, restart recovery preserves it, and eligibility automatically wakes the ordinary strict-refresh path without holding worker or implementation capacity."
       - "A successful strict PR response must identify the requested pull request. Empty or mismatched metadata remains a visible malformed-authority error and leaves its reevaluation pending; only an authoritative 404 can represent absence."
 
@@ -193,3 +193,31 @@ real SQLite restart, controlled clock, authenticated strict HTTP transport count
 fresh evidence, explicit rechecks and independent peer behavior. Missing approval
 never settles work, retires ambiguous state, writes native state or dispatches a
 provider; actionable open PRs still require the ordinary independent approval.
+
+## Periodic registration of missed product PRs
+
+After successful startup reconciliation, the ordinary producer checks the
+configured product repository's open PRs at most hourly, using a monotonic
+deadline checked by the existing maintenance loop.
+It uses a complete REST listing and queues only previously unregistered PR
+numbers. A failed listing leaves the queue and startup status intact and can
+be retried at the next hourly opportunity. Discovery stops on drain.
+
+The existing open-target registry remembers PRs from startup and strict open
+observations. Strict closed or absent observations remove a PR so a later
+listing can discover it again. Startup rebuilds the registry after restart.
+Before inserting, the queue checks its existing durable work row and rechecks
+the live registry inside the write transaction. This covers a webhook that
+registers or completes a PR while discovery is in progress and preserves normal
+webhook generations. The shared SQLite schema stays the same.
+Registrations carry no head, CI status, or execution authority.
+Later webhook events, startup recovery, and CI-watch processing follow their
+existing paths. The worker's strict refresh supplies the PR and current CI
+checks for admission and evaluation.
+
+`bash scripts/test.sh --ci-tests-only tests/test_periodic_pr_discovery.py`
+drives the recurring producer and ordinary PR worker offline with the recorded
+Outliner PR #6289 branch, head, base and successful run. It covers early wakes,
+both webhook orderings, a webhook evaluation completing before periodic
+registration, recovery of a committed row after a queue handoff failure, and
+rediscovery after closed and absent observations.

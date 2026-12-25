@@ -1282,6 +1282,8 @@ class DurableInvalidationQueue:
         action: Optional[str] = None,
         not_before: Optional[float] = None,
         urgent_admission: bool = False,
+        *,
+        pr_already_observed: Callable[[], bool] | None = None,
     ) -> InvalidationTransition:
         """`invalidate()`, additionally reporting the actual committed transition.
 
@@ -1291,6 +1293,17 @@ class DurableInvalidationQueue:
         unlocked read.
         """
         with self._lock, self._connection:
+            if pr_already_observed is not None:
+                # A worker records its strict open observation before completing
+                # the row. Under this write transaction we see the pending row
+                # or, if it already completed, the in-memory observation.
+                self._connection.execute("BEGIN IMMEDIATE")
+                pending = self._connection.execute(
+                    "SELECT 1 FROM entity_invalidations WHERE repository = ? AND entity_type = ? AND entity_number = ?",
+                    (identity.repository, identity.entity_type, identity.number),
+                ).fetchone()
+                if pending is not None or pr_already_observed():
+                    return InvalidationTransition(False, None)
             if delivery_id:
                 legacy = self._connection.execute(
                     "SELECT 1 FROM legacy_github_deliveries WHERE repository = ? AND delivery_id = ?",
