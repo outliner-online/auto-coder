@@ -26,6 +26,10 @@ class OpenTargetObservations:
         with self._lock:
             return self._revision
 
+    def contains(self, kind: str, number: int) -> bool:
+        with self._lock:
+            return (kind, number) in self._targets
+
     def complete(self, targets: list[OpenTarget], started_revision: int) -> None:
         with self._lock:
             incoming = {(item.kind, item.number): item for item in targets}

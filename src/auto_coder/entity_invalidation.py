@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -231,11 +231,6 @@ class DurableInvalidationQueue:
                 event_type TEXT,
                 action TEXT,
                 PRIMARY KEY(repository, delivery_id, entity_type, entity_number)
-            );
-            CREATE TABLE IF NOT EXISTS registered_open_pull_requests (
-                repository TEXT NOT NULL,
-                number INTEGER NOT NULL,
-                PRIMARY KEY(repository, number)
             );
             CREATE TABLE IF NOT EXISTS legacy_github_deliveries (
                 repository TEXT NOT NULL,
@@ -1279,39 +1274,6 @@ class DurableInvalidationQueue:
         """Persist an invalidation; return False only for a duplicate delivery."""
         return self.invalidate_with_transition(identity, delivery_id, event_type, action, not_before, urgent_admission).accepted
 
-    def _pr_registered(self, repository: str, number: int) -> bool:
-        return (
-            self._connection.execute(
-                """SELECT 1 FROM registered_open_pull_requests WHERE repository = ? AND number = ?
-               UNION ALL
-               SELECT 1 FROM entity_invalidations WHERE repository = ? AND entity_type = 'pr' AND entity_number = ?
-               LIMIT 1""",
-                (repository, number, repository, number),
-            ).fetchone()
-            is not None
-        )
-
-    def unregistered_pull_requests(self, repository: str, numbers: Iterable[int]) -> list[int]:
-        """Filter the listing before taking a write lock for each new identity."""
-        with self._lock:
-            return [number for number in dict.fromkeys(numbers) if not self._pr_registered(repository, number)]
-
-    def observe_pr_registration(self, repository: str, number: int, state: str) -> None:
-        """Remember strict open observations of registered work until a strict removal."""
-        with self._lock, self._connection:
-            if state == "open":
-                self._connection.execute(
-                    """INSERT OR IGNORE INTO registered_open_pull_requests(repository, number)
-                       SELECT repository, entity_number FROM entity_invalidations
-                       WHERE repository = ? AND entity_type = 'pr' AND entity_number = ?""",
-                    (repository, number),
-                )
-            elif state in {"closed", "absent"}:
-                self._connection.execute(
-                    "DELETE FROM registered_open_pull_requests WHERE repository = ? AND number = ?",
-                    (repository, number),
-                )
-
     def invalidate_with_transition(
         self,
         identity: EntityIdentity,
@@ -1321,7 +1283,7 @@ class DurableInvalidationQueue:
         not_before: Optional[float] = None,
         urgent_admission: bool = False,
         *,
-        undiscovered_pr_only: bool = False,
+        pr_already_observed: Callable[[], bool] | None = None,
     ) -> InvalidationTransition:
         """`invalidate()`, additionally reporting the actual committed transition.
 
@@ -1331,10 +1293,16 @@ class DurableInvalidationQueue:
         unlocked read.
         """
         with self._lock, self._connection:
-            if undiscovered_pr_only:
-                # Serialize discovery with both native enqueue and completion.
+            if pr_already_observed is not None:
+                # A worker records its strict open observation before completing
+                # the row. Under this write transaction we see the pending row
+                # or, if it already completed, the in-memory observation.
                 self._connection.execute("BEGIN IMMEDIATE")
-                if self._pr_registered(identity.repository, identity.number):
+                pending = self._connection.execute(
+                    "SELECT 1 FROM entity_invalidations WHERE repository = ? AND entity_type = ? AND entity_number = ?",
+                    (identity.repository, identity.entity_type, identity.number),
+                ).fetchone()
+                if pending is not None or pr_already_observed():
                     return InvalidationTransition(False, None)
             if delivery_id:
                 legacy = self._connection.execute(

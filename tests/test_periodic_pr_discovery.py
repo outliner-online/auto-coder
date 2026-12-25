@@ -9,7 +9,7 @@ import pytest
 
 from auto_coder.automation_config import AutomationConfig, CandidateProcessingResult
 from auto_coder.automation_engine import AutomationEngine
-from auto_coder.entity_invalidation import EntityIdentity
+from auto_coder.open_target_observations import OpenTarget
 from auto_coder.specification_product_merge import ProductMergeOutcome
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.util.github_action import _check_github_actions_status
@@ -27,7 +27,7 @@ CHECKS = f"/repos/{REPO}/commits/{HEAD}/check-runs"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["missed", "webhook-first", "periodic-first", "closed", "absent"])
+@pytest.mark.parametrize("scenario", ["missed", "webhook-first", "webhook-completed", "periodic-first", "enqueue-failure", "closed", "absent"])
 async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario):
     # Captured PR and workflow coordinates from the operator's #6289 readback.
     # The remaining API fields are deterministic fixture values.
@@ -65,6 +65,12 @@ async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario
         assert request.method == "GET"
         if path == PULLS:
             assert request.url.params["state"] == "open"
+            if ticks == 2:
+                if "page" not in request.url.params:
+                    link = f'<https://api.github.com{PULLS}?state=open&per_page=100&page=2>; rel="next"'
+                    return httpx.Response(200, json=[{"number": 6288}], headers={"Link": link}, request=request)
+                assert request.url.params["page"] == "2"
+                return httpx.Response(200, json=[{"number": NUMBER}], request=request)
             payload = [{"number": 6288}, {"number": NUMBER}]
             if ticks == 4:
                 payload.extend([{"number": 6287}, {"number": False}])
@@ -85,13 +91,8 @@ async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     engine = AutomationEngine(GitHubClient("fixture-token"), AutomationConfig(cloud_mode=False))
     engine.startup_reconciled = True
-    known = EntityIdentity(REPO, "pr", 6288)
-    assert engine.invalidations.invalidate(known)
-    claim = engine.invalidations.claim(REPO)
-    assert claim is not None and claim.identity == known
-    assert engine.invalidations.begin_processing(claim)
-    engine.invalidations.observe_pr_registration(REPO, known.number, "open")
-    assert engine.invalidations.complete(claim) is False
+    known = OpenTarget("pr", 6288)
+    engine.open_target_observations.complete([known], engine.open_target_observations.revision())
 
     monkeypatch.setattr(engine, "_check_and_handle_closed_branch", lambda _: True)
     monkeypatch.setattr(engine, "_claim_local_job_workspace_reclamation", lambda: False)
@@ -123,13 +124,15 @@ async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario
     async def deliver_webhook():
         await process_github_payload("pull_request", {"action": "synchronize", "pull_request": pr}, engine, REPO, delivery_id)
 
-    if scenario == "webhook-first":
+    if scenario in {"webhook-first", "webhook-completed"}:
         invalidate = engine.invalidate_entity
 
         async def overlap(repo, kind, number, *args, **kwargs):
             if kwargs.get("undiscovered_pr_only"):
                 # The listing filter ran before the webhook registration.
                 await deliver_webhook()
+                if scenario == "webhook-completed":
+                    await drain_one()
             return await invalidate(repo, kind, number, *args, **kwargs)
 
         monkeypatch.setattr(engine, "invalidate_entity", overlap)
@@ -149,6 +152,17 @@ async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario
 
         monkeypatch.setattr(engine, "_enqueue_pending_invalidations", overlap_before_claim)
 
+    wake = asyncio.Event()
+    if scenario == "enqueue-failure":
+        enqueue = engine._enqueue_pending_invalidations
+        engine._invalidation_wake_event = wake
+
+        async def fail_first_enqueue(repo):
+            monkeypatch.setattr(engine, "_enqueue_pending_invalidations", enqueue)
+            raise RuntimeError("offline failure after registration committed")
+
+        monkeypatch.setattr(engine, "_enqueue_pending_invalidations", fail_first_enqueue)
+
     async def drain_one():
         assert engine.queue.qsize() == 1
         worker = asyncio.create_task(engine._worker_loop(REPO, 1, "pr"))
@@ -158,6 +172,12 @@ async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
         assert engine.invalidations.pending_count(REPO) == 0
+
+    initial_requests = [("GET", PULLS)] * 2
+    detail = [("GET", f"{PULLS}/{NUMBER}")]
+    ci = [("GET", RUNS), ("GET", CHECKS)]
+    completed_before_insert = scenario == "webhook-completed"
+    early_evaluation = detail + ci if completed_before_insert else []
 
     async def finish_tick(delay):
         nonlocal ticks, elapsed, wall_time, remote_state
@@ -173,22 +193,29 @@ async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario
             elapsed = 3600
             return True
         if ticks == 3:
-            assert requests == [("GET", PULLS)]
-            assert engine.queue.qsize() == 1
+            assert requests == initial_requests + early_evaluation
+            if scenario == "enqueue-failure":
+                assert wake.is_set()
+                assert engine.queue.qsize() == 0
+                assert engine.invalidations.pending_count(REPO) == 1
+                await engine._enqueue_pending_invalidations(REPO)
+            assert engine.queue.qsize() == (0 if completed_before_insert else 1)
             return True
         if ticks == 4:
-            assert requests == [("GET", PULLS)]
+            assert requests == initial_requests + early_evaluation
         elif ticks == 5:
-            assert engine.queue.qsize() == 1  # The malformed listing queued no partial work.
+            # The malformed listing queued no partial work.
+            assert engine.queue.qsize() == (0 if completed_before_insert else 1)
         elif ticks == 6:
-            await drain_one()
+            if not completed_before_insert:
+                await drain_one()
             assert len(dispatches) == 1
             if scenario in {"closed", "absent"}:
                 remote_state = scenario
                 await engine.invalidate_entity(REPO, "pr", NUMBER)
                 await drain_one()
                 targets, _ = engine.open_target_observations.snapshot()
-                assert targets == []
+                assert targets == [known]
                 remote_state = "open"
         elif ticks == 7:
             if scenario in {"closed", "absent"}:
@@ -203,15 +230,15 @@ async def test_hourly_pr_discovery_and_lifecycle(tmp_path, monkeypatch, scenario
     await asyncio.wait_for(engine._producer_loop(REPO), timeout=15)
     reopened = scenario in {"closed", "absent"}
     assert dispatches == [(REPO, NUMBER, HEAD, [RUN])] * (2 if reopened else 1)
-    detail = [("GET", f"{PULLS}/{NUMBER}")]
-    ci = [("GET", RUNS), ("GET", CHECKS)]
-    expected_requests = [("GET", PULLS)] * 3 + detail + ci
+    expected_requests = initial_requests + early_evaluation + [("GET", PULLS)] * 2
+    if not completed_before_insert:
+        expected_requests += detail + ci
     if reopened:
         expected_requests += detail + [("GET", PULLS)] + detail + ci
     else:
         expected_requests += [("GET", PULLS)]
     assert requests == expected_requests
     deliveries = engine.invalidations.get_delivery_metadata(REPO, delivery_id)
-    assert [delivery.action for delivery in deliveries] == (["synchronize"] if scenario.endswith("-first") else [])
+    assert [delivery.action for delivery in deliveries] == (["synchronize"] if scenario in {"webhook-first", "webhook-completed", "periodic-first"} else [])
     targets, _ = engine.open_target_observations.snapshot()
-    assert [(target.kind, target.number, target.title) for target in targets] == [("pr", NUMBER, pr["title"])]
+    assert [(target.kind, target.number, target.title) for target in targets] == [("pr", known.number, known.title), ("pr", NUMBER, pr["title"])]

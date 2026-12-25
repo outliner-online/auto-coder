@@ -203,13 +203,14 @@ It uses a complete REST listing and queues only previously unregistered PR
 numbers. A failed listing leaves the queue and startup status intact and can
 be retried at the next hourly opportunity. Discovery stops on drain.
 
-Pending, queued, and processing generations already count as registered.
-A strict open observation of registered work retains its repository-scoped PR
-identity in the invalidation store after completion. A strict closed or absent
-observation clears that marker so a subsequently open PR can be discovered again.
-The queue rechecks registration inside the write transaction so a webhook
-accepted during discovery retains its ordinary generation and delivery
-semantics. Registrations carry no head, CI status, or execution authority.
+The existing open-target registry remembers PRs from startup and strict open
+observations. Strict closed or absent observations remove a PR so a later
+listing can discover it again. Startup rebuilds the registry after restart.
+Before inserting, the queue checks its existing durable work row and rechecks
+the live registry inside the write transaction. This covers a webhook that
+registers or completes a PR while discovery is in progress and preserves normal
+webhook generations. The shared SQLite schema stays the same.
+Registrations carry no head, CI status, or execution authority.
 Later webhook events, startup recovery, and CI-watch processing follow their
 existing paths. The worker's strict refresh supplies the PR and current CI
 checks for admission and evaluation.
@@ -217,5 +218,6 @@ checks for admission and evaluation.
 `bash scripts/test.sh --ci-tests-only tests/test_periodic_pr_discovery.py`
 drives the recurring producer and ordinary PR worker offline with the recorded
 Outliner PR #6289 branch, head, base and successful run. It covers early wakes,
-both webhook orderings before processing, and rediscovery after closed and
-absent observations.
+both webhook orderings, a webhook evaluation completing before periodic
+registration, recovery of a committed row after a queue handoff failure, and
+rediscovery after closed and absent observations.

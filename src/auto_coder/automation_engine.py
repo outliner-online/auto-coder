@@ -3801,11 +3801,16 @@ class AutomationEngine:
             if type(number) is not int or number <= 0:
                 raise ValueError("GitHub open PR listing contained an invalid PR number")
             numbers.append(number)
-        unregistered = await asyncio.to_thread(self.invalidations.unregistered_pull_requests, repo_name, numbers)
-        for number in unregistered:
+        for number in dict.fromkeys(numbers):
             if self.is_draining:
                 return
-            await self.invalidate_entity(repo_name, "pr", number, undiscovered_pr_only=True)
+            if not self.open_target_observations.contains("pr", number):
+                try:
+                    await self.invalidate_entity(repo_name, "pr", number, undiscovered_pr_only=True)
+                finally:
+                    # A post-insert failure must not strand a committed dirty row.
+                    if self._invalidation_wake_event is not None:
+                        self._invalidation_wake_event.set()
 
     async def _producer_loop(self, repo_name: str) -> None:
         """Run product dispatch and maintenance without awaiting specification review."""
@@ -5700,7 +5705,7 @@ class AutomationEngine:
                 action,
                 not_before,
                 urgent_admission,
-                undiscovered_pr_only=undiscovered_pr_only,
+                pr_already_observed=partial(self.open_target_observations.contains, "pr", number) if undiscovered_pr_only else None,
             )
         except Exception:
             self._record_dependency_invalidation_failure(dependency_job_target, handoff_scope, number, event_type, action, delivery_id, dependency_trigger_issue_refs)
@@ -9516,7 +9521,6 @@ class AutomationEngine:
                             if self.config.review_without_merge_pr_url:
                                 raise ValueError(f"Requested PR #{number} in {repo_name} is absent or unavailable (authenticated PR lookup returned HTTP 404)") from error
                             logger.info(f"PR #{number} no longer exists in {repo_name}")
-                            self.invalidations.observe_pr_registration(repo_name, number, "absent")
                             self.open_target_observations.observe(OpenTarget("pr", number), "absent")
                             # This strict 404 is authoritative terminal evidence.
                             # Commit retirement before returning absence to the
@@ -9546,7 +9550,6 @@ class AutomationEngine:
                 refreshed_merge = None
                 if propagate_errors:
                     state = str(pr_data.get("state") or "")
-                    self.invalidations.observe_pr_registration(repo_name, number, state)
                     self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), state)
                     if pr_data.get("state") == "closed" and pr.get("merged") is True:
                         approval_wait_key = self._approval_wait_key(repo_name, number, pr)
