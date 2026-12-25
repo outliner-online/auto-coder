@@ -1289,6 +1289,17 @@ also verifies that unavailable-route and base-fetch diagnostics reach the
 production `pr.strong-audit` DEFERRED event and mounted dashboard detail without
 merging or invoking CI repair.
 
+For #3473, fresh editable local Outliner reviews emit
+`local.review-test-preparation` through the execution trace. The stage
+records the exact head, invocation and tier, elapsed seconds, and either
+dependency reuse or a redacted failure reason. A completed stage records
+readiness and supplies zero test results. On failure the provider stays
+unlaunched and the existing nonpassing review path applies. PR Detail renders
+the stage through its existing execution-trace projection.
+Run `bash scripts/test.sh tests/test_review_test_workspace.py
+tests/test_editable_pr_review_flow.py` for the preparation stage outcomes,
+slot lifecycle and ordinary/Strong dispatch wiring.
+
 For #3451, `pr.strong-audit` remains DEFERRED on reuse of a saved
 INCONCLUSIVE. The reason identifies the wait and `latest_outcome` preserves
 the current diagnostic. For the legacy checkout interruption the reason

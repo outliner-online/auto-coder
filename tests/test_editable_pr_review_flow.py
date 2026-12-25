@@ -269,7 +269,9 @@ def no_source_publication(monkeypatch):
 
 
 @pytest.mark.parametrize("flow", ["defective"], indirect=True)
-def test_ordinary_reviewer_can_try_fix_and_report_original_failure(flow, no_source_publication):
+def test_ordinary_reviewer_can_try_fix_and_report_original_failure(flow, no_source_publication, monkeypatch):
+    runtime_binding = Mock(wraps=pr_processor.bind_review_test_workspace)
+    monkeypatch.setattr(pr_processor, "bind_review_test_workspace", runtime_binding)
     registry = ReviewerSessionRegistry()
     from tests import test_pr_adversarial_review_audit as audit
 
@@ -281,6 +283,7 @@ def test_ordinary_reviewer_can_try_fix_and_report_original_failure(flow, no_sour
 
     actions = flow.run()
 
+    runtime_binding.assert_called_once_with(REPO_NAME, "ordinary", editable=True)
     assert flow.head() == flow.initial_head, actions
     assert 'return "incorrect"' in _git(["show", f"{flow.head()}:sample.py"], flow.remote)
     assert flow.reviewer.calls == ["continue"]
@@ -411,7 +414,9 @@ def _pending_strong_inputs(flow):
 
 
 @pytest.mark.parametrize("flow", ["defective"], indirect=True)
-def test_strong_experiment_reports_original_defect_and_discards_fix(flow, no_source_publication):
+def test_strong_experiment_reports_original_defect_and_discards_fix(flow, no_source_publication, monkeypatch):
+    runtime_binding = Mock(wraps=pr_processor.bind_review_test_workspace)
+    monkeypatch.setattr(pr_processor, "bind_review_test_workspace", runtime_binding)
     inputs = _pending_strong_inputs(flow)
     before = _caller_snapshot(flow.repository)
     flow.reviewer.mutation = _edit_source
@@ -419,6 +424,7 @@ def test_strong_experiment_reports_original_defect_and_discards_fix(flow, no_sou
 
     accepted, reason = pr_processor._execute_pending_strong_audit(REPO_NAME, PR_NUMBER, inputs)
 
+    runtime_binding.assert_called_once_with(REPO_NAME, "strong")
     assert accepted, reason
     assert flow.head() == flow.initial_head
     snapshot = inputs.gate.state.snapshot(PR_NUMBER)
