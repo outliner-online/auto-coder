@@ -1334,7 +1334,7 @@ def test_controller_publication_ordinary_review_ingress(published, monkeypatch, 
         assert reads == []
         assert any(event.stage_id == "pr.origin-validation" and event.outcome == "deferred" for event in f.events)
 
-    # Exercise the production merge entry up to its first post-origin read.
+    # Exercise the merge entry independently of the scoped review above.
     f.config.review_without_merge_pr_url = None
     f.native.token = None
     preflight_reads = []
@@ -1355,6 +1355,14 @@ def test_controller_publication_ordinary_review_ingress(published, monkeypatch, 
     monkeypatch.setattr("auto_coder.merge_operation_adapter.attempt_approval", forbidden)
     monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", stop_before_effects)
     native_reads = f.native.native_reads
+    if fault == "none":
+        assert f.config.AUTO_MERGE is False
+        assert pr_processor._merge_pr("owner/repo", 6270, {}, f.config, github_client=f.native, expected_head_sha=sha) is False
+        assert f.native.native_reads == native_reads
+        assert preflight_reads == allowance_reads == effects == []
+
+    # Only a merge-enabled invocation reaches publication preflight.
+    f.config.AUTO_MERGE = True
     assert pr_processor._merge_pr("owner/repo", 6270, {}, f.config, github_client=f.native, expected_head_sha=sha) is False
     if fault in {"none", "moved-head"}:
         assert f.native.native_reads > native_reads
