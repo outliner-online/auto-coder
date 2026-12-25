@@ -1903,6 +1903,15 @@ work remains on that same worker trace. The native comparison token and
 saved watchdog are internal eligibility checks. Neither emits a provider
 attempt or supplies a new dashboard outcome.
 
+Periodic registration of missed product PRs (#3477) feeds the existing
+`durable-invalidation-worker` processing origin. The listing provides PR
+numbers only. Advisory open-target rows gain titles and state from the worker's
+strict PR reads, using the same status projection as webhook-discovered PRs.
+The listing emits no independent worker outcome or provider attempt.
+`tests/test_periodic_pr_discovery.py` exercises the production maintenance loop,
+webhook intake, durable queue, strict refresh, and recorded open-target
+observation and counts one ordinary worker dispatch.
+
 Terminal PR CI-watch retirement is observability-neutral: it changes the durable
 producer's eligibility for future periodic invalidations, not a processing
 origin, trace outcome, provider route, or structured event schema. The worker's

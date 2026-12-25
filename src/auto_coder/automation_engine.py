@@ -274,6 +274,7 @@ def _reconciliation_request_error(error: BaseException) -> GitHubRequestError | 
 
 LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS = 60 * 60
 MAINTENANCE_INTERVAL_SECONDS = 60
+OPEN_PR_DISCOVERY_INTERVAL_SECONDS = 60 * 60
 CAPACITY_STATE_CHECK_INTERVAL_SECONDS = 1
 REFILL_RETRY_INTERVAL_SECONDS = 60
 INVALID_REQUIREMENT_CONTRACT_MARKER_PREFIX = "auto-coder-invalid-requirement-contract"
@@ -3784,6 +3785,28 @@ class AutomationEngine:
                 return
             await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
 
+    async def _discover_unregistered_pull_requests(self, repo_name: str) -> None:
+        """Use the listing only to discover identities for the strict PR worker."""
+        pulls = await self._run_local_critical(
+            "periodic open PR discovery",
+            self.github.get_open_pull_requests_strict,
+            repo_name,
+            skip_unentered_on_drain=True,
+        )
+        if self.is_draining:
+            return
+        numbers = []
+        for pr in pulls:
+            number = pr.get("number")
+            if type(number) is not int or number <= 0:
+                raise ValueError("GitHub open PR listing contained an invalid PR number")
+            numbers.append(number)
+        unregistered = await asyncio.to_thread(self.invalidations.unregistered_pull_requests, repo_name, numbers)
+        for number in unregistered:
+            if self.is_draining:
+                return
+            await self.invalidate_entity(repo_name, "pr", number, undiscovered_pr_only=True)
+
     async def _producer_loop(self, repo_name: str) -> None:
         """Run product dispatch and maintenance without awaiting specification review."""
         logger.info("Producer started")
@@ -3795,6 +3818,7 @@ class AutomationEngine:
             get_health_monitor().record_event("producer_startup", "closed item handled on startup", repo_name)
 
         iteration = 0
+        next_pr_discovery = time.monotonic() + OPEN_PR_DISCOVERY_INTERVAL_SECONDS
         while not self.is_draining:
             try:
                 iteration += 1
@@ -3817,6 +3841,15 @@ class AutomationEngine:
                     if self.is_draining:
                         return
 
+                if self.startup_reconciled and time.monotonic() >= next_pr_discovery:
+                    try:
+                        await self._discover_unregistered_pull_requests(repo_name)
+                    except Exception as exc:
+                        logger.warning("Periodic open PR discovery for {} awaits retry: {}", repo_name, type(exc).__name__)
+                    next_pr_discovery = time.monotonic() + OPEN_PR_DISCOVERY_INTERVAL_SECONDS
+                    if self.is_draining:
+                        return
+
                 heartbeat("producer:check-updates", f"iteration {iteration}")
                 # Terminal settlement may recover product no-change verification.
                 # Keep that product work out of specification progression.
@@ -3831,9 +3864,6 @@ class AutomationEngine:
                     )
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
-                if self.is_draining:
-                    return
-
                 if self.is_draining:
                     return
 
@@ -5635,6 +5665,8 @@ class AutomationEngine:
         urgent_admission: bool = False,
         issue_snapshot: Optional[dict[str, object]] = None,
         dependency_trigger_issue_refs: Optional[Sequence[int]] = None,
+        *,
+        undiscovered_pr_only: bool = False,
     ) -> bool:
         """Durably mark an entity dirty and arrange an authoritative reevaluation.
 
@@ -5668,11 +5700,14 @@ class AutomationEngine:
                 action,
                 not_before,
                 urgent_admission,
+                undiscovered_pr_only=undiscovered_pr_only,
             )
         except Exception:
             self._record_dependency_invalidation_failure(dependency_job_target, handoff_scope, number, event_type, action, delivery_id, dependency_trigger_issue_refs)
             raise
         accepted = transition.accepted
+        if undiscovered_pr_only and not accepted:
+            return False
         if dependency_job_target is not None:
             self._record_dependency_intake(dependency_job_target, transition, event_type, action, delivery_id, dependency_trigger_issue_refs)
         if handoff_scope is not None:
@@ -9481,6 +9516,7 @@ class AutomationEngine:
                             if self.config.review_without_merge_pr_url:
                                 raise ValueError(f"Requested PR #{number} in {repo_name} is absent or unavailable (authenticated PR lookup returned HTTP 404)") from error
                             logger.info(f"PR #{number} no longer exists in {repo_name}")
+                            self.invalidations.observe_pr_registration(repo_name, number, "absent")
                             self.open_target_observations.observe(OpenTarget("pr", number), "absent")
                             # This strict 404 is authoritative terminal evidence.
                             # Commit retirement before returning absence to the
@@ -9509,7 +9545,9 @@ class AutomationEngine:
                 approval_wait_key = None
                 refreshed_merge = None
                 if propagate_errors:
-                    self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), str(pr_data.get("state") or ""))
+                    state = str(pr_data.get("state") or "")
+                    self.invalidations.observe_pr_registration(repo_name, number, state)
+                    self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), state)
                     if pr_data.get("state") == "closed" and pr.get("merged") is True:
                         approval_wait_key = self._approval_wait_key(repo_name, number, pr)
                     already_pending = self.invalidations.observe_product_refresh(repo_name, number, approval_wait_key)
