@@ -279,6 +279,12 @@ native closure readback or an eligible ordinary independent review. These use
 `scoped-local-closure-readback` and `scoped-local-reconciliation` in the existing
 stage details.
 
+If the scoped read reconfirms the exact adopted contract and all authenticated
+reviewer roots after an unavailable ordinary eligibility lookup, the worker
+uses the existing `scoped-local-reconciliation` attempt event. If the read
+cannot establish that authority, the existing reconciliation wait detail
+records the blocker before any new repair or review.
+
 Accepted-finding adjudication of a shared historical review root uses Strong
 source aliases, and historical roots with the declared oracle-gap fields retain
 the test-oracle category. The dashboard continues to display the existing

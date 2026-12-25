@@ -593,10 +593,35 @@ def test_same_commit_actionable_validation_routes_to_local_repair_even_with_forc
 
 @pytest.mark.parametrize(
     "scenario",
-    ["same", "exact-legacy", "new-feedback", "still-valid", "new-head", "new-base", "new-contract", "revised-root", "ordinary-reconciliation", "ordinary-root", "ordinary-stale-root", "ordinary-no-authority", "root-growth", "stale-review-input", "unmanaged-contract", "compound", "uncertain"],
+    [
+        "same",
+        "exact-legacy",
+        "incident-oracle-unavailable",
+        "incident-app-mismatch",
+        "incident-app-match",
+        "incident-scope-settles",
+        "incident-scope-changed",
+        "incident-scope-unavailable",
+        "incident-human-root",
+        "new-feedback",
+        "still-valid",
+        "new-head",
+        "new-base",
+        "new-contract",
+        "revised-root",
+        "ordinary-reconciliation",
+        "ordinary-root",
+        "ordinary-stale-root",
+        "ordinary-no-authority",
+        "root-growth",
+        "stale-review-input",
+        "unmanaged-contract",
+        "compound",
+        "uncertain",
+    ],
 )
 def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_custom_subprocess_mock, scenario):
-    """Replay #3459 through the ordinary entry with real Git and SQLite state."""
+    """Replay #3459 and #3471 through the ordinary entry and durable state."""
     import socket
     from types import SimpleNamespace
 
@@ -620,11 +645,19 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
     repository, baseline = _repository(tmp_path)
     (repository / "tracked.txt").write_text("corrective change\n")
     _git(repository, "commit", "-am", "correct original findings")
-    head = "93d944fee352d31e8195be643e544ef20d0fa571" if scenario == "exact-legacy" else _git(repository, "rev-parse", "HEAD")
+    incident = scenario.startswith("incident-")
+    seeded = incident or scenario == "exact-legacy"
+    prior_head = "cecdfea14ba23baf83bdf0e35b97c4f69e2a0300" if incident else baseline
+    settles = scenario == "incident-scope-settles"
+    recovery = incident and scenario not in {"incident-app-match", "incident-app-mismatch"}
+    if incident and not settles:
+        head = "1e82331d24c149456a0a3eb8cc9e690f72487f97"
+    else:
+        head = "93d944fee352d31e8195be643e544ef20d0fa571" if seeded and not settles else _git(repository, "rev-parse", "HEAD")
     monkeypatch.chdir(repository)
     repo, number = "outliner-online/outliner", 6276
     ns = ("https://api.github.com", repo, number)
-    reviewer = "auto-coder-reviewer[bot]"
+    reviewer = "outliner-online-reviewer[bot]" if incident else "auto-coder-reviewer[bot]"
     body = "<!-- auto-coder:local-llm -->"
     pr_data = {"number": number, "state": "open", "body": body, "labels": [], "head": {"ref": "repair", "sha": head}, "base": {"ref": "main", "sha": "aecd26701445a3bc7d2c31a246db1b5461846cab"}}
     roots = [ReviewThread(id=f"target-{i}", is_resolved=False, comments=[ReviewThreadComment(database_id=i, author_login=reviewer, body=f"### Auto-Coder material test-oracle gap\nOriginal test-oracle gap {i}")]) for i in (1, 2, 3)]
@@ -636,6 +669,12 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
             if scenario == "ordinary-root":
                 root.comments.append(ReviewThreadComment(database_id=100 + root.comments[0].database_id, author_login="human-reviewer", author_id=29, body="The failing path is toolbar keyboard activation."))
         monkeypatch.setattr(worker, "_resolve_eligible_review_thread_ids", lambda *_: {30} if scenario == "ordinary-no-authority" else {29})
+    if incident:
+        native_ids = ("PRRT_kwDOOtx83s7Imp4g", "PRRT_kwDOOtx83s7Imp4m", "PRRT_kwDOOtx83s7Imp4s")
+        for root, thread_id, comment_id in zip(roots, native_ids, (5046666676, 5046666684, 5046666694), strict=True):
+            root.id = thread_id
+            root.comments[0].database_id = comment_id
+            root.comments[0].author_id = 357604298
     ids = tuple(_review_feedback_identity(f"{repo}#{number}:local:", thread, 0) for thread in roots)
     block_ledger = CanonicalPRBlockerLedger()
     canonical = block_ledger.initialize_namespace(*ns)
@@ -649,9 +688,9 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
                 BlockerAdmissionPayload(category="TEST_ORACLE", authoritative_boundary="tracked.txt", aliases=(BlockerAlias("github_root_comment", str(root.comments[0].database_id)),)),
             )
         assert actual == f"blk_{blocker_id}"
-    request = LocalReviewRepairRequest(repo, number, repo, "repair", baseline, ids, "original correction")
+    request = LocalReviewRepairRequest(repo, number, repo, "repair", prior_head, ids, "original correction")
     ledger = RepairAllowanceLedger()
-    with patch("auto_coder.durable_repair_allowance.uuid.uuid4", return_value=SimpleNamespace(hex="e8db84e21d2d")):
+    with patch("auto_coder.durable_repair_allowance.uuid.uuid4", return_value=SimpleNamespace(hex="8aa83608db3d" if incident else "e8db84e21d2d")):
         authority, reason = admit_local_repair_allowance(request, ledger)
     assert authority, reason
     repairs = LocalReviewRepairStore(local_review_repair_db_path(repo))
@@ -672,7 +711,9 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
         summary="Verification limited to 3 pending local correction target(s): 3 disposition(s) returned, 0 target(s) NOT verified. No full PR validation was performed.",
         thread_dispositions=[ReviewThreadDisposition(**item) for item in dispositions],
     )
-    native_review = {"id": 6498473189, "state": "COMMENTED", "body": format_adversarial_review_summary(report, head), "user": {"login": reviewer}, "commit_id": head}
+    native_review = {"id": 6500579564 if incident else 6498473189, "state": "COMMENTED", "body": format_adversarial_review_summary(report, head), "user": {"login": reviewer}, "commit_id": head}
+    if incident:
+        native_review["user"] = {"login": reviewer, "id": 357604298}
 
     native_reviews = [native_review]
 
@@ -698,8 +739,60 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
     config.ENABLE_ADVERSARIAL_VALIDATION = True
     monkeypatch.setattr(worker, "check_github_actions_and_exit_if_in_progress", lambda *a, **kw: True)
     monkeypatch.setattr(worker, "_get_mergeable_state", lambda *a, **kw: {"mergeable": True, "merge_state_status": "clean"})
-    monkeypatch.setattr(worker, "_check_github_actions_status", authoritative_ci_status(success=True, ids=[1]))
+    monkeypatch.setattr(worker, "_check_github_actions_status", authoritative_ci_status(success=True, ids=[51626005435] if incident else [1]))
     monkeypatch.setattr(worker, "resolve_reviewer_app_identity", lambda *_: ReviewerAppIdentity(reviewer, 7))
+    if incident:
+        from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
+        from auto_coder.adversarial_validator import format_adversarial_validation_comment
+        from auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+
+        with monkeypatch.context() as setup:
+            specs = ReviewSpecifications(setup, tmp_path)
+            specs.adopt(repo, number, 6222, "## Requirements\nREQ-001: Exercise the original regression boundaries.")
+            contract = specs.resolve(client, repo, pr_data=pr_data).managed_contract
+        assert contract is not None
+        observe_admission = False
+        refuse_next_contract_read = False
+
+        def resolve_product(_self, repository, pr_number, **kwargs):
+            nonlocal refuse_next_contract_read
+            assert (repository, pr_number) == (repo, number)
+            if refuse_next_contract_read:
+                refuse_next_contract_read = False
+                raise ManagedContractUnavailable("Fixture adopted role unavailable during scoped readback")
+            if observe_admission and recovery and any(not root.is_resolved for root in roots):
+                refuse_next_contract_read = scenario == "incident-scope-unavailable"
+                raise ManagedContractUnavailable("Fixture adoption read unavailable at ordinary eligibility")
+            return contract
+
+        monkeypatch.setattr(ManagedImplementationContracts, "resolve_pr", resolve_product)
+        eligibility = worker._get_adversarial_validation_eligibility
+        eligibility_reads = []
+
+        def observe_eligibility(*args):
+            nonlocal observe_admission
+            observe_admission = True
+            try:
+                observed = eligibility(*args)
+                eligibility_reads.append(observed)
+                return observed
+            finally:
+                observe_admission = False
+
+        monkeypatch.setattr(worker, "_get_adversarial_validation_eligibility", observe_eligibility)
+        configured_login = "different-reviewer[bot]" if scenario == "incident-app-mismatch" else reviewer
+        monkeypatch.setattr(worker, "resolve_reviewer_app_identity", lambda *_: ReviewerAppIdentity(configured_login, 7))
+        monkeypatch.setattr(worker, "_resolve_eligible_review_thread_ids", lambda *_: set())
+        codex_gate = MagicMock(return_value=worker.CodexReviewState(present=not settles, completed=False))
+        monkeypatch.setattr(worker, "_get_codex_review_state", codex_gate)
+        attempts = AdversarialValidationAttemptRepository(repo)
+        prior = attempts.start(number, prior_head)
+        attempts.finish(prior.attempt_id, "NEEDS_TESTS")
+        attempts.mark_published(prior.attempt_id)
+        result = AdversarialValidationResult(result="NEEDS_TESTS", summary="Missing regression coverage", attempt_id=prior.attempt_id, attempt_sequence=prior.sequence)
+        native_reviews.insert(0, {"id": 6496766506, "state": "CHANGES_REQUESTED", "body": format_adversarial_validation_comment(result, prior_head), "user": {"login": reviewer, "id": 357604298}, "commit_id": prior_head})
+        config.MAX_ADVERSARIAL_VALIDATIONS = None
+        config.MAX_ADVERSARIAL_REVIEWS = None
     if scenario == "new-contract":
         specs = ReviewSpecifications(monkeypatch, tmp_path)
         specs.adopt(repo, number, 8, "## Requirements\nREQ-001: Preserve the old boundary.")
@@ -809,6 +902,57 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
             return ReviewPublicationResult(reason="isolated no-send observer", definitely_not_sent=True, policy_refusal=True)
 
         monkeypatch.setattr(worker, "publish_adversarial_review", observe_publication)
+    elif settles:
+        from auto_coder.adversarial_validator import AdversarialValidationContext, validation_input_identity
+        from auto_coder.github_app_reviewer import ReviewPublicationResult
+        from auto_coder.specification_product_verification import ProductVerificationService
+
+        effects = []
+
+        def reply(repository, pr_number, root_id, body):
+            assert (repository, pr_number) == (repo, number)
+            root = next(root for root in roots if root.comments[0].database_id == root_id)
+            effects.append(("reply", root.id))
+            root.comments.append(ReviewThreadComment(database_id=root_id + 1000, author_login="auto-coder-bot", author_id=20, body=body, in_reply_to_id=root_id))
+
+        def update(repository, comment_id, body):
+            assert repository == repo
+            root = next(root for root in roots if root.comments[-1].database_id == comment_id)
+            effects.append(("update", root.id))
+            root.comments[-1].body = body
+
+        def resolve(thread_id):
+            effects.append(("resolve", thread_id))
+            next(root for root in roots if root.id == thread_id).is_resolved = True
+
+        client.reply_to_review_thread = reply
+        client.update_review_thread_comment = update
+        client.resolve_review_thread = resolve
+        context = AdversarialValidationContext(adopted_specification_id=contract.adoption.adoption_id, product_head_sha=head, product_base_sha=pr_data["base"]["sha"])
+
+        def review(*args, **kwargs):
+            claimed = kwargs["claimed_review_threads"]
+            assert [thread.thread_id for thread in claimed] == [root.id for root in roots]
+            ordinary_calls.append(kwargs["followup"].attempt_id)
+            return AdversarialValidationResult(
+                result="INCONCLUSIVE",
+                summary="Independent checks verified these roots. Full review remains inconclusive.",
+                review_input_context_identity=validation_input_identity(context),
+                thread_dispositions=[ReviewThreadDisposition(**(_disposition(thread.thread_id, "ADDRESSED") | {"evidence": "tests/toolbar.spec.ts exercises the original regression boundary in tracked.txt"}), discussion_evidence_digest=thread.discussion_evidence_digest) for thread in claimed],
+            )
+
+        def publish(_repo, _number, _head, result, **kwargs):
+            assert result.result == "INCONCLUSIVE"
+            publication_statuses.append(result.result)
+            native_reviews.append({"id": 6500579565, "state": "COMMENTED", "body": format_adversarial_validation_comment(result, head), "user": {"login": reviewer}, "commit_id": head})
+            return ReviewPublicationResult(success=True, event="COMMENT")
+
+        monkeypatch.setattr(worker, "build_adversarial_validation_context", lambda *a, **kw: context)
+        monkeypatch.setattr(ProductVerificationService, "record_pr", lambda *a, **kw: SimpleNamespace(status="inconclusive"))
+        monkeypatch.setattr(ProductVerificationService, "ordinary_verdict", lambda *a, **kw: next(iter(publication_statuses), None))
+        monkeypatch.setattr(worker, "_observe_codex_cloud_remediation_activity", lambda *a, **kw: None)
+        monkeypatch.setattr(worker, "run_adversarial_validation", review)
+        monkeypatch.setattr(worker, "publish_adversarial_review", publish)
     else:
         monkeypatch.setattr(worker, "run_adversarial_validation", forbidden)
     monkeypatch.setattr("auto_coder.pr_correction_job.build_captured_executor", forbidden)
@@ -817,11 +961,23 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
     collector = get_trace_collector()
     with patch("auto_coder.local_review_validation.run_llm_prompt", return_value=json.dumps({"thread_dispositions": dispositions})) as scoped:
         verifications = LocalRepairVerificationStore(local_review_repair_db_path(repo).with_name("local_review_verifications.sqlite3"))
-        if scenario == "exact-legacy":
-            # Seed the incident's already-published and settled pre-upgrade state.
-            # The actual Outliner Git objects are unnecessary for replay admission.
+        if seeded:
+            # Seed the published checkpoint and allowance using fixture contract
+            # bytes and discussion. The worker stops before checkout and review.
             assert verifications.claim(authority.generation_id, head)
-            verifications.complete(authority.generation_id, head, report)
+            if incident:
+                from auto_coder.review_thread_validation import substantive_discussion_digest
+
+                targets = [ClaimedReviewThread(thread_id=root.id, root_comment_database_id=root.comments[0].database_id, original_finding=root.comments[0].body, discussion_evidence_digest=substantive_discussion_digest(root, "")) for root in roots]
+                bindings = worker._scoped_local_bindings(client, repo, pr_data, targets)
+                assert set(bindings) == set(ids)
+                for binding in bindings.values():
+                    assert binding.base_sha == pr_data["base"]["sha"]
+                    assert binding.adoption == contract.adoption.adoption_id
+                    assert len(binding.canonical_scope) == 1
+                verifications.complete(authority.generation_id, head, report, base_sha=pr_data["base"]["sha"], bindings=bindings)
+            else:
+                verifications.complete(authority.generation_id, head, report)
             assert verifications.mark_published(authority.generation_id, head, verifications.get(authority.generation_id, head).response)
             generation = ledger.get_snapshot(*ns).get_generation(authority.generation_id)
             assert generation and generation.completion_seq is not None
@@ -831,7 +987,7 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
             with collector.start_execution(repo, "pr", number, origin="worker"):
                 first = worker._handle_pr_merge(client, repo, pr_data, config, {})
             assert scoped.call_count == 1
-        if scenario not in {"uncertain", "exact-legacy", "ordinary-root", "ordinary-stale-root", "ordinary-no-authority"}:
+        if not seeded and scenario not in {"uncertain", "ordinary-root", "ordinary-stale-root", "ordinary-no-authority"}:
             assert any("0 confirmed, 3 unfinished" in action for action in first), first
             events = [event for event in collector.get_snapshot(repository=repo, item_type="pr", item_number=number).events if event.stage_id == "pr.review-thread-closure"]
             assert events[-1].facts["confirmed_count"] == 0
@@ -879,6 +1035,10 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
             assert LocalJobStore().discover_unsettled() == ()
             issue = replace(issue, body=issue.body.replace("original user behavior", "new user behavior"))
             expected = ids
+        if scenario == "incident-scope-changed":
+            roots[0].comments[0].body += "\nNew substantive evidence."
+        if scenario == "incident-human-root":
+            roots.append(ReviewThread(id="unrelated-human", is_resolved=False, comments=[ReviewThreadComment(database_id=5, author_login="human", author_id=71, body="Independent human finding.")]))
         before = ledger.get_snapshot(*ns)
         if scenario == "uncertain":
             assert before.get_outstanding_generation().lifecycle_state == GenerationLifecycleState.INDETERMINATE
@@ -913,6 +1073,49 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
                     assert "outstanding thread closure" in status.target_reason
                     events = [event for event in collector.get_snapshot(repository=repo, item_type="pr", item_number=number).events if event.stage_id == "pr.repair-delegation"]
                     assert events[-1].facts["local_phase"] == "verified_scope"
+        if settles:
+            from auto_coder.canonical_pr_blocker_ledger import BlockerDisposition
+            from auto_coder.review_thread_closure_receipt import observe_closure_receipt
+
+            assert len(ordinary_calls) == 1, replay
+            assert publication_statuses == ["INCONCLUSIVE"], replay
+            settled_snapshot = block_ledger.get_snapshot(*ns)
+            for root, blocker_id in zip(roots, blocker_ids, strict=True):
+                assert settled_snapshot.get_blocker(f"blk_{blocker_id}").disposition is BlockerDisposition.VERIFIED_CORRECTION
+                assert [effect for effect, thread_id in effects if thread_id == root.id] == ["reply", "resolve", "update"], [event.facts for event in collector.get_snapshot(repository=repo, item_type="pr", item_number=number).events if event.stage_id == "pr.review-thread-closure"]
+                observed = observe_closure_receipt(client, repo, number, root.id, root.comments[0].database_id)
+                assert observed.thread.is_resolved and observed.receipt.phase == "RESOLVED"
+                assert observed.receipt.validated_head_sha == head
+        elif incident:
+            assert attempts.latest_sequence(number, head) == 0
+            assert all(not root.is_resolved for root in roots)
+            assert block_ledger.get_snapshot(*ns) == canonical
+            events = collector.get_snapshot(repository=repo, item_type="pr", item_number=number).events
+            readbacks = [event for event in events if (event.facts or {}).get("effect") == "scoped-local-closure-readback"]
+            expected_wait = [
+                "All GitHub Actions checks passed for PR #6276",
+                "Skipping merge for PR #6276 due to unresolved review threads",
+                "Prior scoped correction for PR #6276 requires reconciliation at the current target. Independent review and any outstanding thread closure still apply. Canonical closure requires separate authority.",
+            ]
+            if scenario == "incident-oracle-unavailable":
+                assert len(eligibility_reads) == 2 and all(item.lookup_error for item in eligibility_reads)
+                assert list(replay) == [expected_wait[0], "PR #6276 has 3 claimed-addressed review thread(s) pending independent validation", "Waiting for Codex GitHub review to complete for PR #6276; adversarial validation not started"]
+                assert codex_gate.call_count == 2
+            elif recovery:
+                assert len(eligibility_reads) == 2 and all(item.lookup_error for item in eligibility_reads)
+                reason = "Fixture adopted role unavailable during scoped readback" if scenario == "incident-scope-unavailable" else "Ordinary eligibility could not be recovered"
+                assert any(reason in action for action in replay)
+                codex_gate.assert_not_called()
+            elif scenario == "incident-app-mismatch":
+                assert len(eligibility_reads) == 2 and all(item.issue_numbers == (6222,) for item in eligibility_reads)
+                assert list(replay) == expected_wait + ["Independent ordinary-root review requires canonical scope and a configured reviewer identity for each remaining thread"]
+                codex_gate.assert_not_called()
+            else:
+                assert len(eligibility_reads) == 4 and all(item.issue_numbers == (6222,) for item in eligibility_reads)
+                assert list(replay) == [expected_wait[0], "PR #6276 has 3 claimed-addressed review thread(s) pending independent validation", "Waiting for Codex GitHub review to complete for PR #6276; adversarial validation not started"]
+                assert codex_gate.call_count == 2
+            expected_readbacks = [] if scenario != "incident-app-mismatch" else [[{"thread_id": root.id, "native_resolved": False, "receipt_observed": False} for root in roots]]
+            assert [event.facts["observations"] for event in readbacks] == expected_readbacks
         if scenario in {"same", "exact-legacy"}:
             events = [event for event in collector.get_snapshot(repository=repo, item_type="pr", item_number=number).events if (event.facts or {}).get("effect") == "scoped-local-closure-readback"]
             assert len(events) == 1
@@ -1007,4 +1210,4 @@ def test_ordinary_repair_after_scoped_verification(tmp_path, monkeypatch, _use_c
             assert block_ledger.get_snapshot(*ns) == canonical
             if scenario == "ordinary-no-authority":
                 assert any("requires canonical scope and a configured reviewer identity" in action for action in replay), replay
-        assert scoped.call_count == (0 if scenario in {"uncertain", "exact-legacy"} else 1)
+        assert scoped.call_count == (0 if seeded or scenario == "uncertain" else 1)
