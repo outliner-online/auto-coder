@@ -11,6 +11,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -244,6 +245,40 @@ def test_explicit_origin_loaded_burst_recovers_surplus_wait(scenario):
     ]
     assert inputs.gate.state.snapshot(101) == unrelated
     assert allowances.get_snapshot("https://api.github.com", "owner/repo", 100) == ledger_before
+
+
+def test_no_auto_merge_records_required_strong_review(scenario, monkeypatch):
+    from auto_coder.accepted_finding_bridge import RootObservation
+    from auto_coder.github_app_reviewer import GitHubAppReviewer
+
+    s = scenario
+    s.configure("burst")
+    (s.root / ".auto-coder" / "config.toml").write_text('[github-app-auto-coder-reviewer]\napp_id = "1"\n')
+    publications = []
+
+    def publish(_reviewer, repository, number, head, body, authorize, **kwargs):
+        assert authorize()
+        publications.append((repository, number, head, body))
+        return ReviewPublicationResult(True, "COMMENT", "")
+
+    monkeypatch.setattr(GitHubAppReviewer, "publish_exact_pr_review", publish)
+    monkeypatch.setattr(GitHubAppReviewer, "observe_authenticated_review_roots", lambda *_args: RootObservation(complete=True))
+    merge = Mock(side_effect=AssertionError("must not enter merge"))
+    monkeypatch.setattr("auto_coder.pr_processor._merge_pr", merge)
+    engine = s.engine()
+    engine.config.AUTO_MERGE = False
+    result = s.explicit(engine)
+
+    assert result["target_outcome"] == "deferred", result
+    assert len(s.native_reviews) == len(s.reviews) == len(publications) == 1, result
+    assert s.reviews[0].mode == "STRONG_AUDIT"
+    assert publications[0][:3] == ("owner/repo", 100, s.head)
+    snapshot = s.snapshot()
+    assert snapshot.ordinary_pass_head_sha == s.head
+    assert snapshot.completion is not None
+    assert snapshot.accepted_strong_round.verdict == "PASS"
+    assert any("AUTO_MERGE=False" in action for action in result["target_actions"])
+    merge.assert_not_called()
 
 
 def test_automatic_pending_dispatch_rechecks_unchanged_usage_before_reset(scenario):

@@ -8,7 +8,7 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from auto_coder.adversarial_validator import AdversarialValidationResult, RequirementCoverageEntry, build_adversarial_validation_context, validation_input_identity
+from auto_coder.adversarial_validator import AdversarialValidationResult, RequirementCoverageEntry, build_adversarial_validation_context, format_adversarial_validation_comment, validation_input_identity
 from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cli_commands_main import process_issues
@@ -22,6 +22,7 @@ REPO = "owner/repo"
 NUMBER = 78
 URL = f"https://github.com/{REPO}/pull/{NUMBER}"
 HEAD = "a" * 40
+INCIDENT = ("outliner-online/outliner", 6289, "8cd157a931065c1a841bf326e64ea0f2363718b4")
 
 
 @pytest.mark.parametrize(
@@ -69,15 +70,16 @@ def test_force_rejected_before_root_lock_override(args):
 def cli_review(tmp_path, monkeypatch, mock_github_client, request):
     """Keep production CLI, candidate lookup/ownership and PR coordinator joined."""
     github = mock_github_client
-    repository = getattr(request, "param", REPO)
-    url = f"https://github.com/{repository}/pull/{NUMBER}"
+    target = getattr(request, "param", REPO)
+    repository, number, head = target if isinstance(target, tuple) else (target, NUMBER, HEAD)
+    url = f"https://github.com/{repository}/pull/{number}"
     data = {
-        "number": NUMBER,
+        "number": number,
         "state": "open",
         "title": "Controlled PR",
         "body": "Fixes #42\n<!-- auto-coder:local-llm -->",
         "labels": [],
-        "head": {"ref": "feature", "sha": HEAD, "repo": {"full_name": repository, "id": 3}},
+        "head": {"ref": "feature", "sha": head, "repo": {"full_name": repository, "id": 3}},
         "base": {"ref": "main", "sha": "b" * 40},
         "user": {"login": "maintainer"},
         "mergeable": True,
@@ -92,7 +94,7 @@ def cli_review(tmp_path, monkeypatch, mock_github_client, request):
     github.get_pr_changed_files.return_value = ["a.py"]
     github.get_pr_changed_file_count.return_value = 1
     specifications = ReviewSpecifications(monkeypatch, tmp_path)
-    specifications.adopt(repository, NUMBER, 42, "## Requirements\nREQ-001: Preserve the controlled behavior.")
+    specifications.adopt(repository, number, 42, "## Requirements\nREQ-001: Preserve the controlled behavior.")
     llm = MagicMock()
     llm.get_ordinary_priority_groups.return_value = [["codex"]]
     llm.resolve_backend_type.return_value = "codex"
@@ -134,7 +136,7 @@ def cli_review(tmp_path, monkeypatch, mock_github_client, request):
         completion = substitute("auto_coder.cli_commands_main.print_completion_message")
         for name in ("auto_coder.label_manager.LabelManager", "auto_coder.pr_processor.LabelManager"):
             label = substitute(name)
-            label.return_value.__enter__.return_value = True
+            label.return_value.__enter__.return_value = label.return_value
         substitute("auto_coder.pr_processor._close_empty_pr", return_value=SimpleNamespace(closed=False))
         substitute("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None)
         substitute("auto_coder.pr_processor.retry_pending_stale_review_thread_rollbacks", return_value=[])
@@ -144,11 +146,11 @@ def cli_review(tmp_path, monkeypatch, mock_github_client, request):
         threads = substitute("auto_coder.pr_processor._get_claimed_review_thread_state", return_value=ClaimedReviewThreadGateState())
         runner = substitute("auto_coder.pr_processor.run_adversarial_validation", side_effect=review)
         publisher = substitute("auto_coder.pr_processor.publish_adversarial_review", return_value=ReviewPublicationResult(True, "APPROVE", ""))
-        substitute("auto_coder.pr_processor.isolated_pr_head_worktree", side_effect=lambda *_args, **_kwargs: _simulated_pr_review_worktree(tmp_path / "review", HEAD))
+        substitute("auto_coder.pr_processor.isolated_pr_head_worktree", side_effect=lambda *_args, **_kwargs: _simulated_pr_review_worktree(tmp_path / "review", head))
         merge = substitute("auto_coder.pr_processor._merge_pr", side_effect=AssertionError("must not merge"))
 
-        def invoke(enabled=True, recovery=None, result_file=None, recovery_receipt=None):
-            args = ["--repo", repository, "--only", url, "--no-auto-merge"]
+        def invoke(enabled=True, recovery=None, result_file=None, recovery_receipt=None, *, auto_merge=False, force=False):
+            args = ["--repo", repository, "--only", url, "--auto-merge" if auto_merge else "--no-auto-merge"]
             if enabled:
                 args.append("--review-without-merge")
             if recovery:
@@ -157,7 +159,17 @@ def cli_review(tmp_path, monkeypatch, mock_github_client, request):
                 args.extend(["--review-recovery-receipt", str(recovery_receipt)])
             if result_file:
                 args.extend(["--result-file", str(result_file)])
-            invocation = CliRunner().invoke(process_issues, args)
+            if force:
+                from auto_coder.cli import main
+
+                with (
+                    patch("auto_coder.auth_utils.verify_github_access", return_value=True),
+                    patch("auto_coder.cli.record_startup_options"),
+                    patch("auto_coder.cli.check_for_updates_and_restart"),
+                ):
+                    invocation = CliRunner().invoke(main, ["--force", "process-issues", *args, "--no-auto-merge-dependabot-prs", "--disable-webhook"])
+            else:
+                invocation = CliRunner().invoke(process_issues, args)
             assert invocation.exit_code == 0, (invocation.output, invocation.exception)
             summary = completion.call_args.args[1]
             return summary
@@ -178,13 +190,85 @@ def test_cli_pass_reviews_exact_target_and_never_merges(cli_review):
     assert {call.args[:2] for call in state.github.get_pull_request_metadata_strict.call_args_list} == {(REPO, NUMBER)}
 
 
-def test_ordinary_no_auto_merge_retains_early_exit(cli_review):
+@pytest.mark.parametrize("cli_review", [INCIDENT], indirect=True)
+@pytest.mark.parametrize("retained_inconclusive", [False, True])
+def test_no_auto_merge_incident_runs_exact_head_review(cli_review, monkeypatch, retained_inconclusive):
+    from collections import Counter
+
+    from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
+    from auto_coder.util.github_action import _check_github_actions_status
+
+    repository, number, head = INCIDENT
     state = cli_review
-    summary = state.invoke(False)
-    assert summary["Status"] == "Deferred"
-    assert any("AUTO_MERGE=False" in action for action in summary["Actions Taken"])
-    state.runner.assert_not_called()
+    check_runs = [{"id": index, "app": {"id": 1}, "head_sha": head, "name": f"CI {index}", "status": "completed", "conclusion": "success" if index <= 72 else "skipped"} for index in range(1, 75)]
+    api = SimpleNamespace(
+        checks=SimpleNamespace(list_for_ref=Mock(return_value={"check_runs": check_runs})),
+        actions=SimpleNamespace(list_workflow_runs_for_repo=Mock(return_value={"workflow_runs": []})),
+    )
+    monkeypatch.setattr("auto_coder.util.github_action.get_ghapi_client", lambda *_args, **_kwargs: api)
+    state.ci.side_effect = _check_github_actions_status
+    if retained_inconclusive:
+        state.github.get_pr_reviews_strict.return_value = [
+            {
+                "id": 1,
+                "commit_id": head,
+                "state": "COMMENTED",
+                "user": {"login": "auto-coder-reviewer[bot]"},
+                "body": format_adversarial_validation_comment(AdversarialValidationResult(result="INCONCLUSIVE", summary="Prior review lacked evidence"), head),
+            }
+        ]
+        summary = state.invoke(False)
+        assert summary["Status"] == "Deferred"
+        assert any("already validated as INCONCLUSIVE" in action for action in summary["Actions Taken"]), summary
+        state.runner.assert_not_called()
+        state.publisher.assert_not_called()
+
+    summary = state.invoke(False, force=True)
+    assert summary["Status"] == "Deferred", summary
+    assert any("AUTO_MERGE=False" in action for action in summary["Actions Taken"]), summary
+    if retained_inconclusive:
+        assert any(f"Forcing a new adversarial-validation attempt for PR #{number} at unchanged commit {head[:8]}" in action for action in summary["Actions Taken"]), summary
+    state.runner.assert_called_once()
+    reviewed_repo, reviewed_pr, _ = state.runner.call_args.args
+    assert (reviewed_repo, reviewed_pr["number"], reviewed_pr["head"]["sha"]) == INCIDENT
+    observation = state.runner.call_args.kwargs["ci_status"].observation
+    assert observation.subject.head_sha == head
+    assert Counter(fact.conclusion.value for fact in observation.facts) == {"success": 72, "skipped": 2}
+    state.publisher.assert_called_once()
+    assert state.publisher.call_args.args[:3] == (repository, number, head)
+    published = state.publisher.call_args.args[3]
+    attempts = AdversarialValidationAttemptRepository(repository)
+    retained = attempts.get(published.attempt_id)
+    assert retained is not None
+    assert (retained.head_sha, retained.status, retained.sequence) == (head, "PASS", published.attempt_sequence)
+    assert attempts.latest_published_sequence(number, head) == retained.sequence
     state.merge.assert_not_called()
+    state.github.merge_pull_request.assert_not_called()
+    state.github.close_pr.assert_not_called()
+    state.github.close_issue.assert_not_called()
+
+
+def test_enabled_auto_merge_runs_review_and_reaches_merge(cli_review):
+    cli_review.merge.side_effect = None
+    cli_review.merge.return_value = True
+    summary = cli_review.invoke(False, auto_merge=True)
+    assert summary["Status"] == "Success", summary
+    cli_review.runner.assert_called_once()
+    cli_review.publisher.assert_called_once()
+    cli_review.merge.assert_called_once()
+    assert cli_review.merge.call_args.kwargs["expected_head_sha"] == HEAD
+
+
+@pytest.mark.parametrize("label", ["disable-auto-merge", {"name": "disable-auto-merge"}])
+@pytest.mark.parametrize("auto_merge", [False, True])
+def test_disable_auto_merge_label_holds_review_and_merge(cli_review, label, auto_merge):
+    cli_review.data["labels"] = [label]
+    summary = cli_review.invoke(False, auto_merge=auto_merge)
+    assert summary["Status"] == "Deferred", summary
+    assert any("due to 'disable-auto-merge' label" in action for action in summary["Actions Taken"]), summary
+    cli_review.runner.assert_not_called()
+    cli_review.publisher.assert_not_called()
+    cli_review.merge.assert_not_called()
 
 
 def test_scoped_candidate_cannot_process_another_pr(cli_review):
@@ -200,9 +284,39 @@ def test_scoped_candidate_cannot_process_another_pr(cli_review):
         engine.process_single(REPO, "pr", NUMBER + 1, explicit_only=True)
 
 
-def test_lowest_merge_fence_precedes_reconciliation_and_closure():
+def test_scoped_coordinator_cannot_review_another_pr(cli_review):
+    from auto_coder.pr_processor import PRReviewRuntime, _coordinate_pr_review
+
     config = AutomationConfig()
+    config.AUTO_MERGE = False
     config.review_without_merge_pr_url = URL
+    actions = _coordinate_pr_review(
+        cli_review.github,
+        REPO,
+        {**cli_review.data, "number": NUMBER + 1},
+        config,
+        {},
+        None,
+        None,
+        force_adversarial_validation=False,
+        adversarial_validation_scheduler=None,
+        adjudication_forces_revalidation=False,
+        runtime=PRReviewRuntime(),
+        prior_actions=[],
+    )
+    assert any("Review-without-merge target mismatch" in action for action in actions)
+    cli_review.runner.assert_not_called()
+    cli_review.publisher.assert_not_called()
+    cli_review.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_lowest_merge_fence_precedes_reconciliation_and_closure(scoped):
+    config = AutomationConfig()
+    if scoped:
+        config.review_without_merge_pr_url = URL
+    else:
+        config.AUTO_MERGE = False
     with patch("auto_coder.specification_product_merge.product_merge_policy") as policy:
         assert _merge_pr(REPO, NUMBER, {}, config, github_client=Mock()) is False
         assert _merge_pr(REPO, NUMBER + 1, {}, config, github_client=Mock()) is False
@@ -301,37 +415,41 @@ def test_scoped_review_preserves_active_execution(cli_review, tmp_path):
     cli_review.merge.assert_not_called()
 
 
-def test_scoped_review_preserves_pending_worker_control(cli_review):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_non_merging_review_preserves_pending_worker_control(cli_review, scoped):
     from dataclasses import replace
 
     from tests.pr_automation_fakes import single_commit_history
 
     cli_review.github.get_pr_automation_history_strict.side_effect = None
     cli_review.github.get_pr_automation_history_strict.return_value = replace(single_commit_history(HEAD), pending=True)
-    summary = cli_review.invoke()
+    summary = cli_review.invoke(scoped)
     assert summary["Status"] == "Blocked", summary
     assert any("pending label" in action for action in summary["Actions Taken"])
     cli_review.runner.assert_not_called()
     cli_review.merge.assert_not_called()
 
 
-def test_scoped_review_keeps_pending_ci_ineligible(cli_review):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_non_merging_review_keeps_pending_ci_ineligible(cli_review, scoped):
     cli_review.ci.side_effect = authoritative_ci_status(success=False, in_progress=True, ids=[1])
-    summary = cli_review.invoke()
+    summary = cli_review.invoke(scoped)
     assert summary["Status"] == "Deferred", summary
     cli_review.runner.assert_not_called()
     cli_review.merge.assert_not_called()
 
 
-def test_merge_prohibition_reaches_dashboard(cli_review):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_merge_prohibition_reaches_dashboard(cli_review, scoped):
     from tests.test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 
-    cli_review.invoke()
+    cli_review.invoke(scoped)
     with patch("auto_coder.dashboard.ui") as ui:
         diagram = _mounted_detail(ui, "pr", NUMBER, REPO)
     _assert_required_stage_visible(diagram, "merge gate")
     rows = [row for call in ui.table.call_args_list for row in call.kwargs.get("rows", [])]
-    assert any("review_without_merge: true" in row.get("facts", "").lower() for row in rows)
+    expected_fact = "review_without_merge: true" if scoped else "auto_merge: false"
+    assert any(expected_fact in row.get("facts", "").lower() and HEAD in row.get("facts", "") for row in rows)
     assert not any("merge completion" in row.get("stage", "") for row in rows)
 
 
