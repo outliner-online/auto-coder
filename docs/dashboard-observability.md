@@ -3726,6 +3726,15 @@ the remaining verified ordinary roots lack a matching canonical scope or
 configured reviewer identity. The generic detail table displays these facts and the explicit-target
 Reason reflects the deferral.
 
+An unavailable ordinary Issue eligibility lookup can be reconciled by the
+scoped read for the same adopted contract and exact authenticated roots.
+Successful admission uses the existing `scoped-local-reconciliation` attempt
+event and independent closure uses its existing receipt and trace. Missing,
+changed or unrelated root evidence emits the existing
+`pr.adversarial-validation` reconciliation wait with its reason. The worker
+regression covers these paths with
+`bash scripts/test.sh --ci-tests-only tests/test_local_review_validation.py -k incident`.
+
 Exact ordinary roots owned by the pending generation, including human comments,
 now enter this scoped lane without acquiring automatic thread-closure authority.
 A saved empty-root failure can resume before reviewer entry when those roots are

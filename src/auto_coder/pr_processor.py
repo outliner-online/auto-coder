@@ -8132,6 +8132,7 @@ def _coordinate_pr_review(
     current_head_unreviewed = False
     scoped_reconciliation_key = ""
     scoped_review_input = ScopedLocalFeedback()
+    scoped_gate_eligibility: Optional[AdversarialValidationEligibility] = None
     scoped_followup_threads: Tuple[ReviewThread, ...] = ()
     reviewer_login = ""
     claimed_review_threads: Sequence[Any] = ()
@@ -8188,6 +8189,24 @@ def _coordinate_pr_review(
                 # results otherwise take the ordinary blocking/dedup path.
                 head_sha_for_gate = pr_data.get("head", {}).get("sha", "")
                 gate_eligibility = _get_adversarial_validation_eligibility(github_client, repo_name, pr_data)
+                if head_sha_for_gate and managed is not None and claimed_thread_state.unresolved and (gate_eligibility.lookup_error or not gate_eligibility.is_applicable):
+                    # The repair path already reads this scope before it can resend
+                    # feedback. If it independently reconfirms the exact adopted
+                    # contract, use that observation for ordinary admission instead.
+                    try:
+                        scoped_state = _ordinary_scoped_local_feedback(github_client, repo_name, pr_data, claimed_thread_state.unresolved)
+                    except Exception as exc:
+                        _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, f"Scoped correction evidence is unavailable: {exc}")
+                        return actions
+                    if scoped_state.contract != managed.adoption.adoption_id or scoped_state.base_sha != scope.base_sha:
+                        _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, "Ordinary eligibility could not be recovered because the scoped read did not confirm the current adopted contract and PR head/base")
+                        return actions
+                    if scoped_state.exact_adversarial_roots != {thread.id for thread in claimed_thread_state.unresolved}:
+                        _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, "Ordinary eligibility could not be recovered because an unresolved root lacks an exact authenticated scoped match")
+                        return actions
+                    scoped_gate_eligibility = gate_eligibility = AdversarialValidationEligibility(issue_numbers=(managed.adoption.issue_number,))
+                    scoped_review_input = scoped_state
+                    scoped_reconciliation_key = scoped_state.reconciliation_key
                 if head_sha_for_gate and gate_eligibility.is_applicable and not gate_eligibility.lookup_error:
                     current_status, current_status_error = _get_published_adversarial_validation_status(github_client, repo_name, pr_number, head_sha_for_gate)
                     if current_status_error:
@@ -8199,6 +8218,9 @@ def _coordinate_pr_review(
                         _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.FAILED, {"examined_head": head_sha_for_gate, "phase": "saved-result-lookup", "reason": current_status_error})
                         return actions
                     else:
+                        if scoped_gate_eligibility is not None and (current_status not in {None, "ERROR"} or managed_verdict is not None):
+                            _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, "Scoped eligibility recovery requires ordinary admission of an unresolved review input; a saved ordinary decision needs its normal eligibility check")
+                            return actions
                         # A historical nonpass may identify retained work that needs
                         # bounded reassessment. Only a current receipt permits replay.
                         recovery_status = current_status if current_status in {"BLOCKED", "NEEDS_FIX", "NEEDS_TESTS"} else None
@@ -8266,7 +8288,7 @@ def _coordinate_pr_review(
                                     if local_phase == "verified_scope":
                                         processing_status.target_reason = repair_result.diagnostic_reason
                                 return actions
-                        if (scoped_reconciliation_key or current_status in {None, "ERROR"}) and claimed_thread_state.unresolved:
+                        if scoped_gate_eligibility is None and (scoped_reconciliation_key or current_status in {None, "ERROR"}) and claimed_thread_state.unresolved:
                             try:
                                 scoped_state = _ordinary_scoped_local_feedback(github_client, repo_name, pr_data, claimed_thread_state.unresolved, reviewed_feedback=bool(scoped_reconciliation_key))
                             except Exception as exc:
@@ -8288,6 +8310,11 @@ def _coordinate_pr_review(
                                     actions.append(f"Allowing adversarial validation of new head {head_sha_for_gate[:8]} with older-head review findings still unresolved")
                                 if (force_adversarial_validation or adjudication_forces_revalidation) and any(thread.revalidation_forced for thread in claimed_thread_state.claimed):
                                     actions.append(f"Forcing adversarial validation for PR #{pr_number} at head {head_sha_for_gate[:8]} with unresolved review findings via explicit --force")
+                        if scoped_gate_eligibility is not None and (
+                            not reviewer_login or claimed_thread_state.blocking_unresolved or {thread.thread_id for thread in claimed_thread_state.claimed if is_same_github_login(thread.root_author_login, reviewer_login)} != scoped_review_input.exact_adversarial_roots
+                        ):
+                            _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, "Scoped reviewer root authority changed during ordinary admission")
+                            return actions
                         if scoped_reconciliation_key and claimed_thread_state.blocking_unresolved and all(thread.id in scoped_review_input.ordinary_followup for thread in claimed_thread_state.blocking_unresolved):
                             scoped_followup_threads = claimed_thread_state.blocking_unresolved
                         if force_adversarial_validation or saved_review_revalidation:
@@ -8454,7 +8481,7 @@ def _coordinate_pr_review(
             # observation, never a new review or verdict.
             _record_pr_adversarial_review_bypassed(repo_name, pr_data, config, thread_gate_enabled)
     if adversarial_validation_enabled:
-        adversarial_eligibility = _get_adversarial_validation_eligibility(github_client, repo_name, pr_data)
+        adversarial_eligibility = scoped_gate_eligibility or _get_adversarial_validation_eligibility(github_client, repo_name, pr_data)
         if adversarial_eligibility.lookup_error:
             actions.append(f"Could not verify adversarial-validation eligibility for PR #{pr_number}: {adversarial_eligibility.lookup_error}; merge not attempted")
             if processing_status is not None:
@@ -9459,6 +9486,10 @@ def _coordinate_pr_review(
                 # one receipt ownership interval. Nested helper locks reenter;
                 # startup recovery must not interleave while we publish.
                 with attempt_repository.serialized_transition(), closure_receipt_lock(repo_name, pr_number):
+                    if scoped_gate_eligibility is not None and fresh_ordinary_result and not _scoped_review_input_current(github_client, repo_name, pr_data, scoped_review_input):
+                        runtime.active_attempt_status = "SUPERSEDED"
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "Scoped reconciliation input changed before ordinary review acceptance")
+                        return actions
                     if config.review_after_ci_recovery and not _recovered_ci_ready(github_client, repo_name, pr_data, config):
                         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "CI recovery evidence changed before review publication")
                         return actions
@@ -13560,6 +13591,7 @@ class ScopedLocalFeedback:
     discussions: tuple[tuple[str, str], ...] = ()
     contract: str = ""
     ordinary_followup: frozenset[str] = frozenset()
+    exact_adversarial_roots: frozenset[str] = frozenset()
 
 
 def _ordinary_scoped_local_feedback(client, repo_name: str, pr_data: dict, threads: Sequence[ReviewThread], *, canonical: bool = False, reviewed_feedback: bool = False, fresh: bool = False) -> ScopedLocalFeedback:
@@ -13580,11 +13612,12 @@ def _ordinary_scoped_local_feedback(client, repo_name: str, pr_data: dict, threa
     if len({thread.id for thread in threads}) != len(threads) or len(selected) != sum(bool(thread.comments) for thread in threads):
         raise ValueError("Scoped review discussion contains ambiguous root identities")
     authors = controller_author_set_for_client(client, repo_name)
-    reviewer_login = resolve_reviewer_app_identity(repo_name).login
+    reviewer_identity = resolve_reviewer_app_identity(repo_name)
     eligible_authors = _resolve_eligible_review_thread_ids(repo_name)
     claimed = classify_review_threads(threads, eligible_authors, authenticated_controller_login=authors).claimed
     authorized = {thread.thread_id for thread in claimed}
-    authorized.update(thread.id for thread in selected.values() if is_same_github_login(thread.comments[0].author_login, reviewer_login) and thread.comments[0].body.lstrip().startswith(_ADVERSARIAL_THREAD_HEADINGS))
+    adversarial_roots = {thread.id for thread in selected.values() if is_authoritative_adversarial_thread(thread, repo_name, reviewer_identity)}
+    authorized.update(adversarial_roots)
     targets = []
     for identity, thread in sorted(selected.items()):
         if identity not in matches and thread.id not in authorized:
@@ -13595,6 +13628,7 @@ def _ordinary_scoped_local_feedback(client, repo_name: str, pr_data: dict, threa
     held = set()
     verified_blockers: set[str] = set()
     ordinary_followup = set()
+    exact_adversarial_roots = set()
     for identity in matches:
         previous, live = history[identity], current.get(identity)
         if previous is None or live is None or not previous.adoption or len(previous.canonical_scope) > 1:
@@ -13606,6 +13640,8 @@ def _ordinary_scoped_local_feedback(client, repo_name: str, pr_data: dict, threa
                 held.add(identity)
             continue
         matching_scope = set(previous.canonical_scope).intersection(live.canonical_scope)
+        if matching_scope and previous.canonical_scope == live.canonical_scope and selected[identity].id in adversarial_roots:
+            exact_adversarial_roots.add(selected[identity].id)
         if not matching_scope and previous.canonical_scope != live.canonical_scope and reviewed_feedback and not fresh:
             held.add(identity)
         if previous.canonical_scope == live.canonical_scope or matching_scope:
@@ -13620,7 +13656,7 @@ def _ordinary_scoped_local_feedback(client, repo_name: str, pr_data: dict, threa
     base = next((binding.base_sha for binding in current.values()), "")
     key = hashlib.sha256(repr((head, sorted(current.items()), sorted(matches))).encode()).hexdigest()
     contract = next((binding.adoption for binding in current.values()), "")
-    return ScopedLocalFeedback(snapshot.epoch, frozenset(held), frozenset(verified_blockers), key, base, discussions, contract, frozenset(ordinary_followup))
+    return ScopedLocalFeedback(snapshot.epoch, frozenset(held), frozenset(verified_blockers), key, base, discussions, contract, frozenset(ordinary_followup), frozenset(exact_adversarial_roots))
 
 
 def _scoped_review_input_current(client, repository: str, pr_data: dict, reviewed: ScopedLocalFeedback) -> bool:
@@ -13629,7 +13665,7 @@ def _scoped_review_input_current(client, repository: str, pr_data: dict, reviewe
     try:
         threads = client.get_pr_review_threads_strict(repository, number)
         observed = _ordinary_scoped_local_feedback(client, repository, pr_data, tuple(thread for thread in threads if not thread.is_resolved))
-        return bool(observed.base_sha and observed.contract and observed.reconciliation_key == reviewed.reconciliation_key)
+        return bool(observed.base_sha and observed.contract and observed.reconciliation_key == reviewed.reconciliation_key and reviewed.exact_adversarial_roots <= observed.exact_adversarial_roots)
     except Exception as exc:
         logger.warning("Scoped reconciliation evidence for PR #{} is unavailable: {}", number, type(exc).__name__)
         return False

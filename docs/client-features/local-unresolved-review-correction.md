@@ -115,6 +115,16 @@ as context. Those roots stay outside claimed-addressed dispositions and
 remain ordinary blockers unless the existing closure authority is established. A scoped report supplies neither a full review
 verdict nor an approval.
 
+When the ordinary thread gate cannot read Issue eligibility for a managed PR,
+the scoped repair read can recover admission for the first independent review.
+The read must reconfirm the same adopted product contract, head and base, and
+every unresolved root must belong to the authenticated reviewer App and match
+its retained discussion and single canonical blocker. This observation is
+reused for eligibility in the same pass. Missing or changed evidence defers
+the pass before repair or review. The existing scoped attempt key and current
+input checks apply, and any native closure still requires an independent
+ordinary disposition.
+
 An allowance-delivery failure before entering the backend leaves the local claim
 `not_started`, with `executed=False`, so a later pass can retry. Exceptions after
 backend entry remain indeterminate and continue suppressing duplicate execution.
