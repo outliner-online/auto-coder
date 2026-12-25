@@ -64,10 +64,12 @@ Run `bash scripts/test.sh --ci-tests-only tests/test_cloud_pr_followup.py::test_
 The first case creates an isolated Issue #6221 job and PR #6270 through the
 publication finalizer, substitutes the incident SHA in native and stored fixture
 evidence, then drives the ordinary processor through the review-thread read.
-It also runs the production merge entry on a fresh fixture snapshot, stopping
-at the allowance read after origin validation. Wrong association, missing
-result and moved head stop before both the review and allowance reads. The second file
-covers independent operator recovery and the mounted dashboard detail.
+It also checks that the direct merge entry exits before any preflight reads
+when automatic merge is disabled. The merge-enabled probe runs on a fresh
+fixture snapshot and stops at the allowance read after origin validation.
+Wrong association, missing result and moved head stop before both the review and
+allowance reads. The second file covers independent operator recovery and the
+mounted dashboard detail.
 
 ### Issue #3447 verification record
 

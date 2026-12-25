@@ -6091,27 +6091,27 @@ existing primary error and cursor behavior. Run
 `bash scripts/test.sh --ci-tests-only tests/test_managed_issue_polling_overlap.py`
 for the overlap, cache-trust and no-extra-page regressions.
 
-### Explicit development review without merge
+### Product PR review with merge disabled
 
-`process-issues --review-without-merge --no-auto-merge --only <canonical PR URL>`
-uses the existing explicit-single-target origin and ordinary review and repair
-stages. It bypasses only the selected PR's early `AUTO_MERGE=False` review exit.
-At the final non-merging boundary, production emits `pr.merge-gate` / `Blocked`
-with `review_without_merge=true`, `head_sha`, and a reason explaining that merge
-is prohibited. The explicit target remains Deferred; a repair's own outcome and
-receipt facts retain their existing meanings. No `pr.merge-completion` event is
-emitted by this route, and a review evaluation is never presented as a successful
-merge or accepted provider handoff. No dashboard schema or origin is added.
+With `--no-auto-merge`, eligible PRs emit the ordinary review and required Strong
+Audit traces. The merge boundary emits `pr.merge-gate` / `Blocked` with
+`auto_merge=false`, the examined `head_sha`, and a configuration reason. The
+scoped `--review-without-merge` option keeps its `review_without_merge=true` fact.
+The target is Deferred at this boundary and repair outcomes and receipts keep
+their existing meanings. The dashboard shows the blocked gate and any recorded
+review stages. Merge completion requires a confirmed merge.
 
 `tests/test_review_without_merge.py::test_merge_prohibition_reaches_dashboard`
 drives the actual CLI/candidate/coordinator path and mounts the production detail
-view to assert that the merge gate and mode fact are visible. The same file
-covers ordinary no-auto-merge behavior, passing review without merge, guarded
-correction/unknown delivery, exact-target confinement, invalid input, locks,
-pending worker controls and pending CI. Run offline with:
+view to verify the merge gate, head and mode fact for both options. The same file
+replays Outliner PR #6289 with 72 successful and two skipped checks, exercises
+explicit same-head revalidation, and covers guarded correction, scope, locks and
+CI and worker admission. The strong audit regression checks durable ordinary
+and strong review results through the explicit product PR entry. Run offline with
 
 ```sh
-CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_review_without_merge.py
+CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_review_without_merge.py \
+  tests/test_strong_audit_origins.py::test_no_auto_merge_records_required_strong_review
 ```
 
 See [Single-PR development review without merge](client-features/review-without-merge.md).

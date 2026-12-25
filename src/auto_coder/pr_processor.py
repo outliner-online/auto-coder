@@ -7995,10 +7995,8 @@ def _coordinate_pr_review(
     gate_decision: Optional[RetainedDecision] = None
     actions.append(f"All GitHub Actions checks passed for PR #{pr_number}")
 
-    # Check if AUTO_MERGE is enabled before attempting merge
-    review_without_merge = config.review_without_merge_pr_url == f"https://github.com/{repo_name}/pull/{pr_number}"
-    if not config.AUTO_MERGE and not review_without_merge:
-        actions.append(f"Skipping merge for PR #{pr_number} due to configuration (AUTO_MERGE=False)")
+    if config.review_without_merge_pr_url and config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{pr_number}":
+        _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, "Review-without-merge target mismatch")
         return actions
 
     # Check for disable-auto-merge label
@@ -10420,12 +10418,20 @@ def _coordinate_pr_review(
                     processing_status.retry_not_before = actions.retry_not_before
                 return actions
 
-    if config.review_without_merge_pr_url:
-        reason = "Review/repair evaluation reached the merge boundary; merge prohibited by --review-without-merge"
-        actions.append(f"PR #{pr_number}: {reason}")
+    # Review and required audit record their own outcomes before checking
+    # whether this invocation permits merge effects.
+    if config.review_without_merge_pr_url or not config.AUTO_MERGE:
+        if config.review_without_merge_pr_url:
+            reason = "Review/repair evaluation reached the merge boundary; merge prohibited by --review-without-merge"
+            actions.append(f"PR #{pr_number}: {reason}")
+            mode_facts = {"review_without_merge": True}
+        else:
+            reason = f"Skipping merge for PR #{pr_number} due to configuration (AUTO_MERGE=False)"
+            actions.append(reason)
+            mode_facts = {"auto_merge": False}
         if processing_status is not None:
             processing_status.outcome = PRProcessingOutcome.DEFERRED
-        _record_pr_stage(pr_number, "pr.merge-gate", f"pr#{pr_number} merge gate", Outcome.BLOCKED, {"reason": reason, "review_without_merge": True, "head_sha": scope.head_sha})
+        _record_pr_stage(pr_number, "pr.merge-gate", f"pr#{pr_number} merge gate", Outcome.BLOCKED, {"reason": reason, "head_sha": scope.head_sha, **mode_facts})
         return actions
 
     # Own the final read phase even when invoked outside candidate selection.
@@ -16132,7 +16138,7 @@ def _merge_pr(
     the PR body using GitHub's linking keywords (closes, fixes, resolves,
     etc.). Historical provider sessions remain unchanged.
     """
-    if config.review_without_merge_pr_url:
+    if config.review_without_merge_pr_url or not config.AUTO_MERGE:
         # Also fence alternate entry points and retained merge reconciliation,
         # including its post-merge Issue closure, before any effect is attempted.
         return False
