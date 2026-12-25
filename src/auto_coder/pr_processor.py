@@ -203,6 +203,7 @@ from .review_capture.pr_adversarial_audit import (
     record_reused,
 )
 from .review_feedback_marker import is_adjudication_feedback, reply_claims_review_addressed, reply_requests_review_correction
+from .review_test_workspace import bind_review_test_workspace
 from .review_thread_closure_receipt import CLOSURE_RECEIPT_PREFIX, ClosureReceipt, closure_receipt_lock, observe_closure_receipt, put_receipt
 from .review_thread_validation import (
     ClaimedReviewThread,
@@ -614,7 +615,7 @@ def _execute_pending_strong_audit(
                 if admit_review is not None:
                     admit_review()
                 try:
-                    with bind_editable_review(source_snapshot), bind_pr_review_designation():
+                    with bind_editable_review(source_snapshot), bind_pr_review_designation(), bind_review_test_workspace(repo_name, "strong"):
                         result = execute_review(review_input, availability.backend_manager, worktree)
                         assert_review_workspace_unchanged()
                 except ReviewChangesProduced as changes:
@@ -9295,7 +9296,11 @@ def _coordinate_pr_review(
                                 if scoped_followup_threads:
                                     review_arguments["ordinary_reconciliation_threads"] = scoped_followup_threads
                                 try:
-                                    with bind_editable_review(source_snapshot), bind_pr_review_designation(editable=not scoped_followup_threads):
+                                    with (
+                                        bind_editable_review(source_snapshot),
+                                        bind_pr_review_designation(editable=not scoped_followup_threads),
+                                        bind_review_test_workspace(repo_name, "ordinary", editable=not scoped_followup_threads),
+                                    ):
                                         val_result = run_adversarial_validation(
                                             repo_name,
                                             pr_data,

@@ -18,6 +18,7 @@ from typing import Callable, Generator, Optional, Union
 
 from .execution_trace import EventKind, Outcome, get_trace_collector
 from .logger_config import get_logger
+from .review_test_workspace import ReviewRuntimePreparationError, acquire_review_test_slot
 from .security_utils import redact_string
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, bind_command_execution_cwd, reset_command_execution_cwd
 
@@ -704,7 +705,8 @@ def isolated_local_llm_worktree(
 
     if persistent_root is not None:
         persistent_root.mkdir(parents=True, exist_ok=True)
-    parent = Path(tempfile.mkdtemp(prefix="auto_coder_llm_", dir=persistent_root))
+    review_slot = acquire_review_test_slot() if not is_noedit and persistent_root is None else None
+    parent = review_slot.parent if review_slot is not None else Path(tempfile.mkdtemp(prefix="auto_coder_llm_", dir=persistent_root))
     workspace = parent / "repository"
     execution_token = None
     binding_token = None
@@ -712,9 +714,14 @@ def isolated_local_llm_worktree(
     try:
         snapshot = _capture_source(target, workspace, ownership)
         _seed_private_repository(snapshot)
+        if review_slot is not None:
+            review_slot.prepare(snapshot.binding.initial_commit, snapshot.binding.invocation_id, snapshot.binding.caller_root)
     except WorkspacePreparationError:
         shutil.rmtree(parent, ignore_errors=True)
         raise
+    except ReviewRuntimePreparationError as exc:
+        shutil.rmtree(parent, ignore_errors=True)
+        raise WorkspacePreparationError(str(exc)) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         shutil.rmtree(parent, ignore_errors=True)
         raise WorkspacePreparationError(f"private workspace preparation failed: {exc}") from exc
@@ -748,8 +755,10 @@ def isolated_local_llm_worktree(
             # The durable job owns this root after interruption or controller
             # death. Never register an in-process finalizer that can erase it.
             logger.warning("Preserving unfinished durable implementation workspace {}", workspace)
-        elif snapshot is not None and snapshot.binding.ownership.can_dispose:
-            shutil.rmtree(parent, ignore_errors=True)
         elif snapshot is not None:
-            logger.warning("Retaining private workspace {} until all owners release it", workspace)
-            snapshot.binding.ownership.retain_until_released(lambda: shutil.rmtree(parent, ignore_errors=True))
+            dispose = review_slot.release if review_slot is not None else lambda: shutil.rmtree(parent, ignore_errors=True)
+            if snapshot.binding.ownership.can_dispose:
+                dispose()
+            else:
+                logger.warning("Retaining private workspace {} until all owners release it", workspace)
+                snapshot.binding.ownership.retain_until_released(dispose)
