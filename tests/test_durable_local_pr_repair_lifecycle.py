@@ -7,26 +7,31 @@ Git commit/push finalizer, and wake/settlement transitions are production code.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.ci_observation import CIConclusion
 from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
+from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.github_pending_work import PendingWorkStore
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
-from auto_coder.local_job_handoff import LocalJobKind, LocalJobState, LocalJobStore
+from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
+from auto_coder.local_job_workspace_cleanup import authenticated_successful_disposition, authenticated_unsuccessful_disposition
 from auto_coder.local_pr_repair_recovery import LOCAL_PR_REPAIR_FINALIZATION_EFFECT, LocalPRRepairFinalizationHandler, rediscover_pr_repair_finalizations
 from auto_coder.pr_automation_guard import PRCommit, PRCommitHistory
-from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters
+from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
 from auto_coder.pr_processor import ClaimedReviewThreadGateState
 from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition, PRRepairTargetObservation
 from auto_coder.pr_repair_workspace import PRRepairWorkspaceProducer
-from auto_coder.util.gh_cache import ReviewThread
+from auto_coder.util.gh_cache import GitHubClient, ReviewThread
 from tests.test_local_conflict_repair_job import git as conflict_git
 from tests.test_local_conflict_repair_job import history
 from tests.test_z_local_ci_repair_job import Harness, git, metadata, wait_until
@@ -138,32 +143,90 @@ def test_ci_public_origin_runs_claim_artifact_publication_and_fresh_head_gate(tm
     _assert_fresh_h2_gates(publication.candidate_sha, invalidation_path, 17)
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "published",
+        "up-to-date",
+        "missing-at-admission",
+        "malformed-tip-at-admission",
+        "wrong-ref-at-admission",
+        "moved-at-admission",
+        "moved-before-preparation",
+        "moved-at-editor",
+        "moved-at-editor-recovery",
+        "missing-at-editor",
+        "missing-at-publication",
+        "moved-at-publication",
+        "false-push",
+    ],
+)
 def test_conflict_public_origin_runs_real_merge_artifact_and_exact_h2_publication(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _use_real_commands,
+    scenario: str,
 ) -> None:
     from auto_coder import pr_processor
-    from auto_coder.pr_processor import _start_mergeability_remediation
 
     root, head, base = history(tmp_path)
     remote = tmp_path / "origin.git"
+    ancestor = git(root, "merge-base", head, base)
+    moved_at_editor = scenario in {"moved-at-editor", "moved-at-editor-recovery"}
+    moved_before_entry = scenario == "moved-before-preparation" or moved_at_editor
+    if moved_before_entry:
+        git(root, "commit", "--allow-empty", "-m", "advance main")
+        advanced = git(root, "rev-parse", "HEAD")
+    if scenario == "up-to-date":
+        git(remote, "update-ref", "refs/heads/main", ancestor)
+        base = ancestor
     unrelated_head = conflict_git(root, "rev-parse", "HEAD").stdout.strip()
     metadata_value = {
         "number": 7,
         "state": "open",
         "merged": False,
         "title": "Conflict",
-        "body": "",
+        "body": "<!-- auto-coder:local-llm -->",
+        "labels": [],
+        "mergeable": False,
+        "mergeStateStatus": "DIRTY",
         "user": {"login": "human"},
         "head": {"repo": {"full_name": "owner/repo"}, "ref": "feature", "sha": head},
-        "base": {"repo": {"full_name": "owner/repo"}, "ref": "main", "sha": base},
+        "base": {"repo": {"full_name": "owner/repo"}, "ref": "main", "sha": ancestor},
     }
     github = Mock(token="token")
-    github.get_pull_request_metadata_strict.return_value = metadata_value
+    github.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=101)
+    github.get_authenticated_user_login.return_value = "controller"
+    github.get_pr_comments.return_value = []
+    github.get_pr_comments_strict.return_value = []
+    github.get_pull_request_metadata_strict.side_effect = lambda *_: {**metadata_value, "head": {**metadata_value["head"], "sha": git(remote, "rev-parse", "refs/heads/feature")}}
+    github.get_branch_tip_sha_strict.side_effect = lambda repository, branch: GitHubClient.get_branch_tip_sha_strict(github, repository, branch)
+    github._credential_for.return_value.token = ""
+    ref_reads = 0
+
+    def branch_request(method: str, url: str, **kwargs) -> httpx.Response:
+        nonlocal ref_reads
+        assert (method, url) == ("GET", "https://api.github.com/repos/owner/repo/git/ref/heads/main")
+        assert not kwargs["follow_redirects"]
+        assert kwargs["headers"]["Cache-Control"] == "no-cache"
+        github._credential_for.assert_called_with("owner/repo", {"contents": "read"})
+        ref_reads += 1
+        if ref_reads == 2 and scenario == "moved-at-admission":
+            git(remote, "update-ref", "refs/heads/main", head)
+        if (ref_reads == 3 and scenario == "moved-before-preparation") or (ref_reads == 4 and moved_at_editor):
+            git(root, "push", "origin", f"{advanced}:refs/heads/main")
+        request = httpx.Request(method, url)
+        if scenario == "missing-at-admission" or (scenario == "missing-at-editor" and ref_reads >= 4) or (scenario == "missing-at-publication" and ref_reads >= 5):
+            return httpx.Response(404, request=request)
+        ref = "refs/heads/other" if scenario == "wrong-ref-at-admission" else "refs/heads/main"
+        sha = {"value": base} if scenario == "malformed-tip-at-admission" else git(remote, "rev-parse", "refs/heads/main")
+        return httpx.Response(200, request=request, json={"ref": ref, "object": {"type": "commit", "sha": sha}})
+
+    monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", branch_request)
     _install_remote_history(github, remote, base)
     api = Mock()
     api.pulls.get.return_value = metadata_value
+    github.api_for.return_value = api
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.chdir(root)
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json")
@@ -171,19 +234,35 @@ def test_conflict_public_origin_runs_real_merge_artifact_and_exact_h2_publicatio
     execution_id = slots.start_execution(owner)
     assert execution_id
 
-    with (
-        pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(LocalJobStore(), execution_id)),
-        patch("auto_coder.pr_processor.GitHubClient.get_instance", return_value=github),
-        patch("auto_coder.pr_processor.get_ghapi_client", return_value=api),
-        patch("auto_coder.pr_processor._selected_local_backend_name", return_value="codex"),
-        patch("auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None),
-    ):
-        admission = _start_mergeability_remediation(7, "DIRTY", "owner/repo")
+    def process(execution: str):
+        with (
+            patch("auto_coder.pr_processor.GitHubClient.get_instance", return_value=github),
+            patch("auto_coder.pr_processor._selected_local_backend_name", return_value="codex"),
+            patch("auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None),
+            patch("auto_coder.pr_processor._reject_unsafe_codex_cloud_pr", return_value=SimpleNamespace(metadata_error=None, actions=[], authoritative_pr_data=metadata_value, closed=False)),
+            patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+            patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress"),
+        ):
+            return pr_processor.process_pull_request(
+                github,
+                AutomationConfig(),
+                "owner/repo",
+                metadata_value,
+                local_repair_context=pr_processor.LocalPRRepairContext(LocalJobStore(), execution),
+            )
 
+    admission = process(execution_id)
     assert admission.repair_result is not None
     store = LocalJobStore()
+    if scenario in {"missing-at-admission", "malformed-tip-at-admission", "wrong-ref-at-admission", "moved-at-admission"}:
+        assert admission.repair_result.disposition.value == "deferred"
+        assert ("identity changed" if scenario == "moved-at-admission" else "unavailable") in admission.repair_result.reason
+        assert ref_reads == (2 if scenario == "moved-at-admission" else 1)
+        assert store.discover_unsettled() == ()
+        return
     job = store.get(admission.repair_result.receipt)
     assert job is not None and job.kind is LocalJobKind.PR_MERGE_CONFLICT
+    assert admission.repair_result.local_handoff.base_identity == base
     editor_calls = 0
 
     def edit(_prompt: str, workspace: Path) -> str:
@@ -202,23 +281,115 @@ def test_conflict_public_origin_runs_real_merge_artifact_and_exact_h2_publicatio
             conflict_workspace_producer=PRRepairWorkspaceProducer(store, tmp_path / "workspaces"),
         )
         runner = LocalJobRunner(store, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters=adapters)
-        assert runner.poll() == 1
-        wait_until(lambda: runner.active_count() == 0)
+        interrupted_checkpoint = scenario == "moved-at-editor-recovery"
+        with patch.object(store, "record_result", return_value=False) if interrupted_checkpoint else nullcontext():
+            assert runner.poll() == 1
+            wait_until(lambda: runner.active_count() == 0)
+        if interrupted_checkpoint:
+            unrecorded = store.get(job.job_id)
+            assert unrecorded is not None and unrecorded.state is LocalJobState.RUNNING and not unrecorded.result_reference
+            with patch("auto_coder.local_job_runner.runner_owner_alive", return_value=False):
+                runner.recover_unsettled()
 
     wakes: list[str] = []
     invalidation_path = tmp_path / "invalidations.sqlite3"
     invalidations = DurableInvalidationQueue(invalidation_path)
     retained = store.get(job.job_id)
     assert retained is not None
+    if scenario == "moved-at-publication":
+        git(remote, "update-ref", "refs/heads/main", head)
+    if scenario == "false-push":
+        monkeypatch.setattr("auto_coder.pr_repair_finalizer.git_push", lambda **_: Mock(success=True))
+    finalizer = build_pr_repair_finalizer(
+        github,
+        store,
+        lambda repository, number, h2: not wakes.append(h2) and invalidations.invalidate(EntityIdentity(repository, "pr", number)),
+        implementation_slots=slots,
+    )
+    if moved_before_entry or scenario == "missing-at-editor":
+        pending = PendingWorkStore(tmp_path / "stale-finalization.sqlite3")
+        identities = rediscover_pr_repair_finalizations("owner/repo", store, pending)
+        key = (job.job_id, retained.execution_incarnation)
+        assert ref_reads == (3 if scenario == "moved-before-preparation" else 4)
+        assert not retained.provider_entered and editor_calls == 0
+        assert all(store.get_effect_strict(*key, effect) is None for effect in ("commit", "push", "ci_wake"))
+        assert git(remote, "rev-parse", "feature") == head
+        if scenario == "missing-at-editor":
+            assert retained.state is LocalJobState.PENDING
+            assert not identities and retained.invocation_outcome is None
+            assert slots.active_execution_ids(owner) == (execution_id,)
+            runner.close()
+            return
+
+        assert retained.invocation_outcome is InvocationOutcome.SUPERSEDED
+        assert retained.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
+        artifact = store.get_execution_result_artifact(*key)
+        assert artifact is not None and artifact.output == advanced
+        (identity,) = identities
+        obligation = pending.get(identity)
+        assert obligation is not None
+        outcome = LocalPRRepairFinalizationHandler("owner/repo", store, finalizer).recover(obligation)
+        assert outcome.completed_effects == (LOCAL_PR_REPAIR_FINALIZATION_EFFECT,)
+        settled = store.get(job.job_id)
+        assert settled is not None and settled.state is LocalJobState.SETTLED
+        assert authenticated_successful_disposition(store, settled) is None
+        assert authenticated_unsuccessful_disposition(store, settled) == (settled.result_reference, "superseded")
+        assert slots.active_execution_ids(owner) == ()
+        assert not wakes
+        assert all(store.get_effect_strict(*key, effect) is None for effect in ("commit", "push", "ci_wake"))
+
+        fresh_execution = slots.start_execution(owner)
+        assert fresh_execution
+        fresh = process(fresh_execution).repair_result
+        assert fresh is not None and fresh.local_handoff is not None
+        assert fresh.receipt != job.job_id and fresh.local_handoff.base_identity == advanced
+        with patch("auto_coder.pr_repair_guard.check_pr_repair_exhaustion", return_value=None):
+            assert runner.poll() == 1
+            wait_until(lambda: runner.active_count() == 0)
+        runner.close()
+        fresh_job = store.get(fresh.receipt)
+        assert fresh_job is not None and fresh_job.invocation_outcome is InvocationOutcome.COMPLETED
+        assert editor_calls == 1
+        assert git(Path(fresh_job.workspace_path), "rev-parse", "MERGE_HEAD") == advanced
+        assert git(remote, "rev-parse", "feature") == head
+        return
+
     git(Path(retained.workspace_path), "config", "user.email", "test@example.com")
     git(Path(retained.workspace_path), "config", "user.name", "Test")
-    publication = PRRepairJobFinalizer(
-        store,
-        _remote_observer(remote, base),
-        lambda repository, number, h2: not wakes.append(h2) and invalidations.invalidate(EntityIdentity(repository, "pr", number)),
-        finish_execution=lambda record: slots.finish_execution_by_id(record.implementation_execution_id),
-    ).finalize(job.job_id)
+    publication = finalizer.finalize(job.job_id)
     runner.close()
+    if scenario != "published":
+        expected = {
+            "up-to-date": PRRepairPublicationDisposition.NO_CHANGE,
+            "missing-at-publication": PRRepairPublicationDisposition.PENDING,
+            "moved-at-publication": PRRepairPublicationDisposition.STALE,
+            "false-push": PRRepairPublicationDisposition.PENDING,
+        }
+        assert publication.disposition is expected[scenario]
+        assert git(remote, "rev-parse", "refs/heads/feature") == head
+        assert wakes == []
+        assert store.get_effect_strict(job.job_id, retained.execution_incarnation, "ci_wake") is None
+        push = store.get_effect_strict(job.job_id, retained.execution_incarnation, "push")
+        if scenario == "false-push":
+            assert push is not None and push.state == "pending"
+            assert publication.candidate_sha
+            assert finalizer.finalize(job.job_id).disposition is PRRepairPublicationDisposition.PENDING
+        else:
+            assert push is None
+            assert store.get_effect_strict(job.job_id, retained.execution_incarnation, "commit") is None
+        if scenario == "up-to-date":
+            assert retained.invocation_outcome is InvocationOutcome.NO_CHANGE
+            assert not retained.provider_entered
+            assert editor_calls == 0
+            assert conflict_git(Path(retained.workspace_path), "rev-parse", "--verify", "MERGE_HEAD", check=False).returncode != 0
+            assert slots.active_execution_ids(owner) == ()
+            settled = store.get(job.job_id)
+            assert settled is not None and settled.state is LocalJobState.SETTLED
+            assert authenticated_successful_disposition(store, settled) == (settled.result_reference, "no_change")
+            assert finalizer.finalize(job.job_id).disposition is PRRepairPublicationDisposition.NO_CHANGE
+        else:
+            assert editor_calls == 1
+        return
     assert publication.disposition is PRRepairPublicationDisposition.PUBLISHED
     assert editor_calls == 1
     assert git(remote, "rev-parse", "refs/heads/feature") == publication.candidate_sha
@@ -250,6 +421,7 @@ def test_conflict_terminal_failure_recovery_retires_exact_execution(tmp_path: Pa
         "base": {"repo": {"full_name": "owner/repo"}, "ref": "main", "sha": base},
     }
     github = Mock(token="token")
+    github.get_branch_tip_sha_strict.return_value = base
     github.get_pull_request_metadata_strict.return_value = metadata_value
     _install_remote_history(github, remote, base)
     api = Mock()

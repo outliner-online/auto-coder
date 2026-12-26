@@ -110,7 +110,9 @@ def _production_scope(engine: AutomationEngine):
     return stack
 
 
-def _install_real_offer(engine: AutomationEngine, github: MagicMock, kind: RepairKind = RepairKind.MERGE_CONFLICT, ci_authority=None):
+def _install_real_offer(engine: AutomationEngine, github: MagicMock, kind: RepairKind = RepairKind.MERGE_CONFLICT, ci_authority=None, *, base_tip: str = "B1"):
+    github.get_branch_tip_sha_strict.return_value = base_tip
+
     def process(_github, _config, repository, data, **_kwargs):
         with local_pr_repair_context(_kwargs["local_repair_context"]):
             repair = _offer_selected_local_pr_repair(repository, data, kind, github, conflict_eligible=True, ci_authority=ci_authority)

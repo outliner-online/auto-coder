@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -78,6 +78,8 @@ def test_definitive_local_conflict_selection_durably_hands_off_before_execution(
     api.pulls.get.return_value = pr
     github = MagicMock()
     github.get_pull_request_metadata_strict.return_value = pr
+    branch_tip = "a" * 40
+    github.get_branch_tip_sha_strict.return_value = branch_tip
     jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
     route = pr_processor.MergeRouteDisposition()
     merge_attempt = MagicMock()
@@ -99,6 +101,10 @@ def test_definitive_local_conflict_selection_durably_hands_off_before_execution(
     assert len(retained) == 1
     assert route.outcome is pr_processor.PRProcessingOutcome.DEFERRED
     assert retained[0].repository == "owner/repo" and retained[0].target_number == 2504
+    assert not retained[0].provider_entered
+    claim = jobs.get_pr_repair_claim(retained[0].job_id)
+    assert claim is not None and claim.base_identity == branch_tip
+    assert github.get_branch_tip_sha_strict.call_args_list == [call("owner/repo", "main")] * 4
 
 
 def test_adapter_preserves_structured_effect_evidence() -> None:

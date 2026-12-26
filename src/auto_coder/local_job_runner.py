@@ -35,6 +35,14 @@ class LocalJobProviderEntryRefused(RuntimeError):
     """Authoritative permission disappeared before actual provider entry."""
 
 
+class LocalConflictBaseSuperseded(RuntimeError):
+    """A strict read proved the retained conflict base tip has changed."""
+
+    def __init__(self, observed_tip: str) -> None:
+        super().__init__("Conflict repair base branch tip changed before provider entry")
+        self.observed_tip = observed_tip
+
+
 class LocalJobDomainAdapter(Protocol):
     """Domain-owned authority and invocation boundary used by the runner."""
 
@@ -480,16 +488,18 @@ class LocalJobRunner:
                 self._checkpoint_without_provider(handle, claim, "adapter_unavailable")
                 return
             try:
-                authorized = adapter.authorize_provider_entry(claim.record)
-            except Exception as exc:
-                self.store.release_unentered_claim(claim, f"authorization unavailable: {exc}")
-                self._checkpoint_without_provider(handle, claim, "authorization_unavailable")
-                return
-            if not authorized:
-                self.store.release_unentered_claim(claim, "authoritative provider-entry permission denied")
-                self._checkpoint_without_provider(handle, claim, "authorization_denied")
-                return
-            try:
+                try:
+                    authorized = adapter.authorize_provider_entry(claim.record)
+                except LocalConflictBaseSuperseded:
+                    raise
+                except Exception as exc:
+                    self.store.release_unentered_claim(claim, f"authorization unavailable: {exc}")
+                    self._checkpoint_without_provider(handle, claim, "authorization_unavailable")
+                    return
+                if not authorized:
+                    self.store.release_unentered_claim(claim, "authoritative provider-entry permission denied")
+                    self._checkpoint_without_provider(handle, claim, "authorization_denied")
+                    return
                 invoke_at_entry = getattr(adapter, "invoke_at_provider_entry", None)
                 if callable(invoke_at_entry):
                     result = invoke_at_entry(claim.record, lambda: self.store.mark_provider_entered(claim))
@@ -499,6 +509,8 @@ class LocalJobRunner:
                         self._checkpoint_without_provider(handle, claim, "entry_checkpoint_failed", settle=False)
                         return
                     result = adapter.invoke(claim.record)
+            except LocalConflictBaseSuperseded as exc:
+                result = LocalJobExecutionResult(InvocationOutcome.SUPERSEDED, exc.observed_tip, str(exc))
             except LocalJobProviderEntryRefused as exc:
                 self.store.release_unentered_claim(claim, str(exc))
                 self._checkpoint_without_provider(handle, claim, "authorization_denied")

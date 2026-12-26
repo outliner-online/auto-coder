@@ -2927,6 +2927,22 @@ def _offer_selected_local_pr_repair(
     base = pr_data.get("base") or {}
     head_sha = str(head.get("sha") or "")
     base_identity = str(base.get("sha") or "")
+    base_repository = str((base.get("repo") or {}).get("full_name") or "")
+    if kind is RepairKind.MERGE_CONFLICT:
+        try:
+            if base_repository != repo_name or not base.get("ref"):
+                raise ValueError("Missing or mismatched PR base repository or branch")
+            base_identity = github_client.get_branch_tip_sha_strict(base_repository, base["ref"])
+        except Exception as exc:
+            reason = f"Local PR repair admission deferred: exact base branch tip is unavailable ({type(exc).__name__})"
+            _record_pr_stage(
+                int(pr_data["number"]),
+                "pr.repair-delegation",
+                f"pr#{pr_data['number']} local repair admission",
+                Outcome.DEFERRED,
+                {"effect": "local-pr-repair-admission", "repair_kind": kind.value, "backend": "", "admission_status": "deferred", "job_id": "", "reason": reason},
+            )
+            return PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
     failed = tuple(getattr(ci_authority, "failure_identities", ()) or ())
     provenance: dict[str, object] = {}
     if origin and publication and publication.evidence and ci_authority is not None:
@@ -2993,7 +3009,7 @@ def _offer_selected_local_pr_repair(
         head_repository=str((head.get("repo") or {}).get("full_name") or ""),
         head_ref=str(head.get("ref") or ""),
         head_sha=head_sha,
-        base_repository=str((base.get("repo") or {}).get("full_name") or repo_name),
+        base_repository=base_repository or repo_name,
         base_ref=str(base.get("ref") or ""),
         base_identity=base_identity,
         kind=kind,
@@ -5720,8 +5736,7 @@ def _start_mergeability_remediation(
             # so normal mergeability remediation cannot mutate the controller
             # repository while preparing an admitted local repair.
             head = pr_details.get("head") or {}
-            base = pr_details.get("base") or {}
-            durable_snapshot = bool(head.get("sha") and head.get("ref") and (head.get("repo") or {}).get("full_name") and base.get("sha") and base.get("ref") and (base.get("repo") or {}).get("full_name"))
+            durable_snapshot = bool(head.get("sha") and head.get("ref") and (head.get("repo") or {}).get("full_name"))
             controller_identity = client.get_authenticated_controller_identity(repo_name)
             selected_local = not _is_codex_or_claude_pr(pr_details) and (not _is_dependabot_pr(pr_details, controller_identity) or _has_dependabot_repair_participation(repo_name, {**pr_details, "number": pr_number}))
             if durable_snapshot and selected_local:

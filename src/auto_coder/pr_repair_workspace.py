@@ -223,9 +223,9 @@ class PRRepairWorkspaceProducer:
             self._git(workspace, "merge-base", "--is-ancestor", authority.head_sha, fetched)
             advanced_from = authority.head_sha
             authority = replace(authority, head_sha=fetched)
-        # PR metadata can retain B after its base branch advances. Fetch the
-        # admitted commit itself; substituting today's branch tip changes the
-        # job's source contract, while requiring B to remain the tip stalls it.
+        # Materialize the exact admitted commit for either repair kind.
+        # Conflict execution and publication recheck the live base authority
+        # separately, so a ref movement cannot silently change this snapshot.
         self._git(workspace, "fetch", "--no-tags", "origin", f"+{authority.base_identity}:{base_private_ref}")
         if self._git(workspace, "rev-parse", f"{base_private_ref}^{{commit}}") != authority.base_identity:
             raise PRRepairWorkspaceError("fetched base commit does not match retained B")

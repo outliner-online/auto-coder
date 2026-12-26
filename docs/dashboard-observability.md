@@ -4346,6 +4346,18 @@ ordinary selector's local candidates without initializing a client. An empty
 candidate set has an explicit reason instead of a generic blocked-admission loop.
 The generic mounted detail renderer and structured event schema are unchanged.
 
+For durable local conflict repair, an unreadable or changed base branch tip
+uses the existing deferred admission diagnostic. A verified already-current
+head settles without provider entry, publication or a new-head wake, so it
+does not produce a remediation-completed trace. The exact-candidate check still
+controls whether publication enqueues the existing new-head processing path.
+The real-Git boundary regressions run with
+`bash scripts/test.sh tests/test_durable_local_pr_repair_lifecycle.py`.
+After admission, a positively changed tip produces a durable superseded result
+and releases the exact execution through ordinary settlement. The replacement
+claim uses the existing admission event and a new job ID. Neither supersession
+nor a retry after an unreadable ref produces provider or publication evidence.
+
 Runnable production-to-view coverage:
 
 ```bash

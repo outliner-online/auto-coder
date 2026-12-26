@@ -3352,7 +3352,8 @@ class AutomationEngine:
 
     def _retire_superseded_pending_pr_repair(self, repo_name: str, job: LocalJobRecord, slots: ImplementationSlotRepository) -> bool:
         """Release only an unentered stale claim before normal PR re-evaluation."""
-        from .local_job_handoff import LocalJobState
+        from .local_job_handoff import LocalJobKind, LocalJobState
+        from .pr_local_job_runtime import read_conflict_repair_metadata
 
         if job.repository != repo_name or job.state is not LocalJobState.PENDING or job.provider_entered or job.execution_incarnation:
             return False
@@ -3361,7 +3362,7 @@ class AutomationEngine:
         if claim is None:
             return False
         try:
-            metadata = self.github.get_pull_request_metadata_strict(repo_name, job.target_number)
+            metadata = read_conflict_repair_metadata(self.github, repo_name, job.target_number) if job.kind is LocalJobKind.PR_MERGE_CONFLICT else self.github.get_pull_request_metadata_strict(repo_name, job.target_number)
             head, base = metadata.get("head") or {}, metadata.get("base") or {}
             current = ((head.get("repo") or {}).get("full_name"), head.get("ref"), head.get("sha"), (base.get("repo") or {}).get("full_name"), base.get("ref"), base.get("sha") or base.get("identity"))
             retained = (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity)

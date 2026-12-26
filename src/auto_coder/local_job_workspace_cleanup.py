@@ -94,10 +94,10 @@ def _effect(store: LocalJobStore, record: LocalJobRecord, name: str, state: str 
 
 
 def authenticated_successful_disposition(store: LocalJobStore, record: LocalJobRecord) -> tuple[str, str] | None:
-    if record.state is not LocalJobState.SETTLED or record.invocation_outcome is not InvocationOutcome.COMPLETED:
+    if record.state is not LocalJobState.SETTLED or record.invocation_outcome not in {InvocationOutcome.COMPLETED, InvocationOutcome.NO_CHANGE}:
         return None
     artifact = store.get_execution_result_artifact(record.job_id, record.execution_incarnation)
-    if artifact is None or artifact.artifact_id != record.result_reference or artifact.outcome is not InvocationOutcome.COMPLETED:
+    if artifact is None or artifact.artifact_id != record.result_reference or artifact.outcome != record.invocation_outcome:
         return None
     expected_artifact_id = hashlib.sha256(
         json.dumps(
@@ -106,6 +106,12 @@ def authenticated_successful_disposition(store: LocalJobStore, record: LocalJobR
         ).encode()
     ).hexdigest()
     if artifact.artifact_id != expected_artifact_id:
+        return None
+    if record.kind is LocalJobKind.PR_MERGE_CONFLICT and artifact.outcome is InvocationOutcome.NO_CHANGE and record.diagnostic == InvocationOutcome.NO_CHANGE.value and not record.provider_entered:
+        authority = store.get_pr_repair_claim(record.job_id)
+        if authority is not None and artifact.output == authority.base_identity:
+            return artifact.artifact_id, "no_change"
+    if artifact.outcome is not InvocationOutcome.COMPLETED:
         return None
     if record.kind is LocalJobKind.ISSUE_IMPLEMENTATION:
         publication = store.get_effect_strict(record.job_id, record.execution_incarnation, "publication")
@@ -181,6 +187,11 @@ def authenticated_successful_disposition(store: LocalJobStore, record: LocalJobR
 def authenticated_unsuccessful_disposition(store: LocalJobStore, record: LocalJobRecord) -> tuple[str, str] | None:
     """Verify an exact terminated result and independently available source inputs."""
     if record.state is not LocalJobState.SETTLED:
+        return None
+    if record.invocation_outcome is InvocationOutcome.SUPERSEDED:
+        artifact = store.get_execution_result_artifact(record.job_id, record.execution_incarnation)
+        if artifact is not None and artifact.artifact_id == record.result_reference and store.valid_conflict_supersession(record, artifact):
+            return artifact.artifact_id, "superseded"
         return None
     continuation = store.get_continuation(record.job_id)
     if continuation is None or continuation.execution_incarnation != record.execution_incarnation or not continuation.executor_token or not continuation.writer_owner or not writer_group_settled(continuation.writer_owner):

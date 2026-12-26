@@ -1775,6 +1775,26 @@ class GitHubClient:
         return payload
 
     @retry_with_backoff()
+    def get_branch_tip_sha_strict(self, repo_name: str, branch: str) -> str:
+        """Read the exact branch ref through the uncached controller transport."""
+        owner, repo = repo_name.split("/")
+        if not owner or not repo or not branch or any(part in {"", ".", ".."} for part in branch.split("/")):
+            raise ValueError("Cannot resolve an incomplete GitHub branch identity")
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "Cache-Control": "no-cache"}
+        credential = self._credential_for(repo_name, {"contents": "read"})
+        if credential.token:
+            headers["Authorization"] = f"Bearer {credential.token}"
+        resource = f"{quote(owner, safe='')}/{quote(repo, safe='')}/git/ref/heads/{quote(branch, safe='/')}"
+        response = _strict_request("GET", f"https://api.github.com/repos/{resource}", headers=headers, follow_redirects=False, timeout=30)
+        response.raise_for_status()
+        payload = response.json()
+        target = payload.get("object") if isinstance(payload, dict) and payload.get("ref") == f"refs/heads/{branch}" else None
+        sha = target.get("sha") if isinstance(target, dict) and target.get("type") == "commit" else None
+        if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None or sha == "0" * 40:
+            raise RuntimeError(f"GitHub did not return an exact commit for {repo_name} refs/heads/{branch}")
+        return sha
+
+    @retry_with_backoff()
     def get_pull_request_head_sha_strict(self, repo_name: str, pr_number: int) -> str:
         """Fetch the current PR head SHA directly, bypassing every cache.
 
