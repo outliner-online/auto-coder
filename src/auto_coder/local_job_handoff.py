@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -41,6 +42,7 @@ class LocalJobState(str, Enum):
 
 class InvocationOutcome(str, Enum):
     COMPLETED = "completed"
+    SUPERSEDED = "superseded"
     NO_CHANGE = "no_change"
     CANNOT_FIX = "cannot_fix"
     FAILED = "failed"
@@ -1748,6 +1750,21 @@ class LocalJobStore:
             )
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise RuntimeError("local execution artifact lookup failed") from exc
+
+    def valid_conflict_supersession(self, record: LocalJobRecord, artifact: LocalJobResultArtifact) -> bool:
+        """Authenticate an exact, unentered conflict's retained tip-change evidence."""
+        if (
+            record.kind is not LocalJobKind.PR_MERGE_CONFLICT
+            or record.provider_entered
+            or (artifact.job_id, artifact.execution_incarnation) != (record.job_id, record.execution_incarnation)
+            or artifact.outcome is not InvocationOutcome.SUPERSEDED
+            or not re.fullmatch(r"[0-9a-f]{40}", artifact.output)
+            or artifact.output == "0" * 40
+        ):
+            return False
+        authority = self.get_pr_repair_claim(record.job_id)
+        identity = json.dumps([artifact.job_id, artifact.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":"))
+        return authority is not None and artifact.output != authority.base_identity and artifact.artifact_id == hashlib.sha256(identity.encode()).hexdigest()
 
     def adopt_controller_result(self, record: LocalJobRecord, artifact: LocalJobResultArtifact) -> bool:
         """Fence a validated no-provider conflict result into its result checkpoint."""

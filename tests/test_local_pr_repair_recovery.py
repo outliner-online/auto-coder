@@ -189,7 +189,8 @@ def test_changed_base_retires_unentered_job_and_executes_fresh_repair(mock_ui, p
     store = engine.local_job_store
     incarnation = slots.owner_incarnation(owner)
     changed = _pr(17)
-    changed["base"]["sha"] = "B2"
+    if original.kind is LocalJobKind.PR_CI_FAILURE:
+        changed["base"]["sha"] = "B2"
     engine.github.get_pull_request_metadata_strict.side_effect = lambda *_: changed
     engine._create_candidate_from_single.side_effect = lambda *_args, **_kwargs: Candidate("pr", changed, 0)
     observed = snapshot()
@@ -209,7 +210,7 @@ def test_changed_base_retires_unentered_job_and_executes_fresh_repair(mock_ui, p
     traces.clear()
     with (
         _production_scope(engine),
-        _install_real_offer(engine, engine.github, kind, authority),
+        _install_real_offer(engine, engine.github, kind, authority, base_tip="B2"),
         patch("auto_coder.pr_local_job_runtime.build_pr_local_job_adapters", return_value={original.kind: Adapter()}),
     ):
         result = engine.process_single("owner/repo", "pr", 17, explicit_only=True, force=True)
@@ -243,11 +244,15 @@ def test_stale_retirement_preserves_uncertain_or_claimed_jobs(pending_repair, co
     changed["base"]["sha"] = "B2"
     engine.github.get_pull_request_metadata_strict.side_effect = lambda *_: changed
     if condition == "unchanged":
-        changed["base"]["sha"] = "B1"
+        if original.kind is LocalJobKind.PR_CI_FAILURE:
+            changed["base"]["sha"] = "B1"
     elif condition == "incomplete":
         changed["head"]["sha"] = ""
     elif condition == "unavailable":
-        engine.github.get_pull_request_metadata_strict.side_effect = RuntimeError("offline")
+        if original.kind is LocalJobKind.PR_MERGE_CONFLICT:
+            engine.github.get_branch_tip_sha_strict.side_effect = OSError("branch ref unavailable")
+        else:
+            engine.github.get_pull_request_metadata_strict.side_effect = RuntimeError("offline")
     elif condition == "running":
         assert store.claim(original.job_id) is not None
         original = store.get(original.job_id)

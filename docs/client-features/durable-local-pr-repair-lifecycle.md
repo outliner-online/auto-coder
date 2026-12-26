@@ -38,6 +38,10 @@ unknown entered invocation. Finalization preserves its retained result evidence,
 settles the exact edit claim, and retires that execution without publishing, so
 a later independently authorized repair is not blocked by orphaned capacity.
 
+A `SUPERSEDED` conflict result carries the observed replacement base tip and
+the exact unentered execution identity. Restart recovery can adopt that
+checkpoint and settle it without preparing a publication candidate.
+
 The controlled regression inventory uses temporary Git repositories and SQLite
 stores; it is not live GitHub/provider evidence. Credentialed smoke remains
 opt-in and restricted to the operator-designated disposable profile. No such

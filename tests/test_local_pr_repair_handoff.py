@@ -24,6 +24,7 @@ def test_typed_handoff_binds_exact_implementation_execution(tmp_path: Path) -> N
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
     github = Mock()
     github.get_pull_request_metadata_strict.return_value = metadata()
+    github.get_branch_tip_sha_strict.return_value = "B1"
     context = LocalPRRepairContext(store, "execution-17")
 
     with (
@@ -51,6 +52,7 @@ def test_public_offer_without_engine_execution_context_does_not_admit(tmp_path: 
         result = pr_processor._offer_selected_local_pr_repair("owner/repo", metadata(), RepairKind.MERGE_CONFLICT, github, conflict_eligible=True, store=store)
     assert result is None
     assert store.discover_unsettled() == ()
+    github.get_branch_tip_sha_strict.assert_not_called()
 
 
 def test_public_pr_entry_binds_optional_local_context_without_shadowing(tmp_path: Path) -> None:

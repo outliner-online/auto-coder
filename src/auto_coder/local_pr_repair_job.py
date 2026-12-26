@@ -85,16 +85,12 @@ def offer_local_pr_repair_job(
         base = metadata.get("base") or {}
         live_head_repo = str((head.get("repo") or {}).get("full_name") or "")
         live_base_repo = str((base.get("repo") or {}).get("full_name") or "")
-        exact = (
-            str(head.get("ref") or "") == request.head_ref
-            and str(head.get("sha") or "") == request.head_sha
-            and live_head_repo == request.head_repository
-            and str(base.get("ref") or "") == request.base_ref
-            and live_base_repo == request.base_repository
-            and str(base.get("sha") or base.get("identity") or "") == request.base_identity
-        )
+        exact = str(head.get("ref") or "") == request.head_ref and str(head.get("sha") or "") == request.head_sha and live_head_repo == request.head_repository and str(base.get("ref") or "") == request.base_ref and live_base_repo == request.base_repository
         opened = str(metadata.get("state") or "").lower() == "open"
         unmerged = not bool(metadata.get("merged") or metadata.get("merged_at"))
+        if exact and opened and unmerged:
+            live_base = github_client.get_branch_tip_sha_strict(live_base_repo, request.base_ref) if request.kind is RepairKind.MERGE_CONFLICT else str(base.get("sha") or base.get("identity") or "")
+            exact = live_base == request.base_identity
         locally_routed = owner_admission(request, metadata)
     except Exception as exc:
         return refuse(f"PR metadata or owner verification is unavailable ({type(exc).__name__})")

@@ -323,6 +323,7 @@ def test_selected_local_origin_runs_through_runner_and_persists_exact_manifest(t
     }
     github = Mock()
     github.get_pull_request_metadata_strict.return_value = metadata
+    github.get_branch_tip_sha_strict.return_value = base
     install_pr_history(github, lambda *_args: git(root.parent / "origin.git", "rev-parse", "refs/heads/feature").stdout.strip())
     editor_roots: list[Path] = []
 
@@ -419,6 +420,7 @@ def test_normal_mergeability_remediation_admits_and_runs_in_private_workspace(tm
     }
     github = Mock(token="token")
     github.get_pull_request_metadata_strict.return_value = metadata
+    github.get_branch_tip_sha_strict.return_value = base_sha
     install_pr_history(github, lambda *_args: git(root.parent / "origin.git", "rev-parse", "refs/heads/feature").stdout.strip())
     api = Mock()
     api.pulls.get.return_value = metadata
@@ -470,6 +472,7 @@ def test_production_adapter_refreshes_revocable_authority_before_preparation(tmp
     store, claim, metadata, _instance = adapter(tmp_path, root, head_sha, base_sha, lambda _prompt, _root: "ACTION_SUMMARY: unexpected")
     github = Mock()
     github.get_pull_request_metadata_strict.return_value = metadata
+    github.get_branch_tip_sha_strict.return_value = base_sha
     install_pr_history(github, lambda *_args: git(root.parent / "origin.git", "rev-parse", "refs/heads/feature").stdout.strip())
     config = Mock(ENABLE_MERGEABILITY_REMEDIATION=authority != "disabled")
     allowance = patch("auto_coder.pr_repair_guard.check_pr_repair_exhaustion", return_value=Mock(is_exhausted=True) if authority == "exhausted" else None)
@@ -499,6 +502,7 @@ def test_production_adapter_rechecks_cloud_binding_at_final_entry(tmp_path: Path
     store, claim, metadata, _instance = adapter(tmp_path, root, head_sha, base_sha, edit)
     github = Mock()
     github.get_pull_request_metadata_strict.return_value = metadata
+    github.get_branch_tip_sha_strict.return_value = base_sha
     install_pr_history(github, lambda *_args: git(root.parent / "origin.git", "rev-parse", "refs/heads/feature").stdout.strip())
     with (
         patch("auto_coder.pr_repair_guard.check_pr_repair_exhaustion", return_value=None),
@@ -536,6 +540,7 @@ def test_production_adapter_rechecks_allowance_at_final_entry(tmp_path: Path, _u
     store, claim, metadata, _instance = adapter(tmp_path, root, head_sha, base_sha, edit)
     github = Mock()
     github.get_pull_request_metadata_strict.return_value = metadata
+    github.get_branch_tip_sha_strict.return_value = base_sha
     install_pr_history(github, lambda *_args: git(root.parent / "origin.git", "rev-parse", "refs/heads/feature").stdout.strip())
     allowance_effects: tuple[object, object]
     if isinstance(final_allowance, BaseException):
@@ -611,7 +616,10 @@ def test_runner_rechecks_advanced_base_at_held_provider_entry(tmp_path: Path, _u
     wait_until(lambda: runner.active_count() == 0)
     retained = store.get(claim.record.job_id)
     assert retained is not None and not retained.provider_entered
-    assert not retained.result_reference
+    assert retained.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
+    assert retained.invocation_outcome is InvocationOutcome.SUPERSEDED
+    artifact = store.get_execution_result_artifact(retained.job_id, retained.execution_incarnation)
+    assert artifact is not None and artifact.output == advanced
     assert editor_calls == 0
     assert git(root, "ls-remote", "origin", "refs/heads/feature").stdout.split()[0] == head
     runner.close()

@@ -98,9 +98,13 @@ durable job even when ordinary Issue dispatch is cloud-only; the facts retain th
 selected local backend, repair kind, admitted/deferred status, job ID, and reason.
 The stage remains `DEFERRED` while the job awaits execution. Corrupt ledgers and
 missing configured local capacity retain explicit refusal reasons with no job ID.
+An unavailable base branch ref reports the same deferred status with the
+branch-read diagnostic and no job ID.
+A superseded conflict execution produces no remediation-completed stage. A
+fresh exact claim uses the existing admission status and job ID fields.
 `tests/test_local_pr_repair_admission_regression.py` drives the production producer,
 real configuration and SQLite stores, and mounted detail projection for CI,
-conflict, corrupt-storage, and disabled-backend cases. Run
+conflict, corrupt-storage, disabled-backend and unavailable-base-ref cases. Run
 `bash scripts/test.sh tests/test_local_pr_repair_admission_regression.py`.
 
 For an authenticated same-target upgrade, the mounted PR detail shows

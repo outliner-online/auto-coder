@@ -38,6 +38,10 @@ class RemoteHistoryClient:
             "base": {"repo": {"full_name": repository}, "ref": "main", "sha": self.base},
         }
 
+    def get_branch_tip_sha_strict(self, repository: str, branch: str) -> str:
+        assert repository == "owner/repo"
+        return git(self.remote, "rev-parse", f"refs/heads/{branch}")
+
     def get_pr_automation_history_strict(self, repository: str, pr_number: int) -> PRCommitHistory:
         assert repository == "owner/repo" and pr_number == 7
         self.history_reads += 1

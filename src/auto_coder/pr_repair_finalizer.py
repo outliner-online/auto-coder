@@ -73,15 +73,46 @@ class PRRepairJobFinalizer:
         observe_target: TargetObserver,
         wake: InvalidationWake,
         *,
+        observe_conflict_target: TargetObserver | None = None,
         finish_execution: ExecutionCompletion | None = None,
         new_effect_authorizer: Callable[[str, int], PRGuardDecision] | None = None,
     ) -> None:
         self._store = store
         self._observe_target = observe_target
+        self._observe_conflict_target = observe_conflict_target or observe_target
         self._wake = wake
         self._finish_execution = finish_execution
         self._new_effect_authorizer = new_effect_authorizer
         self._workspace = PRRepairWorkspaceProducer(store)
+
+    def _observe(self, record: LocalJobRecord) -> PRRepairTargetObservation:
+        observer = self._observe_conflict_target if record.kind is LocalJobKind.PR_MERGE_CONFLICT else self._observe_target
+        return observer(record.repository, record.target_number)
+
+    def _finalize_current_conflict_head(self, record: LocalJobRecord) -> PRRepairPublicationResult:
+        authority = self._store.get_pr_repair_claim(record.job_id)
+        artifact = self._store.get_execution_result_artifact(record.job_id, record.execution_incarnation)
+        if authority is None or artifact is None or artifact.artifact_id != record.result_reference or artifact.outcome is not InvocationOutcome.NO_CHANGE or artifact.output != authority.base_identity or record.provider_entered:
+            return self._result(record.job_id, PRRepairPublicationDisposition.REFUSED, diagnostic="exact no-change evidence is unavailable")
+        if record.state is LocalJobState.SETTLED:
+            disposition = PRRepairPublicationDisposition.NO_CHANGE if record.diagnostic == InvocationOutcome.NO_CHANGE.value else PRRepairPublicationDisposition.STALE
+            return self._finish_terminal(record, disposition, record.diagnostic)
+        expected = PRRepairTargetObservation(
+            record.repository,
+            record.target_number,
+            authority.head_repository,
+            authority.head_ref,
+            authority.head_sha,
+            authority.base_repository,
+            authority.base_ref,
+            authority.base_identity,
+            True,
+            False,
+            True,
+        )
+        if self._observe(record) != expected:
+            return self._finish_terminal(record, PRRepairPublicationDisposition.STALE, "PR target changed after the no-conflict observation")
+        return self._finish_terminal(record, PRRepairPublicationDisposition.NO_CHANGE, InvocationOutcome.NO_CHANGE.value)
 
     @staticmethod
     def _git(cwd: Path, *args: str, check: bool = True) -> str:
@@ -141,8 +172,15 @@ class PRRepairJobFinalizer:
                 if current is None or current.kind not in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT} or current.execution_incarnation != record.execution_incarnation:
                     return self._result(job_id, PRRepairPublicationDisposition.REFUSED, diagnostic="job authority changed before finalization")
                 record = current
-                if record.invocation_outcome is InvocationOutcome.NO_CHANGE and record.kind is LocalJobKind.PR_CI_FAILURE:
-                    return self._finish_terminal(record, PRRepairPublicationDisposition.NO_CHANGE, "original implementation thread reported no change")
+                if record.invocation_outcome is InvocationOutcome.SUPERSEDED and record.kind is LocalJobKind.PR_MERGE_CONFLICT and not record.provider_entered:
+                    artifact = self._store.get_execution_result_artifact(job_id, record.execution_incarnation)
+                    if artifact is None or artifact.artifact_id != record.result_reference or not self._store.valid_conflict_supersession(record, artifact):
+                        return self._result(job_id, PRRepairPublicationDisposition.REFUSED, diagnostic="exact conflict supersession evidence is unavailable")
+                    return self._finish_terminal(record, PRRepairPublicationDisposition.STALE, "Conflict repair base branch tip changed before provider entry")
+                if record.invocation_outcome is InvocationOutcome.NO_CHANGE:
+                    if record.kind is LocalJobKind.PR_CI_FAILURE:
+                        return self._finish_terminal(record, PRRepairPublicationDisposition.NO_CHANGE, "original implementation thread reported no change")
+                    return self._finalize_current_conflict_head(record)
                 # A settled replay is deliberately receipt-only: cleanup may
                 # already have removed every Git object in the workspace.
                 if record.state is LocalJobState.SETTLED:
@@ -252,7 +290,7 @@ class PRRepairJobFinalizer:
                 return self._result(job_id, PRRepairPublicationDisposition.PUBLISHED, candidate)
             return self._result(job_id, PRRepairPublicationDisposition.REFUSED, candidate, "settled job lacks complete publication receipts")
 
-        observed = self._observe_target(record.repository, record.target_number)
+        observed = self._observe(record)
         if not self._matches_target(observed, manifest, candidate=candidate):
             return self._finish_terminal(record, PRRepairPublicationDisposition.STALE, "PR target or publication ownership changed", candidate)
 
@@ -278,7 +316,7 @@ class PRRepairJobFinalizer:
             if refusal is not None:
                 return refusal
             # Re-observe immediately before claiming the single send permission.
-            observed = self._observe_target(record.repository, record.target_number)
+            observed = self._observe(record)
             if not self._matches_target(observed, manifest) or observed.head_sha != manifest.head_sha:
                 return self._finish_terminal(record, PRRepairPublicationDisposition.STALE, "remote head changed before push", candidate)
             intent = self._store.claim_effect_intent_if_absent(
@@ -293,7 +331,7 @@ class PRRepairJobFinalizer:
 
         # Every retained intent, including the invocation that sent it, is
         # reconciled by observation.  H is intentionally not permission to retry.
-        observed = self._observe_target(record.repository, record.target_number)
+        observed = self._observe(record)
         if observed.head_sha != candidate or not self._matches_target(observed, manifest, candidate=candidate):
             return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "push outcome is not the exact candidate")
         if not self._store.record_effect(claim, "push", "completed", self._evidence(candidate_sha=candidate, head_ref=manifest.head_ref, artifact_id=verified.artifact_id)):
@@ -463,7 +501,7 @@ class PRRepairJobFinalizer:
             elif prior.evidence != prepared:
                 raise PRRepairWorkspaceError("CI commit preparation no longer matches")
             else:
-                observed = self._observe_target(record.repository, record.target_number)
+                observed = self._observe(record)
                 if not self._matches_target(observed, manifest):
                     raise PRRepairWorkspaceError("CI recovery target changed")
                 artifact = self._store.get_execution_result_artifact(record.job_id, record.execution_incarnation)

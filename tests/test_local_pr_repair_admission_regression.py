@@ -123,12 +123,18 @@ def test_first_local_repair_admission_replays_and_reaches_mounted_detail(mock_ui
         RepairAllowanceLedger().get_snapshot("https://api.github.com", "owner/repo", 17, require_retained_state=False)
 
 
-@pytest.mark.parametrize("blocked_by", ["blockers", "allowance", "no-backend"])
+@pytest.mark.parametrize("blocked_by", ["blockers", "allowance", "no-backend", "base-ref"])
 @patch("auto_coder.dashboard.ui")
 def test_refused_admission_preserves_reason_in_mounted_detail(mock_ui, tmp_path: Path, repair_policy: Path, blocked_by: str) -> None:
     from auto_coder.ci_repair_authority import CIRepairAuthority
 
-    if blocked_by == "blockers":
+    github = client()
+    kind = RepairKind.CI_FAILURE
+    if blocked_by == "base-ref":
+        github.get_branch_tip_sha_strict.side_effect = OSError("branch unavailable")
+        kind = RepairKind.MERGE_CONFLICT
+        expected_reason = "exact base branch tip is unavailable (OSError)"
+    elif blocked_by == "blockers":
         ledger = CanonicalPRBlockerLedger()
         ledger._db_path.parent.mkdir(parents=True, exist_ok=True)
         ledger._db_path.write_bytes(b"not a SQLite database")
@@ -141,13 +147,12 @@ def test_refused_admission_preserves_reason_in_mounted_detail(mock_ui, tmp_path:
     else:
         repair_policy.write_text(repair_policy.read_text(encoding="utf-8").replace('order = ["local-edit"]', "order = []"), encoding="utf-8")
         expected_reason = "No local PR repair backend is configured"
-    github = client()
     metadata = github.get_pull_request_metadata_strict.return_value | {"number": 17}
     jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
     collector = get_trace_collector()
     collector.clear()
     with collector.start_execution("owner/repo", "pr", 17, origin="worker"), pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(jobs, "execution-17")):
-        result = pr_processor._offer_selected_local_pr_repair("owner/repo", metadata, RepairKind.CI_FAILURE, github, ci_authority=CIRepairAuthority(True, "failure", "H1", snapshot()))
+        result = pr_processor._offer_selected_local_pr_repair("owner/repo", metadata, kind, github, ci_authority=CIRepairAuthority(True, "failure", "H1", snapshot()), conflict_eligible=True)
 
     assert result is not None and result.disposition is RepairDisposition.DEFERRED
     assert result.receipt == "" and result.local_handoff is None

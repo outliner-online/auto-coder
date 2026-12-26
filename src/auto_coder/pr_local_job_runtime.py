@@ -15,6 +15,17 @@ from .pr_correction_job import PRCorrectionJobAdapter, build_captured_executor
 from .pr_repair_workspace import PRRepairSource, PRRepairWorkspaceProducer
 
 
+def read_conflict_repair_metadata(github_client: Any, repository: str, number: int) -> dict[str, Any]:
+    metadata = github_client.get_pull_request_metadata_strict(repository, number)
+    base = metadata.get("base") or {}
+    base_repository = (base.get("repo") or {}).get("full_name")
+    branch = base.get("ref")
+    tip = ""
+    if base_repository == repository and branch and str(metadata.get("state") or "").lower() == "open" and not (metadata.get("merged") or metadata.get("merged_at")):
+        tip = github_client.get_branch_tip_sha_strict(base_repository, branch)
+    return {**metadata, "base": {**base, "sha": tip, "identity": tip}}
+
+
 def build_pr_repair_finalizer(
     github_client: Any,
     store: LocalJobStore,
@@ -24,8 +35,8 @@ def build_pr_repair_finalizer(
     """Compose the exact-head publisher from production GitHub and wake ports."""
     from .pr_repair_finalizer import PRRepairJobFinalizer, PRRepairTargetObservation
 
-    def observe(repository: str, number: int) -> PRRepairTargetObservation:
-        metadata = github_client.get_pull_request_metadata_strict(repository, number)
+    def observe(repository: str, number: int, *, conflict: bool = False) -> PRRepairTargetObservation:
+        metadata = read_conflict_repair_metadata(github_client, repository, number) if conflict else github_client.get_pull_request_metadata_strict(repository, number)
         head = metadata.get("head") or {}
         base = metadata.get("base") or {}
         return PRRepairTargetObservation(
@@ -45,7 +56,14 @@ def build_pr_repair_finalizer(
     finish_execution = None
     if implementation_slots is not None:
         finish_execution = lambda record: implementation_slots.finish_execution_by_id(record.implementation_execution_id)
-    return PRRepairJobFinalizer(store, observe, wake, finish_execution=finish_execution, new_effect_authorizer=lambda repository, number: assess_pr_automation(github_client, repository, number))
+    return PRRepairJobFinalizer(
+        store,
+        observe,
+        wake,
+        observe_conflict_target=lambda repository, number: observe(repository, number, conflict=True),
+        finish_execution=finish_execution,
+        new_effect_authorizer=lambda repository, number: assess_pr_automation(github_client, repository, number),
+    )
 
 
 def build_pr_local_job_adapters(
@@ -150,7 +168,7 @@ def build_pr_local_job_adapters(
         # Resolve the strict reader only when a conflict job actually runs.
         # Lightweight engine embeddings that never admit PR repair jobs are
         # not required to implement that production GitHub capability.
-        lambda repository, number: github_client.get_pull_request_metadata_strict(repository, number),
+        lambda repository, number: read_conflict_repair_metadata(github_client, repository, number),
         conflict_route,
         conflict_authority,
         conflict_editor_factory,

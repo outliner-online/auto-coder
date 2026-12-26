@@ -13,6 +13,11 @@ repair a failure. Before its first push, the candidate SHA is durable and the pu
 intent is atomically inserted only if no prior intent exists. Publication uses an
 exact lease against the admitted head SHA.
 
+For a conflict result, the publisher resolves the current base from the
+designated repository's branch ref at each target check, including when
+confirming the pushed candidate. Unavailable branch authority defers
+finalization, and a changed base cannot authorize a commit, push or wake.
+
 The daemon routes completed CI and conflict jobs directly through this finalizer
 and calls its recovery scan during startup. Before any commit or push, the retained
 workspace's effective `origin` push URL must still equal the URL captured with the

@@ -72,6 +72,7 @@ def request(kind: RepairKind = RepairKind.CI_FAILURE, **changes: str) -> LocalPR
 
 def client() -> MagicMock:
     github = MagicMock()
+    github.get_branch_tip_sha_strict.return_value = "B1"
     github.get_pull_request_metadata_strict.return_value = {
         "state": "open",
         "merged_at": None,

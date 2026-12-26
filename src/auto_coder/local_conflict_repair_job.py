@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any, Callable
 
 from .conflict_resolver import ConflictInspection, inspect_conflicts
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobResultArtifact, LocalJobStore
-from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
+from .local_job_runner import LocalConflictBaseSuperseded, LocalJobExecutionResult, LocalJobProviderEntryRefused
 from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContract, ManagedImplementationContracts
 from .muse_background_observation import bind_muse_job_observation
 from .pr_repair_workspace import PRRepairSource, PRRepairWorkspaceError, PRRepairWorkspaceProducer
@@ -27,6 +28,7 @@ EditorFactory = Callable[[str, LocalJobRecord], ConflictEditor]
 class MergePreparation:
     conflicted: bool
     inspection: ConflictInspection
+    already_up_to_date: bool = False
 
 
 def _classify_editor_output(response: str) -> InvocationOutcome:
@@ -73,16 +75,15 @@ class LocalConflictRepairJobAdapter:
         try:
             metadata = self._metadata_reader(job.repository, job.target_number)
             head, base = metadata.get("head") or {}, metadata.get("base") or {}
-            exact = (
-                str((head.get("repo") or {}).get("full_name") or "") == authority.head_repository
-                and str(head.get("ref") or "") == authority.head_ref
-                and str(head.get("sha") or "") == authority.head_sha
-                and str((base.get("repo") or {}).get("full_name") or "") == authority.base_repository
-                and str(base.get("ref") or "") == authority.base_ref
-                and str(base.get("sha") or base.get("identity") or "") == authority.base_identity
-            )
+            same_base_branch = str((base.get("repo") or {}).get("full_name") or "") == authority.base_repository and str(base.get("ref") or "") == authority.base_ref
             live = str(metadata.get("state") or "").lower() == "open" and not bool(metadata.get("merged") or metadata.get("merged_at"))
-            return live and exact and self._route_authority(job, metadata) and self._remediation_authority(job, metadata), metadata
+            observed_tip = str(base.get("sha") or base.get("identity") or "")
+            if live and same_base_branch and observed_tip != authority.base_identity and re.fullmatch(r"[0-9a-f]{40}", observed_tip) and observed_tip != "0" * 40:
+                raise LocalConflictBaseSuperseded(observed_tip)
+            same_head = str((head.get("repo") or {}).get("full_name") or "") == authority.head_repository and str(head.get("ref") or "") == authority.head_ref and str(head.get("sha") or "") == authority.head_sha
+            return live and same_base_branch and same_head and observed_tip == authority.base_identity and self._route_authority(job, metadata) and self._remediation_authority(job, metadata), metadata
+        except LocalConflictBaseSuperseded:
+            raise
         except Exception:
             return False, {}
 
@@ -116,6 +117,10 @@ class LocalConflictRepairJobAdapter:
             umask=0o022,
         )
         merge_head = cls._git(root, "rev-parse", "--verify", "MERGE_HEAD^{commit}")
+        if merge.returncode == 0 and merge_head.returncode and cls._git(root, "merge-base", "--is-ancestor", base_sha, "HEAD").returncode == 0:
+            inspection = inspect_conflicts(root)
+            if inspection.complete and not inspection.unmerged_paths and not inspection.marker_paths:
+                return MergePreparation(False, inspection, already_up_to_date=True)
         if merge_head.returncode or merge_head.stdout.strip() != base_sha:
             detail = merge.stderr.strip() or merge_head.stderr.strip()
             raise PRRepairWorkspaceError(f"merge attempt lacks retained base lineage: {detail}")
@@ -161,6 +166,11 @@ class LocalConflictRepairJobAdapter:
                 contract = ManagedImplementationContracts(self._github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
             except ManagedContractUnavailable as exc:
                 raise LocalJobProviderEntryRefused(str(exc)) from exc
+            allowed, metadata = self._authorized(job)
+            if not allowed:
+                raise LocalJobProviderEntryRefused("exact PR/base authority changed before editor entry")
+            if merge.already_up_to_date:
+                return LocalJobExecutionResult(InvocationOutcome.NO_CHANGE, prepared.authority.base_identity, "verified base tip is already contained in the PR head")
             if not merge.conflicted:
                 if merge.inspection.marker_paths:
                     manifest = self._workspaces.capture_result(
@@ -174,9 +184,6 @@ class LocalConflictRepairJobAdapter:
                 manifest = self._workspaces.capture_result(claim, prepared, InvocationOutcome.COMPLETED, "clean exact-head merge", completion_source="controller_verified_merge")
                 return LocalJobExecutionResult(InvocationOutcome.COMPLETED, manifest.to_json(), "clean merge; editor not entered")
 
-            allowed, metadata = self._authorized(job)
-            if not allowed:
-                raise LocalJobProviderEntryRefused("exact PR/base authority changed before editor entry")
             editor = self._editor_factory(job.backend_name, job)
             if not checkpoint():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
@@ -196,7 +203,7 @@ class LocalConflictRepairJobAdapter:
                 return LocalJobExecutionResult(InvocationOutcome.FAILED, manifest.to_json(), inspection.reason or "unresolved conflict state")
             manifest = self._workspaces.capture_result(claim, prepared, InvocationOutcome.COMPLETED, response, editing_invocations=observed_invocations())
             return LocalJobExecutionResult(InvocationOutcome.COMPLETED, manifest.to_json(), "resolution ready for downstream publication")
-        except LocalJobProviderEntryRefused:
+        except (LocalConflictBaseSuperseded, LocalJobProviderEntryRefused):
             raise
         except Exception as exc:
             return LocalJobExecutionResult(InvocationOutcome.FAILED, f"{type(exc).__name__}: {exc}", "conflict workspace preparation failed")
@@ -208,6 +215,8 @@ class LocalConflictRepairJobAdapter:
         raise RuntimeError("conflict repair requires the provider-entry checkpoint")
 
     def validate_controller_completion(self, job: LocalJobRecord, artifact: LocalJobResultArtifact) -> bool:
+        if artifact.outcome is InvocationOutcome.SUPERSEDED:
+            return self._store.valid_conflict_supersession(job, artifact)
         try:
             verified = self._workspaces.revalidate_result(job, artifact)
             return verified.manifest.completion_source == "controller_verified_merge"
