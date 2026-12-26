@@ -27,3 +27,10 @@ If another controller wins the exact job claim, the command also waits while
 that recorded process lifetime is authoritatively alive. It never reclaims a
 provider-entered job or invokes the model twice. Missing or ambiguous owner
 liveness remains Deferred for reconciliation.
+
+An [operator follow-up to a stopped PR CI repair](codex-exec-cloud.md#operator-follow-up-for-a-stopped-pr-ci-repair)
+uses the exact PR repair handoff. The result reason identifies the admission
+refusal or the successor job's state. The CLI can report Deferred after a
+settled invocation because fresh PR validation is still required. The optional
+result file carries the reason and handoff. Native delivery is recorded in the
+existing Cloud send journal.

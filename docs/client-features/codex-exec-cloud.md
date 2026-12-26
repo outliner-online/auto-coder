@@ -687,6 +687,50 @@ turn must match the request and answer. Normal staged delivery verification,
 existing-branch publication, independent checks, review and merge gates still
 apply. A queue receipt or thread start alone proves no repair.
 
+### Operator follow-up for a stopped PR CI repair
+
+Use the **settled PR CI repair job ID** from controller storage. The publishing
+Issue job identifies the original conversation, and the stopped repair job
+identifies the turn to follow. Supply additional instructions in a file or use
+`-` to read them from stdin.
+
+```sh
+auto-coder --force process-issues --repo "$repository" \
+  --only "https://github.com/$repository/pull/$pr" --retry --no-auto-merge --disable-webhook \
+  --cloud-followup "$stopped_repair_job_id" "$instructions_file" --result-file "$receipt"
+```
+
+The PR must still be open at the repair's admitted repository, branch, head
+and base, with a complete current CI failure. The original Cloud backend must
+still be enabled for the repository. Ordinary automation, ownership, adopted
+specification and repair allowance gates apply. The settled job needs its
+execution result with zero file changes and the latest confirmed native
+`CANNOT_FIX` turn, bound to the recorded send and original publication. Active,
+unconfirmed, mismatched or additional turns and exhausted native history
+prevent another send.
+
+The normal controller lock must be available. The command admits at most one
+durable successor per stopped repair job and advances only that job through
+the existing CI runner. The file becomes part of its immutable input. The
+same-thread resume command uses a fresh reserved staging ref and the normal
+native confirmation and exact-head publication checks. At send admission,
+the controller finishes native history verification before its final live PR
+and Git ref checks, then revalidates the local chain while claiming the send. A repeated request,
+including one after a lost response, requires reconciliation of the retained
+job and send intent. A CLI result of Deferred can include a settled repair.
+Use the successor job and its `cloud_pr_sends` row to distinguish confirmed
+native delivery from an unconfirmed send. Existing branch publication still
+requires fresh CI and review. The follow-up command cannot merge the PR.
+`--hosted-check` applies only to the stopped Issue command.
+
+Before a live verification, the authorized operator checks that there are
+zero active or uncertain turns for the conversation and no competing repair
+or implementation execution. The operator verifies the original publication
+and stopped repair receipts, the live PR coordinates and CI failure, access
+to authenticated native history and same-thread Cloud resume, and Git access
+for the reserved staging ref and existing branch publication. A start receipt
+alone cannot establish delivery.
+
 After a settled stream disconnect, a same-thread correction can recover
 the answer from authenticated history. For review corrections the runner
 first records the failed invocation and leaves the native turn unconfirmed,

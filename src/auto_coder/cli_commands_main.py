@@ -175,9 +175,9 @@ async def _run_process_issues_daemon(
 @click.option(
     "--retry",
     is_flag=True,
-    help="Authorize one durable, request-scoped Issue implementation attempt; requires --only and --force and preserves existing safety gates.",
+    help="Authorize a durable Issue retry or a targeted --cloud-followup PR CI retry. Requires --only and --force.",
 )
-@click.option("--cloud-followup", nargs=2, metavar="STOPPED_JOB_ID FILE", help="Use an operator follow-up file (- for stdin) on the stopped Cloud Issue thread. Requires --force, --retry and one Issue URL.")
+@click.option("--cloud-followup", nargs=2, metavar="STOPPED_JOB_ID FILE", help="Use an operator follow-up file (- for stdin) on a stopped Cloud Issue or PR CI repair thread. Requires --force, --retry and one matching URL.")
 @click.option("--hosted-check", help="Require .github/workflows/file.yml::Exact job name on the published head.")
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
@@ -287,13 +287,17 @@ def process_issues(
 
     validate_repository_ownership(repo_name)
     followup = None
+    pr_followup = False
     if hosted_check is not None and not cloud_followup:
         raise click.UsageError("--hosted-check requires --cloud-followup")
     if cloud_followup:
         from .cloud_issue_followup import CloudFollowup
 
-        if not retry or resume or review_without_merge or click.get_current_context().meta.get("process_issues_only_count", 1) != 1 or not re.fullmatch(rf"https://github\.com/{re.escape(repo_name)}/issues/[1-9][0-9]*", only_target or ""):
-            raise click.UsageError("--cloud-followup requires --force --retry and one matching canonical Issue URL")
+        pr_followup = bool(re.fullmatch(rf"https://github\.com/{re.escape(repo_name)}/pull/[1-9][0-9]*", only_target or ""))
+        if not retry or resume or review_without_merge or click.get_current_context().meta.get("process_issues_only_count", 1) != 1 or not (pr_followup or re.fullmatch(rf"https://github\.com/{re.escape(repo_name)}/issues/[1-9][0-9]*", only_target or "")):
+            raise click.UsageError("--cloud-followup requires --force --retry and one matching canonical Issue URL or PR URL")
+        if pr_followup and (auto_merge or hosted_check is not None or force_clean_before_checkout or not skip_main_update):
+            raise click.UsageError("PR CI follow-up requires --no-auto-merge and cannot request a hosted check, base update or forced checkout cleanup")
         with click.open_file(cloud_followup[1], encoding="utf-8") as stream:
             try:
                 followup = CloudFollowup(cloud_followup[0], stream.read().strip(), hosted_check)
@@ -310,10 +314,20 @@ def process_issues(
 
         assert only_target
         try:
-            stopped = followup.stopped(LocalJobStore(), repo_name, int(only_target.rsplit("/", 1)[1]))
+            stopped_number = int(only_target.rsplit("/", 1)[1])
+            if pr_followup:
+                from .cloud_pr_followup import stopped_ci_repair
+
+                stopped, _ = stopped_ci_repair(LocalJobStore(), repo_name, stopped_number, followup.job_id)
+            else:
+                stopped = followup.stopped(LocalJobStore(), repo_name, stopped_number)
         except (ValueError, RuntimeError) as exc:
             raise click.ClickException(str(exc)) from exc
-        if stopped.backend_name not in selected_backends or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud":
+        if pr_followup:
+            backend = config.get_backend_config(stopped.backend_name)
+            if not backend or not backend.enabled or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud":
+                raise click.ClickException("Stopped PR CI repair backend is no longer enabled as Codex Cloud")
+        elif stopped.backend_name not in selected_backends or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud":
             raise click.ClickException("Stopped Cloud backend is no longer in the repository's ordinary pool")
         selected_backends = [stopped.backend_name]
     if not selected_backends and not resume:

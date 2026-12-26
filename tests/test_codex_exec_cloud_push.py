@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,31 @@ from tests.test_codex_exec_cloud_edits import _git, repo  # noqa: F401
 from tests.test_codex_exec_cloud_progress import _bound_job
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
+
+
+def _route_fixture_git_transfers(monkeypatch, tmp_path, remote, url):
+    # Route transfers alone. The production URL checks see the actual configured origin.
+    executable = shutil.which("git")
+    assert executable
+    shim = tmp_path / "git"
+    shim.write_text("""#!/bin/bash
+set -eu
+case "$1" in
+    push) echo "$*" >> "$FIXTURE/pushes" ;;
+    ls-remote) if [ "$2" = --get-url ]; then exec "$REAL_GIT" "$@"; fi ;;
+    fetch) ;;
+    *) exec "$REAL_GIT" "$@" ;;
+esac
+exec "$REAL_GIT" -c "url.$FIXTURE_REMOTE.insteadOf=$FIXTURE_URL" "$@"
+""")
+    shim.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("REAL_GIT", executable)
+    monkeypatch.setenv("FIXTURE", str(tmp_path))
+    monkeypatch.setenv("FIXTURE_URL", url)
+    monkeypatch.setenv("FIXTURE_REMOTE", str(remote))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
 
 
 def _assert_bootstrap(prompt, source, base, repository="owner/repo"):
@@ -577,7 +603,6 @@ def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pen
 def test_issue_test_only_push_reaches_controller_publication(client, repo, tmp_path, monkeypatch, race, followup):  # noqa: F811
     """Exercise the rendered commands against a file-only remote, including the final work branch."""
     import hashlib
-    import shutil
 
     from auto_coder.codex_exec_cloud_client import logger
     from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -602,27 +627,7 @@ def test_issue_test_only_push_reaches_controller_publication(client, repo, tmp_p
     hook.write_text('#!/bin/sh\ncat >> "$GIT_DIR/writes"\n')
     hook.chmod(0o755)
 
-    # Route transfers alone. The production URL checks see the actual configured origin.
-    executable = shutil.which("git")
-    assert executable
-    shim = tmp_path / "git"
-    shim.write_text("""#!/bin/bash
-set -eu
-case "$1" in
-    push) echo "$*" >> "$FIXTURE/pushes" ;;
-    ls-remote) if [ "$2" = --get-url ]; then exec "$REAL_GIT" "$@"; fi ;;
-    fetch) ;;
-    *) exec "$REAL_GIT" "$@" ;;
-esac
-exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
-""")
-    shim.chmod(0o700)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("REAL_GIT", executable)
-    monkeypatch.setenv("FIXTURE", str(tmp_path))
-    monkeypatch.setenv("FIXTURE_URL", url)
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    _route_fixture_git_transfers(monkeypatch, tmp_path, remote, url)
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "Fixture")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "fixture@example.org")

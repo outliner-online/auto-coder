@@ -124,7 +124,7 @@ from .external_review_feedback import retain_external_review_feedback
 from .fix_to_pass_tests_runner import run_local_tests
 from .git_branch import branch_context, git_checkout_branch, git_commit_with_retry
 from .git_commit import commit_and_push_changes, git_push, save_commit_failure_history
-from .git_info import get_commit_log
+from .git_info import get_commit_log, get_current_branch
 from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity, resolve_reviewer_mutation_credential, strip_review_attachment_note
 from .github_pending_work import PendingReason, WorkIdentity, get_pending_work_store
 from .github_request_governor import GitHubRequestDeferred
@@ -238,6 +238,7 @@ from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, 
 from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
+    from .cloud_issue_followup import CloudFollowup
     from .cloud_pr_followup import PendingCorrection
     from .local_job_handoff import RetainedPRRepairClaim
     from .managed_implementation_contract import ManagedImplementationContract
@@ -2885,6 +2886,61 @@ def _local_pr_repair_operation_identity(
         retry += 1
 
 
+def admit_cloud_ci_followup(repo: str, number: int, github: GitHubClient, config: AutomationConfig, context: LocalPRRepairContext) -> PRRepairResult:
+    """Offer one correction for the exact stopped Cloud repair selected by the operator."""
+    from .ci_observation import WorkflowObservation
+    from .ci_repair_authority import ci_fact_identity
+    from .cloud_pr_followup import ci_followup_attempt, correction_origin, stopped_ci_repair, verify_ci_followup_turn, verify_correction_history
+
+    followup = config.cloud_followup
+    assert followup is not None
+    store = context.store
+
+    def refuse(reason: str) -> PRRepairResult:
+        _record_pr_stage(number, "pr.repair-delegation", f"pr#{number} local repair admission", Outcome.DEFERRED, {"effect": "local-pr-repair-admission", "admission_status": "deferred", "job_id": followup.job_id, "repair_kind": RepairKind.CI_FAILURE.value, "reason": reason})
+        return PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
+
+    try:
+        stopped, claim = stopped_ci_repair(store, repo, number, followup.job_id)
+        if store.pr_repair_for_attempt(repo, number, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id)):
+            return refuse("Cloud PR CI follow-up already has a durable attempt. Reconcile without resending")
+        if store.unsettled_pr_repair(repo, number):
+            return refuse("PR has an active or unsettled repair. Reconcile before following up")
+        if not _is_automatic_test_fix_enabled(config, repo):
+            return refuse("Automatic CI repair is disabled")
+
+        metadata = github.get_pull_request_metadata_strict(repo, number)
+        head, base = metadata["head"], metadata["base"]
+        exact = (head["repo"]["full_name"], head["ref"], head["sha"], base["repo"]["full_name"], base["ref"], base["sha"])
+        if metadata["number"] != number or metadata["state"] != "open" or metadata.get("merged") or metadata.get("merged_at") or exact != (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity):
+            return refuse("Stopped Cloud PR CI repair does not match the open PR's exact head and base")
+        if _is_unsafe_codex_cloud_branch(metadata):
+            return refuse("Cloud PR CI follow-up requires an owned feature branch")
+        route = _select_recovered_review_repair_route(repo, metadata, github, None, ci=True)
+        origin = correction_origin(stopped)
+        if route.disposition is not ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS or route.recovered_origin != origin or route.backend_name != stopped.backend_name:
+            return refuse(f"Stopped Cloud PR CI repair authority changed: {route.reason}")
+        _, thread, source_id = origin.split(":", 2)
+        source = store.get(source_id)
+        if not source or source.adopted_specification_id != stopped.adopted_specification_id:
+            return refuse("Stopped Cloud PR CI repair lacks its original publication or adoption")
+        _, ids, _ = verify_correction_history(store, source, thread)
+        verify_ci_followup_turn(store, stopped, origin, ids)
+        explicit_checkout = not route.controller_ci_author and get_current_branch() == claim.head_ref
+        with current_ci_failure_authority(github, repo, number, claim.head_sha, recovery_policies=config.CI_CANCELLATION_RECOVERY) as authority:
+            if not authority.allowed or authority.head_sha != claim.head_sha:
+                return refuse(f"Current exact-head CI repair authority is unavailable: {authority.reason}")
+            failures = set(authority.failure_identities)
+            run_ids = sorted({int(fact.execution.run_id) for fact in authority.current_facts if isinstance(fact, WorkflowObservation) and ci_fact_identity(fact) in failures})
+            details = get_detailed_checks_from_history(GitHubActionsStatusResult(success=False, ids=run_ids), repo, github_client=github) if run_ids else DetailedChecksResult()
+            with local_pr_repair_context(context):
+                result = _offer_selected_local_pr_repair(repo, metadata, RepairKind.CI_FAILURE, github, ci_authority=authority, explicit_local_checkout=explicit_checkout, failed_checks=details.failed_checks, selected_publication=route, cloud_followup=followup)
+            assert result is not None
+            return result
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+        return refuse(f"Cloud PR CI follow-up refused: {exc}")
+
+
 def _offer_selected_local_pr_repair(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -2898,6 +2954,7 @@ def _offer_selected_local_pr_repair(
     repair_store: Any = None,
     failed_checks: Sequence[object] = (),
     selected_publication: Optional["ReviewRepairRouteDecision"] = None,
+    cloud_followup: Optional["CloudFollowup"] = None,
 ) -> Optional[PRRepairResult]:
     """Stop a selected local route at its durable first-effect boundary."""
     from .local_pr_repair_job import LocalPRRepairAdmissionDiagnostic, LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
@@ -2968,17 +3025,24 @@ def _offer_selected_local_pr_repair(
     evidence_identity = local_pr_repair_evidence_identity(adoption_id, head_sha, base_identity, kind, failed)
     backend_name = publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
     try:
-        operation_identity, settled_prior = _local_pr_repair_operation_identity(
-            store,
-            repo_name,
-            int(pr_data["number"]),
-            LocalJobKind.PR_CI_FAILURE if kind is RepairKind.CI_FAILURE else LocalJobKind.PR_MERGE_CONFLICT,
-            evidence_identity,
-            forced_retry=context.forced_retry,
-            origin=origin,
-            head_ref=str(head.get("ref") or ""),
-            base_ref=str(base.get("ref") or ""),
-        )
+        if cloud_followup:
+            from .cloud_pr_followup import ci_followup_attempt
+
+            operation_identity = ci_followup_attempt(cloud_followup.job_id)
+            settled_prior = None
+            provenance.update(ci_followup_job=cloud_followup.job_id, ci_followup_instruction=cloud_followup.instruction)
+        else:
+            operation_identity, settled_prior = _local_pr_repair_operation_identity(
+                store,
+                repo_name,
+                int(pr_data["number"]),
+                LocalJobKind.PR_CI_FAILURE if kind is RepairKind.CI_FAILURE else LocalJobKind.PR_MERGE_CONFLICT,
+                evidence_identity,
+                forced_retry=context.forced_retry,
+                origin=origin,
+                head_ref=str(head.get("ref") or ""),
+                base_ref=str(base.get("ref") or ""),
+            )
         history_reason = ""
     except RuntimeError as exc:
         operation_identity, settled_prior = evidence_identity, None
@@ -16841,7 +16905,7 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
         failed_checks = captured["failed_checks"]
         if not isinstance(failed_checks, list) or (not failed_checks and not captured.get("failed_ci_urls")):
             return None
-        from .cloud_pr_followup import follows_pr_head
+        from .cloud_pr_followup import ci_followup_input, follows_pr_head
         from .local_job_handoff import LocalJobRecord
         from .managed_implementation_contract import ManagedImplementationContracts
 
@@ -16855,6 +16919,8 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
                 controller_ci_authority = _controller_cloud_ci_entry_check(job, prepared.authority, github_client, payload, captured)
             elif actor_type != "User" or "controller_ci_author" in captured or not (payload.get("explicit_local_checkout") is True or _is_local_llm_pr(pr_data)):
                 return None
+            elif ci_followup_input(job):
+                controller_ci_authority = _controller_cloud_ci_entry_check(job, prepared.authority, github_client, payload, captured, actor_type="User")
         else:
             if "controller_ci_author" in captured:
                 return None
@@ -16919,15 +16985,15 @@ def _native_cloud_ci_actor_type(metadata: Mapping[str, object]) -> str | None:
     return None
 
 
-def _controller_cloud_ci_entry_check(job: "LocalJobRecord", retained: "RetainedPRRepairClaim", github_client: GitHubClient, payload: Mapping[str, object], captured: Mapping[str, object]) -> Callable[[], bool]:
-    """Re-prove the coordinator's Controller route on an exact runner observation."""
+def _controller_cloud_ci_entry_check(job: "LocalJobRecord", retained: "RetainedPRRepairClaim", github_client: GitHubClient, payload: Mapping[str, object], captured: Mapping[str, object], *, actor_type: str = "Bot") -> Callable[[], bool]:
+    """Re-prove the coordinator's route on an exact runner observation."""
     from .pr_automation_guard import assess_pr_automation
 
     def allowed() -> bool:
         metadata = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
         head, base = metadata["head"], metadata["base"]
         if (
-            _native_cloud_ci_actor_type(metadata) != "Bot"
+            _native_cloud_ci_actor_type(metadata) != actor_type
             or (metadata["number"], metadata["state"]) != (job.target_number, "open")
             or metadata.get("merged")
             or metadata.get("merged_at")
@@ -16938,7 +17004,11 @@ def _controller_cloud_ci_entry_check(job: "LocalJobRecord", retained: "RetainedP
         ):
             return False
         route = _select_recovered_review_repair_route(job.repository, metadata, github_client, None, ci=True)
-        return route.controller_ci_author is not None and ("controller_ci_author" not in captured or captured["controller_ci_author"] == list(route.controller_ci_author)) and (route.recovered_origin, route.backend_name) == (payload["recovered_origin"], job.backend_name)
+        if (route.recovered_origin, route.backend_name) != (payload["recovered_origin"], job.backend_name):
+            return False
+        if actor_type == "User":
+            return route.controller_ci_author is None and (payload.get("explicit_local_checkout") is True or _is_local_llm_pr(metadata))
+        return route.controller_ci_author is not None and ("controller_ci_author" not in captured or captured["controller_ci_author"] == list(route.controller_ci_author))
 
     return allowed
 

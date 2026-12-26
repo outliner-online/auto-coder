@@ -13,7 +13,7 @@ from dataclasses import astuple, dataclass
 
 from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, thread_uuid
 from .codex_exec_cloud_push import CloudDelivery, staging_ref
-from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobStore, default_local_job_db_path
+from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore, RetainedPRRepairClaim, default_local_job_db_path
 from .muse_background_observation import MuseJobObservationContext
 
 
@@ -48,7 +48,7 @@ def _predecessor(store: LocalJobStore, source: LocalJobRecord) -> LocalJobRecord
 def _start(db: sqlite3.Connection, source: LocalJobRecord, requested: str = "") -> tuple[str, str]:
     rows = db.execute("SELECT execution_id, thread_id, invocation_id, workspace, repository, target_number, execution_incarnation, executor_token, requested_thread, status FROM codex_cloud_starts WHERE job_id=?", (source.job_id,)).fetchall()
     if len(rows) != 1 or not all(rows[0][:8]) or tuple(rows[0][4:]) != (source.repository, source.target_number, source.execution_incarnation, source.runner_owner, requested, "observed"):
-        raise ValueError("Original Cloud implementation start is missing or ambiguous")
+        raise ValueError("Cloud invocation start is missing or ambiguous")
     execution, thread = rows[0][:2]
     if not thread_uuid(thread) or (requested and thread != requested) or source.cloud_edit_transport != "push" or not source.invocation_input or hashlib.sha256(source.invocation_input.encode()).hexdigest() != source.input_identity:
         raise ValueError("Original Cloud invocation is unavailable")
@@ -150,6 +150,90 @@ def correction_origin(job: LocalJobRecord) -> str:
 def follows_pr_head(job: LocalJobRecord) -> bool:
     """Only a recorded implementation-thread CI instruction can follow the branch."""
     return job.kind is LocalJobKind.PR_CI_FAILURE and bool(correction_origin(job))
+
+
+def ci_followup_attempt(job_id: str) -> str:
+    return hashlib.sha256(f"cloud-pr-ci-followup:{job_id}".encode()).hexdigest()
+
+
+def ci_followup_input(job: LocalJobRecord) -> tuple[str, str] | None:
+    if not follows_pr_head(job):
+        return None
+    captured = json.loads(json.loads(job.invocation_input)["invocation_input"])
+    if "ci_followup_job" not in captured:
+        return None
+    predecessor, instruction = captured["ci_followup_job"], captured.get("ci_followup_instruction")
+    if (
+        not isinstance(predecessor, str)
+        or not re.fullmatch("[0-9a-f]{64}", predecessor)
+        or not isinstance(instruction, str)
+        or not instruction.strip()
+        or "\0" in instruction
+        or job.upstream_attempt != ci_followup_attempt(predecessor)
+        or hashlib.sha256(job.invocation_input.encode()).hexdigest() != job.input_identity
+    ):
+        raise ValueError("Cloud PR CI follow-up input changed")
+    return predecessor, instruction
+
+
+def stopped_ci_repair(store: LocalJobStore, repository: str, number: int, job_id: str) -> tuple[LocalJobRecord, RetainedPRRepairClaim]:
+    job = store.get(job_id)
+    if not job or (job.repository, job.target_number, job.kind) != (repository, number, LocalJobKind.PR_CI_FAILURE):
+        raise ValueError("Stopped job does not identify this PR's CI repair")
+    if job.state is not LocalJobState.SETTLED or not job.provider_entered or job.invocation_outcome not in (InvocationOutcome.FAILED, InvocationOutcome.CANNOT_FIX):
+        raise ValueError("PR CI repair has no settled refusal")
+    claim = store.get_pr_repair_claim(job_id)
+    if (
+        not follows_pr_head(job)
+        or job.cloud_edit_transport != "push"
+        or not claim
+        or (claim.repository, claim.pr_number, claim.head_repository, claim.base_repository) != (repository, number, repository, repository)
+        or job.source_commit != claim.head_sha
+        or job.source_ref != claim.workspace_source_ref
+    ):
+        raise ValueError("Stopped Cloud PR CI repair lacks exact admitted source authority")
+    artifact = store.get_execution_result_artifact(job_id, job.execution_incarnation)
+    if not artifact or artifact.artifact_id != job.result_reference or artifact.outcome is not job.invocation_outcome:
+        raise ValueError("Stopped Cloud PR CI repair lacks its execution result")
+    manifest = json.loads(artifact.output)
+    expected = {
+        "schema_version": 1,
+        "job_id": job_id,
+        "execution_incarnation": job.execution_incarnation,
+        "outcome": artifact.outcome.value,
+        "repository": repository,
+        "pr_number": number,
+        "kind": job.kind.value,
+        "head_repository": claim.head_repository,
+        "head_ref": claim.head_ref,
+        "head_sha": claim.head_sha,
+        "actual_head": claim.head_sha,
+        "base_repository": claim.base_repository,
+        "base_ref": claim.base_ref,
+        "base_sha": claim.base_identity,
+        "changed_files": [],
+    }
+    seal = hashlib.sha256(json.dumps([job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":")).encode()).hexdigest()
+    if not isinstance(manifest, dict) or seal != artifact.artifact_id or any(manifest.get(k) != v for k, v in expected.items()):
+        raise ValueError("Stopped Cloud PR CI repair lacks a verified no-edit result")
+    return job, claim
+
+
+def verify_ci_followup_turn(store: LocalJobStore, stopped: LocalJobRecord, origin: str, ids: tuple[str, ...]) -> None:
+    from .cloud_followup_history import read_history
+
+    _, thread, source_id = origin.split(":", 2)
+    with store._operation_connection() as db:
+        execution, _ = _start(db, stopped, thread)
+        receipt = db.execute(
+            "SELECT native_turn,request_sha256,prior_turns FROM cloud_pr_sends WHERE job_id=? AND execution_id=? AND origin=? AND thread_id=?",
+            (stopped.job_id, execution, source_id, thread),
+        ).fetchone()
+    if not receipt or not receipt[0] or not ids or receipt[0] != ids[0] or json.loads(receipt[2]) != list(ids[1:]):
+        raise ValueError("Stopped Cloud PR CI repair is not the latest confirmed correction")
+    current, _, turn = read_history(thread, retained_turn=receipt[0])
+    if current != ids or turn.refused or turn.answer != "CANNOT_FIX" or hashlib.sha256(turn.request.encode()).hexdigest() != receipt[1] or staging_ref(stopped, execution) not in turn.request:
+        raise ValueError("Stopped Cloud PR CI repair lacks the matching native CANNOT_FIX turn")
 
 
 def ci_evidence(repository: str, tested: str, failures: tuple[str, ...]) -> dict[str, object]:
@@ -278,6 +362,23 @@ def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity,
     if not source or source.repository != job.repository or source.diagnostic != f"pr:{job.target_number}" or source.backend_name != job.backend_name or identity.requested_thread != thread:
         raise ValueError("Cloud correction target changed")
     chain, ids, old = verify_correction_history(managed.store, source, thread)
+    followup = ci_followup_input(job)
+    if followup:
+        stopped, prior = stopped_ci_repair(managed.store, job.repository, job.target_number, followup[0])
+        current = managed.store.get_pr_repair_claim(job.job_id)
+        if (
+            correction_origin(stopped) != origin
+            or stopped.backend_name != job.backend_name
+            or stopped.adopted_specification_id != job.adopted_specification_id
+            or job.source_commit != prior.head_sha
+            or job.source_ref != prior.workspace_source_ref
+            or not current
+            or (current.repository, current.pr_number, current.head_repository, current.base_repository) != (prior.repository, prior.pr_number, prior.head_repository, prior.base_repository)
+            or current.workspace_source_ref != prior.workspace_source_ref
+        ):
+            raise ValueError("Cloud PR CI follow-up source or authority changed")
+        # Finish the remote history read before the final authority and ref checks.
+        verify_ci_followup_turn(managed.store, stopped, origin, ids)
     store = CloudProgressStore.for_job_store(managed.store)
     if not managed.authorize_entry or not managed.authorize_entry(job):
         raise ValueError("Cloud PR correction authority changed")

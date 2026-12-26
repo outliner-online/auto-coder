@@ -282,6 +282,8 @@ class CodexExecCloudClient(LLMClientBase):
         if correction:
             assert delivery and managed
             if ci_correction:
+                from .cloud_pr_followup import ci_followup_input
+
                 captured = json.loads(json.loads(managed.job.invocation_input)["invocation_input"])
                 payload += "\n\n" + render_prompt(
                     "codex_exec_cloud.ci_correction",
@@ -291,6 +293,9 @@ class CodexExecCloudClient(LLMClientBase):
                     urls="\n".join(captured["failed_ci_urls"]),
                     base=base,
                 )
+                followup = ci_followup_input(managed.job)
+                if followup:
+                    payload += "\n\n" + render_prompt("codex_exec_cloud.ci_followup", include_header=False, instruction=followup[1])
             history = claim_correction(delivery, identity, payload)
         observer = CloudStartObserver(store, identity, allow_recovery=delivery is None or bool(correction))
         self._progress = store, identity.execution_id

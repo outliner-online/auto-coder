@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import re
 import shutil
 from contextlib import nullcontext
 from dataclasses import replace
@@ -12,6 +13,7 @@ import pytest
 
 from auto_coder import pr_processor
 from auto_coder.ci_repair_authority import CIRepairAuthority
+from auto_coder.codex_exec_cloud_push import _origin as canonical_cloud_origin
 from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
@@ -30,6 +32,7 @@ from tests import test_codex_exec_cloud_client as cloud
 from tests import test_recovered_synchronous_review_correction as support
 from tests.test_cloud_issue_followup import NativeHistory
 from tests.test_codex_exec_cloud_client import DONE, START, THREAD, THREAD_ID, _message, _result
+from tests.test_codex_exec_cloud_push import _assert_bootstrap, _route_fixture_git_transfers
 from tests.test_issue_job_finalizer import _completed_job, _finalizer, _pr_snapshot
 from tests.test_issue_job_workspace import git
 from tests.test_issue_publication_recovery_ingress import IngressNative, compare_native
@@ -46,14 +49,16 @@ client = cloud.client
 def published(tmp_path, monkeypatch, client, request):
     resumed = getattr(request, "param", False)
     incident = resumed == "outliner"
-    failed_ci_incident = resumed == "outliner-6282"
+    operator_incident = resumed == "outliner-6282-followup"
+    failed_ci_incident = resumed == "outliner-6282" or operator_incident
     if incident or failed_ci_incident:
         resumed = False
     queued = resumed == "queued"
     if queued:
         resumed = False
     adapter = None
-    history = NativeHistory(monkeypatch)
+    thread_id = "6b2d2fee-bba0-83ee-a49f-30f880f8b09f" if operator_incident else THREAD_ID
+    history = NativeHistory(monkeypatch, thread_id)
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
 
     def implement(store, job, workspace, prompt):
@@ -79,7 +84,7 @@ def published(tmp_path, monkeypatch, client, request):
                 history("followup", payload, reply, "completed")
             else:
                 history("first", payload, reply)
-            output = _result(THREAD, START, _message(reply), DONE)
+            output = _result(dict(THREAD, thread_id=thread_id), START, _message(reply), DONE)
             kwargs["stdout_observer"](output.stdout.encode())
             return output
 
@@ -1371,41 +1376,45 @@ def test_controller_publication_ordinary_review_ingress(published, monkeypatch, 
     assert effects == []
 
 
-@pytest.mark.parametrize("published", ["outliner-6282"], indirect=True)
 @pytest.mark.parametrize(
-    "case",
+    "published,case",
     [
-        "current",
-        "runner",
-        "runner-legacy",
-        "runner-legacy-missing-actor",
-        "runner-legacy-malformed-actor",
-        "runner-legacy-missing-type",
-        "runner-legacy-missing-id",
-        "runner-legacy-contradictory-type",
-        "runner-legacy-rebound-actor",
-        "runner-legacy-human-rebound",
-        "runner-wrong-id",
-        "runner-human",
-        "runner-missing-actor",
-        "runner-unknown",
-        "runner-base",
-        "runner-rate-limit",
-        "runner-ci",
-        "runner-missing-proof",
-        "runner-missing-origin",
-        "runner-rebound",
-        "runner-late-id",
-        "wrong-id",
-        "wrong-login",
-        "unknown",
-        "foreign-bot",
-        "stale",
-        "closed",
-        "late-id",
-        "late-base",
-        "late-proof",
-    ],
+        ("outliner-6282", case)
+        for case in (
+            "current",
+            "runner",
+            "runner-legacy",
+            "runner-legacy-missing-actor",
+            "runner-legacy-malformed-actor",
+            "runner-legacy-missing-type",
+            "runner-legacy-missing-id",
+            "runner-legacy-contradictory-type",
+            "runner-legacy-rebound-actor",
+            "runner-legacy-human-rebound",
+            "runner-wrong-id",
+            "runner-human",
+            "runner-missing-actor",
+            "runner-unknown",
+            "runner-base",
+            "runner-rate-limit",
+            "runner-ci",
+            "runner-missing-proof",
+            "runner-missing-origin",
+            "runner-rebound",
+            "runner-late-id",
+            "wrong-id",
+            "wrong-login",
+            "unknown",
+            "foreign-bot",
+            "stale",
+            "closed",
+            "late-id",
+            "late-base",
+            "late-proof",
+        )
+    ]
+    + [("outliner-6282-followup", f"runner-followup-{case}") for case in ("confirm", "uncertain", "wrong-head", "wrong-base", "wrong-branch", "wrong-pr", "wrong-thread", "extra-turn", "active", "green-ci", "late-git-head", "history-close", "history-rebase", "history-git-head", "checkout-locked")],
+    indirect=["published"],
 )
 def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
     """Replay PR/CI admission and, for runner cases, stop at simulated Cloud transport."""
@@ -1419,6 +1428,8 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
     source = f.case.record
     pr = f.native.pr
     runner_case = case.startswith("runner")
+    followup_case = case.startswith("runner-followup-")
+    thread_id = f.history.thread_id
     sha = pr["head"]["sha"] if runner_case else "54efd05f6d07259fa73f22e3b952afdce22b5303"
     login = "autocoder-controller[bot]"
     account_id = 361397398
@@ -1545,7 +1556,7 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
     events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=6282).events
     if case == "current" or runner_case or case.startswith("late-"):
         assert routes and routes[0][0] is None, (result.actions, result.error, result.target_reason)
-        assert routes[0][1].recovered_origin == f"cloud-publication:{THREAD_ID}:{source.job_id}"
+        assert routes[0][1].recovered_origin == f"cloud-publication:{thread_id}:{source.job_id}"
     if case == "current" or runner_case:
         assert result.repair_result and result.repair_result.local_handoff, (result.actions, result.error, result.target_reason, [(event.stage_id, (event.facts or {}).get("reason")) for event in events])
         reopened = LocalJobStore()
@@ -1555,7 +1566,7 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
         claim = reopened.get_pr_repair_claim(job.job_id)
         assert claim and (claim.head_ref, claim.head_sha, claim.base_ref, claim.base_identity) == (source.work_branch, sha, "main", pr["base"]["sha"])
         payload = json.loads(job.invocation_input)
-        assert payload["recovered_origin"] == f"cloud-publication:{THREAD_ID}:{source.job_id}"
+        assert payload["recovered_origin"] == f"cloud-publication:{thread_id}:{source.job_id}"
         assert payload["adopted_specification_id"] == source.adopted_specification_id
         detail = json.loads(payload["invocation_input"])
         assert {item["job_id"] for item in detail["failed_checks"]} == {item["id"] for item in failures}
@@ -1642,8 +1653,9 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
                     return original(argv, *args, **kwargs)
                 f.calls.append((argv, kwargs["stdin_text"]))
                 reply = "CANNOT_FIX"
-                f.history("repair", kwargs["stdin_text"], reply)
-                output = _result(THREAD, START, _message(reply), DONE)
+                turn = "01a2aa10-324f-710d-8aae-d17bd0bcc1f2" if followup_case else "repair"
+                f.history(turn, kwargs["stdin_text"], reply)
+                output = _result(dict(THREAD, thread_id=thread_id), START, _message(reply), DONE)
                 kwargs["stdout_observer"](output.stdout.encode())
                 boundary = get_current_local_execution_boundary()
                 boundary.record_direct_process_completion(boundary.binding.invocation_id)
@@ -1653,7 +1665,13 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
             monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(command))
             run_job(f, job)
             completed = reopened.get(job.job_id)
-            if case in {"runner", "runner-legacy"}:
+            if followup_case:
+                finalizer = build_pr_repair_finalizer(f.native, reopened, lambda *_: pytest.fail("refusal cannot publish"), ImplementationSlotRepository("owner/repo", 1))
+                finalizer.finalize(job.job_id)
+                if case == "runner-followup-green-ci":
+                    run["conclusion"] = "success"
+                _exercise_operator_cli(f, monkeypatch, reopened.get(job.job_id), case.removeprefix("runner-followup-"), original)
+            elif case in {"runner", "runner-legacy"}:
                 ((argv, prompt),) = f.calls
                 assert argv == ["fixture-codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]
                 assert f"Tested SHA: {sha}" in prompt and detail["failed_ci_urls"][0] in prompt
@@ -1687,3 +1705,257 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
         assert f.store.discover_unsettled_strict() == ()
         assert any(event.stage_id == "pr.origin-validation" and reason in event.facts.get("reason", "") for event in events)
         assert not any(event.stage_id == "pr.repair-delegation" for event in events)
+
+
+def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from click.testing import CliRunner
+
+    from auto_coder import cli_commands_main as commands
+    from auto_coder import cloud_pr_followup
+    from auto_coder.cli import main
+    from auto_coder.cloud_pr_followup import ci_followup_attempt
+    from auto_coder.llm_backend_config import get_llm_config
+    from auto_coder.lock_manager import LockManager
+
+    store, pr = f.store, f.native.pr
+    checkout = f.root
+    thread = f.history.thread_id
+    assert stopped.state.value == "settled"
+    assert stopped.invocation_outcome is InvocationOutcome.FAILED
+    with store._operation_connection() as db:
+        assert tuple(db.execute("SELECT thread_id,native_turn FROM cloud_pr_sends WHERE job_id=?", (stopped.job_id,)).fetchone()) == (thread, "01a2aa10-324f-710d-8aae-d17bd0bcc1f2")
+    f.calls.clear()
+    refs_before = git(f.case.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+
+    def forbidden(*_a, **_kw):
+        pytest.fail("The targeted CLI attempted unrelated PR processing, provider work or publication")
+
+    monkeypatch.setattr(pr_processor, "_close_empty_pr", forbidden)
+    monkeypatch.setattr(pr_processor, "_send_followup_with_quota_admission", forbidden)
+    monkeypatch.setattr(pr_processor, "process_pull_request", forbidden)
+    monkeypatch.setattr("auto_coder.automation_engine.process_pull_request", forbidden)
+    auth = Mock(return_value=True)
+    monkeypatch.setattr("auto_coder.auth_utils.verify_github_access", auth)
+    monkeypatch.setattr("auto_coder.cli.check_for_updates_and_restart", lambda: None)
+    monkeypatch.setattr("auto_coder.cli.record_startup_options", lambda *_: None)
+    git_dir = checkout / git(checkout, "rev-parse", "--git-dir")
+    lock_path = git_dir / "auto-coder.lock"
+    # LockManager suppresses lock-path discovery under pytest's temporary directories.
+    monkeypatch.setattr(LockManager, "_get_lock_file_path", lambda _: lock_path)
+    monkeypatch.setattr(commands, "get_llm_config", get_llm_config)
+    monkeypatch.setattr(commands, "create_controller_client", lambda *_a, **_kw: f.native)
+    for name in ("setup_logger", "setup_progress_footer_logging", "start_health_monitoring", "check_backend_prerequisites"):
+        monkeypatch.setattr(commands, name, lambda *_a, **_kw: None)
+    monkeypatch.chdir(checkout)
+    url = "https://github.com/owner/repo.git"
+    git(checkout, "remote", "set-url", "origin", url)
+    _route_fixture_git_transfers(monkeypatch, checkout.parent, f.case.remote, url)
+    monkeypatch.setattr("auto_coder.codex_exec_cloud_push._origin", canonical_cloud_origin)
+    receipt = checkout.parent / "cli-receipt.json"
+    instruction = "Use the evidence from individual failed tests in the integration job and unit shard."
+    answer = "NO_CHANGE"
+    repair_turn = "01a2aa10-324f-710d-8aae-d17bd0bcc1f2"
+    prior_reads = f.history.calls.count(repair_turn)
+    final_authorizations = []
+
+    if case == "confirm":
+        claim = cloud_pr_followup.claim_correction
+
+        def observe_final_claim(delivery, identity, payload):
+            authorize = delivery.managed.authorize_entry
+            assert authorize is not None
+
+            def observe_authority(job):
+                assert f.history.calls.count(repair_turn) == prior_reads + 2
+                final_authorizations.append(job.job_id)
+                return authorize(job)
+
+            return claim(replace(delivery, managed=replace(delivery.managed, authorize_entry=observe_authority)), identity, payload)
+
+        monkeypatch.setattr(cloud_pr_followup, "claim_correction", observe_final_claim)
+
+    def command(argv, *args, **kwargs):
+        if argv[0] != "fixture-codex":
+            return real_command(argv, *args, **kwargs)
+        assert argv == ["fixture-codex", "exec", "--cloud", "--json", "resume", thread, "-"]
+        payload = kwargs["stdin_text"]
+        assert instruction in payload
+        assert "https://github.com/owner/repo/pull/6282" in payload
+        assert "51611096476/attempts/1" in payload
+        assert f"Exact source commit: {stopped.source_commit}" in payload
+        _assert_bootstrap(payload, "refs/heads/issue-6239-attempt-0", stopped.source_commit)
+        with store._operation_connection() as db:
+            rows = db.execute("SELECT thread_id,prior_turns,request_sha256,native_turn FROM cloud_pr_sends WHERE origin=? AND job_id<>?", (f.case.record.job_id, stopped.job_id)).fetchall()
+            assert [tuple(row) for row in rows] == [(thread, json.dumps(list(reversed(f.history.rows))), hashlib.sha256(payload.encode()).hexdigest(), None)]
+        if case == "confirm":
+            assert len(final_authorizations) == 1
+        f.calls.append((argv, payload))
+        if case == "uncertain":
+            output = _result(dict(THREAD, thread_id=thread), START)
+        else:
+            f.history("operator-followup", payload, answer)
+            output = _result(dict(THREAD, thread_id=thread), START, _message(answer), DONE)
+        kwargs["stdout_observer"](output.stdout.encode())
+        boundary = get_current_local_execution_boundary()
+        boundary.record_direct_process_completion(boundary.binding.invocation_id)
+        boundary.record_violation_observation(boundary.binding.invocation_id)
+        return output
+
+    monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(command))
+    expected = ""
+    target = 6282
+    if case == "wrong-head":
+        remote = f.case.remote
+        tree = git(remote, "rev-parse", stopped.source_commit + "^{tree}")
+        pr["head"]["sha"] = git(remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit-tree", tree, "-p", stopped.source_commit, "-m", "newer PR head")
+        expected = "exact head and base"
+    elif case == "wrong-base":
+        pr["base"]["sha"] = "01aa277fa76c16213506a7d1e984a70b01ae4a7b"
+        expected = "exact head and base"
+    elif case == "wrong-branch":
+        pr["head"]["ref"] = "wrong-branch"
+        expected = "does not match its confirmed role"
+    elif case == "wrong-pr":
+        target = 6283
+        expected = "Stopped job does not identify this PR"
+    elif case == "wrong-thread":
+        with store._operation_connection() as db:
+            assert db.execute("UPDATE cloud_pr_sends SET thread_id=? WHERE job_id=?", ("22222222-2222-4222-8222-222222222222", stopped.job_id)).rowcount == 1
+        expected = "thread has conflicting work"
+    elif case == "extra-turn":
+        f.history("unbound", "another request", "done")
+        expected = "current work disagrees with publication"
+    elif case == "active":
+        f.history.status = 2
+        expected = "thread activity"
+    elif case == "green-ci":
+        expected = "no current terminal failure"
+    elif case == "late-git-head" or case.startswith("history-"):
+
+        def advance_git_head():
+            remote = f.case.remote
+            tree = git(remote, "rev-parse", stopped.source_commit + "^{tree}")
+            advanced = git(remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit-tree", tree, "-p", stopped.source_commit, "-m", "head changed before send")
+            git(remote, "update-ref", "refs/heads/issue-6239-attempt-0", advanced, stopped.source_commit)
+
+        if case == "late-git-head":
+            claim = cloud_pr_followup.claim_correction
+
+            def advance_then_claim(*args, **kwargs):
+                advance_git_head()
+                return claim(*args, **kwargs)
+
+            monkeypatch.setattr(cloud_pr_followup, "claim_correction", advance_then_claim)
+        else:
+            unary_unary = f.history.unary_unary
+
+            def observe_history(path):
+                rpc = unary_unary(path)
+
+                def read(*args, **kwargs):
+                    before = f.history.calls.count(repair_turn)
+                    response = rpc(*args, **kwargs)
+                    if before == prior_reads + 1 and f.history.calls.count(repair_turn) == prior_reads + 2:
+                        # The first read is admission. Change the live target while the claim is reading the historical repair turn.
+                        if case == "history-close":
+                            pr["state"] = "closed"
+                        elif case == "history-rebase":
+                            pr["base"]["sha"] = "01aa277fa76c16213506a7d1e984a70b01ae4a7b"
+                        else:
+                            advance_git_head()
+                    return response
+
+                return read
+
+            monkeypatch.setattr(f.history, "unary_unary", observe_history)
+
+    args = ["--force", "process-issues", "--repo", "owner/repo", "--only", f"https://github.com/owner/repo/pull/{target}", "--retry", "--no-auto-merge", "--disable-webhook", "--cloud-followup", stopped.job_id, "-", "--result-file", str(receipt)]
+    collector = support.get_trace_collector()
+    collector.clear()
+    print("auto-coder", *args)
+    if case == "checkout-locked":
+        daemon_lock = LockManager()
+        assert daemon_lock.acquire_lock()
+        try:
+            pid = json.loads(lock_path.read_bytes())["pid"]
+            for form in ("styled", "plain", "unreadable"):
+                if form == "unreadable":
+                    lock_path.write_bytes(b"invalid lock metadata")
+                locked = lock_path.read_bytes()
+                with monkeypatch.context() as env:
+                    if form == "plain":
+                        env.setenv("NO_COLOR", "1")
+                    else:
+                        env.delenv("NO_COLOR", raising=False)
+                    run = CliRunner().invoke(main, args, input=instruction, catch_exceptions=False)
+
+                assert run.exit_code == 1, run.output
+                if form == "unreadable":
+                    assert "Lock file exists but is corrupted." in run.output
+                    assert "auto-coder is already running!" not in run.output
+                    assert "Lock Information:" not in run.output
+                else:
+                    assert "auto-coder is already running!" in run.output
+                    assert re.search(rf"(?m)^ *PID *: *{pid} *$", run.output)
+                    assert "The process is still running." in run.output
+                    assert "Lock file exists but is corrupted." not in run.output
+                assert lock_path.read_bytes() == locked
+                auth.assert_not_called()
+                assert not f.calls and not receipt.exists()
+                assert store.pr_repair_for_attempt("owner/repo", 6282, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id)) is None
+                with store._operation_connection() as db:
+                    assert db.execute("SELECT COUNT(*) FROM cloud_pr_sends WHERE origin=?", (f.case.record.job_id,)).fetchone()[0] == 1
+                print(f"exit=1 decision=checkout locked form={form} sends=0")
+        finally:
+            daemon_lock.release_lock()
+        return
+    run = CliRunner().invoke(main, args, input=instruction, catch_exceptions=False)
+    if case == "wrong-pr":
+        assert run.exit_code == 1 and expected in run.output
+        assert not f.calls
+        print(f"exit={run.exit_code} decision={expected} sends=0")
+        return
+    assert run.exit_code == 0, run.output
+    result = json.loads(Path(receipt).read_text())
+    reason = result["target_reason"]
+    print(f"exit={run.exit_code} decision={result['target_outcome']} reason={reason} sends={len(f.calls)}")
+    followup = store.pr_repair_for_attempt("owner/repo", 6282, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id))
+    assert store.get(stopped.job_id) == stopped
+    assert store.get(f.case.record.job_id) == f.case.record
+    if case == "late-git-head" or case.startswith("history-"):
+        assert result["target_outcome"] == "deferred"
+        assert followup and followup.invocation_outcome is InvocationOutcome.FAILED
+        assert not f.calls
+        if case.startswith("history-"):
+            assert f.history.calls.count(repair_turn) == prior_reads + 2
+        with store._operation_connection() as db:
+            assert db.execute("SELECT 1 FROM cloud_pr_sends WHERE job_id=?", (followup.job_id,)).fetchone() is None
+            assert db.execute("SELECT 1 FROM codex_cloud_starts WHERE job_id=?", (followup.job_id,)).fetchone() is None
+        return
+    if expected:
+        assert expected.lower() in reason.lower()
+        assert not f.calls and not followup
+        return
+    assert result["target_outcome"] == "deferred" and len(f.calls) == 1
+    assert followup and followup.provider_entered
+    events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=6282).events
+    assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("admission_status") == "admitted" and event.facts.get("job_id") == followup.job_id for event in events)
+    assert f.native.pr["head"]["sha"] == stopped.source_commit
+    assert git(f.case.remote, "for-each-ref", "--format=%(refname) %(objectname)") == refs_before
+    captured = json.loads(json.loads(followup.invocation_input)["invocation_input"])
+    assert {check["job_id"] for check in captured["failed_checks"]} == {159524617854, 159524617921}
+    with store._operation_connection() as db:
+        assert tuple(db.execute("SELECT thread_id,native_turn FROM cloud_pr_sends WHERE job_id=?", (followup.job_id,)).fetchone()) == (thread, None if case == "uncertain" else "operator-followup")
+    if case == "confirm":
+        assert final_authorizations == [followup.job_id]
+        assert followup.invocation_outcome is InvocationOutcome.NO_CHANGE
+    retry = CliRunner().invoke(main, args, input=instruction, catch_exceptions=False)
+    assert retry.exit_code == 0, retry.output
+    repeated = json.loads(receipt.read_text())
+    assert repeated["target_outcome"] == "deferred"
+    assert "Reconcile" in repeated["target_reason"]
+    assert len(f.calls) == 1
+    print(f"repeat decision={repeated['target_reason']} sends=0")
