@@ -7,13 +7,14 @@ import json
 import sqlite3
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from . import codex_exec_cloud_push
 from .codex_exec_cloud_push import CloudDelivery, _git, staging_ref
-from .durable_repair_allowance import GenerationLifecycleState
+from .durable_repair_allowance import GenerationLifecycleState, GenerationSnapshot
 from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore
 from .local_review_repair import IDENTITY_FAILURE, LocalRepairAllowanceAuthority, LocalReviewRepairOutcome, LocalReviewRepairRecord, LocalReviewRepairStore, _send_pending_publication, commit_review_edits, is_reviewer_output
 from .pr_automation_guard import assess_local_pr_automation
@@ -25,15 +26,47 @@ def _digest(value: str) -> str:
 
 
 def _failed_before_commit(jobs: LocalJobStore, job: LocalJobRecord, row: LocalReviewRepairRecord) -> bool:
+    artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
+    if not artifact or artifact.outcome != job.invocation_outcome or artifact.outcome != InvocationOutcome.FAILED:
+        return False
+    digest = _digest(json.dumps([job.job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":")))
+    if artifact.artifact_id != job.result_reference or artifact.artifact_id != digest:
+        return False
+    prefix = "corrective commit failed after execution: "
     reason = row.reason
+    if row.phase == "publication_pending":
+        # The checkpoint clears the mutable diagnostic. The immutable failed
+        # execution is still the source of the original commit failure.
+        result = json.loads(artifact.output)
+        diagnostic = result.get("reason") if isinstance(result, dict) else None
+        if not isinstance(diagnostic, str) or not diagnostic.startswith(prefix):
+            return False
+        reason = diagnostic.removeprefix(prefix)
     legacy = reason.startswith(("Author identity unknown\n", "Committer identity unknown\n")) and ("fatal: unable to auto-detect email address" in reason or reason.rstrip().endswith("fatal: no email was given and auto-detection is disabled"))
     if not (reason.startswith(IDENTITY_FAILURE) or legacy):
         return False
-    expected = LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after execution: {reason}", executed=True)
-    output = json.dumps(asdict(expected), sort_keys=True)
-    artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
-    digest = _digest(json.dumps([job.job_id, job.execution_incarnation, InvocationOutcome.FAILED.value, output], separators=(",", ":")))
-    return bool(artifact and artifact.artifact_id == job.result_reference == digest and artifact.output == output and artifact.outcome == job.invocation_outcome == InvocationOutcome.FAILED)
+    expected = LocalReviewRepairOutcome("indeterminate", prefix + reason, executed=True)
+    return artifact.output == json.dumps(asdict(expected), sort_keys=True)
+
+
+def is_unsent_identity_checkpoint(jobs: LocalJobStore, job: LocalJobRecord, row: LocalReviewRepairRecord) -> bool:
+    """Identify a saved candidate for reconciliation at the unchanged PR head."""
+    return (
+        row.phase == "publication_pending" and bool(row.result_sha) and row.publication_started and not row.reason and row.publication_send_state == "not_entered" and row.invocation_entered and not row.pre_push_evidence_json and not is_reviewer_output(row) and _failed_before_commit(jobs, job, row)
+    )
+
+
+def owns_identity_recovery_generation(job: LocalJobRecord, row: LocalReviewRepairRecord, generation: GenerationSnapshot | None) -> bool:
+    return bool(
+        generation
+        and generation.lifecycle_state == GenerationLifecycleState.CONFIRMED_DELIVERED
+        and generation.owning_identity == "local-review-repair"
+        and generation.bundle_reference == row.attempt_id == job.upstream_attempt
+        and generation.generation_id == job.owner_generation
+        and job.owner_incarnation == job.upstream_incarnation == f"{row.incarnation}:{generation.generation_id}"
+        and generation.observed_baseline == row.head_sha
+        and sorted(generation.covered_blocker_ids) == sorted(row.feedback_identities)
+    )
 
 
 def _receipt(db: sqlite3.Connection, job: LocalJobRecord, origin: str) -> tuple[str, str, str, str]:
@@ -67,6 +100,7 @@ def recover_identity_failure(jobs: LocalJobStore, job: LocalJobRecord, repairs: 
     request = authority.request
     offer = LocalJobOffer(LocalJobKind.PR_REVIEW_CORRECTION, request.repository, request.pr_number, request.attempt_id, job.backend_name, job.invocation_input, adopted_specification_id=request.adopted_specification_id)
     root = Path(job.workspace_path)
+    resuming = row.phase == "publication_pending"
     if (
         job.state not in (LocalJobState.RESULT_RECORDED, LocalJobState.DOWNSTREAM_EFFECTS_PENDING, LocalJobState.SETTLED)
         or not request.recovered_origin.startswith("cloud-publication:")
@@ -77,15 +111,12 @@ def recover_identity_failure(jobs: LocalJobStore, job: LocalJobRecord, repairs: 
         or not row.invocation_entered
         or not job.runner_owner
         or not job.execution_incarnation
-        or row.phase != "indeterminate"
-        or row.result_sha
-        or row.publication_started
         or row.publication_send_state != "not_entered"
         or row.review_correction_basis_json != request.review_correction_basis_json
         or row.expected_push_url != request.expected_push_url
         or row.pre_push_evidence_json
         or row.local_job_id != job.job_id
-        or job.job_id != offer.job_id
+        or (job.job_id, job.input_identity) != (offer.job_id, offer.input_identity)
         or (row.head_sha, row.head_ref, row.feedback_identities) != (request.head_sha, request.head_ref, request.feedback_identities)
         or (job.repository, job.target_number, job.source_commit, job.source_ref, job.work_branch, job.publication_remote) != (request.repository, request.pr_number, request.head_sha, request.head_ref, request.head_ref, "origin")
         or job.owner_incarnation != job.upstream_incarnation
@@ -94,45 +125,53 @@ def recover_identity_failure(jobs: LocalJobStore, job: LocalJobRecord, repairs: 
         or job.workspace_path != row.workspace_path
         or not root.is_absolute()
         or root.resolve() != root
-        or not _failed_before_commit(jobs, job, row)
     ):
+        return None
+    if resuming:
+        if not is_unsent_identity_checkpoint(jobs, job, row):
+            return None
+    elif row.phase != "indeterminate" or row.result_sha or row.publication_started or not _failed_before_commit(jobs, job, row):
         return None
 
     def owns_output() -> bool:
         parent = root.parent.stat(follow_symlinks=False)
-        generation = authority.ledger.get_snapshot("https://api.github.com", job.repository, job.target_number).get_outstanding_generation()
+        snapshot = authority.ledger.get_snapshot("https://api.github.com", job.repository, job.target_number)
+        generation = snapshot.get_outstanding_generation()
         return bool(
-            generation
-            and generation.lifecycle_state == GenerationLifecycleState.CONFIRMED_DELIVERED
-            and generation.owning_identity == "local-review-repair"
-            and generation.bundle_reference == request.attempt_id
-            and generation.generation_id == job.owner_generation == authority.generation_id
-            and generation.observed_baseline == request.head_sha
-            and sorted(generation.covered_blocker_ids) == sorted(request.feedback_identities)
+            snapshot.epoch == authority.epoch
+            and job.owner_generation == authority.generation_id
+            and owns_identity_recovery_generation(job, row, generation)
             and (parent.st_dev, parent.st_ino) == (job.workspace_device, job.workspace_inode)
             and jobs.get(job.job_id) == job
             and jobs.get_effect_strict(job.job_id, job.execution_incarnation, "push") is None
         )
 
-    def checkpoint(expected: LocalReviewRepairRecord, candidate: str = "") -> LocalReviewRepairRecord | None:
-        """Reserve before commit and bind its result under the same three owners."""
+    @contextmanager
+    def lock_owners() -> Iterator[sqlite3.Connection]:
         with jobs._operation_connection() as db:
             jobs._attach(db, repairs.path, "repair")
             jobs._attach(db, authority.ledger.database_path, "allowance")
+            # Lock out writers in all three stores before reading authority.
+            # The send transaction writes only the repair latch.
             db.execute("BEGIN IMMEDIATE")
-            current = db.execute("SELECT * FROM local_jobs WHERE job_id=?", (job.job_id,)).fetchone()
-            if not current or jobs._record(current) != job or repairs._get_record(db, request, request.attempt_id) != expected:
-                return None
-            if _receipt(db, job, request.recovered_origin) != receipt:
-                return None
-            if not db.execute(
-                "SELECT 1 FROM allowance.generations JOIN allowance.namespaces USING(namespace_key) "
-                "WHERE api_origin='https://api.github.com' AND repository=? AND pr_number=? AND epoch=? AND generation_id=? "
-                "AND owning_identity='local-review-repair' AND bundle_reference=? AND observed_baseline=? AND lifecycle_state='CONFIRMED_DELIVERED'",
-                (request.repository, request.pr_number, authority.epoch, authority.generation_id, request.attempt_id, request.head_sha),
-            ).fetchone():
-                return None
-            if db.execute("SELECT 1 FROM local_job_effects WHERE job_id=? AND name IN ('commit','push')", (job.job_id,)).fetchone():
+            yield db
+
+    def retains_authority(db: sqlite3.Connection) -> bool:
+        current = db.execute("SELECT * FROM local_jobs WHERE job_id=?", (job.job_id,)).fetchone()
+        if not current or jobs._record(current) != job or _receipt(db, job, request.recovered_origin) != receipt:
+            return False
+        generation = db.execute(
+            "SELECT covered_blocker_ids_json FROM allowance.generations JOIN allowance.namespaces USING(namespace_key) "
+            "WHERE api_origin='https://api.github.com' AND repository=? AND pr_number=? AND epoch=? AND generation_id=? "
+            "AND owning_identity='local-review-repair' AND bundle_reference=? AND observed_baseline=? AND lifecycle_state='CONFIRMED_DELIVERED'",
+            (request.repository, request.pr_number, authority.epoch, authority.generation_id, request.attempt_id, request.head_sha),
+        ).fetchone()
+        return bool(generation and sorted(json.loads(generation[0])) == sorted(row.feedback_identities) and not db.execute("SELECT 1 FROM local_job_effects WHERE job_id=? AND name IN ('commit','push')", (job.job_id,)).fetchone())
+
+    def checkpoint(expected: LocalReviewRepairRecord, candidate: str = "") -> LocalReviewRepairRecord | None:
+        """Reserve before commit and bind its result under the same three owners."""
+        with lock_owners() as db:
+            if repairs._get_record(db, request, request.attempt_id) != expected or not retains_authority(db):
                 return None
             db.execute(
                 "UPDATE repair.local_review_repair_attempts SET phase=?, reason=?, result_sha=?, publication_started=?, updated_at=? " "WHERE repository=? AND pr_number=? AND attempt_id=?",
@@ -163,30 +202,46 @@ def recover_identity_failure(jobs: LocalJobStore, job: LocalJobRecord, repairs: 
         if _git(scratch, "rev-list", "--parents", "-1", "FETCH_HEAD") != f"{sha} {request.head_sha}":
             return None
         tree = _git(scratch, "rev-parse", sha + "^{tree}")
-    env, _ = PRRepairJobFinalizer.commit_environment(job.repository, root)
-    if not authorize() or not owns_output() or not refs_match() or assess_local_pr_automation(job.repository, job.target_number, root, request.head_sha) is not None:
-        return None
-    if (
-        _git(root, "rev-parse", "--show-toplevel") != str(root)
-        or _git(root, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD"
-        or _git(root, "rev-parse", "HEAD") != request.head_sha
-        or _git(root, "rev-parse", "HEAD^{tree}") == tree
-        or _git(root, "diff", "--name-only")
-        or _git(root, "ls-files", "--others", "--exclude-standard")
-        or _git(root, "write-tree") != tree
-    ):
-        return None
-    reserved = checkpoint(row)
-    if not reserved or commit_review_edits(request, root, durable=True, environment=env):
-        return None
-    candidate = _git(root, "rev-parse", "HEAD")
-    identity = f"{env['GIT_AUTHOR_NAME']} <{env['GIT_AUTHOR_EMAIL']}>"
-    if _git(root, "show", "-s", "--format=%P %T %an <%ae> %cn <%ce>", candidate) != f"{request.head_sha} {tree} {identity} {identity}" or not authorize() or not owns_output():
-        return None
-    pending = checkpoint(reserved, candidate)
-    if not pending:
-        return None
-    outcome = _send_pending_publication(request, repairs, pending, root, publication_authorizer=lambda: owns_output() and refs_match())
+
+    def workspace_at(head: str) -> bool:
+        return root.resolve() == root and _git(root, "rev-parse", "--show-toplevel") == str(root) and _git(root, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD" and _git(root, "rev-parse", "HEAD") == head
+
+    def resume_authorized() -> bool:
+        if not refs_match() or not authorize() or not owns_output() or not workspace_at(row.result_sha):
+            return False
+        if _git(root, "show", "-s", "--format=%P %T", row.result_sha) != f"{request.head_sha} {tree}":
+            return False
+        with jobs._operation_connection() as db:
+            db.execute("BEGIN")
+            if _receipt(db, job, request.recovered_origin) != receipt:
+                return False
+        return _failed_before_commit(jobs, job, row) and jobs.get_effect_strict(job.job_id, job.execution_incarnation, "commit") is None
+
+    def enter_resumed_send() -> bool:
+        with lock_owners() as db:
+            return retains_authority(db) and repairs._enter_publication_send(db, request, row)
+
+    if resuming:
+        pending = row
+        outcome = _send_pending_publication(request, repairs, pending, root, publication_authorizer=resume_authorized, enter_send=enter_resumed_send)
+    else:
+        env, _ = PRRepairJobFinalizer.commit_environment(job.repository, root)
+        if not authorize() or not owns_output() or not refs_match() or assess_local_pr_automation(job.repository, job.target_number, root, request.head_sha) is not None:
+            return None
+        if not workspace_at(request.head_sha) or _git(root, "rev-parse", "HEAD^{tree}") == tree or _git(root, "diff", "--name-only") or _git(root, "ls-files", "--others", "--exclude-standard") or _git(root, "write-tree") != tree:
+            return None
+        reserved = checkpoint(row)
+        if not reserved or commit_review_edits(request, root, durable=True, environment=env):
+            return None
+        candidate = _git(root, "rev-parse", "HEAD")
+        identity = f"{env['GIT_AUTHOR_NAME']} <{env['GIT_AUTHOR_EMAIL']}>"
+        if _git(root, "show", "-s", "--format=%P %T %an <%ae> %cn <%ce>", candidate) != f"{request.head_sha} {tree} {identity} {identity}" or not authorize() or not owns_output():
+            return None
+        checkpointed = checkpoint(reserved, candidate)
+        if not checkpointed:
+            return None
+        pending = checkpointed
+        outcome = _send_pending_publication(request, repairs, pending, root, publication_authorizer=lambda: owns_output() and refs_match())
     if outcome.published:
-        authority.mark_completion(code_changed=True, evidence=f"local correction published as {candidate}")
+        authority.mark_completion(code_changed=True, evidence=f"local correction published as {pending.result_sha}")
     return outcome

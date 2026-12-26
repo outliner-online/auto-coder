@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from auto_coder import local_review_repair, pr_processor
+from auto_coder.execution_trace import Outcome
 from auto_coder.local_execution_boundary import get_current_local_execution_boundary
 from auto_coder.local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobStore
 from auto_coder.pr_correction_job import PRCorrectionJobAdapter
@@ -61,7 +62,32 @@ def correction_delivery(published, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "kind", ["published_review", "identity_retry", "identity_native", "identity_missing", "identity_stale", "identity_send", "identity_unknown", "identity_tree", "identity_owner", "identity_head", "identity_history", "identity_allowance", "identity_authority", "identity_artifact"]
+    "kind",
+    [
+        "published_review",
+        "identity_retry",
+        "identity_native",
+        "identity_missing",
+        "identity_stale",
+        "identity_send",
+        "identity_unknown",
+        "identity_tree",
+        "identity_owner",
+        "identity_head",
+        "identity_history",
+        "identity_allowance",
+        "identity_authority",
+        "identity_artifact",
+        "restart_unsent",
+        "restart_remote_head",
+        "restart_workspace_head",
+        "restart_base",
+        "restart_allowance",
+        "restart_late_epoch",
+        "restart_late_owner",
+        "restart_entered",
+        "restart_tree",
+    ],
 )
 def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path, kind):
     fixture, head, staged = correction_delivery
@@ -70,7 +96,8 @@ def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path,
     calls = fixture.calls
     identity_case = kind != "published_review"
     legacy = kind in ("identity_retry", "identity_native")
-    recoverable = legacy or kind == "identity_missing"
+    restart = kind.startswith("restart_")
+    recoverable = legacy or kind in ("identity_missing", "restart_unsent")
     # Only the fixture's temporary caller lacks a default Git actor.
     assert Path.cwd().is_relative_to(tmp_path)
     if subprocess.run(["git", "config", "--local", "--get-regexp", "^user\\."], capture_output=True).returncode == 0:
@@ -140,6 +167,58 @@ def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path,
             assert "auto-detection is disabled" in row.reason
         assert fixture.store.settle(LocalJobClaim(completed, True), "PR validation wake scheduled")
         config.write_text(override)
+        if restart:
+            from auto_coder import review_identity_recovery
+
+            failed_job = fixture.store.get(job.job_id)
+            failed_artifact = fixture.store.get_result_artifact(completed.result_reference)
+            assert failed_artifact is not None
+
+            class CheckpointInterrupted(BaseException):
+                pass
+
+            def stop_before_send(saved_request, store, pending, root, **kwargs):
+                assert saved_request == request
+                assert store.get(request) == pending
+                assert (pending.phase, pending.publication_started, pending.publication_send_state) == ("publication_pending", True, "not_entered")
+                assert root == workspace
+                raise CheckpointInterrupted
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(review_identity_recovery, "_send_pending_publication", stop_before_send)
+                with pytest.raises(CheckpointInterrupted):
+                    support.ordinary(fixture)
+            assert operations == ["commit"]
+            assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+            checkpoint = repairs.get(request)
+            candidate = checkpoint.result_sha
+            assert git(workspace, "rev-parse", "HEAD") == candidate
+            assert git(workspace, "show", "-s", "--format=%P %T", candidate) == f"{head} {git(fixture.case.remote, 'rev-parse', staged + '^{tree}')}"
+            # Ordinary ingress builds a new adapter over reopened stores.
+            fixture.store = LocalJobStore()
+            repairs = local_review_repair.LocalReviewRepairStore(repairs.path)
+            assert repairs.get(request) == checkpoint
+            assert fixture.store.get(job.job_id) == failed_job
+            assert fixture.store.get_result_artifact(completed.result_reference) == failed_artifact
+            assert job.job_id not in {record.job_id for record in fixture.store.discover_unsettled()}
+            if kind == "restart_remote_head":
+                git(fixture.case.remote, "update-ref", "refs/heads/" + source.work_branch, staged, head)
+            if kind == "restart_workspace_head":
+                git(workspace, "update-ref", "HEAD", head, candidate)
+            if kind == "restart_base":
+                fixture.native.pr["base"]["sha"] = "a" * 40
+            if kind == "restart_allowance":
+                ledger = local_review_repair.RepairAllowanceLedger()
+                with ledger._connect() as db:
+                    db.execute("UPDATE generations SET owning_identity='other' WHERE generation_id=?", (completed.owner_generation,))
+            if kind == "restart_entered":
+                assert repairs.mark_publication_send_entered(request, checkpoint)
+            if kind == "restart_tree":
+                wrong_tree = git(workspace, "rev-parse", head + "^{tree}")
+                wrong_candidate = git(workspace, "-c", "user.name=Review Fixture", "-c", "user.email=fixture@example.org", "commit-tree", wrong_tree, "-p", head, "-m", "Invalid checkpoint fixture")
+                git(workspace, "update-ref", "HEAD", wrong_candidate, candidate)
+                with repairs._connect() as db:
+                    db.execute("UPDATE local_review_repair_attempts SET result_sha=? WHERE local_job_id=?", (wrong_candidate, job.job_id))
         if kind == "identity_head":
             git(fixture.case.remote, "update-ref", "refs/heads/" + source.work_branch, staged, head)
         if kind == "identity_history":
@@ -168,22 +247,64 @@ def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path,
         original_job = fixture.store.get(job.job_id)
         original_artifact = fixture.store.get_result_artifact(completed.result_reference)
         operations.clear()
-        for index in range(2):
+        late_changes = []
+        late_authority_change = kind in ("restart_late_epoch", "restart_late_owner")
+        if late_authority_change:
+            original_guard = local_review_repair.assess_local_pr_automation
+
+            def change_authority_before_send(repository, number, root, source_head, candidate_head):
+                decision = original_guard(repository, number, root, source_head, candidate_head)
+                assert decision is None
+                assert repairs.get(request) == checkpoint
+                assert (source_head, candidate_head) == (head, candidate)
+                if kind == "restart_late_epoch":
+                    ledger = local_review_repair.RepairAllowanceLedger()
+                    with ledger._connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        assert db.execute("UPDATE namespaces SET epoch=epoch+1 WHERE repository=? AND pr_number=?", (repository, number)).rowcount == 1
+                else:
+                    with fixture.store._operation_connection() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        assert db.execute("UPDATE local_jobs SET owner_incarnation='replacement' WHERE job_id=?", (job.job_id,)).rowcount == 1
+                late_changes.append(candidate_head)
+                return decision
+
+            monkeypatch.setattr(local_review_repair, "assess_local_pr_automation", change_authority_before_send)
+        # A later pass may independently acquire authority at the new epoch.
+        for index in range(1 if late_authority_change else 2):
             support.ordinary(fixture)
+            if late_authority_change:
+                assert late_changes == [candidate]
+                assert operations == []
+                assert repairs.get(request) == checkpoint
             if index == 0 and recoverable:
-                assert any(event.stage_id == "pr.repair-delegation" and (event.facts or {}).get("local_phase") == "awaiting_validation" for event in fixture.events)
+                if restart:
+                    assert operations == ["push"]
+                    assert git(fixture.case.remote, "rev-parse", source.work_branch) == candidate
+                assert any(event.stage_id == "pr.repair-delegation" and event.outcome == Outcome.DEFERRED and (event.facts or {}).get("route_disposition") == "RECOVERED_SYNCHRONOUS" and (event.facts or {}).get("local_phase") == "awaiting_validation" for event in fixture.events)
             assert cloud.run_job(fixture, job) == 0
         assert len(calls) == 1
-        assert fixture.store.get(job.job_id) == original_job
+        if kind == "restart_late_owner":
+            assert fixture.store.get(job.job_id).owner_incarnation == "replacement"
+        else:
+            assert fixture.store.get(job.job_id) == original_job
         assert fixture.store.get_result_artifact(completed.result_reference) == original_artifact
         if not recoverable:
             assert repairs.get(request) == before
             assert operations == []
-            assert git(fixture.case.remote, "rev-parse", source.work_branch) == (staged if kind == "identity_head" else head)
+            assert git(fixture.case.remote, "rev-parse", source.work_branch) == (staged if kind in ("identity_head", "restart_remote_head") else head)
+            if restart:
+                assert not any(event.stage_id == "pr.repair-delegation" and (event.facts or {}).get("local_phase") == "awaiting_validation" for event in fixture.events)
+                generation = local_review_repair.RepairAllowanceLedger().get_snapshot("https://api.github.com", job.repository, 91).get_outstanding_generation()
+                assert generation.generation_id == completed.owner_generation
+                assert generation.owning_identity == ("other" if kind == "restart_allowance" else "local-review-repair")
+                assert generation.lifecycle_state.value == "CONFIRMED_DELIVERED"
             return
-    assert operations == ["commit", "push"]
+    assert operations == (["push"] if restart else ["commit", "push"])
     row = repairs.get(request)
     assert row.phase == "awaiting_validation"
+    if restart:
+        assert row.result_sha == candidate
     assert git(fixture.case.remote, "show", "-s", "--format=%P %T %an %ae %cn %ce", row.result_sha) == f"{head} {git(fixture.case.remote, 'rev-parse', staged + '^{tree}')} Review Fixture fixture@example.org Review Fixture fixture@example.org"
     assert git(Path.cwd(), "config", "--list") == caller_config
     assert (global_path.read_bytes() if global_path.exists() else None) == global_config
