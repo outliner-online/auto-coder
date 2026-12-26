@@ -430,19 +430,21 @@ def attempt_approval(
     return AdapterResult(AdapterOutcomeKind.INDETERMINATE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="incomplete_or_mismatched_review_response")
 
 
-def controller_merge_sender(github: GitHubClient, repository: str) -> tuple[str, EffectSenderBinding | None]:
+def controller_merge_sender(github: GitHubClient, repository: str, *, require_app: bool = False) -> tuple[str, EffectSenderBinding | None]:
     """Select the exact repository credential used for a native REST merge."""
     credential = github._credential_for(repository, {"contents": "write"})
     if not credential.token or credential.repository.casefold() != repository.casefold() or credential.api_origin != "https://api.github.com":
         raise MergeOperationAdapterError("Controller merge credential does not match its repository and API origin")
-    if credential.mode == "personal":
+    if credential.mode == "personal" and not require_app:
         return credential.token, None
     if credential.mode != "app" or credential.app_id is None or credential.installation_id is None:
         raise MergeOperationAdapterError("Controller App mutation credential is unavailable")
     controller = github.get_authenticated_controller_identity(repository)
     if controller.app_id != credential.app_id or not controller.login:
         raise MergeOperationAdapterError("Controller App mutation identity is unavailable")
-    return credential.token, EffectSenderBinding("controller", credential.api_origin, repository, credential.app_id, credential.installation_id, controller.login)
+    if require_app and (dict(credential.permissions).get("contents") != "write" or type(controller.account_id) is not int or controller.account_id <= 0):
+        raise MergeOperationAdapterError("Controller App requires verified bot identity and Contents write on the specification repository")
+    return credential.token, EffectSenderBinding("controller", credential.api_origin, repository, credential.app_id, credential.installation_id, controller.login, controller.account_id if require_app else None)
 
 
 def attempt_merge(
@@ -461,6 +463,9 @@ def attempt_merge(
     """Perform one merge attempt: reserve, send, record (REQ-002/005/006/007)."""
     if attempt_scope and attempt_authorizer is None:
         raise MergeOperationAdapterError("A role-bound native merge requires its final attempt authorizer")
+    specification = attempt_scope.startswith("specification:")
+    if specification and (sender_binding is None or type(sender_binding.bot_account_id) is not int or sender_binding.bot_account_id <= 0):
+        raise MergeOperationAdapterError("A specification merge requires a verified Controller App account binding")
     operation = _require_operation(store, identity)
     reservation = (
         store.reserve_app_attempt(
@@ -517,6 +522,9 @@ def attempt_merge(
         # REQ-005: normal merge success requires HTTP success with
         # merged=true and a non-empty merge commit SHA.
         receipt = EffectReceipt(ConfirmationSource.OWN_RESPONSE, target_head_sha=operation.expected_head_sha, merge_commit_sha=str(merge_commit_sha))
+        if specification:
+            store.record_merge_response_pending_readback(identity, attempt_id, generation, receipt)
+            return AdapterResult(AdapterOutcomeKind.INDETERMINATE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="awaiting_native_app_readback")
         return _record_correlated_completion(store, identity, EffectName.MERGE, attempt_id, generation, receipt, operation, reason="own_response", http_status=200, delivery="http_response_received")
 
     # merged=false or a missing SHA in an HTTP-success body is an incomplete
@@ -592,6 +600,10 @@ def reconcile_merge(
     effect = operation.effect(EffectName.MERGE)
     if effect.state is not EffectState.DELIVERY_UNKNOWN:
         return AdapterResult(AdapterOutcomeKind.NO_RECONCILIATION_NEEDED, operation)
+
+    record = store.get_attempt(identity, EffectName.MERGE, effect.generation, effect.attempt_id)
+    if record and record.attempt_scope.startswith("specification:"):
+        return AdapterResult(AdapterOutcomeKind.INDETERMINATE, operation, reason="requires_specification_reconciliation")
 
     owner, repo = _owner_repo(identity)
     api = observation_api or get_ghapi_client(token)

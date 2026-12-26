@@ -8,8 +8,8 @@ from threading import Event
 import httpx
 import pytest
 
-from auto_coder.github_controller_auth import ControllerCredential
-from auto_coder.merge_operation_state import ConfirmationSource, EffectName, MergeOperationIdentity, MergeOperationStore
+from auto_coder.github_controller_auth import ControllerCredential, ControllerIdentity
+from auto_coder.merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
 from auto_coder.pr_automation_guard import PRCommit, PRCommitHistory
 from auto_coder.specification_merge import SpecificationMergeService
 from auto_coder.specification_work_state import WorkStateStore
@@ -49,6 +49,7 @@ class MergeScenario(GroupScenario):
         self.planning.get_pr_merge_routes_strict = self.read_routes
         self.planning.get_pr_automation_history_strict = self.commit_history
         self.planning._credential_for = self.credential
+        self.planning.get_authenticated_controller_identity = lambda _: ControllerIdentity("planning-controller[bot]", account_id=92, app_id=91)
         native_read = self.planning.get_pull_request_metadata_strict
 
         def read(repository, number):
@@ -70,7 +71,7 @@ class MergeScenario(GroupScenario):
     @staticmethod
     def credential(repository, permissions):
         assert (repository, permissions) == (SPEC, {"contents": "write"})
-        return ControllerCredential("planning-controller", "personal", repository=SPEC)
+        return ControllerCredential("planning-controller", "app", repository=SPEC, permissions=(("contents", "write"),), app_id=91, installation_id=93)
 
     def read_routes(self, repository, number):
         assert (repository, number) == (SPEC, self.binding.pr_number)
@@ -88,6 +89,7 @@ class MergeScenario(GroupScenario):
         if self.reject:
             return httpx.Response(422, json={"message": "Merge rejected by planning branch"}, request=request)
         result = self.merge(self.binding)
+        self.planning.pr["merged_by"] = {"login": "planning-controller[bot]", "id": 92, "type": "Bot"}
         if self.drop_response:
             self.hidden = True
             raise httpx.ReadError("Native merge response lost", request=request)
@@ -132,11 +134,10 @@ async def test_unreadable_sent_group_holds_all_members_until_exact_integrated_by
     closed = await env.current()
     assert closed.merged and closed.state == "closed"
     confirmed = await env.sender().advance(env.engine, closed)
-    assert confirmed.status == "adopted", confirmed.reason
-    receipt = env.store.get(env.identity).effect(EffectName.MERGE).receipt
-    assert receipt.confirmation_source is ConfirmationSource.STATE_OBSERVATION
-    assert receipt.merge_commit_sha == git(env.spec_root, "rev-parse", "planned")
-    assert (await env.sender().advance(env.engine, closed)).revisions == confirmed.revisions
+    assert confirmed.status == "pending" and "correlated" in confirmed.reason
+    effect = env.store.get(env.identity).effect(EffectName.MERGE)
+    assert effect.state is EffectState.DELIVERY_UNKNOWN and effect.receipt is None
+    assert (await env.sender().advance(env.engine, closed)).status == "pending"
     assert env.sends == [(SPEC, 61, env.head)]
 
 
@@ -349,4 +350,53 @@ async def test_member_objective_edit_after_authorization_requires_fresh_candidat
     assert approved.status == "ready"
     completed = await env.sender().advance(env.engine, await env.current())
     assert completed.status == "adopted", completed.reason
+    assert env.sends == [(SPEC, 61, env.head)]
+
+
+async def test_retryable_app_attempt_acquires_account_evidence_without_rewriting_history(tmp_path, monkeypatch):
+    from auto_coder.merge_operation_state import EffectSenderBinding
+
+    env = MergeScenario(tmp_path)
+    seen = await env.prepare(monkeypatch)
+    env.store.get_or_create(env.identity, expected_head_sha=env.head, merge_method="squash", reviewer_identity="", approval_credential_role="", needs_approval=False)
+    old_binding = EffectSenderBinding("controller", "https://api.github.com", SPEC, 91, 93, "planning-controller[bot]")
+    original = env.store.reserve_app_attempt(env.identity, EffectName.MERGE, old_binding, attempt_scope="specification:" + seen.binding_id)
+    assert original.granted
+    assert env.store.record_confirmed_unsent(env.identity, EffectName.MERGE, original.attempt_id, original.generation)
+    outcome = await env.sender().advance(env.engine, seen)
+    assert outcome.status == "adopted", outcome.reason
+    assert env.sends == [(SPEC, 61, env.head)]
+    assert env.store.get_attempt(env.identity, EffectName.MERGE, original.generation, original.attempt_id).sender_binding == old_binding
+    assert env.store.get(env.identity).effect(EffectName.MERGE).sender_binding.bot_account_id == 92
+
+
+async def test_late_correlated_response_can_confirm_a_previously_unknown_specification_send(tmp_path, monkeypatch):
+    env = MergeScenario(tmp_path)
+    seen = await env.prepare(monkeypatch)
+    integrated, respond = Event(), Event()
+
+    def delayed_response(request):
+        response = env.native_merge(request)
+        integrated.set()
+        assert respond.wait(timeout=15)
+        return response
+
+    with httpx.Client(transport=DiagnosticTransport(httpx.MockTransport(delayed_response))) as http:
+        monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda: http)
+        sending = asyncio.create_task(env.sender().advance(env.engine, seen))
+        try:
+            assert await asyncio.to_thread(integrated.wait, 10)
+            env.store.recover_after_restart(repository=SPEC)
+            closed = await env.current()
+            pending = await env.sender().advance(env.engine, closed)
+            assert pending.status == "pending" and "correlated" in pending.reason
+            effect = env.store.get(env.identity).effect(EffectName.MERGE)
+            assert effect.state is EffectState.DELIVERY_UNKNOWN and effect.receipt is None
+        finally:
+            respond.set()
+        finished = await sending
+    assert finished.status == "adopted", finished.reason
+    confirmed = env.store.get(env.identity).effect(EffectName.MERGE)
+    assert confirmed.state is EffectState.CONFIRMED_COMPLETE
+    assert confirmed.receipt.merge_commit_sha == git(env.spec_root, "rev-parse", "planned")
     assert env.sends == [(SPEC, 61, env.head)]

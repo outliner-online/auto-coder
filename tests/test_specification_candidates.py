@@ -78,6 +78,7 @@ class Planning(PlanningGitHub):
         self.conversation = []
         self.api.repos.get_branch = self.branch_protection
         self.api.repos.get_branch_rules = lambda *_args, **_kw: []
+        self.api.repos.get_collaborator_permission_level = lambda owner, repo, login: {"permission": "write", "user": {"id": 97, "login": login}}
         self.api.repos.get_combined_status_for_ref = lambda _o, _r, sha, **_kw: {"sha": sha, "total_count": 0, "statuses": []}
 
     def get_ref(self, owner, repo, ref):

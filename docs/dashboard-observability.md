@@ -6515,3 +6515,18 @@ entry points and the repository's local GitHub boundary fixture.
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_managed_specification_workflow.py -k adopted_issue_display
 ```
+
+### Registered specification merge attribution
+
+The registered specification scheduler logs the native commit and adoption
+source on its existing adoption transition. Pending diagnostics identify
+credential, delivery or independent evidence failures. A pending merge response
+or a timeout has no Controller completion outcome. A verified manual adoption
+can release implementation eligibility while its Controller attempt remains
+unresolved. The scheduler keeps the existing merge notification and structured
+dashboard event schema.
+
+Run `tests/test_specification_merge_attribution.py` for the scheduler and
+transport regression using isolated Git and durable state. The fixture checks
+the adopted revision, attribution, merge effect state and implementation gate
+after restart. It uses controlled GitHub responses.

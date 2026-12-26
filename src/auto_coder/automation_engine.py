@@ -3703,6 +3703,7 @@ class AutomationEngine:
                 if result.status in {"adopted", "withdrawn", "rejected"}:
                     self.acknowledge_planning_pr_observation(observation)
                     if result.status == "adopted" and registered.state != "adopted":
+                        logger.info("Specification adoption for {}#{} at {}: {}", observation.repository, observation.pr_number, result.revisions[0].commit, result.reason)
                         self.notify_pr_merged_or_closed()
                 elif result.reason:
                     logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
