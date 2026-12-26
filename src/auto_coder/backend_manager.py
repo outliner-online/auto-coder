@@ -48,6 +48,7 @@ from .progress_footer import ProgressStage
 from .review_audit import ReviewInteractionRecord
 from .review_capture.context import bind_interaction_id, get_active_review_context
 from .review_capture.recorder import get_review_audit_store
+from .review_runtime_provider import LAUNCHER as REVIEW_RUNTIME_LAUNCHER
 from .shutdown_context import new_work_allowed
 from .shutdown_interrupt import mark_invocation_active
 from .utils import bind_supervised_command_execution
@@ -997,6 +998,12 @@ class BackendManager(LLMBackendManagerBase):
                             from .prompt_loader import render_prompt
 
                             prompt = prompt + "\n\n" + render_prompt("operator.deferred_local_tests")
+                        elif is_local and not is_noedit and workspace_binding is not None and pr_review_designated() and (workspace_binding.workspace.parent / REVIEW_RUNTIME_LAUNCHER).is_file():
+                            from .prompt_loader import render_prompt
+
+                            if getattr(cli, "supports_supervised_local_turn", False) is not True:
+                                raise WorkspacePreparationError("Configured review runtime requires a supervised local backend")
+                            prompt = prompt + "\n\n" + render_prompt("operator.review_runtime_provider")
                         if is_local and workspace_binding is not None and not is_noedit and retained_session is None:
                             if defer_local_tests:
                                 record_implementation_workspace_tests_skipped(workspace_binding, "operator_deferred_until_merge")

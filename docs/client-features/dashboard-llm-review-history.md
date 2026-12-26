@@ -209,6 +209,10 @@ provider invocation, so no completed review-history interaction is implied.
 Missing base commits are fetched by their pinned SHA before evidence collection;
 failed preparation retains the pending audit without granting merge authority.
 
+An editable local review can show `runtime_provider=true` on its workspace
+preparation event when the controller selected a configured runtime provider.
+The review evidence records runtime readiness and actual check outcomes.
+
 The views poll the local audit once per second. They retain the last successful
 display as stale when a read fails, preserve a selected review by `review_id`,
 and avoid rebuilding unchanged report/list content. Dashboard actions only

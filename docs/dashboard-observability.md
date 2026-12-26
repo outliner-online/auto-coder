@@ -1307,6 +1307,12 @@ tests/test_editable_pr_review_flow.py` for the preparation stage outcomes,
 slot lifecycle, scripts dependency and lock checks, and ordinary/Strong
 dispatch wiring.
 
+For #3485, the same stage emits `runtime_provider=true` when an editable
+review has a configured runtime provider. The event records launcher
+configuration and staging. Runtime readiness and actual check outcomes appear
+in the review evidence. Run `bash scripts/test.sh tests/test_review_runtime_provider.py`
+for real launcher process, failure and isolation controls.
+
 For #3451, `pr.strong-audit` remains DEFERRED on reuse of a saved
 INCONCLUSIVE. The reason identifies the wait and `latest_outcome` preserves
 the current diagnostic. For the legacy checkout interruption the reason

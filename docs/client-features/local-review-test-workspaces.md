@@ -41,3 +41,6 @@ The execution trace records preparation independently of test execution or
 review verdict. Reuse means every required dependency tree was reused. A
 preparation failure records the cause and stops the provider turn. The
 existing review and merge gates still apply.
+
+An operator-configured [local review runtime provider](local-review-runtime-providers.md)
+takes ownership of preparation for its selected review.

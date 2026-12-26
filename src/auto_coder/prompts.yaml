@@ -106,6 +106,13 @@ muse:
     report inability according to the task's requested output contract.
 
 operator:
+  review_runtime_provider: |-
+    This editable local review has an operator-configured test runtime provider.
+    Run a provider-supported named check with
+    `python3 -I ../review_runtime_provider.py CHECK` from the private repository.
+    Use a configured check name or `all` for the configured suite. Record the actual test
+    output and exit status. A provider startup or readiness message supplies
+    no test result. Report runtime failures using the existing review response.
   deferred_local_tests: |-
     The operator explicitly requested local test execution after PR merge for
     this run. Implement the requested change and add its regression tests, but
