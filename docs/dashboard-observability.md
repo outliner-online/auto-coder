@@ -3297,10 +3297,15 @@ For #3384, ordinary processing of a retained same-thread identity failure
 keeps the existing deferred `pr.repair-delegation` event. A confirmed leased
 publication reports `route_disposition=RECOVERED_SYNCHRONOUS` and
 `local_phase=awaiting_validation` in dashboard stage details. The durable
-failure remains available for inspection. Publication grants no CI or review
-approval. Run `tests/test_review_identity_recovery.py`
-for the production emission, exact branch
-and replay assertions.
+failure remains available for inspection. After a restart at the unsent
+identity-recovery checkpoint (#3405), the same stage reports deferred
+`awaiting_validation` only after the saved commit is pushed. Changed authority,
+conflicting candidate evidence, and ambiguous send state leave the settled
+correction awaiting reconciliation. Publication grants no CI or review approval.
+The restart cases assert the existing production stage facts and Git effects,
+including an allowance epoch or job owner change immediately before the send
+latch. A refused latch leaves publication pending.
+Run `bash scripts/test.sh --ci-tests-only tests/test_review_identity_recovery.py`.
 
 The separately authenticated recovered synchronous route (issue #3219) uses the
 same production `pr.repair-delegation` stage. Accepted durable correction work

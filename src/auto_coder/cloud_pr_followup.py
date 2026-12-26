@@ -334,6 +334,7 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
     from .local_job_workspace_cleanup import authenticated_successful_disposition
     from .local_review_repair import LocalReviewRepairStore, local_review_repair_db_path
     from .pr_correction_job import PRCorrectionJobAdapter
+    from .review_identity_recovery import is_unsent_identity_checkpoint, owns_identity_recovery_generation
 
     repository = source.repository
     source_head = published
@@ -361,6 +362,7 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
             retained = {row[0]: PendingCorrection(*row) for row in rows}
     if len(reviews) > 250:
         raise ValueError("Excessive review correction history")
+    unsent_checkpoint = False
     for (job_id,) in reviews:
         job = store.get(job_id)
         if not job:
@@ -376,15 +378,23 @@ def verify_repair_history(store: LocalJobStore, source: LocalJobRecord, number: 
                     raise UnconfirmedCorrection(retained[job_id])
         if not review or not review.result_sha or review.result_sha == review.head_sha:
             continue
-        if (
-            review.phase != "awaiting_validation"
-            or review.head_sha in advances
-            or (review.local_job_id, request.repository, request.pr_number, review.head_ref, review.head_sha, request.adopted_specification_id) != (job_id, repository, number, source.work_branch, request.head_sha, source.adopted_specification_id)
-        ):
+        if review.head_sha in advances or (review.local_job_id, request.repository, request.pr_number, review.head_ref, review.head_sha, request.adopted_specification_id) != (job_id, repository, number, source.work_branch, request.head_sha, source.adopted_specification_id):
             raise ValueError("Review publication is unresolved or contradictory")
+        if review.phase != "awaiting_validation":
+            if ci or unsent_checkpoint or review.head_sha != head or request.head_repository != repository or not correction_origin(job) or request.recovered_origin.rsplit(":", 1)[-1] != source.job_id or not is_unsent_identity_checkpoint(store, job, review):
+                raise ValueError("Review publication is unresolved or contradictory")
+            generation = RepairAllowanceLedger().get_snapshot("https://api.github.com", repository, number).get_outstanding_generation()
+            if not owns_identity_recovery_generation(job, review, generation):
+                raise ValueError("Unsent review checkpoint no longer owns its repair allowance")
+            # This candidate is eligible for ordinary reconciliation at the
+            # current tip. It supplies no evidence of a published advance.
+            unsent_checkpoint = True
+            continue
         advances[review.head_sha] = review.result_sha
     while published != head and published in advances:
         published = advances.pop(published)
+    if unsent_checkpoint and (published != head or advances):
+        raise ValueError("Unsent review checkpoint is outside the confirmed publication history")
     if published != head and (ci or head in advances.values()):
         # The PR may have advanced independently since CI ran. Native ancestry
         # from the initial publication was checked by the caller. Require any

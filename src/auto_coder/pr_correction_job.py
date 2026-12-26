@@ -394,9 +394,11 @@ class PRCorrectionJobAdapter:
         request = self._request(job)
         store = LocalReviewRepairStore(local_review_repair_db_path(request.repository))
         retained = store.get(request)
-        if retained_request is not None and (request != retained_request or retained is None or retained.phase != "indeterminate"):
+        if retained_request is not None and request != retained_request:
             return None
         if retained is None or retained.phase not in {"indeterminate", "publication_pending", "awaiting_validation"} or retained.local_job_id != job.job_id:
+            return None
+        if retained_request is not None and retained.phase == "awaiting_validation":
             return None
         ledger = RepairAllowanceLedger()
         snapshot = ledger.get_snapshot("https://api.github.com", request.repository, request.pr_number)
@@ -404,7 +406,7 @@ class PRCorrectionJobAdapter:
         if generation is None or generation.generation_id != job.owner_generation:
             return None
         authority = LocalRepairAllowanceAuthority(ledger, request, generation.generation_id, snapshot.epoch)
-        if retained.phase == "indeterminate":
+        if retained.phase == "indeterminate" or retained_request is not None:
             from .review_identity_recovery import recover_identity_failure
 
             recovered = recover_identity_failure(self.job_store, job, store, retained, authority, lambda: self._authority_is_current(job, admitted_recovery=True, publication_retry=True))

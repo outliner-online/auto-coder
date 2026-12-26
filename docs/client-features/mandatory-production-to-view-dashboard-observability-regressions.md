@@ -15,6 +15,13 @@ The same phases apply when an interrupted consumer resumes from its
 verified receipt. Completing a missing refusal allowance write still shows
 a failed terminal outcome. Neither outcome closes feedback or authorizes merge.
 
+Ordinary processing after a restart at the
+[Git-identity recovery checkpoint](nonblocking-explicit-local-pr-corrections.md#retained-review-correction-after-a-git-identity-failure)
+reports deferred `awaiting_validation` in the existing repair delegation details
+after the exact saved candidate is pushed. Changed authority or ambiguous send
+state keeps the correction awaiting reconciliation. The existing detail
+projection uses the same production stage facts.
+
 The PR rerun guard retains the existing `pr.ci-cancellation-recovery` and
 reviewer evidence stages. Competing attempts and stale final reads defer
 delivery. `tests/test_ci_cancellation_integration.py` joins these native
