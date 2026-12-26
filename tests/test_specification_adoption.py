@@ -65,7 +65,7 @@ class GroupScenario(Scenario):
         integrated = git(self.spec_root, "commit-tree", git(self.spec_root, "write-tree"), "-p", self.base, data="Squash merged the reviewed specifications")
         assert integrated != head
         git(self.spec_root, "update-ref", "refs/heads/planned", integrated, self.base)
-        self.planning.pr.update(state="closed", merged=True, merge_commit_sha=integrated)
+        self.planning.pr.update(state="closed", merged=True, merge_commit_sha=integrated, merged_by={"login": "owner", "id": 97, "type": "User"})
         return integrated
 
 
@@ -251,7 +251,8 @@ async def test_new_blocking_assessment_of_same_head_revokes_old_freeze_before_na
 async def test_historical_review_without_original_text_cannot_admit_new_implementation(tmp_path, already_adopted):
     env = GroupScenario(tmp_path)
     binding, ticket = await env.reviewed()
-    legacy = replace(ticket, identity=replace(ticket.identity, submitted_issues_digest=""))
+    legacy = env.service.state.observe(replace(ticket.identity, submitted_issues_digest=""))
+    assert env.service.state.record(legacy, "ready", "Historical passing review")
     snapshot = env.service.publisher.snapshot(binding, env.spec_root, ticket.identity.head_sha)
     digests = {n: sha256(artifact.text.encode()).hexdigest() for n, artifact in snapshot.artifacts.items()}
     env.adoption.store.authorize(binding.binding_id, legacy, digests)

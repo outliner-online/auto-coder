@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from .merge_operation_state import ConfirmationSource, EffectName, EffectReceipt, MergeOperationIdentity, MergeOperationStore, get_merge_operation_store
+from .merge_operation_state import ConfirmationSource, EffectAttemptRecord, EffectName, MergeOperationIdentity, MergeOperationStore, get_merge_operation_store
+from .planning_pr_observer import PlanningPrObserver
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
+from .specification_candidate_checks import candidate_feedback, require_passing_head_checks
 from .specification_candidate_publication import _checkout_objects, _sha
 from .specification_candidate_state import CandidateTicket
 from .specification_candidates import PublishedPass, SpecificationCandidateService
@@ -106,19 +109,24 @@ class SpecificationAdoptionService:
         except Exception as exc:
             return self._pending(binding_id, str(exc) or type(exc).__name__, ticket)
 
-    def _merged_commit(self, operation: SpecOperation, ticket: CandidateTicket) -> str:
+    def _merged_pr(self, operation: SpecOperation, ticket: CandidateTicket) -> dict:
         binding = operation.binding
         assert binding.pr_number is not None
         native = self.candidates.planning.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
         if native.get("state") != "closed" or native.get("merged") is not True:
             raise ValueError("The registered specification PR has no confirmed native merge")
-        base, head = native["base"], native["head"]
-        if native.get("number") != binding.pr_number or base["repo"]["full_name"] != binding.repository or base["ref"] != binding.target_branch or head["repo"]["full_name"] != binding.head_repository or head["ref"] != binding.head_ref or head["sha"] != ticket.identity.head_sha:
+        base, head = native.get("base"), native.get("head")
+        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+            raise ValueError("Native merge is missing the target branch or reviewed head evidence")
+        base_repo, head_repo = base.get("repo"), head.get("repo")
+        if not isinstance(base_repo, Mapping) or not isinstance(head_repo, Mapping):
+            raise ValueError("Native merge is missing the target or reviewed head repository evidence")
+        if native.get("number") != binding.pr_number or base_repo.get("full_name") != binding.repository or base.get("ref") != binding.target_branch or head_repo.get("full_name") != binding.head_repository or head.get("ref") != binding.head_ref or head.get("sha") != ticket.identity.head_sha:
             raise ValueError("Native merge does not identify the authorized repository, target branch and reviewed head")
         repo_id = operation.pair.specification.repository_id
-        if repo_id is not None and base["repo"].get("id") != repo_id:
+        if repo_id is not None and (base_repo.get("id") != repo_id or head_repo.get("id") != repo_id):
             raise ValueError("Native merge target does not match the recorded specification repository ID")
-        return _sha(native.get("merge_commit_sha"))
+        return native
 
     def reconcile(self, binding_id: str) -> AdoptionOutcome:
         """Adopt all reviewed member files in one ordered decision after their actual confirmed merge."""
@@ -131,61 +139,111 @@ class SpecificationAdoptionService:
             if settled:
                 return settled
             ticket = operation.ticket
-            if operation.state != "authorized" or ticket is None:
-                raise ValueError("Awaiting the confirmed specification publication and its authorized passing review")
+            if ticket is None:
+                history = self.candidates.state.history(binding_id)
+                if history and history[-1].status == "ready":
+                    ticket = history[-1].ticket
+            if ticket is None:
+                raise ValueError("Awaiting the registered specification and its exact passing review")
             binding = self._confirmed(operation, ticket)
+            if not self.candidates.state.family_pass_survives(ticket):
+                raise ValueError("The retained passing specification review is missing or superseded")
             attempt = self.store.possible_spec_merge(binding_id)
-            if binding.publication_attempt.startswith("operator-amendment-") and (attempt is None or not self.candidates.state.family_pass_survives(ticket)):
-                raise ValueError("Amendment requires the retained passing review and controller merge attempt")
-            if attempt is not None:
-                self._check_receipt(binding_id, ticket, attempt)
-            result_sha = self._merged_commit(operation, ticket)
-            checkout = self.candidates.specification_checkout
-            _checkout_objects(checkout, binding.repository, result_sha, github=self.candidates.planning)
-            actual = {}
-            for number in binding.members:
-                reference = SpecificationArtifactReference(binding.implementation_repository, binding.repository, number, result_sha, canonical_specification_path(number))
-                item = read_specification_artifact(checkout, binding.repository, reference)
-                if not isinstance(item, SpecificationArtifactSuccess):
-                    raise ValueError(f"Could not verify integrated {reference.path} at {result_sha}: {item.cause}")
-                actual[number] = _digest(item.text)
-            if actual != operation.member_digests:
+            record = self._attempt_record(binding_id, ticket, attempt) if attempt else None
+            if record and record.outcome.removeprefix("stale_") in {"confirmed_unsent", "confirmed_rejected"}:
+                assert attempt is not None
+                self.store.release_spec_merge(binding_id, attempt)
+                attempt = None
+                record = None
+                native = self.candidates.planning.get_pull_request_metadata_strict(binding.repository, ticket.identity.pr_number)
+                if native.get("merged") is not True:
+                    raise ValueError("The specification merge was definitively unsent or rejected")
+
+            native = self._merged_pr(operation, ticket)
+            result_sha = _sha(native.get("merge_commit_sha"))
+            actor = native.get("merged_by")
+            if not isinstance(actor, Mapping) or type(actor.get("id")) is not int or actor["id"] <= 0 or not isinstance(actor.get("login"), str) or not actor["login"]:
+                raise ValueError("Native specification merge actor evidence is unavailable")
+
+            receipt = record.receipt if record else None
+            sender = record.sender_binding if record else None
+            automatic = actor.get("type") == "Bot"
+            if automatic:
+                if sender is None or (actor["login"].casefold(), actor["id"]) != (sender.bot_login, sender.bot_account_id):
+                    raise ValueError("Native specification merge actor differs from the verified Controller App")
+                if receipt is None or receipt.confirmation_source is not ConfirmationSource.OWN_RESPONSE:
+                    raise ValueError("Awaiting correlated Controller merge response evidence for this attempt")
+                if (receipt.target_head_sha, receipt.merge_commit_sha) != (ticket.identity.head_sha, result_sha):
+                    raise ValueError("Native specification merge receipt disagrees with the observed integration")
+            elif actor.get("type") != "User" or actor["login"].casefold().endswith("[bot]"):
+                raise ValueError("Native specification merge has no authoritative human or Controller App attribution")
+
+            if not automatic and receipt and receipt.confirmation_source is ConfirmationSource.OWN_RESPONSE and sender is None:
+                raise ValueError("A historical unbound Controller merge response cannot establish manual adoption")
+
+            approved = operation.member_digests or self._member_digests(binding, ticket.identity.head_sha)
+            actual = self._member_digests(binding, result_sha)
+            if actual != approved:
                 raise ValueError("The integrated specification files differ from the exact approved member content")
-            # Use the native result, never a simulated merge or the current
-            # S target tip. Later unrelated target commits cannot revoke it.
-            if self._merged_commit(operation, ticket) != result_sha:
-                raise ValueError("Native merged specification evidence changed during verification")
-            # Same-HEAD checks or owner feedback can supersede a pass while
-            # the candidate is open. A closed PR is not itself a new review.
-            history = self.candidates.state.history(binding_id)
-            if history and history[-1].ticket.generation > ticket.generation:
-                raise ValueError("A later specification assessment superseded the captured passing review")
-            if attempt is not None:
-                self._check_receipt(binding_id, ticket, attempt, result_sha)
             self.candidates.confirm_review_sources(binding, operation.pair, ticket)
-            revisions = self.store.adopt(binding_id, ticket, result_sha, merge_attempt=attempt)
-            return self._release(AdoptionOutcome("adopted", binding_id, revisions=revisions))
+            if not automatic:
+                self._verify_manual(binding, ticket, native, actor)
+            final = self._merged_pr(operation, ticket)
+            if (final.get("merge_commit_sha"), final.get("merged_by")) != (result_sha, actor):
+                raise ValueError("Native merged specification evidence changed during verification")
+            if not self.candidates.state.family_pass_survives(ticket):
+                raise ValueError("A later specification assessment superseded the captured passing review")
+            self._confirmed(operation, ticket)
+            if automatic:
+                assert attempt is not None and receipt is not None
+                identity = MergeOperationIdentity("https://api.github.com", attempt.repository, attempt.pr_number)
+                if not self._native_operations().record_confirmed_complete(identity, EffectName.MERGE, attempt.attempt_id, attempt.generation, receipt):
+                    raise ValueError("The verified Controller merge attempt is no longer current")
+            if operation.ticket is None:
+                self.store.authorize(binding_id, ticket, approved)
+            reason = "Verified Controller App merge" if automatic else "Externally verified manual adoption"
+            revisions = self.store.adopt(binding_id, ticket, result_sha, merge_attempt=attempt, reason=reason)
+            return self._release(AdoptionOutcome("adopted", binding_id, reason, revisions))
         except Exception as exc:
             return self._pending(binding_id, str(exc) or type(exc).__name__, ticket)
 
-    def _check_receipt(self, binding_id: str, ticket: CandidateTicket, attempt: SpecificationMergeAttempt, result_sha: str | None = None) -> None:
+    def _member_digests(self, binding: WorkflowPrBinding, sha: str) -> dict[int, str]:
+        checkout = self.candidates.specification_checkout
+        _checkout_objects(checkout, binding.repository, sha, github=self.candidates.planning)
+        digests = {}
+        for number in binding.members:
+            reference = SpecificationArtifactReference(binding.implementation_repository, binding.repository, number, sha, canonical_specification_path(number))
+            item = read_specification_artifact(checkout, binding.repository, reference)
+            if not isinstance(item, SpecificationArtifactSuccess):
+                raise ValueError(f"Could not verify {reference.path} at {sha}: {item.cause}")
+            digests[number] = _digest(item.text)
+        return digests
+
+    def _verify_manual(self, binding: WorkflowPrBinding, ticket: CandidateTicket, native: dict, actor: Mapping) -> None:
+        planning = self.candidates.planning
+        repo, number, head = binding.repository, ticket.identity.pr_number, ticket.identity.head_sha
+        checks = planning.get_check_runs_for_ref_strict(repo, head)
+        require_passing_head_checks(head, checks)
+        reviews = planning.get_pr_reviews_strict(repo, number, require_complete=True)
+        observation = PlanningPrObserver._snapshot(binding, native, reviews, checks, ())
+        feedback = candidate_feedback(planning, observation)
+        if feedback.checks or feedback.blockers:
+            raise ValueError("Independent specification CI or review verification failed: " + ", ".join((*feedback.checks, *feedback.blockers)))
+        api = planning.api_for(repo, required_permissions={"metadata": "read"}, extra_headers={"Cache-Control": "no-cache"})
+        permission = api.repos.get_collaborator_permission_level(*repo.split("/"), actor["login"])
+        user = permission.get("user")
+        if permission.get("permission") not in {"write", "admin"} or not isinstance(user, Mapping) or (user.get("id"), user.get("login")) != (actor["id"], actor["login"]):
+            raise ValueError("Manual specification merge actor lacks verified write authority for the destination repository")
+
+    def _native_operations(self) -> MergeOperationStore:
+        return self.merge_operations or get_merge_operation_store()
+
+    def _attempt_record(self, binding_id: str, ticket: CandidateTicket, attempt: SpecificationMergeAttempt) -> EffectAttemptRecord:
         identity = MergeOperationIdentity("https://api.github.com", attempt.repository, attempt.pr_number)
-        store = self.merge_operations or get_merge_operation_store()
-        args = (identity, EffectName.MERGE, attempt.generation, attempt.attempt_id)
-        record = store.get_attempt(*args)
+        record = self._native_operations().get_attempt(identity, EffectName.MERGE, attempt.generation, attempt.attempt_id)
         if not record or record.attempt_scope != "specification:" + binding_id or record.expected_head_sha != attempt.head_sha or (attempt.repository, attempt.pr_number, attempt.head_sha) != (ticket.identity.repository, ticket.identity.pr_number, ticket.identity.head_sha):
             raise ValueError("Native attempt evidence does not identify this specification and its reviewed head")
-        if record.outcome.removeprefix("stale_") in {"confirmed_unsent", "confirmed_rejected"}:
-            self.store.release_spec_merge(binding_id, attempt)
-            raise ValueError("The specification merge was definitively unsent or rejected")
-        if result_sha is None:
-            return
-        if record.receipt is None:
-            receipt = EffectReceipt(ConfirmationSource.STATE_OBSERVATION, target_head_sha=attempt.head_sha, merge_commit_sha=result_sha)
-            store.record_confirmed_complete(identity, EffectName.MERGE, attempt.attempt_id, attempt.generation, receipt)
-            record = store.get_attempt(*args)
-        if not record or record.outcome.removeprefix("stale_") != "confirmed_complete" or not record.receipt or (record.receipt.target_head_sha, record.receipt.merge_commit_sha) != (attempt.head_sha, result_sha):
-            raise ValueError("Native specification merge receipt disagrees with the observed integration")
+        return record
 
     def withdraw(self, binding_id: str, reason: str, *, rejected: bool = False) -> AdoptionOutcome:
         """Apply the controller's explicit disposition, including an unpublished creation intent."""

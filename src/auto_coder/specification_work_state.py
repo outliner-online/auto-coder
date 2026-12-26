@@ -693,7 +693,7 @@ class WorkStateStore:
                 raise WorkConflict("The specification merge attempt was superseded")
             db.execute("UPDATE specification_merge_attempts SET state='retired' WHERE binding=? AND state='possible'", (binding_id,))
 
-    def adopt(self, binding_id: str, ticket: CandidateTicket, result_sha: str, *, merge_attempt: SpecificationMergeAttempt | None = None) -> tuple[AdoptedRevision, ...]:
+    def adopt(self, binding_id: str, ticket: CandidateTicket, result_sha: str, *, merge_attempt: SpecificationMergeAttempt | None = None, reason: str = "") -> tuple[AdoptedRevision, ...]:
         if not _commit(result_sha):
             raise WorkConflict("A full native integrated specification commit is required")
         with self._transaction(write=True) as db:
@@ -710,7 +710,7 @@ class WorkStateStore:
                     db.execute("INSERT INTO adoptions(adoption,repo,issue,pair_json,pr,head_sha,result_sha,path) VALUES(?,?,?,?,?,?,?,?)", (binding_id, *key, _encoded(asdict(op.pair)), b.pr_number, ticket.identity.head_sha, result_sha, canonical_specification_path(n)))
                     db.execute("UPDATE work SET adoption=?, hold=NULL, generation=generation+1 WHERE repo=? AND issue=?", (binding_id, *key))
                     db.execute("INSERT OR IGNORE INTO adopted_specification_mirrors(repo,issue) VALUES(?,?)", key)
-                db.execute("UPDATE specifications SET state='adopted',result_sha=?,reason='' WHERE id=?", (result_sha, binding_id))
+                db.execute("UPDATE specifications SET state='adopted',result_sha=?,reason=? WHERE id=?", (result_sha, reason, binding_id))
                 db.execute("UPDATE specification_merge_attempts SET state='retired' WHERE binding=? AND state='possible'", (binding_id,))
             return tuple(_revision(row) for row in db.execute("SELECT * FROM adoptions WHERE adoption=? ORDER BY issue", (binding_id,)))
 

@@ -169,6 +169,11 @@ def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: s
     return tuple(sorted(pending))
 
 
+def require_passing_head_checks(sha: str, checks: Sequence[Mapping]) -> None:
+    if any(run.get("head_sha") != sha or run.get("status") != "completed" or run.get("conclusion") not in {"success", "neutral", "skipped"} for run in checks):
+        raise ValueError("Reviewed specification head has incomplete or unsuccessful CI evidence")
+
+
 def candidate_feedback(github: GitHubClient, observation: PlanningPrObservation) -> CandidateFeedback:
     checks = pending_required_checks(github, observation.repository, observation.base_branch, observation.head_sha, observation.checks, observation.pr_number)
     blockers, comments = [], []
