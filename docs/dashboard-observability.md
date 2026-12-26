@@ -5085,6 +5085,11 @@ tests/test_codex_direct_completion_boundary.py tests/test_local_execution_bounda
 for actual non-root launcher denial/timeout/cancellation, truthful evidence,
 result authorization and continuation checks. These launcher tests do not
 substitute for the ordinary/strong review verdict gates or a live beta audit.
+The monitored local Codex polling cadence reduces the delay between syscall
+stops within the existing deadline. Dashboard evidence still comes from the
+same enforcement observations and direct-process exit. The launcher tests
+also exercise clean, unstaged, staged and deleted tracked states and
+cancellation after a child emits output.
 
 ## Staged direct Codex operator entry
 

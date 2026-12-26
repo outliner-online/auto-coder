@@ -8,6 +8,14 @@ direct-process completion policy; editable and root-controlled OpenCode turns
 retain cgroup supervision. Other backend criteria are unchanged. Cloud Codex is
 not this local adapter.
 
+The supervisor sleeps 1 ms between main-loop polls for monitored direct local
+Codex calls, using the existing short OpenCode interval. A tracee can reach
+its next syscall stop just after the monitor drains ready stops. The shorter
+sleep reduces that wait during syscall-heavy work such as a complete tracked
+Git comparison. The invocation deadline and termination and reaping budgets
+continue to apply. Review setup still verifies the expected HEAD and complete
+tracked cleanliness where required by the provider.
+
 The launcher requires a non-root controller, the invocation's private repository
 and private HOME/runtime paths, and successful Landlock filesystem-policy
 installation. It does not require a privileged controller, worker identity

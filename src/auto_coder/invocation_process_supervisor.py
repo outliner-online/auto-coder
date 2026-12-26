@@ -471,9 +471,10 @@ class InvocationProcessSupervisor:
                 return any(monitor.root_returncode is None for monitor in monitors)
             return process.poll() is None
 
-        # OpenCode's Bun runtime performs many short syscalls during startup.
-        # Keep traced read-only reviews responsive without changing the timeout budget.
-        poll_interval = 0.001 if direct_mode and request.backend_type.lower() == "opencode" else 0.01
+        # Short syscalls can stop a tracee just after the monitor drains ready
+        # stops. Reuse OpenCode's shorter sleep for monitored direct Codex runs.
+        backend = request.backend_type.lower()
+        poll_interval = 0.001 if direct_mode and (backend == "opencode" or (backend == "codex" and monitors)) else 0.01
         while provider_running():
             if request.cancellation is not None and request.cancellation.is_set():
                 outcome = InvocationOutcome.CANCELLED
