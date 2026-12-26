@@ -62,10 +62,23 @@ commit's single parent and tree with the detached worktree and index.
 Unstaged changes, conflicting evidence or a possible prior push block retry.
 
 Recovery reserves the existing attempt before committing and checkpoints
-the candidate before entering the single leased push. An interrupted
-reservation requires reconciliation. The original failure artifact remains
-unchanged. Successful publication leaves the allowance pending independent
-validation. Fresh CI and review still govern the new head.
+the candidate before entering the single leased push. If the worker restarts
+after saving the candidate and before entering the send, the next ordinary pass
+reopens the retained job and revalidates the immutable failure and native
+delivery evidence, current PR and allowance ownership, and the saved commit's
+exact detached HEAD, parent and tree. It then sends that same candidate through
+the existing lease. At send entry, one SQLite write transaction takes writer
+locks on the job, allowance and repair stores, checks the retained owners and
+allowance epoch, and writes the repair latch. The Git lease applies after that
+transaction commits. A reservation interrupted before the candidate is saved
+requires reconciliation. A changed head or base, conflicting evidence, or any
+send disposition other than `not_entered` prevents a push.
+
+Both paths preserve the original failure artifact. Successful publication
+leaves the allowance pending independent validation. Fresh CI and review
+still govern the new head. The restart cases in
+`tests/test_review_identity_recovery.py` drive ordinary PR processing over
+temporary Git repositories and reopened durable stores.
 
 ## Settled correction on ordinary reevaluation
 

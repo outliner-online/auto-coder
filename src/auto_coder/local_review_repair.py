@@ -541,19 +541,21 @@ class LocalReviewRepairStore:
 
     def mark_publication_send_entered(self, request: LocalReviewRepairRequest, expected: LocalReviewRepairRecord) -> bool:
         """Durably consume the sole send entry before invoking Git transport."""
-        if is_reviewer_output(expected) or expected.phase != "publication_pending" or not expected.result_sha or expected.publication_send_state != "not_entered":
-            return False
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if self._get_record(connection, request, expected.attempt_id) != expected:
-                connection.rollback()
-                return False
-            connection.execute(
-                "UPDATE local_review_repair_attempts SET publication_send_state='entered', updated_at=? " "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=?",
-                (time.time(), request.repository, request.pr_number, expected.attempt_id, expected.incarnation),
-            )
-            connection.commit()
-            return True
+            return self._enter_publication_send(connection, request, expected)
+
+    def _enter_publication_send(self, connection: sqlite3.Connection, request: LocalReviewRepairRequest, expected: LocalReviewRepairRecord) -> bool:
+        """Consume the send entry inside the caller's write transaction."""
+        if is_reviewer_output(expected) or expected.phase != "publication_pending" or not expected.result_sha or expected.publication_send_state != "not_entered":
+            return False
+        if self._get_record(connection, request, expected.attempt_id) != expected:
+            return False
+        cursor = connection.execute(
+            "UPDATE local_review_repair_attempts SET publication_send_state='entered', updated_at=? " "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=?",
+            (time.time(), request.repository, request.pr_number, expected.attempt_id, expected.incarnation),
+        )
+        return cursor.rowcount == 1
 
     def get_unfinished(self, request: LocalReviewRepairRequest, *, feedback_prefix: str, recover_dead_owners: bool = True) -> Optional[LocalReviewRepairRecord]:
         """Observe unfinished output; admission-only readers leave owners unchanged."""
@@ -805,6 +807,7 @@ def _send_pending_publication(
     root: Path,
     *,
     publication_authorizer: Optional[Callable[[], bool]] = None,
+    enter_send: Optional[Callable[[], bool]] = None,
 ) -> LocalReviewRepairOutcome:
     """Enter one send, retaining ambiguity independently of candidate creation."""
     if is_reviewer_output(record):
@@ -820,7 +823,8 @@ def _send_pending_publication(
     local_guard = assess_local_pr_automation(request.repository, request.pr_number, root, record.head_sha, record.result_sha)
     if local_guard is not None:
         return LocalReviewRepairOutcome("publication_pending", local_guard.reason, executed=True)
-    if not store.mark_publication_send_entered(request, record):
+    entered = enter_send() if enter_send is not None else store.mark_publication_send_entered(request, record)
+    if not entered:
         return LocalReviewRepairOutcome("publication_pending", "publication send checkpoint lost attempt ownership; no push was started", executed=True)
     claim = LocalReviewRepairClaim(False, record.phase, record.attempt_id, record.incarnation)
     try:
