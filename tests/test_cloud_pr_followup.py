@@ -3,7 +3,7 @@
 import copy
 import hashlib
 import json
-import re
+import os
 import shutil
 from contextlib import nullcontext
 from dataclasses import replace
@@ -1743,8 +1743,6 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
     monkeypatch.setattr("auto_coder.cli.record_startup_options", lambda *_: None)
     git_dir = checkout / git(checkout, "rev-parse", "--git-dir")
     lock_path = git_dir / "auto-coder.lock"
-    # LockManager suppresses lock-path discovery under pytest's temporary directories.
-    monkeypatch.setattr(LockManager, "_get_lock_file_path", lambda _: lock_path)
     monkeypatch.setattr(commands, "get_llm_config", get_llm_config)
     monkeypatch.setattr(commands, "create_controller_client", lambda *_a, **_kw: f.native)
     for name in ("setup_logger", "setup_progress_footer_logging", "start_health_monitoring", "check_backend_prerequisites"):
@@ -1880,7 +1878,8 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
         daemon_lock = LockManager()
         assert daemon_lock.acquire_lock()
         try:
-            pid = json.loads(lock_path.read_bytes())["pid"]
+            assert daemon_lock.lock_file_path == lock_path
+            assert daemon_lock.get_lock_info()["pid"] == os.getpid()
             for form in ("styled", "plain", "unreadable"):
                 if form == "unreadable":
                     lock_path.write_bytes(b"invalid lock metadata")
@@ -1894,14 +1893,12 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
 
                 assert run.exit_code == 1, run.output
                 if form == "unreadable":
-                    assert "Lock file exists but is corrupted." in run.output
-                    assert "auto-coder is already running!" not in run.output
-                    assert "Lock Information:" not in run.output
+                    assert "Legacy or unreadable repository lock" in run.output
+                    assert "Recorded owner:" not in run.output
                 else:
-                    assert "auto-coder is already running!" in run.output
-                    assert re.search(rf"(?m)^ *PID *: *{pid} *$", run.output)
-                    assert "The process is still running." in run.output
-                    assert "Lock file exists but is corrupted." not in run.output
+                    assert "Repository lifetime lock is held" in run.output
+                    assert f"Recorded owner: PID {os.getpid()}," in run.output
+                    assert "Legacy or unreadable" not in run.output
                 assert lock_path.read_bytes() == locked
                 auth.assert_not_called()
                 assert not f.calls and not receipt.exists()

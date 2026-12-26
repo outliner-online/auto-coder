@@ -303,12 +303,12 @@ def test_failed_ci_preserves_all_prior_receipt_fences(rig, filename, options):
 
 
 @pytest.mark.parametrize("kind", ["worker", "native_lock", "singleton"])
-def test_busy_fences_before_transport(rig, monkeypatch, kind):
+def test_busy_fences_before_transport(rig, monkeypatch, kind, _use_real_commands):
     with ExitStack() as stack:
         if kind == "worker":
             monkeypatch.setattr(module, "external_worker", lambda: True)
         elif kind == "native_lock":
-            (rig.workspace / ".git").mkdir()
+            subprocess.run(["git", "init", "-q", str(rig.workspace)], check=True)
             (rig.workspace / ".git/auto-coder.lock").touch()
         else:
             root = Path.home() / ".auto-coder/outliner-development"

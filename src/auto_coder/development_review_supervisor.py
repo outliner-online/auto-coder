@@ -19,6 +19,8 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from .lock_manager import LockManager
+
 REPO = "outliner-online/outliner"
 BOT = "outliner-online-reviewer[bot]"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -478,7 +480,7 @@ class Supervisor:
 
     def cycle(self) -> str:
         settings, github = self.settings, self.github
-        if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
+        if external_worker() or LockManager(cwd=settings.workspace).is_locked():
             return "existing_runner"
         if settings.legacy_exit is not None and not settings.legacy_exit.is_file():
             return "legacy_in_flight"
@@ -548,7 +550,7 @@ class Supervisor:
             evidence.mkdir(parents=True, mode=0o700, exist_ok=True)
             env = preflight(settings, evidence)
             # Repeat fresh observations after preflight and immediately before the effect.
-            if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
+            if external_worker() or LockManager(cwd=settings.workspace).is_locked():
                 return "existing_runner"
             if target(github.current(number)) != admitted:
                 observations[-1]["state"] = "eligibility_changed"
@@ -694,7 +696,7 @@ def main(argv: list[str] | None = None) -> int:
         supervisor = None
         while True:
             try:
-                if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
+                if external_worker() or LockManager(cwd=settings.workspace).is_locked():
                     state = "existing_runner"
                 elif settings.legacy_exit is not None and not settings.legacy_exit.is_file():
                     state = "legacy_in_flight"

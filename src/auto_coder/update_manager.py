@@ -237,10 +237,10 @@ def restart_with_startup_options(
     except Exception as e:  # pragma: no cover - diagnostics must never block the restart
         logger.warning(f"Failed to record restart diagnostics: {e}")
 
-    # Release the lock before restarting
+    # Legacy locks need explicit cleanup. A lifetime descriptor closes on exec.
     try:
         lock_manager = LockManager()
-        if lock_manager.is_locked():
+        if not lock_manager.uses_flock and lock_manager.is_locked():
             lock_manager.release_lock()
             logger.info("Lock file released before restarting.")
     except Exception as e:

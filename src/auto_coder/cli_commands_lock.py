@@ -9,15 +9,21 @@ from .lock_manager import LockManager
 @click.option(
     "--force",
     is_flag=True,
-    help="Force unlock by removing the lock file",
+    help="Force removal of a legacy lock on platforms without lifetime locking",
 )
 def unlock(force: bool):
-    """Remove the lock file."""
+    """Report a lifetime lock or remove a legacy platform lock."""
     lock_manager = LockManager()
 
     if not lock_manager.is_locked():
-        click.echo("No lock file found. Nothing to unlock.")
+        if lock_manager.is_flock_file():
+            click.echo("No active repository lock. Nothing to unlock.")
+        else:
+            click.echo("No lock file found. Nothing to unlock.")
         return
+
+    if lock_manager.uses_flock or lock_manager.is_flock_file():
+        raise click.ClickException("Repository lock is held, legacy, or unavailable. Unlock cannot remove it.")
 
     if not force:
         lock_info = lock_manager.get_lock_info_obj()
