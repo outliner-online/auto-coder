@@ -98,11 +98,11 @@ class CloudDelivery:
         ):
             raise WorkspaceHandoffError("Cloud delivery lost job or workspace authority")
         if job.kind == LocalJobKind.PR_CI_FAILURE and sha is None:
-            from .cloud_pr_followup import follows_pr_head
+            from .cloud_pr_followup import ci_followup_input, follows_pr_head
 
             # Reserve only the unique staging ref. The destination may advance
             # during the turn. Readback and publication still bind the edit base.
-            if follows_pr_head(job):
+            if follows_pr_head(job) and not ci_followup_input(job):
                 if self.source == self.ref or (not preparing and _git(root, "ls-remote", "--refs", self.remote, self.ref)):
                     raise WorkspaceHandoffError("Cloud staging ref already exists")
                 return

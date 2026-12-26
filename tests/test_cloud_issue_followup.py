@@ -14,6 +14,7 @@ from auto_coder.lock_manager import LockManager
 from tests.test_codex_exec_cloud_client import THREAD_ID
 
 ARGS = ["--force", "process-issues", "--repo", "owner/repo", "--only", "https://github.com/owner/repo/issues/42", "--retry", "--cloud-followup", "a" * 64, "-"]
+PR_ARGS = ARGS[:5] + ["https://github.com/owner/repo/pull/6282"] + ARGS[6:]
 
 
 def test_followup_keeps_live_checkout_lock(tmp_path, monkeypatch):
@@ -36,6 +37,9 @@ def test_followup_keeps_live_checkout_lock(tmp_path, monkeypatch):
     "args,instruction,diagnostic",
     [
         (ARGS, " \n", "nonempty follow-up"),
+        (PR_ARGS, "go", "PR CI follow-up requires --no-auto-merge"),
+        (PR_ARGS + ["--no-auto-merge", "--hosted-check", ".github/workflows/test.yml::Test"], "go", "cannot request a hosted check"),
+        (PR_ARGS + ["--no-auto-merge", "--no-skip-main-update"], "go", "cannot request a hosted check, base update"),
         (ARGS + ["--only", "https://github.com/owner/repo/issues/42"], "go", "one matching canonical Issue URL"),
         (ARGS + ["--hosted-check", " "], "go", "Name one hosted check"),
         (ARGS + ["--hosted-check", "unqualified name"], "go", "Name one hosted check"),
@@ -54,7 +58,8 @@ def test_followup_rejects_incomplete_selector_before_dispatch(monkeypatch, tmp_p
 
 
 class NativeHistory:
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, thread_id=THREAD_ID):
+        self.thread_id = thread_id
         self.rows = {}
         self.split = False
         self.status = 1
@@ -84,7 +89,7 @@ class NativeHistory:
                         rows = rows[:1]
                         cursor = "next"
                 self.calls.append(request.turn_id)
-            assert request.thread_id == THREAD_ID
+            assert request.thread_id == self.thread_id
             return history.Page.serialize(history.Page(data={"values": rows}, next_cursor=cursor))
 
         return rpc

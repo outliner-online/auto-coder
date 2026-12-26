@@ -6886,6 +6886,7 @@ class AutomationEngine:
         """
         from .label_manager import LabelManager
 
+        pr_followup = candidate.type == "pr" and config.cloud_followup is not None
         manual_retry = explicit_only and force and retry and candidate.type == "issue"
         if manual_retry and not retry_request_id:
             retry_request_id = f"implementation-retry-{uuid.uuid4().hex}"
@@ -6897,6 +6898,11 @@ class AutomationEngine:
             actions=[],
             error=None,
         )
+
+        if pr_followup and not (explicit_only and force and retry):
+            result.target_outcome = ExplicitTargetOutcome.FAILED
+            result.target_reason = "PR CI follow-up requires explicit single-target retry authority"
+            return result
 
         # Reject candidates that cannot enter an implementation lifecycle before
         # persisting ownership.  Otherwise an open but ineligible item can leak a
@@ -7306,6 +7312,13 @@ class AutomationEngine:
                     return result
             if explicit_only and candidate.type == "pr":
                 retained = self._get_local_job_store().unsettled_pr_repair(repo_name, item_number)
+                if pr_followup and (retained is not None or slots.active_execution_ids(owner) or slots.has_provider_sessions(owner)):
+                    result.outcome = PRProcessingOutcome.DEFERRED
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.target_reason = "PR has an active or unsettled repair or owner. Reconcile before following up"
+                    result.actions = [result.target_reason]
+                    _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.DEFERRED, {"owner": owner.key, "reason": result.target_reason})
+                    return result
                 if retained is not None and self._retire_superseded_pending_pr_repair(repo_name, retained, slots):
                     retained = None
                 if retained is not None:
@@ -7396,7 +7409,7 @@ class AutomationEngine:
                             implementation_pr=implementation_pr,
                             **fresh_pr_admission,
                             bypass_capacity=explicit_only,
-                            bypass_active_execution=explicit_only and force and candidate.type == "pr",
+                            bypass_active_execution=explicit_only and force and candidate.type == "pr" and not pr_followup,
                             allow_urgent_emergency=urgent_issue,
                             github_client=self.github if owner.kind == "issue" and isinstance(self.github, GitHubClient) else None,
                         )
@@ -7496,7 +7509,7 @@ class AutomationEngine:
         try:
             # Issue force changes scheduling eligibility, not generation-level
             # serialization. PR forced recovery retains its separate execution.
-            if explicit_only and force and candidate.type == "pr":
+            if explicit_only and force and candidate.type == "pr" and not pr_followup:
                 if advance_issue_attempt:
                     result = self._process_single_candidate_reserved(
                         repo_name,
@@ -7538,6 +7551,8 @@ class AutomationEngine:
                             0,
                             f"Retry accepted for issue #{item_number}: request={retry_authority.request_id} attempt={retry_authority.attempt_id} phase=owned",
                         )
+                    elif pr_followup:
+                        result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, explicit_only=True)
                     elif advance_issue_attempt:
                         if explicit_only and candidate.type == "issue":
                             result = self._process_single_candidate_reserved(repo_name, candidate, config, cloud_mode, advance_issue_attempt=True, explicit_only=True)
@@ -7715,6 +7730,7 @@ class AutomationEngine:
 
                 previous_binding = CloudManager(repo_name).read_bindings_strict().get(str(item_number))
 
+            pr_followup = item_type == "pr" and config.cloud_followup is not None
             if item_type == "pr":
                 from .pr_processor import _reject_unsafe_codex_cloud_pr, _require_pr_automation, evaluate_pr_ingress
 
@@ -7729,21 +7745,22 @@ class AutomationEngine:
                     result.actions = [authority.reason]
                     return result
 
-                unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, candidate.data, config, refresh_metadata=False)
-                if unsafe_branch_result.closed:
-                    result.actions = list(unsafe_branch_result.actions)
-                    result.success = True
-                    result.target_outcome = ExplicitTargetOutcome.SUCCESS
-                    return result
-                if unsafe_branch_result.metadata_error:
-                    result.actions = list(unsafe_branch_result.actions)
-                    result.error = unsafe_branch_result.metadata_error
-                    if config.development_pr_admission is not None:
-                        result.outcome = PRProcessingOutcome.DEFERRED
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.target_reason = unsafe_branch_result.metadata_error
-                    return result
-                candidate.data = unsafe_branch_result.authoritative_pr_data or candidate.data
+                if not pr_followup:
+                    unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, candidate.data, config, refresh_metadata=False)
+                    if unsafe_branch_result.closed:
+                        result.actions = list(unsafe_branch_result.actions)
+                        result.success = True
+                        result.target_outcome = ExplicitTargetOutcome.SUCCESS
+                        return result
+                    if unsafe_branch_result.metadata_error:
+                        result.actions = list(unsafe_branch_result.actions)
+                        result.error = unsafe_branch_result.metadata_error
+                        if config.development_pr_admission is not None:
+                            result.outcome = PRProcessingOutcome.DEFERRED
+                            result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                            result.target_reason = unsafe_branch_result.metadata_error
+                        return result
+                    candidate.data = unsafe_branch_result.authoritative_pr_data or candidate.data
 
             # Check author allowlists before any processing or API actions
             if item_type == "pr" and not self._is_pr_author_allowed(candidate.data):
@@ -7771,6 +7788,20 @@ class AutomationEngine:
                     from .attempt_manager import increment_attempt
 
                     increment_attempt(repo_name, item_number)
+
+            if pr_followup:
+                from .pr_processor import admit_cloud_ci_followup
+
+                if not explicit_only:
+                    raise ValueError("PR CI follow-up requires explicit single-target retry authority")
+                owner = implementation_slots.resolve_owner("pr", candidate.data, self.github)
+                context = LocalPRRepairContext(self._get_local_job_store(), implementation_slots.current_execution_id(owner) or "")
+                result.repair_result = admit_cloud_ci_followup(repo_name, item_number, self.github, config, context)
+                result.outcome = PRProcessingOutcome.DEFERRED
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.target_reason = result.repair_result.reason
+                result.actions = [result.target_reason]
+                return result
 
             # Close empty PRs before the label gate below.
             if item_type == "pr":
@@ -8676,7 +8707,7 @@ class AutomationEngine:
                             result.errors.append(result.target_reason)
                         return explicit_result()
 
-                    if retry and candidate.type != "issue":
+                    if retry and candidate.type != "issue" and not (candidate.type == "pr" and self.config.cloud_followup):
                         raise ValueError("--retry supports Issue targets only")
 
                     if explicit_only:
@@ -8684,10 +8715,15 @@ class AutomationEngine:
 
                     followup = self.config.cloud_followup
                     if followup:
-                        if not (retry and explicit_only and force and candidate.type == "issue"):
-                            raise ValueError("Cloud follow-up requires an explicit Issue retry")
-                        followup.preflight(self._get_local_job_store(), self._get_implementation_slots(repo_name), self.github, repo_name, number)
-                        retry_request_id = followup.request_id
+                        if not (retry and explicit_only and force and candidate.type in {"issue", "pr"}):
+                            raise ValueError("Cloud follow-up requires an explicit Issue or PR CI retry")
+                        if candidate.type == "issue":
+                            followup.preflight(self._get_local_job_store(), self._get_implementation_slots(repo_name), self.github, repo_name, number)
+                            retry_request_id = followup.request_id
+                        elif self.config.AUTO_MERGE or followup.hosted_check is not None:
+                            raise ValueError("Cloud PR CI follow-up requires no auto-merge or hosted check")
+                        else:
+                            retry_request_id = None
 
                     if self.config.review_without_merge_pr_url or admission is not None:
                         refusal = self._pending_work_refusal(repo_name)

@@ -2603,6 +2603,12 @@ codex_exec_cloud:
     reports the exact edit base. If the defect has already been resolved,
     override the commit, push and answer instructions above: do not commit
     or push anything and return exactly NO_CHANGE.
+  ci_followup: |-
+    Additional operator instructions for this PR CI repair:
+    $instruction
+
+    Apply this evidence within the existing PR, source, staging, and delivery
+    constraints above.
   push: |-
     Managed Cloud implementation for GitHub repository $repository.
     Exact source commit: $base
