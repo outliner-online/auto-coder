@@ -1,5 +1,13 @@
 # Mandatory production-to-view dashboard observability regressions
 
+The [opt-in review suite](local-review-runtime-providers.md#operator-run-suite-with-short-private-scratch)
+uses the existing PR Detail preparation stage. A second result marked
+`supervised_scratch=true` distinguishes operator preparation from launcher
+staging. A preparation failure prevents reviewer entry. A completed stage
+can include a failed native check and supplies no review verdict.
+The [inventory](../dashboard-observability.md) records the
+producer test and its limits.
+
 A [settled correction](nonblocking-explicit-local-pr-corrections.md#settled-correction-on-ordinary-reevaluation)
 with a verified indeterminate backend failure shows a blocked Strong repair
 delegation and a worker intervention reason. The finding remains open.

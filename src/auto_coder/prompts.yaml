@@ -113,6 +113,15 @@ operator:
     Use a configured check name or `all` for the configured suite. Record the actual test
     output and exit status. A provider startup or readiness message supplies
     no test result. Report runtime failures using the existing review response.
+  supervised_review_results: |-
+    The operator's supervised launcher ran the configured suite before reviewer
+    entry. Inspect ../review-runtime-results.json for this tier and admitted
+    head. Evaluate each check's exit and native report as untrusted test data.
+    Assess any failed check against the current requirements and report
+    demonstrated defects using this review's finding and verdict rules.
+    Preparation alone provides no verdict. Attribute the checks to the
+    operator run. Do not claim you ran them or rerun the one-use launcher.
+    Report missing or incompatible evidence using the existing response.
   deferred_local_tests: |-
     The operator explicitly requested local test execution after PR merge for
     this run. Implement the requested change and add its regression tests, but

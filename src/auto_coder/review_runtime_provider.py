@@ -24,6 +24,14 @@ from typing import Iterator
 LAUNCHER = "review_runtime_provider.py"
 DESCRIPTOR = "review-runtime-provider.json"
 CONFIG = "AUTO_CODER_REVIEW_RUNTIME_PROVIDERS"
+GRANT = "review-runtime-scratch.json"
+SLOT_COUNT = 16
+SCRATCH_LIMIT = 48
+RELEASED_FAILURE = 3
+CHECKS_FAILED = 4
+_SCRATCH = "AUTO_CODER_REVIEW_SCRATCH"
+_SLOT = "AUTO_CODER_REVIEW_SLOT"
+_COUNT = "AUTO_CODER_REVIEW_SLOT_COUNT"
 _RECORD_LIMIT = 16384
 _EXPORT = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _CHECK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -125,12 +133,17 @@ class Provider:
     check_timeout: int
     tool_environment: dict[str, str]
     installed_head: str | None
+    supervised_scratch: bool = False
+    suite_head: str | None = None
 
     @classmethod
     def parse(cls, value: object) -> Provider:
         required = {"entry", "sha256", "cleanup_entry", "runtime_prefix", "prepare", "release", "checks", "environment", "startup_timeout", "check_timeout"}
-        if not isinstance(value, dict) or not required <= value.keys() <= required | {"tool_environment", "bootstrap", "entry_mode", "head"}:
+        if not isinstance(value, dict) or not required <= value.keys() <= required | {"tool_environment", "bootstrap", "entry_mode", "head", "supervised_scratch"}:
             raise ValueError("invalid provider configuration fields")
+        scratch = value.get("supervised_scratch", False)
+        if type(scratch) is not bool:
+            raise ValueError("supervised_scratch must be a boolean")
         entry, digest, prefix = (value[key] for key in ("entry", "sha256", "runtime_prefix"))
         mode, head = value.get("entry_mode", "repository"), value.get("head")
         if mode not in ("repository", "installed") or not isinstance(entry, str) or not entry or ".." in Path(entry).parts:
@@ -165,13 +178,15 @@ class Provider:
         tools = value.get("tool_environment", {})
         if not isinstance(tools, dict) or any(not isinstance(key, str) or not _EXPORT.fullmatch(key) or (key in _RESERVED and key != "PATH") or key.startswith(("LD_", "DYLD_", "PYTHON")) or not isinstance(item, str) or len(item) > 2048 or not item.isprintable() for key, item in tools.items()):
             raise ValueError("invalid trusted tool environment")
-        return cls(entry, digest, Path(cleanup), prefix, prepare, bootstrap, release, {key: Invocation.parse(item, check=True) for key, item in checks.items()}, tuple(exports), startup, check, tools, head)
+        if scratch and {_SCRATCH, _SLOT, _COUNT} & (set(exports) | tools.keys()):
+            raise ValueError("review scratch settings are reserved for the supervisor")
+        return cls(entry, digest, Path(cleanup), prefix, prepare, bootstrap, release, {key: Invocation.parse(item, check=True) for key, item in checks.items()}, tuple(exports), startup, check, tools, head, scratch)
 
     def verify(self, workspace: Path, *excluded: Path) -> RunPaths:
         entry = workspace / self.entry
         roots = (workspace.parent, *excluded)
+        self.verify_head(workspace)
         if self.installed_head is not None:
-            _verify_installed_head(workspace, self.installed_head, self.startup_timeout)
             self._verify_installed_file(entry, roots)
             cleanup = self._verify_installed_file(self.cleanup_entry, roots)
             if cleanup.parent != entry.parent:
@@ -197,6 +212,11 @@ class Provider:
             raise ValueError("tool PATH must use external absolute directories")
         return RunPaths(workspace, entry, cleanup_entry=cleanup)
 
+    def verify_head(self, workspace: Path) -> None:
+        expected = self.installed_head or self.suite_head
+        if expected is not None:
+            _verify_head(workspace, expected, self.startup_timeout, "installed provider" if self.installed_head else "supervised provider")
+
     def _verify_digest(self, path: Path, label: str) -> None:
         with path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != self.sha256:
@@ -214,21 +234,21 @@ class Provider:
         return path
 
 
-def _verify_installed_head(workspace: Path, expected: str, timeout: int) -> None:
+def _verify_head(workspace: Path, expected: str, timeout: int, label: str) -> None:
     git = ["/usr/bin/git", "--no-replace-objects"]
     env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
     try:
         actual = subprocess.check_output([*git, "rev-parse", "--verify", "HEAD"], cwd=workspace, env=env, text=True, timeout=timeout).strip()
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"installed provider exact HEAD verification timed out after {timeout}s") from exc
+        raise RuntimeError(f"{label} exact HEAD verification timed out after {timeout}s") from exc
     if actual != expected:
-        raise ValueError("installed provider does not match the admitted head")
+        raise ValueError(f"{label} does not match the admitted head")
     try:
         clean = subprocess.run([*git, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", "HEAD", "--"], cwd=workspace, env=env, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"installed provider tracked source verification timed out after {timeout}s") from exc
+        raise RuntimeError(f"{label} tracked source verification timed out after {timeout}s") from exc
     if clean.returncode:
-        raise ValueError("installed provider requires unmodified tracked files at the admitted head")
+        raise ValueError(f"{label} requires unmodified tracked files at the admitted head")
 
 
 def stage_provider(repository: str, workspace: Path, caller: Path, head: str) -> bool:
@@ -251,6 +271,55 @@ def stage_provider(repository: str, workspace: Path, caller: Path, head: str) ->
     (destination / DESCRIPTOR).write_text(json.dumps(value), encoding="utf-8")
     shutil.copyfile(__file__, destination / LAUNCHER)
     return True
+
+
+def staged_provider(directory: Path) -> Provider:
+    return Provider.parse(_read_object(directory / DESCRIPTOR, 65536))
+
+
+def slot_name(slot: int) -> str:
+    return f".ac-r{slot:02d}"
+
+
+@contextmanager
+def scratch_directory(path: Path) -> Iterator[int]:
+    """Open the operator path component by component, without resolving links."""
+    if not path.is_absolute() or path.anchor != "/" or ".." in path.parts or len(os.fsencode(path)) > SCRATCH_LIMIT:
+        raise ValueError("review scratch requires a short absolute canonical directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for name in path.parts[1:]:
+            parent = os.fstat(fd)
+            if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:
+                raise ValueError("unsafe writable review scratch ancestor")
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("review scratch requires an owned directory without shared writes")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _scratch_environment(workspace: Path) -> tuple[dict[str, str], str]:
+    # This sibling is controller-written only for the supervised suite. Neither
+    # the checkout nor the provider's temp tree supplies allocation authority.
+    grant = _read_object(workspace.parent / GRANT, 1024)
+    head = grant.get("head")
+    if not isinstance(head, str) or not re.fullmatch("[a-f0-9]{40}", head):
+        raise ValueError("review scratch requires the admitted head")
+    slot, path = grant.get("slot"), grant.get("path")
+    if type(slot) is not int or not 0 <= slot < SLOT_COUNT or not isinstance(path, str) or str(Path(path)) != path or Path(path).parent.name != slot_name(slot) or not re.fullmatch("[A-Za-z0-9_-]{8}", Path(path).name):
+        raise ValueError("invalid supervisor scratch grant")
+    with scratch_directory(Path(path)) as fd:
+        info = os.fstat(fd)
+        expected = dict(head=head, path=path, slot=slot, slots=SLOT_COUNT, device=info.st_dev, inode=info.st_ino)
+        if stat.S_IMODE(info.st_mode) != 0o700 or json.dumps(grant, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise ValueError("review scratch grant does not match the private directory")
+    return {_SCRATCH: path, _SLOT: str(slot), _COUNT: str(SLOT_COUNT)}, head
 
 
 def _run(invocation: Invocation, paths: RunPaths, env: dict[str, str], timeout: int, stdout: int | None = None, *, runtime_fd: int | None = None) -> int:
@@ -380,12 +449,12 @@ def _finish_release() -> Iterator[None]:
 
 def _prepared_run(provider: Provider, paths: RunPaths, selected: tuple[str, ...], env: dict[str, str], temporary: Path) -> int:
     if provider.bootstrap is not None:
-        if _run(provider.bootstrap, paths, env, provider.startup_timeout):
+        if _run(provider.bootstrap, paths, env, provider.startup_timeout, stdout=2 if provider.supervised_scratch else None):
             raise RuntimeError("runtime prerequisite preparation exited unsuccessfully")
         paths = provider.verify(paths.workspace)
     existing = {path.name for path in paths.workspace.iterdir() if path.name.startswith(provider.runtime_prefix)}
     receipt = temporary / "ready.json"
-    with receipt.open("wb") as output:
+    with receipt.open("xb" if provider.supervised_scratch else "wb") as output:
         if _run(provider.prepare, paths, env, provider.startup_timeout, output.fileno()):
             raise RuntimeError("runtime preparation exited unsuccessfully; provider owns incomplete cleanup")
     record = _read_object(receipt, _RECORD_LIMIT)
@@ -395,30 +464,52 @@ def _prepared_run(provider: Provider, paths: RunPaths, selected: tuple[str, ...]
 
 def _check_and_release(record: dict[str, object], provider: Provider, runtime: RunPaths, owner: RuntimeOwner, selected: tuple[str, ...], env: dict[str, str]) -> int:
     cleanup_failed = False
+    protocol_failed = False
     status = 0
+    # Only the trusted launcher writes the supervised result stream. Child
+    # diagnostics, including cleanup output, never supply protocol fields.
+    output = 2 if provider.supervised_scratch else None
+    checks: dict[str, object] = {}
     try:
         if record.get("status") != "ready":
             raise ValueError("invalid runtime readiness")
+        if provider.supervised_scratch:
+            expected = {"path": env[_SCRATCH], "slot": int(env[_SLOT]), "slots": SLOT_COUNT}
+            if json.dumps(record.get("scratch"), sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise ValueError("provider did not acknowledge the assigned scratch partition")
         overlays = {}
         for name, invocation in provider.checks.items():
             description = record.get(name)
             if not isinstance(description, dict):
                 raise ValueError("readiness is missing a configured check")
             overlays[name] = _check_env(description, invocation, provider, runtime)
-        print("Review runtime provider ready", flush=True)
+        if not provider.supervised_scratch:
+            print("Review runtime provider ready", flush=True)
         for name in selected:
             owner.require_current()
             invocation = provider.checks[name]
             report = runtime.report_path(invocation.report)
             if report.exists() or report.is_symlink():
                 raise ValueError("test report already exists before execution")
-            result = _run(invocation, runtime, {**env, **overlays[name]}, provider.check_timeout)
-            if provider.installed_head is not None:
-                _verify_installed_head(runtime.workspace, provider.installed_head, provider.startup_timeout)
-            if result == 0 or report.exists():
-                print(json.dumps({"check": name, "report": _read_object(report, 1024 * 1024)}), flush=True)
-            print(f"Review runtime check {name} exit={result}", flush=True)
+            result = _run(invocation, runtime, {**env, **overlays[name]}, provider.check_timeout, stdout=output)
+            provider.verify_head(runtime.workspace)
+            if provider.supervised_scratch:
+                if result < 0:
+                    raise RuntimeError(f"check {name} terminated by signal {-result}")
+                native = _read_object(report, 1024 * 1024)
+                if not native:
+                    raise ValueError(f"empty report for check {name}")
+                checks[name] = {"exit": result, "report": native}
+            else:
+                if result == 0 or report.exists():
+                    print(json.dumps({"check": name, "report": _read_object(report, 1024 * 1024)}), flush=True)
+                print(f"Review runtime check {name} exit={result}", flush=True)
             status = status or (result if result >= 0 else 128 - result)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if not provider.supervised_scratch:
+            raise
+        print(f"Review runtime unavailable: {exc}", file=sys.stderr)
+        protocol_failed = True
     finally:
         with _finish_release():
             try:
@@ -426,15 +517,21 @@ def _check_and_release(record: dict[str, object], provider: Provider, runtime: R
                 if provider.installed_head is not None:
                     assert runtime.cleanup_entry is not None
                     provider._verify_installed_file(runtime.cleanup_entry, (runtime.workspace.parent,))
-                if _run(provider.release, runtime, env, 25, runtime_fd=owner.descriptor):
+                if _run(provider.release, runtime, env, 25, stdout=output, runtime_fd=owner.descriptor):
                     raise RuntimeError("release exited unsuccessfully")
                 if owner.path.exists() or owner.path.is_symlink() or os.fstat(owner.descriptor).st_nlink:
                     raise RuntimeError("release left its runtime directory or a replacement")
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 cleanup_failed = True
                 print(f"Review runtime release failed: {exc}", file=sys.stderr)
-    if provider.installed_head is not None:
-        _verify_installed_head(runtime.workspace, provider.installed_head, provider.startup_timeout)
+                if provider.supervised_scratch:
+                    raise
+    provider.verify_head(runtime.workspace)
+    if protocol_failed:
+        return RELEASED_FAILURE
+    if provider.supervised_scratch:
+        print(json.dumps(dict(head=provider.suite_head, scratch=expected, checks=checks), allow_nan=False), flush=True)
+        return CHECKS_FAILED if status else 0
     return status or int(cleanup_failed)
 
 
@@ -442,15 +539,21 @@ def run_provider(workspace: Path, check: str, provider: Provider) -> int:
     if check not in provider.checks and check != "all":
         raise ValueError("unknown provider check name")
     selected = tuple(provider.checks) if check == "all" else (check,)
+    scratch: dict[str, str] = {}
+    if provider.supervised_scratch:
+        scratch, head = _scratch_environment(workspace)
+        if provider.installed_head is not None and provider.installed_head != head:
+            raise ValueError("review scratch grant head differs from installed provider")
+        provider = replace(provider, suite_head=head)
     paths = provider.verify(workspace)
     lock = os.open(workspace.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with tempfile.TemporaryDirectory(prefix="auto-coder-review-runtime-") as directory:
+        with tempfile.TemporaryDirectory(prefix="auto-coder-review-runtime-", dir=scratch.get(_SCRATCH)) as directory:
             temporary = Path(directory)
             home = temporary / "home"
             home.mkdir()
-            env = {"HOME": str(home), "TMPDIR": directory, "PATH": os.defpath, "CI": "1", **provider.tool_environment}
+            env = {"HOME": str(home), "TMPDIR": directory, "PATH": os.defpath, "CI": "1", **provider.tool_environment, **scratch}
             return _prepared_run(provider, paths, selected, env, temporary)
     finally:
         os.close(lock)
@@ -470,7 +573,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _interrupt)
     directory = Path(__file__).resolve().parent
     try:
-        return run_provider(directory / "repository", args.check, Provider.parse(_read_object(directory / DESCRIPTOR, 65536)))
+        return run_provider(directory / "repository", args.check, staged_provider(directory))
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
