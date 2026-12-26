@@ -227,8 +227,10 @@ its own observation timestamp, not a live status.
 
 For local Outliner PR reviews, **Review test workspace preparation** in the
 execution trace shows the tier, exact head, elapsed time and dependency reuse
-or the preparation error. This stage measures preparation only. Review and
-test results have their own evidence.
+or the preparation error. Reuse means the private workspace reattached all
+required dependency trees, including the scripts test package when applicable.
+This stage measures preparation only. Review and test results have their own
+evidence.
 
 Each Issue and PR detail page also has a separate **Review History** section.
 It reads the durable review audit rather than the process-local Execution
