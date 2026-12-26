@@ -961,8 +961,10 @@ Run `bash scripts/test.sh --ci-tests-only tests/test_specification_product_verif
 Exercise the dispatch with
 `bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_followup.py tests/test_codex_exec_cloud_push.py::test_issue_test_only_push_reaches_controller_publication tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`.
 
-Managed Git delivery, including the fresh scratch checkout on every edit, stays
-inside the same supervised CLI invocation. The admission-time transport
+Managed Git delivery stays inside the same supervised CLI invocation. A fresh
+managed Issue checks the Cloud-provided checkout before edits and uses the
+existing refusal outcome if setup fails. Same-thread Issue follow-ups and PR
+corrections use scratch setup. The admission-time transport
 choice is stored on the job and does not change the selected backend.
 A staging push has no publication or review outcome of its own. For an
 Issue, proof that the fetched source still descends from the pinned base
@@ -973,7 +975,9 @@ remote and tree checks finish before backend success, so the existing
 without a new event or schema. Run
 `bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_push.py tests/test_pr_correction_job.py`
 to check delivery refusal, failed CLI exits and the separate correction
-publication gate.
+publication gate. The rendered checkout preflight and the absence of staging
+and publication on refusal are exercised by
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_push.py::test_issue_checkout_after_dispatch`.
 
 Issue #2285 refines that same admission gate: an issue-level `cloud.csv`
 binding with no matching CloudRun for the requesting attempt is now first

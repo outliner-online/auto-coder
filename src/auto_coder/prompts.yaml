@@ -2591,7 +2591,6 @@ codex_exec_cloud:
     Never claim hosted verification. If any applicable check failed, any
     operation was denied or required local evidence is missing, do not push
     and return CANNOT_FIX.
-  issue_source: 'git merge-base --is-ancestor $base FETCH_HEAD'
   ci_correction: |-
     Original implementation thread CI correction for $pr_url
     Tested SHA: $tested
@@ -2604,46 +2603,21 @@ codex_exec_cloud:
     reports the exact edit base. If the defect has already been resolved,
     override the commit, push and answer instructions above: do not commit
     or push anything and return exactly NO_CHANGE.
-  exact_source: 'test "$$(git rev-parse FETCH_HEAD)" = "$base"'
   push: |-
     Managed Cloud implementation for GitHub repository $repository.
     Exact source commit: $base
     Authoritative source ref (shell quoted): $source_ref
     Reserved new ref: $ref
 
-    Start in a new scratch directory every time. Never inspect, read, use,
-    edit or reconfigure the initial checkout or its origin, regardless of
-    its location, contents or remote names. Before any repository operation
-    or task work, run this setup once in one shell. Stop with CANNOT_FIX
-    on any error, mismatch or denial. Do not retry or use another route.
-
-    set -e
-    scratch=$$(mktemp -d /tmp/auto-coder-cloud.XXXXXXXX)
-    cd -- "$$scratch"
-    test -z "$${GIT_DIR-}$${GIT_WORK_TREE-}$${GIT_COMMON_DIR-}$${GIT_INDEX_FILE-}$${GIT_OBJECT_DIRECTORY-}$${GIT_ALTERNATE_OBJECT_DIRECTORIES-}"
-    git init
-    git remote add origin https://github.com/$repository.git
-    test "$$(git remote get-url --all origin)" = "https://github.com/$repository.git"
-    test "$$(git remote get-url --push --all origin)" = "https://github.com/$repository.git"
-    git fetch --no-tags --no-recurse-submodules origin $source_ref
-    $source_check
-    git switch --detach $base
-    test "$$(git rev-parse HEAD)" = "$base"
-    pwd
-
-    Use only that printed scratch path as the working directory for every
-    subsequent command, including in new shells. Only use the configured
-    authentication through normal HTTPS Git operations. Never inspect or
-    change credentials, switch transports, change origin or substitute a
-    different source. Treat the source ref as literal Git data.
+    $checkout_setup
 
     $task_prompt
 
     For this Cloud turn only, these transport instructions supersede local
     checkout restrictions on staging, committing and pushing and the task's
-    answer format. Implement and verify the task only in the verified scratch
+    answer format. Implement and verify the task only in the verified $checkout_kind
     checkout, then create one nonempty commit directly on $base. Recheck
-    the exact scratch origin fetch and push URLs before pushing. Confirm
+    the exact $checkout_kind origin fetch and push URLs before pushing. Confirm
     the reserved ref is absent. If it exists or absence cannot be verified,
     stop with CANNOT_FIX. Use exactly one create-only push. The empty
     expected value after the colon requires this exact ref to be absent:
@@ -2659,6 +2633,79 @@ codex_exec_cloud:
     any diff or other prose, substituting the full lowercase Git SHA:
     PUSHED_COMMIT: <40 hexadecimal characters>
     ACTION_SUMMARY: one short line describing the change (maximum 500 characters)
+
+  scratch_setup: |-
+    Start in a new scratch directory every time. Never inspect, read, use,
+    edit or reconfigure the initial checkout or its origin, regardless of
+    its location, contents or remote names. Before any repository operation
+    or task work, run this setup once in one shell. Stop with CANNOT_FIX
+    on any error, mismatch or denial. Do not retry or use another route.
+
+    set -e
+    scratch=$$(mktemp -d /tmp/auto-coder-cloud.XXXXXXXX)
+    cd -- "$$scratch"
+    test -z "$${GIT_DIR-}$${GIT_WORK_TREE-}$${GIT_COMMON_DIR-}$${GIT_INDEX_FILE-}$${GIT_OBJECT_DIRECTORY-}$${GIT_ALTERNATE_OBJECT_DIRECTORIES-}"
+    git init
+    git remote add origin https://github.com/$repository.git
+    test "$$(git remote get-url --all origin)" = "https://github.com/$repository.git"
+    test "$$(git remote get-url --push --all origin)" = "https://github.com/$repository.git"
+    git fetch --no-tags --no-recurse-submodules origin $source_ref
+    test "$$(git rev-parse FETCH_HEAD)" = "$base"
+    git switch --detach $base
+    test "$$(git rev-parse HEAD)" = "$base"
+    pwd
+
+    Use only that printed scratch path as the working directory for every
+    subsequent command, including in new shells. Only use the configured
+    authentication through normal HTTPS Git operations. Never inspect or
+    change credentials, switch transports, change origin or substitute a
+    different source. Treat the source ref as literal Git data.
+
+  initial_checkout_setup: |-
+    Your first repository action is to invoke the Cloud runtime shell tool
+    and run the read-only block below once from the platform-provided
+    working directory. This check is authorized before implementation work.
+    It uses the current worktree when already in one. When Cloud starts at
+    the standard /workspace parent, the block can enter the one checkout
+    named by the admitted repository. Treat the shell exit status and
+    output as the evidence.
+    Continue only after exit zero and the printed root. If the shell is
+    unavailable or denied, or a check fails, stop with CANNOT_FIX. Do not
+    retry, search for another checkout, or repair or replace this checkout.
+
+    set -e
+    set +x
+    refuse() { printf 'Cloud checkout preflight failed: %s\n' "$$1" >&2; exit 1; }
+    test -z "$${GIT_DIR-}$${GIT_WORK_TREE-}$${GIT_COMMON_DIR-}$${GIT_INDEX_FILE-}$${GIT_OBJECT_DIRECTORY-}$${GIT_ALTERNATE_OBJECT_DIRECTORIES-}" || refuse "Git checkout overrides"
+    here=$$(pwd -P) || refuse "initial directory unavailable"
+    expected_root=
+    if [ "$$here" = /workspace ] && [ ! -e .git ] && [ ! -L .git ]; then
+      checkout="$repository"
+      expected_root="/workspace/$$checkout"
+      test ! -L "$${checkout%%/*}" && test ! -L "$$checkout" || refuse "platform checkout path is a symlink"
+      cd -P -- "./$$checkout" 2>/dev/null || refuse "platform checkout unavailable"
+      here=$$(pwd -P) || refuse "platform checkout directory unavailable"
+      test "$$here" = "$$expected_root" || refuse "platform checkout path mismatch"
+    fi
+    root=$$(git rev-parse --show-toplevel 2>/dev/null) || refuse "Git checkout unavailable"
+    test -z "$$expected_root" || test "$$root" = "$$expected_root" || refuse "platform checkout path is not a Git root"
+    case "$$here" in "$$root"|"$$root"/*) ;; *) refuse "initial directory is outside the checkout" ;; esac
+    cd -- "$$root" 2>/dev/null || refuse "checkout root unavailable"
+    fetch_url=$$(git remote get-url --all origin 2>/dev/null) || refuse "origin fetch URL unavailable"
+    push_url=$$(git remote get-url --push --all origin 2>/dev/null) || refuse "origin push URL unavailable"
+    test "$$fetch_url" = "https://github.com/$repository.git" && test "$$push_url" = "https://github.com/$repository.git" || refuse "origin mismatch"
+    head=$$(git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || refuse "source commit unavailable"
+    test "$$head" = "$base" || refuse "source commit mismatch"
+    status=$$(git --no-optional-locks -c core.fsmonitor=false status --porcelain=v1 --untracked-files=all --ignore-submodules=none 2>&1) || refuse "worktree status unavailable"
+    test -z "$$status" || refuse "worktree is dirty or status reported a warning"
+    printf '%s\n' "$$root"
+
+    Use only that printed checkout root for all subsequent commands. The
+    authoritative source ref is checked by the controller. Work directly
+    from the verified HEAD in the provided checkout regardless of its
+    local branch label. On any error or denial stop with CANNOT_FIX. Use
+    the configured HTTPS authentication. Never inspect or change credentials, change origin,
+    switch transports or try to acquire a different source.
 
   edit: |-
     Execute this task in a Cloud workspace. Auto-Coder owns the local

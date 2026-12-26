@@ -240,9 +240,26 @@ class CodexExecCloudClient(LLMClientBase):
         if not noedit and transport == "push":
             assert binding is not None and managed is not None
             delivery = CloudDelivery.prepare(managed, binding, identity.execution_id)
-            check_key = "codex_exec_cloud.issue_source" if origin is None and managed.job.kind == LocalJobKind.ISSUE_IMPLEMENTATION else "codex_exec_cloud.exact_source"
-            source_check = render_prompt(check_key, include_header=False, base=base)
-            payload = render_prompt("codex_exec_cloud.push", source_check=source_check, include_header=False, task_prompt=prompt, base=base, repository=identity.repository, source_ref=shlex.quote(delivery.source), ref=delivery.ref)
+            fresh_issue = session_id is None and managed.job.kind == LocalJobKind.ISSUE_IMPLEMENTATION
+            source_ref = shlex.quote(delivery.source)
+            checkout_setup = render_prompt(
+                "codex_exec_cloud.initial_checkout_setup" if fresh_issue else "codex_exec_cloud.scratch_setup",
+                include_header=False,
+                base=base,
+                repository=identity.repository,
+                source_ref=source_ref,
+            )
+            payload = render_prompt(
+                "codex_exec_cloud.push",
+                include_header=False,
+                checkout_setup=checkout_setup,
+                checkout_kind="Cloud" if fresh_issue else "scratch",
+                task_prompt=prompt,
+                base=base,
+                repository=identity.repository,
+                source_ref=source_ref,
+                ref=delivery.ref,
+            )
         else:
             payload = render_prompt(
                 f"codex_exec_cloud.{mode}_resume" if continuing_result else f"codex_exec_cloud.{mode}",
