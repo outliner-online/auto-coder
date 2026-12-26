@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import re
 import shutil
 from contextlib import nullcontext
 from dataclasses import replace
@@ -1879,16 +1880,35 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
         daemon_lock = LockManager()
         assert daemon_lock.acquire_lock()
         try:
-            locked = lock_path.read_bytes()
-            run = CliRunner().invoke(main, args, input=instruction, catch_exceptions=False)
-            assert run.exit_code == 1 and "Error: auto-coder is already running!" in run.output
-            assert lock_path.read_bytes() == locked
-            auth.assert_not_called()
-            assert not f.calls and not receipt.exists()
-            assert store.pr_repair_for_attempt("owner/repo", 6282, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id)) is None
-            with store._operation_connection() as db:
-                assert db.execute("SELECT COUNT(*) FROM cloud_pr_sends WHERE origin=?", (f.case.record.job_id,)).fetchone()[0] == 1
-            print("exit=1 decision=checkout locked sends=0")
+            pid = json.loads(lock_path.read_bytes())["pid"]
+            for form in ("styled", "plain", "unreadable"):
+                if form == "unreadable":
+                    lock_path.write_bytes(b"invalid lock metadata")
+                locked = lock_path.read_bytes()
+                with monkeypatch.context() as env:
+                    if form == "plain":
+                        env.setenv("NO_COLOR", "1")
+                    else:
+                        env.delenv("NO_COLOR", raising=False)
+                    run = CliRunner().invoke(main, args, input=instruction, catch_exceptions=False)
+
+                assert run.exit_code == 1, run.output
+                if form == "unreadable":
+                    assert "Lock file exists but is corrupted." in run.output
+                    assert "auto-coder is already running!" not in run.output
+                    assert "Lock Information:" not in run.output
+                else:
+                    assert "auto-coder is already running!" in run.output
+                    assert re.search(rf"(?m)^ *PID *: *{pid} *$", run.output)
+                    assert "The process is still running." in run.output
+                    assert "Lock file exists but is corrupted." not in run.output
+                assert lock_path.read_bytes() == locked
+                auth.assert_not_called()
+                assert not f.calls and not receipt.exists()
+                assert store.pr_repair_for_attempt("owner/repo", 6282, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id)) is None
+                with store._operation_connection() as db:
+                    assert db.execute("SELECT COUNT(*) FROM cloud_pr_sends WHERE origin=?", (f.case.record.job_id,)).fetchone()[0] == 1
+                print(f"exit=1 decision=checkout locked form={form} sends=0")
         finally:
             daemon_lock.release_lock()
         return
