@@ -149,6 +149,8 @@ def test_ci_public_origin_runs_claim_artifact_publication_and_fresh_head_gate(tm
         "published",
         "up-to-date",
         "missing-at-admission",
+        "malformed-tip-at-admission",
+        "wrong-ref-at-admission",
         "moved-at-admission",
         "moved-before-preparation",
         "moved-at-editor",
@@ -216,7 +218,9 @@ def test_conflict_public_origin_runs_real_merge_artifact_and_exact_h2_publicatio
         request = httpx.Request(method, url)
         if scenario == "missing-at-admission" or (scenario == "missing-at-editor" and ref_reads >= 4) or (scenario == "missing-at-publication" and ref_reads >= 5):
             return httpx.Response(404, request=request)
-        return httpx.Response(200, request=request, json={"ref": "refs/heads/main", "object": {"type": "commit", "sha": git(remote, "rev-parse", "refs/heads/main")}})
+        ref = "refs/heads/other" if scenario == "wrong-ref-at-admission" else "refs/heads/main"
+        sha = {"value": base} if scenario == "malformed-tip-at-admission" else git(remote, "rev-parse", "refs/heads/main")
+        return httpx.Response(200, request=request, json={"ref": ref, "object": {"type": "commit", "sha": sha}})
 
     monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", branch_request)
     _install_remote_history(github, remote, base)
@@ -250,9 +254,10 @@ def test_conflict_public_origin_runs_real_merge_artifact_and_exact_h2_publicatio
     admission = process(execution_id)
     assert admission.repair_result is not None
     store = LocalJobStore()
-    if scenario in {"missing-at-admission", "moved-at-admission"}:
+    if scenario in {"missing-at-admission", "malformed-tip-at-admission", "wrong-ref-at-admission", "moved-at-admission"}:
         assert admission.repair_result.disposition.value == "deferred"
-        assert ("unavailable" if scenario == "missing-at-admission" else "identity changed") in admission.repair_result.reason
+        assert ("identity changed" if scenario == "moved-at-admission" else "unavailable") in admission.repair_result.reason
+        assert ref_reads == (2 if scenario == "moved-at-admission" else 1)
         assert store.discover_unsettled() == ()
         return
     job = store.get(admission.repair_result.receipt)
