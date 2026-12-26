@@ -479,3 +479,7 @@ still control implementation. After acceptance, repeat the exact command to
 resume interrupted publication. If acceptance never completed, check the
 current plan before using a new request ID. Automatic intake and ordinary
 revisions cannot perform this conversion.
+
+The registered specification scheduler verifies the
+[Controller merge attribution or independent human adoption](specification-merge-attribution.md)
+before it releases the adopted revision for ordinary implementation.

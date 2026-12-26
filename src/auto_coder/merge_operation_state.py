@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
@@ -105,6 +105,7 @@ class EffectSenderBinding:
     app_id: int
     installation_id: int
     bot_login: str
+    bot_account_id: int | None = None
 
     def valid_for(self, identity: MergeOperationIdentity, effect_name: EffectName) -> bool:
         required_role = {EffectName.APPROVAL: "reviewer", EffectName.MERGE: "controller"}.get(effect_name)
@@ -125,7 +126,7 @@ class EffectSenderBinding:
 
     def canonical(self) -> EffectSenderBinding:
         """Compare the same principal identically before and after persistence."""
-        return EffectSenderBinding(self.app_role, self.api_origin.rstrip("/"), self.repository.casefold(), self.app_id, self.installation_id, self.bot_login.casefold())
+        return EffectSenderBinding(self.app_role, self.api_origin.rstrip("/"), self.repository.casefold(), self.app_id, self.installation_id, self.bot_login.casefold(), self.bot_account_id)
 
     def to_json(self) -> str:
         return json.dumps(
@@ -136,6 +137,7 @@ class EffectSenderBinding:
                 "app_id": self.app_id,
                 "installation_id": self.installation_id,
                 "bot_login": self.bot_login,
+                "bot_account_id": self.bot_account_id,
             },
             sort_keys=True,
         )
@@ -145,7 +147,7 @@ class EffectSenderBinding:
         if not raw:
             return None
         data = json.loads(raw)
-        return EffectSenderBinding(data["app_role"], data["api_origin"], data["repository"], data["app_id"], data["installation_id"], data["bot_login"])
+        return EffectSenderBinding(data["app_role"], data["api_origin"], data["repository"], data["app_id"], data["installation_id"], data["bot_login"], data.get("bot_account_id"))
 
 
 @dataclass(frozen=True)
@@ -445,7 +447,10 @@ class MergeOperationStore:
             "(op_key,effect_name,generation,attempt_id,sender_binding_json,receipt_json,outcome,updated_at,expected_head_sha,attempt_scope) "
             "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(op_key,effect_name,generation,attempt_id) DO UPDATE SET "
             "receipt_json=CASE WHEN merge_operation_effect_attempts.receipt_json='' THEN excluded.receipt_json ELSE merge_operation_effect_attempts.receipt_json END, "
-            "outcome=CASE WHEN merge_operation_effect_attempts.receipt_json='' THEN excluded.outcome ELSE merge_operation_effect_attempts.outcome END, "
+            "outcome=CASE WHEN merge_operation_effect_attempts.receipt_json='' OR "
+            "(merge_operation_effect_attempts.attempt_scope LIKE 'specification:%' AND merge_operation_effect_attempts.outcome='delivery_unknown' "
+            "AND excluded.outcome='confirmed_complete' AND merge_operation_effect_attempts.receipt_json=excluded.receipt_json) "
+            "THEN excluded.outcome ELSE merge_operation_effect_attempts.outcome END, "
             "updated_at=excluded.updated_at",
             (
                 op_key,
@@ -775,14 +780,19 @@ class MergeOperationStore:
                     return ReservationResult(False, operation, refusal=ReservationRefusal.INVALID_BINDING)
                 if sender_binding is not None:
                     sender_binding = sender_binding.canonical()
-                if effect.sender_binding is not None and (sender_binding is None or sender_binding != effect.sender_binding.canonical()):
-                    return ReservationResult(False, operation, refusal=ReservationRefusal.PRINCIPAL_MISMATCH)
+                prior_sender = effect.sender_binding.canonical() if effect.sender_binding else None
+                if prior_sender is not None and sender_binding != prior_sender:
+                    # A retryable specification effect may acquire the account ID
+                    # for the same App principal. Historical attempt rows keep
+                    # their original sender evidence.
+                    if not (attempt_scope.startswith("specification:") and sender_binding is not None and prior_sender.bot_account_id is None and replace(sender_binding, bot_account_id=None) == prior_sender):
+                        return ReservationResult(False, operation, refusal=ReservationRefusal.PRINCIPAL_MISMATCH)
                 if operation.status in _TERMINAL_OPERATION_STATUSES or operation.status is OperationStatus.OPERATIONALLY_BLOCKED:
                     return ReservationResult(False, operation, refusal=ReservationRefusal.INELIGIBLE)
                 if effect.state not in _RETRYABLE_EFFECT_STATES:
                     return ReservationResult(False, operation, refusal=ReservationRefusal.INELIGIBLE)
                 attempt_id = uuid.uuid4().hex
-                authoritative_binding = effect.sender_binding or sender_binding
+                authoritative_binding = sender_binding or prior_sender
                 updated_effect = EffectRecord(
                     effect_name,
                     EffectState.RUNNING,
@@ -880,6 +890,9 @@ class MergeOperationStore:
                 attempt = self._load_attempt(connection, identity, effect_name, generation, attempt_id)
                 if new_state is EffectState.CONFIRMED_COMPLETE and not self._valid_receipt(effect_name, attempt, receipt):
                     return False
+                if new_state is EffectState.CONFIRMED_COMPLETE and attempt and attempt.attempt_scope.startswith("specification:"):
+                    if attempt.sender_binding is None or attempt.receipt is None or attempt.receipt != receipt:
+                        return False
                 if not self._owns_attempt(operation, effect_name, attempt_id, generation):
                     if attempt is not None:
                         self._save_attempt(
@@ -962,6 +975,10 @@ class MergeOperationStore:
     def record_confirmed_rejected(self, identity: MergeOperationIdentity, effect_name: EffectName, attempt_id: str, generation: int, detail: str = "", now: float | None = None) -> bool:
         """Confirm GitHub definitively refused the mutation (not a transient failure)."""
         return self._finish_attempt(identity, effect_name, attempt_id, generation, "confirmed_rejected", detail, EffectState.CONFIRMED_REJECTED, None, now)
+
+    def record_merge_response_pending_readback(self, identity: MergeOperationIdentity, attempt_id: str, generation: int, receipt: EffectReceipt) -> bool:
+        """Retain correlated wire evidence while native App attribution is pending."""
+        return self._finish_attempt(identity, EffectName.MERGE, attempt_id, generation, "delivery_unknown", "awaiting_native_app_readback", EffectState.DELIVERY_UNKNOWN, receipt, None)
 
     def record_delivery_unknown(self, identity: MergeOperationIdentity, effect_name: EffectName, attempt_id: str, generation: int, detail: str = "", now: float | None = None) -> bool:
         """Delivery could not be confirmed either way; must not be assumed unsent (REQ-005)."""

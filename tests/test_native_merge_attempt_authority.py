@@ -9,18 +9,24 @@ import pytest
 
 from auto_coder.github_controller_auth import ControllerCredential, ControllerIdentity
 from auto_coder.merge_operation_adapter import AdapterOutcomeKind, MergeOperationAdapterError, attempt_merge, controller_merge_sender
-from auto_coder.merge_operation_state import EffectName, EffectSenderBinding, EffectState
+from auto_coder.merge_operation_state import EffectName, EffectState
 from auto_coder.util.gh_cache import GitHubClient
 from tests.test_merge_operation_adapter import OWNER_REPO, Clock, create_operation, make_governor, make_identity, make_store, routing_handler, wired
 
 
 @pytest.mark.parametrize("refuse", [False, True])
-@pytest.mark.parametrize("role,app", [("implementation", False), ("specification", True)])
+@pytest.mark.parametrize("role,app", [("implementation", False), ("implementation", True), ("specification", True)])
 def test_exact_reserved_attempt_authorized_after_the_existing_guard_and_before_the_put(tmp_path, refuse, role, app):
     store = make_store(tmp_path)
     identity = make_identity()
     operation = create_operation(store, identity, needs_approval=False)
     scope = role + ":workflow-binding"
+    specification = role == "specification"
+    provider = Mock()
+    provider.credential_for.return_value = ControllerCredential("installation-test-token", "app", repository=identity.repository, permissions=(("contents", "write"),), app_id=501, installation_id=12)
+    provider.identity_for.return_value = ControllerIdentity("controller[bot]", account_id=502, app_id=501)
+    client = GitHubClient(auth_provider=provider, repository=identity.repository) if app else GitHubClient(token="personal-test-token")
+    token, sender = controller_merge_sender(client, identity.repository, require_app=specification)
     seen = []
 
     def authorize(target, generation, attempt_id):
@@ -36,23 +42,24 @@ def test_exact_reserved_attempt_authorized_after_the_existing_guard_and_before_t
 
     def send(request):
         assert seen == ["existing-guard", "role-guard"]
+        assert request.headers["authorization"].split()[-1] == ("installation-test-token" if app else "personal-test-token")
         seen.append("put")
         return httpx.Response(200, json={"merged": True, "sha": "result"})
 
     handler, calls = routing_handler(on_merge=send)
     with wired(make_governor(tmp_path, Clock()), handler):
-        sender = EffectSenderBinding("controller", identity.api_origin, identity.repository, 501, 12, "controller[bot]") if app else None
         kwargs = {"new_effect_authorizer": lambda: seen.append("existing-guard"), "attempt_authorizer": authorize, "attempt_scope": scope, "sender_binding": sender}
         if refuse:
             with pytest.raises(ValueError, match="adoption was superseded"):
-                attempt_merge(store, "controller", identity, **kwargs)
+                attempt_merge(store, token, identity, **kwargs)
         else:
-            result = attempt_merge(store, "controller", identity, **kwargs)
-            assert result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
-            again = attempt_merge(store, "controller", identity, **kwargs)
+            result = attempt_merge(store, token, identity, **kwargs)
+            assert result.kind is (AdapterOutcomeKind.INDETERMINATE if specification else AdapterOutcomeKind.CONFIRMED_COMPLETE)
+            again = attempt_merge(store, token, identity, **kwargs)
             assert again.kind is AdapterOutcomeKind.ALREADY_SATISFIED
     effect = make_store(tmp_path).get(identity).effect(EffectName.MERGE)
-    assert effect.state is (EffectState.CONFIRMED_UNSENT if refuse else EffectState.CONFIRMED_COMPLETE)
+    expected_success = EffectState.DELIVERY_UNKNOWN if specification else EffectState.CONFIRMED_COMPLETE
+    assert effect.state is (EffectState.CONFIRMED_UNSENT if refuse else expected_success)
     assert make_store(tmp_path).get_attempt(identity, EffectName.MERGE, effect.generation, effect.attempt_id).attempt_scope == scope
     assert seen == (["existing-guard", "role-guard"] if refuse else ["existing-guard", "role-guard", "put"])
     assert len(calls["merge"]) == (0 if refuse else 1)

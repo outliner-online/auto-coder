@@ -14,6 +14,7 @@ from .merge_operation_state import EffectName, EffectState, MergeOperation, Merg
 from .planning_pr_observer import PlanningPrObservation
 from .pr_automation_guard import assess_pr_automation
 from .specification_adoption import AdoptionOutcome, SpecificationAdoptionService
+from .specification_candidate_checks import require_passing_head_checks
 from .specification_candidate_publication import _git
 from .specification_candidate_state import CandidateTicket
 from .specification_candidates import PublishedPass
@@ -51,8 +52,7 @@ def check_planning_merge(planning: GitHubClient, checkout: Path, binding: Workfl
     if pr.get("draft") is not False or pr.get("merged") is not False or pr.get("mergeable") is not True or pr.get("mergeable_state") != "clean":
         raise ValueError("The native specification PR and its applicable checks are not clear to merge")
     checks = planning.get_check_runs_for_ref_strict(repo, sha)
-    if any(run.get("head_sha") != sha or run.get("status") != "completed" or run.get("conclusion") not in {"success", "neutral", "skipped"} for run in checks):
-        raise ValueError("A check of the reviewed specification head is incomplete or unsuccessful")
+    require_passing_head_checks(sha, checks)
     # GitHub can close Issues through manual associations or through commit messages
     # integrated into the target branch. Inspect both before authorizing a send.
     messages = _git(checkout, "log", "--format=%B%x00", base["sha"] + ".." + sha, "--").decode()
@@ -69,6 +69,8 @@ class PlanningMergeRejected(ValueError):
 
 def send_planning_merge(operations: MergeOperationStore, planning: GitHubClient, target: ResolvedRepositoryIdentity, observation: PlanningPrObservation, scope: str, retire_unclaimed: Callable[[MergeOperation], None], authorize: Callable[[MergeOperationIdentity, int, str], None]) -> None:
     identity = MergeOperationIdentity("https://api.github.com", observation.repository, observation.pr_number)
+    if observation.repository != target.canonical_name:
+        raise ValueError("Observed specification merge destination differs from the registered repository")
     existing = operations.get(identity)
     if existing and existing.not_before > time.time():
         raise ValueError("Existing native merge attempt awaits its retry deadline")
@@ -87,8 +89,8 @@ def send_planning_merge(operations: MergeOperationStore, planning: GitHubClient,
             if methods.get(existing.merge_method) is not False or not rejected or rejected.attempt_scope != scope:
                 raise PlanningMergeRejected("Native rejection requires a corrected repository policy or an explicit retry")
             operations.manual_reset_effect(identity, EffectName.MERGE)
+    token, sender = controller_merge_sender(planning, target.canonical_name, require_app=scope.startswith("specification:"))
     operation = operations.get_or_create(identity, expected_head_sha=observation.head_sha, merge_method=method, approval_credential_role="", reviewer_identity="", needs_approval=False)
-    token, sender = controller_merge_sender(planning, observation.repository)
     attempt_merge(operations, token, identity, sender_binding=sender, expected_generation=operation.generation, expected_head_sha=observation.head_sha, attempt_scope=scope, attempt_authorizer=authorize)
 
 

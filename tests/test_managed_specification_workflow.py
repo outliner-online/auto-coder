@@ -18,7 +18,7 @@ from auto_coder.automation_config import AutomationConfig, Candidate, CandidateP
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cli_commands_management import management_group
 from auto_coder.execution_trace import EventKind, current_scope, get_trace_collector
-from auto_coder.github_controller_auth import ControllerCredential
+from auto_coder.github_controller_auth import ControllerCredential, ControllerIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
 from auto_coder.issue_implementation_service import IssueImplementationPorts, IssueImplementationRequest, IssueImplementationService
@@ -97,7 +97,11 @@ class PlanningRepository(Planning):
 
     def _credential_for(self, repository, permissions):
         assert repository == SPEC and permissions == {"contents": "write"}
-        return ControllerCredential("test-specification-controller", "personal", repository=SPEC)
+        return ControllerCredential("test-specification-controller", "app", repository=SPEC, permissions=(("contents", "write"),), app_id=91, installation_id=93)
+
+    def get_authenticated_controller_identity(self, repository):
+        assert repository == SPEC
+        return ControllerIdentity("test-specification-controller[bot]", account_id=92, app_id=91)
 
 
 class FamilyProduct(FamilyNative):
@@ -202,17 +206,17 @@ class FamilyScenario:
                 }
         return json.dumps(answer)
 
-    def merge(self, request):
+    def merge(self, request, *, read=None):
         assert request.method == "PUT"
         number = int(request.url.path.split("/")[-2])
         assert request.url.path == f"/repos/{SPEC}/pulls/{number}/merge"
-        pr = self.planning.get_pull_request_metadata_strict(SPEC, number)
+        pr = (read or self.planning.get_pull_request_metadata_strict)(SPEC, number)
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         assert json.loads(request.content) == {"sha": head, "merge_method": "squash"}
         self.sends.append(head)
         result = git(self.s, "commit-tree", self.merge_tree or git(self.s, "rev-parse", head + "^{tree}"), "-p", base, data="Integrate reviewed family")
         git(self.s, "update-ref", "refs/heads/planned", result, base)
-        self.planning.pulls[number].update(merged=True, state="closed", merge_commit_sha=result)
+        self.planning.pulls[number].update(merged=True, state="closed", merge_commit_sha=result, merged_by={"login": "test-specification-controller[bot]", "id": 92, "type": "Bot"})
         return httpx.Response(200, json={"merged": True, "sha": result}, request=request)
 
     def submit(self, *groups):
@@ -718,7 +722,7 @@ async def test_new_ready_decision_survives_native_merge_deferral_without_reviewi
 
 
 @pytest.mark.asyncio
-async def test_new_ready_lost_merge_response_is_reconciled_without_a_second_send(tmp_path, monkeypatch):
+async def test_new_ready_lost_merge_response_stays_unconfirmed_without_a_second_send(tmp_path, monkeypatch):
     env = FamilyScenario(tmp_path, monkeypatch, (), {})
     assert env.submit()["groups"][0]["specification_pr"] == 61
     await env.engine._reconcile_registered_planning_prs(PRODUCT)
@@ -745,7 +749,7 @@ async def test_new_ready_lost_merge_response_is_reconciled_without_a_second_send
         await restarted._reconcile_registered_planning_prs(PRODUCT)
         await restarted._advance_registered_specification_merges(PRODUCT)
         assert env.sends == [seen.head_sha]
-        assert WorkStateStore().work(PRODUCT, 7).adopted.commit == git(env.s, "rev-parse", "planned")
+        assert WorkStateStore().work(PRODUCT, 7).adopted is None
 
 
 @pytest.mark.asyncio
@@ -2342,6 +2346,7 @@ def test_adopted_issue_display_amendment_and_stale_delivery(tmp_path, monkeypatc
             native = env.planning.get_pull_request_metadata_strict(SPEC, 61)
             response = env.merge(httpx.Request("PUT", f"https://api.github.com/repos/{SPEC}/pulls/61/merge", json={"sha": native["head"]["sha"], "merge_method": "squash"}))
             assert response.status_code == 200
+            env.planning.pulls[61]["merged_by"] = {"login": "owner", "id": 97, "type": "User"}
             await env.engine._reconcile_registered_planning_prs(PRODUCT)
             await env.engine._advance_registered_specification_merges(PRODUCT)
             assert env.sends == [native["head"]["sha"]]
