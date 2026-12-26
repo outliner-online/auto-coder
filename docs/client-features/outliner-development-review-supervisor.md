@@ -29,9 +29,8 @@ enabled = false
 The native `AutomationConfig(repo_name=...)` must resolve both disabled probes
 and no configuration error. Missing/invalid configuration, enabled defaults,
 wrong source, dirty checkouts, root execution, or a missing/unexpected native
-`.git/auto-coder.lock` location refuses launch. A workspace under `/tmp` is
-currently rejected by the existing native LockManager; select a normal dedicated
-operator clone. The scheduler is an operations tool, not a validator or sandbox;
+`.git/auto-coder.lock` location refuses launch. Select a dedicated operator
+clone on a supported local filesystem. The scheduler is an operations tool, not a validator or sandbox;
 it neither generates probes nor introduces active security testing.
 
 For a new development installation, run under the ordinary non-root operator:
@@ -162,9 +161,9 @@ Linux/POSIX on the same host and PID namespace as ordinary workers is required:
 `flock` and `/proc` provide the live script's process inventory. An active native
 `auto-coder process-issues` or `python -m auto_coder.cli process-issues` refuses
 coexistence. Inaccessible process inventory fails closed. Stopping ordinary Beta
-intentionally does not stop this standalone scheduler. Native locks remain the
-final concurrent-start authority; this scheduler does not install an ordinary
-worker exclusion service. Do not start ordinary automation beside it.
+intentionally does not stop this standalone scheduler. The native checkout
+flock remains the final concurrent-start authority, and an idle persistent
+lock file does not prevent the scheduler from checking for eligible work. Do not start ordinary automation beside it.
 
 The singleton is fixed at
 `~/.auto-coder/outliner-development/supervisor.lock`, independent of `--state`.

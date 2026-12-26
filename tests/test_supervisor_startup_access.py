@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -60,7 +61,7 @@ def test_startup_access_reconciliation(tmp_path: Path, damage: str | None, _use_
     thread.start()
     (tmp_path / "access-url").write_text(f"http://127.0.0.1:{http.server_port}/user")
     workspace = tmp_path / "workspace"
-    workspace.mkdir()
+    subprocess.run(["git", "init", "--quiet", "--template=", str(workspace)], check=True, timeout=10)
     fixture = Path(__file__).parent / "fixtures" / "supervisor_startup_access.py"
     config = SupervisorConfig("fixture-worker", "beta", "fixture/repo", tmp_path, workspace, Path(sys.executable), child_command=(sys.executable, str(fixture)))
     supervisor = WorkerSupervisor(config)

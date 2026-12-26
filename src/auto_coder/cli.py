@@ -4,6 +4,7 @@ import contextlib
 import os
 import sys
 from os import PathLike
+from pathlib import Path
 from typing import IO
 
 print(f"DEBUG: sys.executable = {sys.executable}", file=sys.stderr)
@@ -97,15 +98,23 @@ class ForceAwareGroup(click.Group):
         if any(arg == "--cloud-followup" or arg.startswith("--cloud-followup=") for arg in ctx.args):
             # Explicit retry authority must never break the checkout lock.
             ctx.meta["cloud_followup_lock"] = True
+        if any(arg in ctx.help_option_names for arg in ctx.args):
+            _, command, remaining = self.resolve_command(ctx, [*ctx.protected_args, *ctx.args])
+            if command is not None:
+                with click.Context(command, parent=ctx, resilient_parsing=True) as child:
+                    options, _, _ = command.make_parser(child).parse_args(remaining)
+                    ctx.meta["subcommand_help"] = options.get("help") is True
         return super().invoke(ctx)
 
 
 @contextlib.contextmanager
-def lock_manager_context(force: bool = False):
+def lock_manager_context(force: bool = False, *, expected_path: Path | None = None):
     """Context manager wrapper for LockManager that handles force flag."""
     lock_manager = LockManager()
+    if expected_path is not None and lock_manager.lock_file_path != expected_path:
+        raise click.ClickException("Repository lock location changed or became unavailable during startup.")
     if not lock_manager.acquire_lock(force=force):
-        raise RuntimeError("Failed to acquire lock")
+        raise click.ClickException("Failed to acquire lock")
     try:
         yield lock_manager
     finally:
@@ -121,7 +130,7 @@ def lock_manager_context(force: bool = False):
 @click.option(
     "--force",
     is_flag=True,
-    help="Force execution by overriding the lock file if it exists",
+    help="Authorize force-enabled operations. Repository lifetime locks still apply.",
 )
 @click.pass_context
 def main(ctx: click.Context, force: bool) -> None:
@@ -129,8 +138,7 @@ def main(ctx: click.Context, force: bool) -> None:
         force = False
     # Only run initialization if not showing help
     # Check for multiple help-related flags to avoid initialization during help display
-    help_flags = ["--help", "-h", "--version", "-V"]
-    has_help_flag = any(help_flag in sys.argv for help_flag in help_flags)
+    has_help_flag = ctx.meta.get("subcommand_help", False)
 
     if not has_help_flag:
         # Determine which command is being invoked
@@ -144,14 +152,27 @@ def main(ctx: click.Context, force: bool) -> None:
 
         # Skip lock check for read-only commands
         management_commands = ["config", "auth-status", "unlock", "get-actions-logs", "mcp-pdb", "management", "health", "usage-amount", "deployment", "pending-work", "pr-repair", "pr-safety", "review"]
-        is_unlock = invoked_cmd == "unlock" or "unlock" in sys.argv
+        is_unlock = invoked_cmd == "unlock"
 
         if not (invoked_cmd in management_commands or has_help_flag or is_unlock):
-            # Create LockManager and check for existing lock
             lock_manager = LockManager()
+            lock_path = lock_manager.lock_file_path
+            if lock_path is None and invoked_cmd in {"process-issues", "serve", "create-feature-issues", "fix-to-pass-tests", "migrate-branches"}:
+                raise click.ClickException("Cannot verify the Git checkout and repository lock location.")
 
             # Check for existing lock before attempting to acquire
-            if lock_manager.is_locked() and not force:
+            locked = lock_manager.is_locked()
+            if locked and lock_manager.uses_flock:
+                if lock_manager.is_flock_file():
+                    click.echo("Error: Lock file exists. Repository lifetime lock is held or unavailable.", err=True)
+                    lock_info = lock_manager.get_lock_info_obj()
+                    if lock_info:
+                        click.echo(f"Recorded owner: PID {lock_info.pid}, host {lock_info.hostname}, started {lock_info.started_at}", err=True)
+                else:
+                    click.echo("Error: Legacy or unreadable repository lock. Verify ownership offline before migration.", err=True)
+                sys.exit(1)
+
+            if locked and not force:
                 lock_info = lock_manager.get_lock_info_obj()
                 if lock_info:
                     is_running = lock_manager._is_process_running(lock_info.pid)
@@ -198,9 +219,9 @@ def main(ctx: click.Context, force: bool) -> None:
             # The terminal access-failure capability ends before any command work.
             os.environ.pop("AUTO_CODER_STARTUP_BINDING", None)
 
-            # Use LockManager as a context manager with force flag
-            # Store in ctx.with_resource to keep it alive for the entire command execution
-            ctx.with_resource(lock_manager_context(force))
+            # Recheck the same location after authentication, before dispatch.
+            if lock_path is not None:
+                ctx.with_resource(lock_manager_context(force, expected_path=lock_path))
 
         if invoked_cmd != "management":
             record_startup_options(sys.argv, os.environ)
