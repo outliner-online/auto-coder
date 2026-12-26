@@ -24,7 +24,7 @@ from tests.test_codex_exec_cloud_progress import _bound_job
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 
-def _assert_bootstrap(prompt, source, base, repository="owner/repo", *, issue=False):
+def _assert_bootstrap(prompt, source, base, repository="owner/repo"):
     assert "<<<PATCH>>>" not in prompt
     assert "Never inspect, read, use,\nedit or reconfigure the initial checkout or its origin" in prompt
     assert "Do not retry or use another route" in prompt
@@ -43,10 +43,7 @@ def _assert_bootstrap(prompt, source, base, repository="owner/repo", *, issue=Fa
     assert fetch_url == f'test "$(git remote get-url --all origin)" = "{url}"'
     assert push_url == f'test "$(git remote get-url --push --all origin)" = "{url}"'
     assert shlex.split(fetch) == ["git", "fetch", "--no-tags", "--no-recurse-submodules", "origin", source]
-    if issue:
-        assert fetched == f"git merge-base --is-ancestor {base} FETCH_HEAD"
-    else:
-        assert fetched == f'test "$(git rev-parse FETCH_HEAD)" = "{base}"'
+    assert fetched == f'test "$(git rev-parse FETCH_HEAD)" = "{base}"'
     assert detach == f"git switch --detach {base}"
     assert head == f'test "$(git rev-parse HEAD)" = "{base}"'
     assert report == "pwd"
@@ -55,6 +52,21 @@ def _assert_bootstrap(prompt, source, base, repository="owner/repo", *, issue=Fa
     assert [line for line in after.splitlines() if line.startswith("git push ")] == [f"git push --porcelain --no-follow-tags --force-with-lease={ref}: origin HEAD:{ref}"]
     assert "An up-to-date result is not creation." in after
     return marker + setup
+
+
+def _initial_checkout_preflight(prompt):
+    assert "Your first repository action is to invoke the Cloud runtime shell tool" in prompt
+    assert "mktemp" not in prompt
+    assert "git fetch" not in prompt
+    assert "git remote add" not in prompt
+    _, marker, rest = prompt.partition("set -e\n")
+    assert marker
+    preflight, _ = rest.split("\n\n", 1)
+    assert "git switch" not in prompt
+    assert "git symbolic-ref" not in preflight
+    assert 'cd -- "$root" 2>/dev/null' in preflight
+    assert "--no-optional-locks" in preflight
+    return marker + preflight
 
 
 @pytest.mark.parametrize("initial", ["kitamura-tetsuo/outliner", "unrelated/other", "outliner-online/outliner", None])
@@ -73,8 +85,8 @@ def test_rendered_setup_never_uses_initial_checkout(repo, tmp_path, initial, out
     _git(mirror, "update-ref", source, tip)
     expected = base if outcome == "changed" else tip
     repository = "outliner-online/outliner"
-    check = render_prompt("codex_exec_cloud.exact_source", include_header=False, base=expected)
-    prompt = render_prompt("codex_exec_cloud.push", source_check=check, include_header=False, repository=repository, base=expected, source_ref=source, ref="refs/heads/auto-coder/staging/" + "a" * 64, task_prompt="git status")
+    setup = render_prompt("codex_exec_cloud.scratch_setup", include_header=False, base=expected, source_ref=source, repository=repository)
+    prompt = render_prompt("codex_exec_cloud.push", checkout_setup=setup, checkout_kind="scratch", include_header=False, repository=repository, base=expected, source_ref=source, ref="refs/heads/auto-coder/staging/" + "a" * 64, task_prompt="git status")
     setup = _assert_bootstrap(prompt, source, expected, repository)
     assert prompt.index(setup) < prompt.index("git status")
     # Run only the rendered setup. Confine temporary files to the fixture,
@@ -179,7 +191,7 @@ def test_managed_delivery(client, repo, tmp_path, monkeypatch, case):  # noqa: F
             return _stream_results(_result(THREAD, _message("answer"), DONE))(*args, **kwargs)
         ref = re.search(r"Reserved new ref: (refs/heads/auto-coder/staging/[a-f0-9]{64})\n", prompt)[1]
         assert f"Exact source commit: {base}" in prompt
-        _assert_bootstrap(prompt, "refs/heads/main", base, issue=True)
+        _initial_checkout_preflight(prompt)
         if case not in {"missing", "permission"}:
             _git(remote, "update-ref", ref + ("-other" if case == "wrong_ref" else ""), sha, "0" * 40)
         if case == "advanced":
@@ -436,7 +448,12 @@ def test_issue_producer_supplies_exact_source_to_saved_environment(client, repo,
     cli.assert_called_once()
     command = cli.call_args.args[0]
     assert command[command.index("--env") + 1] == "asenvcfg_example"
-    _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/" + branch, base, issue=True)
+    setup = _initial_checkout_preflight(cli.call_args.kwargs["stdin_text"])
+    checkout = tmp_path / "provided"
+    _git(tmp_path, "clone", "--branch", branch, str(remote), str(checkout))
+    _git(checkout, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+    result = subprocess.run(["bash", "-c", setup], cwd=checkout, check=True, capture_output=True, text=True, timeout=15)
+    assert result.stdout.splitlines() == [str(checkout.resolve())]
 
 
 def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pending=False, *, include_ui=True):
@@ -682,7 +699,7 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
         assert sentinel not in prompt
         assert sentinel not in repr(args)
         assert sentinel not in repr(kwargs["env_overrides"])
-        setup = _assert_bootstrap(prompt, "refs/heads/main", base, issue=not followup)
+        setup = _assert_bootstrap(prompt, "refs/heads/main", base) if followup else _initial_checkout_preflight(prompt)
         ref = prompt.split("Reserved new ref: ")[1].splitlines()[0]
         push = [line for line in prompt.splitlines() if line.startswith("git push ")]
         assert re.fullmatch(r"refs/heads/auto-coder/staging/[0-9a-f]{64}", ref)
@@ -700,9 +717,18 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
             assert not _git(remote, "for-each-ref", ref)
             history("followup", prompt, "CANNOT_FIX")
             return _stream_results(_result(THREAD, _message("CANNOT_FIX"), DONE))(*args, **kwargs)
-        subprocess.run(["bash", "-c", harness + setup], cwd=repo, check=True, timeout=15)
-        (scratch,) = tmp_path.glob("cloud.*")
-        assert (scratch / ".git/HEAD").read_text().strip() == base
+        if followup:
+            subprocess.run(["bash", "-c", harness + setup], cwd=repo, check=True, timeout=15)
+            (scratch,) = tmp_path.glob("cloud.*")
+            assert (scratch / ".git/HEAD").read_text().strip() == base
+        else:
+            scratch = tmp_path / "provided"
+            _git(tmp_path, "clone", "--branch", "main", str(remote), str(scratch))
+            _git(scratch, "remote", "set-url", "origin", url)
+            subprocess.run(["bash", "-c", setup], cwd=scratch, check=True, timeout=15)
+            assert _git(scratch, "symbolic-ref", "HEAD").strip() == "refs/heads/main"
+            assert not list(tmp_path.glob("cloud.*"))
+        assert _git(scratch, "rev-parse", "HEAD").strip() == base
         assert _git(scratch, "status", "--porcelain") == ""
         (scratch / "tests").mkdir()
         (scratch / path).write_text(contents)
@@ -918,7 +944,7 @@ def test_managed_push_requires_explicit_repository_environment(repo, tmp_path, m
             cli.assert_called_once()
             assert cli.call_args.args[0] == ["fixture-codex", "exec", "--cloud", "--json", "--env", "explicit", "-"]
             assert cli.call_args.kwargs["env_overrides"] == {}
-            _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/main", job.source_commit, issue=True)
+            _initial_checkout_preflight(cli.call_args.kwargs["stdin_text"])
         else:
             with patch("auto_coder.codex_exec_cloud_client.CloudDelivery.prepare") as prepare, patch("auto_coder.codex_exec_cloud_client._project_environment") as infer:
                 with pytest.raises(ValueError, match="repository-specific environment_id"):
@@ -929,8 +955,16 @@ def test_managed_push_requires_explicit_repository_environment(repo, tmp_path, m
                 assert configured.get_cloud_start_receipt() is None
 
 
-@pytest.mark.parametrize("case", ["unchanged", "fast_forward", "rewritten", "unavailable", "fetch_error", "moved"])
-def test_issue_checkout_after_dispatch(client, repo, tmp_path, monkeypatch, case):  # noqa: F811
+@pytest.mark.parametrize(
+    "entry,case",
+    [
+        *[("checkout", case) for case in ("unchanged", "nested", "nested_dirty", "fast_forward", "wrong_sha", "wrong_repo", "wrong_push", "detached", "dirty", "untracked", "staged", "wrong_root", "unavailable", "permission")],
+        *[("parent", case) for case in ("unchanged", "missing_child", "symlink_child", "not_git_child", "wrong_start", "wrong_repo", "wrong_push", "wrong_sha", "dirty", "permission")],
+        ("workspace_checkout", "unchanged"),
+        ("workspace_checkout", "wrong_repo"),
+    ],
+)
+def test_issue_checkout_after_dispatch(client, repo, tmp_path, monkeypatch, entry, case):  # noqa: F811
     from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
     from auto_coder.issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceProducer
     from tests.test_issue_job_finalizer import _finalizer, _pr_snapshot, admitted_job
@@ -957,73 +991,138 @@ def test_issue_checkout_after_dispatch(client, repo, tmp_path, monkeypatch, case
     identity = ["-c", "user.name=Fixture", "-c", "user.email=test@example.org"]
     tree = subprocess.check_output(["git", "mktree"], cwd=remote, input=b"").decode().strip()
     marker = tmp_path / "implemented"
+    matches = case in {"unchanged", "nested", "fast_forward", "detached"}
 
     def dispatch(*args, **kwargs):
         prompt = kwargs["stdin_text"]
         assert args[0][args[0].index("--env") + 1] == "asenvcfg_example"
-        setup = _assert_bootstrap(prompt, source, base, issue=True)
+        assert f"Authoritative source ref (shell quoted): {source}" in prompt
+        setup = _initial_checkout_preflight(prompt)
         ref = re.search(r"Reserved new ref: (refs/heads/auto-coder/staging/[a-f0-9]{64})\n", prompt)[1]
         push = [line for line in prompt.splitlines() if line.startswith("git push ")]
         assert push == [f"git push --porcelain --no-follow-tags --force-with-lease={ref}: origin HEAD:{ref}"]
         assert _git(remote, "rev-parse", source).strip() == base
-        tip = base
-        if case == "fetch_error":
-            _git(remote, "update-ref", "-d", source, base)
-        elif case != "unchanged":
-            parents = [] if case in {"rewritten", "unavailable"} else ["-p", base]
-            tip = _git(remote, *identity, "commit-tree", tree, *parents, "-m", "new source").strip()
+        workspace = tmp_path / "workspace"
+        target = workspace / "owner/repo"
+        checkout = tmp_path / "provided"
+        if entry == "workspace_checkout":
+            checkout = workspace
+        elif entry == "parent":
+            checkout = target.with_name("peer") if case in {"missing_child", "symlink_child", "not_git_child"} else target
+        checkout.parent.mkdir(parents=True, exist_ok=True)
+        _git(tmp_path, "clone", "--branch", "main", str(remote), str(checkout))
+        _git(checkout, "remote", "set-url", "origin", url)
+        _git(checkout, "branch", "-m", "work")
+        _git(checkout, "update-ref", "-d", "refs/remotes/origin/main")
+        assert _git(checkout, "symbolic-ref", "HEAD").strip() == "refs/heads/work"
+        assert not _git(checkout, "for-each-ref", source, "refs/remotes/origin/main")
+        feed = workspace if entry == "parent" else checkout
+        if case == "symlink_child":
+            target.symlink_to(checkout, target_is_directory=True)
+        elif case == "not_git_child":
+            target.mkdir()
+        elif case == "wrong_start":
+            feed = target.parent
+        expected_failure = {
+            "missing_child": "platform checkout unavailable",
+            "symlink_child": "platform checkout path is a symlink",
+            "not_git_child": "Git checkout unavailable",
+            "wrong_start": "Git checkout unavailable",
+            "wrong_sha": "source commit mismatch",
+            "wrong_repo": "origin mismatch",
+            "wrong_push": "origin mismatch",
+            "wrong_root": "initial directory is outside the checkout",
+            "unavailable": "Git checkout unavailable",
+            "permission": "worktree status unavailable",
+        }.get(case, "worktree is dirty or status reported a warning")
+        if case == "fast_forward":
+            tip = _git(remote, *identity, "commit-tree", tree, "-p", base, "-m", "new source").strip()
             _git(remote, "update-ref", source, tip, base)
+        elif case == "wrong_sha":
+            _git(checkout, *identity, "commit", "--allow-empty", "-m", "different Cloud HEAD")
+        elif case == "wrong_repo":
+            _git(checkout, "remote", "set-url", "origin", "https://secret@example.org/another/repo.git")
+        elif case == "wrong_push":
+            _git(checkout, "remote", "set-url", "--push", "origin", "https://github.com/another/repo.git")
+        elif case == "detached":
+            _git(checkout, "switch", "--detach", base)
+        elif case in {"dirty", "staged"}:
+            (checkout / "tracked").write_text("preexisting work\n")
+            if case == "staged":
+                _git(checkout, "add", "tracked")
+        elif case == "untracked":
+            (checkout / "preexisting").write_text("preexisting work\n")
+        elif case in {"nested", "nested_dirty"}:
+            feed = checkout / "nested"
+            feed.mkdir()
+            if case == "nested_dirty":
+                (checkout / "tracked").write_text("preexisting work\n")
+        elif case == "wrong_root":
+            feed = tmp_path / "provided-lookalike"
+            feed.mkdir()
+        elif case == "unavailable":
+            feed = tmp_path / "no-checkout"
+            feed.mkdir()
 
-        # Seed an unrelated object only for the rewrite control. Object presence
-        # alone must never authorize checkout. Restrict all transport to files.
+        # Map the platform path to a fixture without rewriting the rendered
+        # block. All Git checks operate on actual Git fixture repositories.
         harness = """
-        mktemp() { command mktemp -d "$FIXTURE/cloud.XXXXXXXX"; }
+        cloud_path() {
+            case "$1" in
+                "$WORKSPACE"|"$WORKSPACE"/*) printf '/workspace%s\n' "${1#"$WORKSPACE"}" ;;
+                *) printf '%s\n' "$1" ;;
+            esac
+        }
+        pwd() { cloud_path "$(builtin pwd "$@")"; }
+        cd() {
+            if [ "$1" = -- ] && [[ "$2" == /workspace || "$2" == /workspace/* ]]; then
+                builtin cd -- "$WORKSPACE${2#/workspace}"
+            else
+                builtin cd "$@"
+            fi
+        }
         git() {
-            if [ "$1" = fetch ]; then
-                if [ "$CASE" = rewritten ]; then
-                    command git fetch "$FIXTURE/remote.git" "$BASE"
-                fi
-                command git -c "url.$FIXTURE/remote.git.insteadOf=$URL" "$@"
+            if [ "$CASE" = wrong_root ] && [ "$1" = rev-parse ] && [ "$2" = --show-toplevel ]; then
+                printf '%s\n' "$CHECKOUT"
+                return
+            fi
+            if [ "$CASE" = permission ] && [ "$1" = --no-optional-locks ]; then
+                printf 'Permission denied: private fixture detail\n' >&2
+                return 126
+            fi
+            if [ "$1" = rev-parse ] && [ "$2" = --show-toplevel ]; then
+                local root
+                root=$(command git "$@") || return
+                cloud_path "$root"
             else
                 command git "$@"
             fi
         }
         """
-        env = dict(os.environ, LC_ALL="C", FIXTURE=str(tmp_path), URL=url, BASE=base, CASE=case, GIT_ALLOW_PROTOCOL="file")
-        if case == "moved":
-            setup += "\ngit switch --detach FETCH_HEAD"
-        oracle = """
-        test "$(cat .git/HEAD)" = "$BASE"
-        test "$(git rev-parse HEAD)" = "$BASE"
-        status=$(git status --porcelain)
-        test -z "$status"
-        test "$(cat tracked)" = before
-        touch "$FIXTURE/implemented"
-        """
-        result = subprocess.run(["bash", "-c", harness + setup + oracle], cwd=repo, env=env, capture_output=True, text=True, timeout=15)
-        (scratch,) = tmp_path.glob("cloud.*")
-        if case == "fetch_error":
-            assert "couldn't find remote ref" in result.stderr
-        else:
-            assert _git(scratch, "rev-parse", "FETCH_HEAD").strip() == tip
-        if case in {"rewritten", "unavailable"}:
-            present = subprocess.run(["git", "cat-file", "-e", base], cwd=scratch).returncode
-            assert present == (0 if case == "rewritten" else 1)
-        if case == "moved":
-            assert _git(scratch, "rev-parse", "HEAD").strip() == tip != base
+        env = dict(os.environ, LC_ALL="C", CASE=case, CHECKOUT=str(checkout), WORKSPACE=str(workspace.resolve()), GIT_ALLOW_PROTOCOL="file")
+        original = {str(path.relative_to(checkout)): path.read_bytes() for path in checkout.rglob("*") if path.is_file()}
+        result = subprocess.run(["bash", "-c", harness + setup], cwd=feed, env=env, capture_output=True, text=True, timeout=15)
+        assert {str(path.relative_to(checkout)): path.read_bytes() for path in checkout.rglob("*") if path.is_file()} == original
+        assert not list(tmp_path.glob("cloud.*"))
         message = "CANNOT_FIX"
-        if case in {"unchanged", "fast_forward"}:
-            assert result.returncode == 0 and marker.exists(), result.stderr
+        if matches:
+            verified_root = str(checkout.resolve()) if entry == "checkout" else "/workspace" + str(checkout).removeprefix(str(workspace))
+            assert result.returncode == 0 and result.stdout.splitlines() == [verified_root], result.stderr
+            assert not result.stderr
+            marker.touch()
             assert not _git(remote, "for-each-ref", ref)
-            (scratch / "tracked").write_text("implemented\n")
-            _git(scratch, *identity, "commit", "-am", "implement")
-            sent = subprocess.run(["git", "-c", f"url.{remote}.insteadOf={url}", *shlex.split(push[0])[1:]], cwd=scratch, env=env, check=True, capture_output=True, text=True)
+            (checkout / "tracked").write_text("implemented\n")
+            _git(checkout, *identity, "commit", "-am", "implement")
+            assert not _git(checkout, "for-each-ref", source, "refs/remotes/origin/main")
+            sent = subprocess.run(["git", "-c", f"url.{remote}.insteadOf={url}", *shlex.split(push[0])[1:]], cwd=checkout, env=env, check=True, capture_output=True, text=True, timeout=15)
             assert [line.split("\t")[:2] for line in sent.stdout.splitlines() if "\t" in line] == [["*", f"HEAD:{ref}"]]
             sha = _git(remote, "rev-parse", ref).strip()
             assert _git(remote, "rev-list", "--parents", "-1", ref).strip() == f"{sha} {base}"
             message = f"PUSHED_COMMIT: {sha}\n{SUMMARY}"
         else:
-            assert result.returncode != 0 and not marker.exists()
+            assert result.returncode == 1 and not marker.exists()
+            assert not result.stdout
+            assert result.stderr == f"Cloud checkout preflight failed: {expected_failure}\n"
             assert not _git(remote, "for-each-ref", ref)
         return _stream_results(_result(THREAD, _message(message), DONE))(*args, **kwargs)
 
@@ -1032,7 +1131,7 @@ def test_issue_checkout_after_dispatch(client, repo, tmp_path, monkeypatch, case
     def invoke(workspace, prompt):
         assert store.mark_provider_entered(admitted)
         job = store.get(admitted.record.job_id)
-        assert job.source_commit == base
+        assert (job.source_commit, job.source_ref) == (base, "refs/remotes/origin/main")
         _git(workspace, "config", "user.name", "Fixture")
         _git(workspace, "config", "user.email", "test@example.org")
         with isolated_local_llm_worktree(workspace), bind_muse_job_observation(store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", cli):
@@ -1040,7 +1139,7 @@ def test_issue_checkout_after_dispatch(client, repo, tmp_path, monkeypatch, case
 
     producer = IssueJobWorkspaceProducer(store, tmp_path / "jobs", slots)
     origin = IssueJobSource("owner/repo", repo, "main", "issue-42")
-    if case not in {"unchanged", "fast_forward"}:
+    if not matches:
         with pytest.raises(IssueJobCannotFix):
             producer.execute(admitted, origin, invoke)
         cli.assert_called_once()

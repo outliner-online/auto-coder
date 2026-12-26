@@ -57,12 +57,15 @@ backend in `~/.auto-coder/<owner>/<repo>/llm_config.toml`, for example
 
 ```toml
 [backends.hosted]
-environment_id = "asenvcfg_..."
+environment_id = "<saved environment reference>"
 ```
 
 The client checks the current repository override before preparing delivery
-and passes the saved ID via `--env`. Global defaults, another repository or
-alias, and blank or stale bindings cannot authorize a push.
+and passes the saved reference unchanged via `--env`. Use the complete
+workspace-qualified reference from the saved environment inventory when the
+inventory supplies one. A short suffix was rejected before thread start with
+Codex CLI 0.179.0. Global defaults, another repository or alias, and blank or
+stale bindings cannot authorize a push.
 
 For standalone and historical patch submissions without a saved environment,
 the CLI infers the GitHub project from the
@@ -132,27 +135,40 @@ constrain arbitrary writes by the Cloud actor or prove which actor sent a
 push. Deployment must already scope that actor's permissions appropriately.
 This transport changes no permissions, credentials or branch rules.
 
-Every managed Cloud edit starts by creating and entering a fresh scratch
-directory before the first Git command. The agent leaves the initial Cloud
-checkout and its remotes untouched and unread, even when that checkout
-appears to match. It initializes Git in scratch and adds only the controller's
-canonical `https://github.com/<owner>/<repository>.git` origin. Both fetch
-and push URLs must match it exactly, including the suffix. The agent
-fetches only the named `refs/heads/...`. For a fresh Issue implementation, the
-fetch must prove that the bound commit equals or is an ancestor of
-`FETCH_HEAD`. A fast-forward after dispatch therefore permits setup at the
-original commit. A same-thread Issue follow-up instead requires the freshly
-fetched tip to equal the original authorized SHA, even after controller
-preflight. A descendant also stops setup before checkout, edits or push.
-The controller checks the exact tip again in the joint fetch of source and
-staging and in the remote readback before materializing the candidate.
-The finalizer rechecks before new commit, push and PR effects. A missing
-or changed tip blocks new effects without clearing prior dispatch receipts.
-For Issue pushes, late native history is diagnostic only and cannot authorize publication.
-CI and review corrections still require the exact fetched tip. In all cases the agent verifies detached HEAD against the bound SHA
-before editing. Later commands stay in that scratch checkout.
-Mismatch or denial stops the turn
-without retry, alternate transport, credential inspection or auth changes.
+A fresh managed Issue push uses the checkout Cloud provides as the initial
+working directory. The client supplies the repository-specific environment.
+The `codex exec --cloud` entry point has no verified exact-revision selector,
+so the prompt requires one observed read-only shell preflight before task
+work. When the platform starts the shell inside a worktree, the preflight
+uses that worktree's Git root. From the standard `/workspace` parent with no
+`.git` entry, it may enter only `/workspace/<owner>/<repository>` using the
+admitted repository identity. The selected child must be a Git root and its
+path must contain no symlink components below `/workspace`. The preflight
+then verifies that both effective origin URLs equal the canonical
+`https://github.com/<owner>/<repository>.git`, HEAD is the exact admitted
+commit, and Git reports a clean worktree and index. The controller verifies
+the authoritative source ref independently. Cloud may expose that commit on
+a workspace-local branch such as `work` or on detached HEAD. Staged, unstaged
+and untracked changes or status warnings stop setup. The preflight suppresses
+raw Git diagnostics and uses no optional Git locks. After it passes, the
+agent works directly from the verified HEAD in the same root throughout
+the turn. A mismatch, unavailable checkout or denial ends the attempt with
+`CANNOT_FIX`. The agent does not fetch, search for a checkout, repair the
+workspace or retry setup. Other starting locations require an existing worktree.
+A fresh read-only measurement should capture the completed shell command, its
+exit status, and the verified root, SHA, origin and clean-state result
+from that command. Record the controller's admitted source ref separately. A refusal without a tool execution leaves the Git checks
+unobserved. A thread start or a successful no-op only establishes dispatch.
+
+Same-thread Issue follow-ups, CI corrections and review corrections still
+create and enter a fresh scratch directory before the first Git command. They
+initialize Git there, configure only the canonical origin, fetch the named
+source ref, require its tip to equal the bound SHA and verify detached HEAD
+before editing. Follow-ups also require the exact tip in the joint fetch of
+source and staging and in remote readback. The finalizer rechecks the bound
+source before new commit, push and PR effects. A missing or changed tip blocks
+new effects without clearing prior dispatch receipts. For Issue pushes, late
+native history is diagnostic only and cannot authorize publication.
 
 Issues use the admitted implementation target.
 CI and review corrections use the admitted PR head. CI's combined head and
