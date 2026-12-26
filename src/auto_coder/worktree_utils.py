@@ -18,7 +18,7 @@ from typing import Callable, Generator, Optional, Union
 
 from .execution_trace import EventKind, Outcome, get_trace_collector
 from .logger_config import get_logger
-from .review_test_workspace import ReviewRuntimePreparationError, acquire_review_test_slot
+from .review_test_workspace import ReviewRuntimePreparationError, acquire_review_test_slot, stage_bound_review_provider
 from .security_utils import redact_string
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, bind_command_execution_cwd, reset_command_execution_cwd
 
@@ -714,7 +714,11 @@ def isolated_local_llm_worktree(
     try:
         snapshot = _capture_source(target, workspace, ownership)
         _seed_private_repository(snapshot)
-        if review_slot is not None:
+        binding = snapshot.binding
+        staged_provider = not is_noedit and persistent_root is None and stage_bound_review_provider(workspace, binding.caller_root, binding.initial_commit, binding.invocation_id)
+        if review_slot is not None and staged_provider:
+            review_slot.trees.clear()
+        elif review_slot is not None:
             review_slot.prepare(snapshot.binding.initial_commit, snapshot.binding.invocation_id, snapshot.binding.caller_root)
     except WorkspacePreparationError:
         shutil.rmtree(parent, ignore_errors=True)

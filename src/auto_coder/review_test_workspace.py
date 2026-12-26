@@ -23,11 +23,13 @@ from urllib.parse import urlsplit
 
 from .execution_trace import EventKind, Outcome, get_trace_collector
 from .logger_config import get_logger
+from .review_runtime_provider import stage_provider
 from .security_utils import redact_string
 
 logger = get_logger(__name__)
 ReviewTier = Literal["ordinary", "strong"]
 _REVIEW_TIER: ContextVar[ReviewTier | None] = ContextVar("review_test_workspace_tier", default=None)
+_REVIEW_REPOSITORY: ContextVar[tuple[str, ReviewTier] | None] = ContextVar("review_runtime_repository", default=None)
 _MANIFESTS = ("package.json", "package-lock.json")
 _INSTALL_ARGS = ("ci", "--include=dev", "--ignore-scripts", "--workspaces=false", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/")
 
@@ -73,10 +75,30 @@ class ReviewRuntimePreparationError(RuntimeError):
 @contextmanager
 def bind_review_test_workspace(repository: str, tier: ReviewTier, *, editable: bool = True) -> Iterator[None]:
     token = _REVIEW_TIER.set(tier if editable and repository.casefold() == "outliner-online/outliner" else None)
+    repository_token = _REVIEW_REPOSITORY.set((repository, tier) if editable else None)
     try:
         yield
     finally:
+        _REVIEW_REPOSITORY.reset(repository_token)
         _REVIEW_TIER.reset(token)
+
+
+def stage_bound_review_provider(workspace: Path, caller: Path, head: str, invocation_id: str) -> bool:
+    binding = _REVIEW_REPOSITORY.get()
+    if binding is None:
+        return False
+    repository, tier = binding
+    started = monotonic()
+    facts: dict[str, str | bool] = {"tier": tier, "head_sha": head, "invocation_id": invocation_id, "runtime_provider": True}
+    try:
+        staged = stage_provider(repository, workspace, caller, head)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        reason = redact_string(str(exc))[:1000]
+        _record(Outcome.FAILED, {**facts, "reason": reason}, started)
+        raise ReviewRuntimePreparationError(f"Review runtime provider configuration failed: {reason}") from exc
+    if staged:
+        _record(Outcome.COMPLETED, {**facts, "reused": False}, started)
+    return staged
 
 
 def _file_digest(path: Path) -> str:
