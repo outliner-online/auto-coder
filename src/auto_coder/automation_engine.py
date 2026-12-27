@@ -7842,10 +7842,10 @@ class AutomationEngine:
                     if config.cloud_followup and (is_difficult or not manual_retry or retry_authority is None or retry_authority.request_id != config.cloud_followup.request_id):
                         raise ValueError("Cloud follow-up requires the exact ordinary retry authority")
                     from .managed_implementation_contract import is_operator_dispatch
-                    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_issue_selected
+                    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_difficult_issue_selected, opensandbox_issue_selected
 
                     operator = explicit_only and manual_retry and not config.cloud_followup and is_operator_dispatch(retry_authority)
-                    sibling = not (is_difficult or manual_retry or retry_authority or config.cloud_followup) and opensandbox_issue_selected(repo_name, item_number)
+                    sibling = not (manual_retry or retry_authority or config.cloud_followup) and opensandbox_issue_selected(repo_name, item_number) and (not is_difficult or (explicit_only and opensandbox_difficult_issue_selected(repo_name, item_number)))
                     operator_candidates = None
                     if operator:
                         from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
@@ -7866,7 +7866,7 @@ class AutomationEngine:
                             result.actions = [result.error]
                             _record_issue_stage_result(item_number, "issue.dispatch-route", f"issue#{item_number} dispatch route", Outcome.FAILED, {"route": "operator", "reason": "provider_unavailable"})
                             return result
-                    if is_difficult and not operator:
+                    if is_difficult and not operator and not sibling:
                         # For difficult issues, delegate to backend_with_high_score_cloud directly
                         logger.info(f"Issue #{item_number} has 'difficult' label. Delegating to backend_with_high_score_cloud.")
                         get_trace_logger().log("Dispatch", f"Dispatching issue #{item_number} to High Score Cloud Backend (difficult label)", item_type="issue", item_number=item_number, details={"mode": "high_score_cloud"})

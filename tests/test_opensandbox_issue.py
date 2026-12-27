@@ -1,6 +1,6 @@
 """Offline integration coverage for the Issue runner and broker contract."""
 
-import base64
+import hashlib
 import json
 import os
 import socket
@@ -47,10 +47,18 @@ def broker(path, respond):
         with listener.accept()[0] as connection, connection.makefile("rb") as stream:
             connection.settimeout(5)
             (size,) = struct.unpack("!I", stream.read(4))
-            result = respond(json.loads(stream.read(size)))
+            request = json.loads(stream.read(size))
+            result = respond(request, stream.read(request["source_size"]))
             if result is not None:
+                changes = result.pop("changes")
                 encoded = json.dumps(result).encode()
                 connection.sendall(struct.pack("!I", len(encoded)) + encoded)
+                if result["status"] == "completed" and result["cleanup_confirmed"] and result["turn_completed"] and result["uid"] != 0 and result["source_commit"] == request["source_commit"]:
+                    for change in changes:
+                        data = change.pop("data", b"")
+                        header = json.dumps(change).encode()
+                        connection.sendall(struct.pack("!I", len(header)) + header + data)
+                    connection.sendall(struct.pack("!I", 0))
 
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
@@ -77,7 +85,7 @@ def completed(request, changes):
 
 
 def edit(path, data=b"changed\n", *, executable=False):
-    return {"path": path, "data": base64.b64encode(data).decode(), "executable": executable}
+    return {"path": path, "data": data, "size": len(data), "digest": hashlib.sha256(data).hexdigest(), "executable": executable}
 
 
 def test_verified_source_pack_returns_to_the_existing_issue_handoff(configured_route, tmp_path, monkeypatch):
@@ -97,15 +105,15 @@ def test_verified_source_pack_returns_to_the_existing_issue_handoff(configured_r
         config.delenv("AUTO_CODER_OPENSANDBOX_ISSUE")
         route.reopen()
 
-        def respond(request):
-            assert set(request) == {"protocol", "job_id", "execution_incarnation", "repository", "issue_number", "work_branch", "source_commit", "image", "lease_seconds", "prompt", "source_pack"}
-            assert request["protocol"] == 2 and request["lease_seconds"] == 900
+        def respond(request, source):
+            assert set(request) == {"protocol", "job_id", "execution_incarnation", "repository", "issue_number", "work_branch", "source_commit", "image", "lease_seconds", "prompt", "source_size"}
+            assert request["protocol"] == 3 and request["lease_seconds"] == 900
             assert (request["repository"], request["issue_number"], request["image"], request["job_id"]) == (REPO, 1, IMAGE, job_id)
             retained = route.jobs.get(job_id)
             assert retained.provider_entered and retained.execution_incarnation == request["execution_incarnation"]
             assert request["source_commit"] == route.release and route.release in request["prompt"]
             pack = tmp_path / "source.pack"
-            pack.write_bytes(base64.b64decode(request["source_pack"], validate=True))
+            pack.write_bytes(source)
             wrong = tmp_path / "wrong-source"
             wrong.mkdir()
             (wrong / "source.pack").write_bytes(pack.read_bytes())
@@ -164,7 +172,7 @@ def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatc
     route, socket_path = configured_route
     job_id = route.admit()
 
-    def respond(request):
+    def respond(request, source):
         result = completed(request, [edit("valid.txt")])
         if fault == "lost":
             return None
@@ -224,3 +232,82 @@ def test_selector_does_not_intercept_other_issues(configured_route):
     assert job.backend_name == "controlled-local"
     assert job.invocation_outcome is InvocationOutcome.COMPLETED
     assert len(route.prompts) == 1
+
+
+@pytest.mark.parametrize("fault", ["short-header", "short-body", "missing-end", "extra-data", "duplicate", "wrong-digest"])
+def test_stream_rejects_incomplete_or_invalid_artifacts_before_import(tmp_path, fault):
+    from io import BytesIO
+
+    from auto_coder.opensandbox_issue import OpenSandboxIssueError, _import_changes
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    original = workspace / "tracked.txt"
+    original.write_bytes(b"before")
+    change = edit("tracked.txt", b"after")
+    body = change.pop("data")
+    if fault == "wrong-digest":
+        change["digest"] = "0" * 64
+    header = json.dumps(change).encode()
+    record = struct.pack("!I", len(header)) + header + body
+    artifact = {
+        "short-header": record[:10],
+        "short-body": record[:-1],
+        "missing-end": record,
+        "extra-data": record + bytes(4) + b"extra",
+        "duplicate": record * 2 + bytes(4),
+        "wrong-digest": record + bytes(4),
+    }[fault]
+    spool = BytesIO(artifact)
+
+    def read_exact(size):
+        data = spool.read(size)
+        if len(data) != size:
+            raise OpenSandboxIssueError("truncated transfer")
+        return data
+
+    def finish():
+        if spool.read(1):
+            raise OpenSandboxIssueError("trailing bytes")
+
+    with pytest.raises(OpenSandboxIssueError):
+        _import_changes(workspace, read_exact, finish)
+    assert original.read_bytes() == b"before"
+
+
+def test_exact_pinned_source_pack_can_exceed_previous_wire_limit(tmp_path):
+    import random
+    from types import SimpleNamespace
+
+    from auto_coder.opensandbox_issue import _source_pack
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    git(workspace, "init", "--quiet", "-b", "issue-1-attempt-0")
+    random_bytes = random.Random(3499)
+    digest = hashlib.sha256()
+    with (workspace / "large.bin").open("wb") as blob:
+        for _ in range(65):
+            block = random_bytes.randbytes(1024 * 1024)
+            digest.update(block)
+            blob.write(block)
+    git(workspace, "add", "large.bin")
+    git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "Pinned fixture")
+    revision = git(workspace, "rev-parse", "HEAD")
+    job = SimpleNamespace(work_branch="issue-1-attempt-0", source_commit=revision)
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    with (sibling / "source.pack").open("w+b") as pack:
+        assert _source_pack(job, workspace, pack) > 64 * 1024 * 1024
+    _prepare(sibling, revision, frozenset())
+    assert git(sibling / "checkout", "rev-parse", "HEAD") == revision
+    with (sibling / "checkout/large.bin").open("rb") as imported:
+        assert hashlib.file_digest(imported, "sha256").hexdigest() == digest.hexdigest()
+
+
+def test_difficult_opt_in_rejects_deployment_channel(monkeypatch):
+    from auto_coder.opensandbox_issue import opensandbox_difficult_issue_selected
+
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE", "owner/repo#101")
+    monkeypatch.setenv("AUTO_CODER_CHANNEL", "beta")
+    assert not opensandbox_difficult_issue_selected("owner/repo", 101)

@@ -20,20 +20,17 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
-from typing import cast
+from tempfile import TemporaryDirectory, TemporaryFile
+from typing import BinaryIO, cast
 
 import httpx
 from loguru import logger
 
 from . import opensandbox_broker_payload
-from .opensandbox_broker_payload import CHANGE_BYTES_LIMIT, CHANGE_COUNT_LIMIT, METADATA_LIMIT, REGULAR_MODES, SOURCE_PACK_LIMIT, TREE_BYTES_LIMIT, TREE_ENTRIES_LIMIT, TREE_LEAF_MODES, valid_path
+from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, valid_path
 from .opensandbox_broker_transport import CODEX_VERSION, EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, executor_relay, object_response, require_executor_auth, run_codex
-from .opensandbox_issue import _LEASE_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _RESULT_LIMIT, opensandbox_development_worker
+from .opensandbox_issue import _CLEANUP_SECONDS, _LEASE_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, opensandbox_development_worker
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
-
-_PAYLOAD_ARGUMENT_LIMIT = 64 * 1024
-_PAYLOAD_OUTPUT_LIMIT = METADATA_LIMIT + 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -57,6 +54,13 @@ class Settings:
     job_seconds: int
     advertised_endpoint_host: str = "localhost"
     require_failing_baseline: bool = False
+    test_script: str = ""
+    test_args: tuple[str, ...] = ()
+    test_protect: tuple[str, ...] = ()
+    test_seconds: int = 45
+    image_test_setup: bool = False
+    server_test_files_only: bool = False
+    image_test_env: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,11 +68,11 @@ class FixtureRequest:
     job_id: str
     incarnation: str
     prompt: str
-    pack: bytes
+    source_size: int
 
     @classmethod
     def parse(cls, value: dict[str, object], settings: Settings) -> FixtureRequest:
-        expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "issue_number", "work_branch", "lease_seconds", "prompt", "source_pack"}
+        expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "issue_number", "work_branch", "lease_seconds", "prompt", "source_size"}
         if set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _LEASE_SECONDS:
             raise BrokerError("Unsupported fixture request protocol")
         if (value["image"], value["repository"], value["issue_number"], value["source_commit"]) != (settings.image, settings.repository, settings.issue, settings.revision) or type(value["issue_number"]) is not int:
@@ -83,13 +87,10 @@ class FixtureRequest:
         prompt = value["prompt"]
         if not isinstance(prompt, str) or not 0 < len(prompt.encode()) <= _PROMPT_LIMIT:
             raise BrokerError("Invalid fixture prompt")
-        encoded = value["source_pack"]
-        if not isinstance(encoded, str) or len(encoded) > 4 * ((SOURCE_PACK_LIMIT + 2) // 3):
-            raise BrokerError("Invalid pinned source pack")
-        pack = base64.b64decode(encoded, validate=True)
-        if not 0 < len(pack) <= SOURCE_PACK_LIMIT:
-            raise BrokerError("Invalid fixture source size")
-        return cls(job_id, incarnation, prompt, pack)
+        size = value["source_size"]
+        if type(size) is not int or size <= 0:
+            raise BrokerError("Invalid pinned source size")
+        return cls(job_id, incarnation, prompt, size)
 
 
 @dataclass(frozen=True)
@@ -144,35 +145,64 @@ class FileIdentity:
     digest: str
 
 
-def _decode_snapshot(output: str) -> dict[str, FileIdentity]:
-    records = object_response(json.loads("".join(output.splitlines())))
-    if len(records) > TREE_ENTRIES_LIMIT:
-        raise BrokerError("Sandbox snapshot exceeds its entry budget")
-    files: dict[str, FileIdentity] = {}
-    total = 0
-    for name, record in records.items():
-        if not valid_path(name) or not isinstance(record, list) or len(record) != 3:
-            raise BrokerError("Sandbox snapshot contains invalid path metadata")
-        mode, size, digest = record
-        if not isinstance(mode, str) or mode not in TREE_LEAF_MODES or type(size) is not int or size < 0:
-            raise BrokerError("Sandbox snapshot contains an unsupported file identity")
-        if mode == "160000":
-            if (size, digest) != (0, ""):
-                raise BrokerError("Sandbox snapshot has an invalid submodule placeholder")
-        elif not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise BrokerError("Sandbox snapshot contains an invalid digest")
-        total += size
-        if total > TREE_BYTES_LIMIT:
-            raise BrokerError("Sandbox snapshot exceeded its scan byte budget")
-        files[name] = FileIdentity(mode, size, digest)
+def _file_identity(name: str, record: object) -> FileIdentity:
+    if not valid_path(name) or not isinstance(record, list) or len(record) != 3:
+        raise BrokerError("Sandbox snapshot contains invalid path metadata")
+    mode, size, digest = record
+    if not isinstance(mode, str) or mode not in TREE_LEAF_MODES or type(size) is not int or size < 0:
+        raise BrokerError("Sandbox snapshot contains an unsupported file identity")
+    if mode == "160000":
+        if (size, digest) != (0, ""):
+            raise BrokerError("Sandbox snapshot has an invalid submodule placeholder")
+    elif not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise BrokerError("Sandbox snapshot contains an invalid digest")
+    return FileIdentity(mode, size, digest)
+
+
+def _validate_snapshot(files: dict[str, FileIdentity]) -> dict[str, FileIdentity]:
     if any(str(parent) in files for name in files for parent in PurePosixPath(name).parents):
         raise BrokerError("Sandbox snapshot contains overlapping paths")
     return files
 
 
+class SnapshotRecords:
+    def __init__(self) -> None:
+        self.files: dict[str, FileIdentity] = {}
+        self.pending = ""
+        self.previous = ""
+        self.ended = False
+
+    def feed(self, text: str) -> None:
+        for part in text.splitlines(keepends=True):
+            self.pending += part
+            if len(self.pending) > 32768 or self.ended:
+                raise BrokerError("Invalid snapshot record framing")
+            if not part.endswith("\n"):
+                continue
+            record = json.loads(self.pending)
+            self.pending = ""
+            if record is None:
+                self.ended = True
+                continue
+            if not isinstance(record, list) or len(record) != 2 or not isinstance(name := record[0], str) or name <= self.previous:
+                raise BrokerError("Invalid snapshot record ordering")
+            self.files[name] = _file_identity(name, record[1])
+            self.previous = name
+
+    def finish(self) -> dict[str, FileIdentity]:
+        if not self.ended or self.pending:
+            raise BrokerError("Snapshot is missing its terminal record")
+        return _validate_snapshot(self.files)
+
+
+async def _snapshot_records(execd: Execd, argv: list[str], *, uid: int) -> dict[str, FileIdentity]:
+    records = SnapshotRecords()
+    await execd.snapshot(argv, records.feed, uid=uid)
+    return records.finish()
+
+
 def _changes(before: dict[str, FileIdentity], after: dict[str, FileIdentity]) -> dict[str, FileIdentity | None]:
     result: dict[str, FileIdentity | None] = {}
-    total = 0
     for name in sorted(before.keys() | after.keys()):
         original = before.get(name)
         entry = after.get(name)
@@ -180,53 +210,38 @@ def _changes(before: dict[str, FileIdentity], after: dict[str, FileIdentity]) ->
             continue
         if (original and original.mode not in REGULAR_MODES) or (entry and entry.mode not in REGULAR_MODES):
             raise BrokerError("Sandbox changed a symlink or submodule path")
-        total += entry.size if entry else 0
         result[name] = entry
-    if not 0 < len(result) <= CHANGE_COUNT_LIMIT or total > CHANGE_BYTES_LIMIT:
-        raise BrokerError("Sandbox result has no bounded file changes")
+    if not result:
+        raise BrokerError("Sandbox result has no file changes")
     if any(str(parent) in result for name in result for parent in PurePosixPath(name).parents):
         raise BrokerError("Sandbox changes overlap an edited parent path")
     return result
 
 
-async def _read_changes(execd: Execd, command: list[str], changes: dict[str, FileIdentity | None]) -> list[dict[str, object]]:
-    """Retrieve only changed bytes and verify them against the quiesced metadata."""
-    batches: list[list[str]] = []
-    batch: list[str] = []
-    size = 2
+async def _read_changes(execd: Execd, command: list[str], changes: dict[str, FileIdentity | None], spool: BinaryIO) -> None:
+    """Stage verified file records privately before confirmed cleanup authorizes delivery."""
     for name, entry in changes.items():
+        header = json.dumps({"path": name, "size": entry.size, "digest": entry.digest, "executable": entry.mode == "100755"} if entry else {"path": name, "delete": True}).encode()
+        spool.write(struct.pack("!I", len(header)))
+        spool.write(header)
         if entry is None:
             continue
-        encoded_size = len(json.dumps(name)) + 2
-        if size + encoded_size > _PAYLOAD_ARGUMENT_LIMIT:
-            batches.append(batch)
-            batch, size = [], 2
-        batch.append(name)
-        size += encoded_size
-    if batch:
-        batches.append(batch)
-    transferred: dict[str, object] = {}
-    for names in batches:
-        output = await execd.command([*command, json.dumps(names)], uid=0, limit=_PAYLOAD_OUTPUT_LIMIT)
-        contents = object_response(json.loads("".join(output.splitlines())))
-        if contents.keys() != set(names):
-            raise BrokerError("Sandbox sparse result paths differ from the verified metadata")
-        transferred.update(contents)
-    result: list[dict[str, object]] = []
-    for name, entry in changes.items():
-        if entry is None:
-            result.append({"path": name, "delete": True})
-            continue
-        data = transferred[name]
-        if not isinstance(data, str) or len(data) > 4 * ((entry.size + 2) // 3):
-            raise BrokerError("Sandbox sparse result exceeds the verified file size")
-        decoded = base64.b64decode(data, validate=True)
-        if len(decoded) != entry.size or hashlib.sha256(decoded).hexdigest() != entry.digest:
+        digest = hashlib.sha256()
+        for offset in range(0, entry.size, 256 * 1024):
+            length = min(256 * 1024, entry.size - offset)
+            output = await execd.command([*command, json.dumps([name, offset, length])], uid=0, limit=512 * 1024)
+            encoded = json.loads("".join(output.splitlines()))
+            if not isinstance(encoded, str):
+                raise BrokerError("Invalid sparse result chunk")
+            decoded = base64.b64decode(encoded, validate=True)
+            if len(decoded) != length:
+                raise BrokerError("Sandbox sparse result disagrees with the verified file size")
+            spool.write(decoded)
+            digest.update(decoded)
+        if digest.hexdigest() != entry.digest:
             raise BrokerError("Sandbox sparse result disagrees with the verified file digest")
-        result.append({"path": name, "data": data, "executable": entry.mode == "100755"})
-    if len(json.dumps(result).encode()) > _RESULT_LIMIT - 4096:
-        raise BrokerError("Sandbox sparse result exceeds the response frame budget")
-    return result
+    spool.write(struct.pack("!I", 0))
+    spool.seek(0)
 
 
 class Broker:
@@ -268,14 +283,13 @@ class Broker:
             logger.warning("OpenSandbox cleanup pending for lease {} ({})", lease.label, type(exc).__name__)
             return False
 
-    async def _run(self, request: FixtureRequest) -> dict[str, object]:
+    async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO) -> dict[str, object]:
         async with self.operation:
             settings = self.settings
             ttl = settings.job_seconds + 30
             lease = self.journal.claim(request, ttl)
             create_entered = False
             complete = False
-            changes: list[dict[str, object]] = []
             try:
                 async with asyncio.timeout(settings.job_seconds):
                     await self.lifecycle.require_auth()
@@ -291,7 +305,7 @@ class Broker:
                         raise BrokerError("OpenSandbox returned overlapping data-plane allocations")
                     execd = Execd(self.client, command_endpoint, token)
                     await execd.require_auth()
-                    changes = await self._implement(execd, int(allocated.split(":")[1]), request, lease)
+                    await self._implement(execd, int(allocated.split(":")[1]), request, lease, spool, pack)
                     complete = True
             except (BrokerError, httpx.HTTPError, OSError, ValueError, RecursionError, TimeoutError) as exc:
                 logger.warning("OpenSandbox execution failed for lease {} ({})", lease.label, str(exc) if isinstance(exc, BrokerError) else type(exc).__name__)
@@ -312,11 +326,10 @@ class Broker:
                 "uid": JOB_UID if complete else None,
                 "status": "completed" if complete and cleaned else "failed",
                 "cleanup_confirmed": cleaned,
-                "changes": changes if complete and cleaned else [],
                 "turn_completed": complete and cleaned,
             }
 
-    async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease) -> list[dict[str, object]]:
+    async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease, spool: BinaryIO, pack: BinaryIO) -> None:
         root = f"/tmp/ac-{lease.label}"
         cwd = root + "/checkout"
         revision = self.settings.revision
@@ -326,26 +339,50 @@ class Broker:
         python = ["/usr/bin/python3", "-I", "-S", "-c", self.payload]
         fixed = [*non_root, *python]
         await execd.command([*fixed, "init", root, revision, ""])
-        await execd.upload_source(root + "/source.pack", request.pack)
-        before = _decode_snapshot(await execd.command([*fixed, "prepare", root, revision, disposable], limit=_PAYLOAD_OUTPUT_LIMIT))
-        harness = {"scripts/test.sh", self.settings.test_case}
+        await execd.upload_source(root + "/source.pack", pack)
+        before = await _snapshot_records(execd, [*fixed, "prepare", root, revision, disposable], uid=JOB_UID)
+        settings = self.settings
+        harness = {settings.test_script or "scripts/test.sh", settings.test_case, *settings.test_args, *settings.test_protect}
         if any(name not in before or before[name].mode not in REGULAR_MODES for name in harness):
             raise BrokerError("Pinned checkout has no regular configured test harness")
         version = await execd.command([*non_root, "/usr/local/bin/codex", "--version"])
         if version.strip() != CODEX_VERSION:
             raise BrokerError("Sandbox image requires Codex CLI 0.179.0")
-        test = [*fixed, "test", root, revision, self.settings.test_case]
+        test = [*fixed, "test", root, revision, settings.test_case]
+        if settings.test_script:
+            profile = json.dumps([settings.test_script, [settings.test_case, *settings.test_args], settings.test_seconds, settings.server_test_files_only, settings.image_test_env])
+            test = [*fixed, "profile-test", root, revision, profile]
+
+        async def run_test() -> str:
+            if settings.test_script:
+                return await execd.command(test, seconds=settings.test_seconds + 5)
+            return await execd.command(test)
+
         guard = [*clean, *python]
         tracked_disposable = [name for name in before if DISPOSABLE_DIRECTORY_NAMES.intersection(PurePosixPath(name).parts)]
         gitlinks = [name for name, entry in before.items() if entry.mode == "160000"]
-        scan_policy = json.dumps([sorted(DISPOSABLE_DIRECTORY_NAMES), tracked_disposable, gitlinks])
-        if len(scan_policy) > _PAYLOAD_ARGUMENT_LIMIT:
-            raise BrokerError("Pinned disposable paths or submodule placeholders exceed the scan policy budget")
-        collect = [*guard, "collect", root, revision, scan_policy]
+        policy_digest = hashlib.sha256()
+        with TemporaryFile(dir=self.settings.state) as policy:
+            for index, names in enumerate((sorted(DISPOSABLE_DIRECTORY_NAMES), tracked_disposable, gitlinks)):
+                for name in names:
+                    line = json.dumps([index, name]).encode() + b"\n"
+                    policy.write(line)
+                    policy_digest.update(line)
+            policy.seek(0)
+            await execd.upload_source(root + "/scan-policy", policy)
+        collect = [*guard, "collect", root, revision, policy_digest.hexdigest()]
+
+        async def setup(expected: dict[str, FileIdentity]) -> None:
+            if settings.image_test_setup:
+                await execd.command([*fixed, "image-test-setup", root, revision, ""])
+                if await _snapshot_records(execd, collect, uid=0) != expected:
+                    raise BrokerError("Image test setup changed the verified checkout")
+
+        await setup(before)
         if self.settings.require_failing_baseline:
-            if (await execd.command(test)).strip() != "1":
+            if (await run_test()).strip() != "1":
                 raise BrokerError("Fixture baseline did not produce the expected failing test exit")
-            if _decode_snapshot(await execd.command(collect, uid=0, limit=_PAYLOAD_OUTPUT_LIMIT)) != before:
+            if await _snapshot_records(execd, collect, uid=0) != before:
                 raise BrokerError("Fixture baseline test modified the source snapshot")
         # Native Codex rejects helper setup under the system temp directory.
         # This new home contains no login or configuration from the image.
@@ -390,17 +427,18 @@ class Broker:
                 await run_codex(self.settings.codex, self.settings.codex_home, trusted, self.settings.model, cwd, endpoint, bearer, request.prompt)
         # Collection first removes every job UID writer. The fixed payload drops
         # its own privileges before opening any model-writable path.
-        changed = _decode_snapshot(await execd.command(collect, uid=0, limit=_PAYLOAD_OUTPUT_LIMIT))
+        changed = await _snapshot_records(execd, collect, uid=0)
         if any(changed.get(path) != before[path] for path in harness):
             raise BrokerError("Codex changed the configured test harness")
         delta = _changes(before, changed)
-        if (await execd.command(test)).strip() != "0":
+        await setup(changed)
+        if (await run_test()).strip() != "0":
             raise BrokerError("Configured acceptance test did not pass after implementation")
-        after = _decode_snapshot(await execd.command(collect, uid=0, limit=_PAYLOAD_OUTPUT_LIMIT))
+        after = await _snapshot_records(execd, collect, uid=0)
         if after != changed:
             raise BrokerError("Configured acceptance test modified the result snapshot")
         logger.info("OpenSandbox lease {} verified acceptance test exit 0 (required failing baseline: {})", lease.label, self.settings.require_failing_baseline)
-        return await _read_changes(execd, [*guard, "read-changes", root, revision], delta)
+        await _read_changes(execd, [*guard, "read-changes", root, revision], delta, spool)
 
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         admitted = False
@@ -416,22 +454,34 @@ class Broker:
                 if not 0 < length <= _REQUEST_LIMIT:
                     return
                 request = FixtureRequest.parse(object_response(json.loads((await reader.readexactly(length)).decode("utf-8"))), self.settings)
-            operation = asyncio.create_task(self._run(request))
-            disconnected = asyncio.create_task(reader.read(1))
-            try:
-                done, _ = await asyncio.wait((operation, disconnected), return_when=asyncio.FIRST_COMPLETED)
-                if disconnected in done:
-                    return
-                payload = json.dumps(operation.result()).encode()
-                if len(payload) <= _RESULT_LIMIT:
-                    async with asyncio.timeout(5):
+            with TemporaryFile(dir=self.settings.state) as spool, TemporaryFile(dir=self.settings.state) as pack:
+                async with asyncio.timeout(self.settings.job_seconds):
+                    remaining = request.source_size
+                    while remaining:
+                        chunk = await reader.readexactly(min(remaining, 256 * 1024))
+                        pack.write(chunk)
+                        remaining -= len(chunk)
+                pack.seek(0)
+                operation = asyncio.create_task(self._run(request, spool, pack))
+                disconnected = asyncio.create_task(reader.read(1))
+                try:
+                    done, _ = await asyncio.wait((operation, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                    if disconnected in done:
+                        return
+                    result = operation.result()
+                    payload = json.dumps(result).encode()
+                    async with asyncio.timeout(_CLEANUP_SECONDS):
                         writer.write(struct.pack("!I", len(payload)) + payload)
                         await writer.drain()
-            finally:
-                for task in (operation, disconnected):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(operation, disconnected, return_exceptions=True)
+                        if result["status"] == "completed":
+                            while chunk := spool.read(64 * 1024):
+                                writer.write(chunk)
+                                await writer.drain()
+                finally:
+                    for task in (operation, disconnected):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(operation, disconnected, return_exceptions=True)
         except (OSError, ValueError, BrokerError, TimeoutError, RecursionError, asyncio.IncompleteReadError) as exc:
             logger.warning("OpenSandbox broker connection refused ({})", type(exc).__name__)
         finally:
@@ -477,6 +527,24 @@ async def _serve(settings: Settings, key: str, journal: LeaseJournal) -> None:
                 settings.socket_path.unlink(missing_ok=True)
 
 
+def _validate_test_profile(settings: Settings) -> None:
+    paths = (settings.test_case, *settings.test_args, *settings.test_protect)
+    if settings.test_script:
+        paths += (settings.test_script,)
+    elif settings.test_args or settings.test_protect or settings.image_test_setup or settings.image_test_env or settings.server_test_files_only or settings.test_seconds != 45:
+        raise ValueError("Configure --test-script to enable a prepared test profile")
+    if any(not valid_path(path) or path.startswith("-") for path in paths):
+        raise ValueError("Test profile paths must be safe relative files")
+    if settings.test_script and any(not re.fullmatch(r"[A-Za-z0-9_./-]+", path) for path in paths):
+        raise ValueError("Prepared test profiles require literal file paths")
+    if len(set(paths)) != len(paths) or len(json.dumps(paths)) > 16384:
+        raise ValueError("Duplicate or oversized test profile")
+    if len(settings.image_test_env) > 32 or len(set(settings.image_test_env)) != len(settings.image_test_env) or any(not opensandbox_broker_payload.valid_test_env_name(name) for name in settings.image_test_env):
+        raise ValueError("Invalid image test environment names")
+    if not 1 <= settings.test_seconds <= 180 or settings.test_seconds + 10 >= settings.job_seconds:
+        raise ValueError("Test deadline must be bounded within the job lease")
+
+
 def _settings() -> Settings:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", dest="socket_path", type=Path, required=True)
@@ -493,12 +561,22 @@ def _settings() -> Settings:
     parser.add_argument("--codex-home", type=Path, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--test-case", required=True)
+    parser.add_argument("--test-script", default="")
+    parser.add_argument("--test-arg", dest="test_args", action="append", default=[])
+    parser.add_argument("--test-protect", action="append", default=[])
+    parser.add_argument("--test-seconds", type=int, default=45)
+    parser.add_argument("--image-test-env", action="append", default=[])
+    parser.add_argument("--image-test-setup", action="store_true")
+    parser.add_argument("--server-test-files-only", action="store_true")
     parser.add_argument("--require-failing-baseline", action="store_true", help="Require exit 1 before editing for a deterministic canary.")
     parser.add_argument("--port-min", type=int, default=40000)
     parser.add_argument("--port-max", type=int, default=60000)
     parser.add_argument("--advertised-endpoint-host", default="localhost", help="Expected discovery host (localhost or exact IPv4 address). The broker connects only to 127.0.0.1.")
     parser.add_argument("--job-seconds", type=int, default=600)
-    settings = Settings(**vars(parser.parse_args()))
+    options = vars(parser.parse_args())
+    for key in ("test_args", "test_protect", "image_test_env"):
+        options[key] = tuple(options[key])
+    settings = Settings(**options)
     if not all(path.is_absolute() for path in (settings.socket_path, settings.state, settings.key_file, settings.codex, settings.codex_home)):
         parser.error("Operator paths must be absolute")
     api = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", settings.api)
@@ -510,8 +588,10 @@ def _settings() -> Settings:
         parser.error("Use a digest-pinned image and exact fixture commit")
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", settings.repository) or settings.issue < 1 or not re.fullmatch(r"[a-zA-Z0-9_.-]+", settings.model):
         parser.error("Invalid fixture repository, Issue or model")
-    if not valid_path(settings.test_case) or settings.test_case.startswith("-"):
-        parser.error("The test case must be a safe relative file path")
+    try:
+        _validate_test_profile(settings)
+    except ValueError as exc:
+        parser.error(str(exc))
     return settings
 
 

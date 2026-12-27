@@ -6558,6 +6558,11 @@ validated import, or failure. A completion here records the execution
 handoff. Publication still belongs to the existing completion stages. The
 trace carries no broker socket, raw job response, or credential.
 
+A fresh difficult Issue explicitly targeted by a development worker with
+both matching selectors emits the same OpenSandbox route and handoff events.
+Other difficult targets continue to emit the high-score Cloud route. The
+routing cases are exercised in `tests/test_high_score_cloud_backend.py`.
+
 The operator broker logs the lease, verified revision, workload UID, passing
 acceptance test, whether a failing baseline was required, and authenticated
 deletion evidence. The log correlates via the

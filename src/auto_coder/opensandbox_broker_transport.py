@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, BinaryIO, Callable
 
 import httpx
 
@@ -177,16 +177,19 @@ class Execd:
         except TimeoutError as exc:
             raise BrokerError("Execd did not become ready before its deadline") from exc
 
-    async def upload_source(self, path: str, pack: bytes) -> None:
-        files: list[tuple[str, tuple[str, str | bytes, str]]] = [("metadata", ("metadata.json", json.dumps({"path": path}), "application/json")), ("file", ("source.pack", pack, "application/octet-stream"))]
+    async def upload_source(self, path: str, pack: BinaryIO) -> None:
+        files: list[tuple[str, tuple[str, str | BinaryIO, str]]] = [("metadata", ("metadata.json", json.dumps({"path": path}), "application/json")), ("file", (path.rsplit("/", 1)[-1], pack, "application/octet-stream"))]
         url = self.url + f"/v1/filesystem/{JOB_UID}/{JOB_UID}/files/upload"
         async with self.client.stream("POST", url, headers=self.headers, files=files) as response:
             if response.status_code != 200:
                 raise BrokerError("Execd did not accept the pinned source pack")
 
-    async def command(self, argv: list[str], *, cwd: str = "/", uid: int = JOB_UID, limit: int = 16 * 1024) -> str:
-        receipt = await self._command(argv, cwd=cwd, uid=uid, background=False, limit=limit)
+    async def command(self, argv: list[str], *, cwd: str = "/", uid: int = JOB_UID, limit: int = 16 * 1024, seconds: int = 60) -> str:
+        receipt = await self._command(argv, cwd=cwd, uid=uid, background=False, limit=limit, seconds=seconds)
         return receipt.output
+
+    async def snapshot(self, argv: list[str], consume: Callable[[str], None], *, uid: int) -> None:
+        await self._command(argv, cwd="/", uid=uid, background=False, limit=128 * 1024, consume=consume)
 
     async def start_background(self, argv: list[str], *, cwd: str) -> str | None:
         receipt = await self._command(argv, cwd=cwd, uid=JOB_UID, background=True, limit=16 * 1024)
@@ -218,18 +221,18 @@ class Execd:
             return f"Execd reports the launcher exited with status {exit_code}"
         return "Execd reports the launcher exited without a usable exit status"
 
-    async def _command(self, argv: list[str], *, cwd: str, uid: int, background: bool, limit: int) -> _CommandReceipt:
-        payload = {"argv": argv, "cwd": cwd, "uid": uid, "gid": uid, "background": background, "timeout": 890_000 if background else 60_000}
+    async def _command(self, argv: list[str], *, cwd: str, uid: int, background: bool, limit: int, consume: Callable[[str], None] | None = None, seconds: int = 60) -> _CommandReceipt:
+        payload = {"argv": argv, "cwd": cwd, "uid": uid, "gid": uid, "background": background, "timeout": 890_000 if background else seconds * 1000}
         output: list[str] = []
         command_id: str | None = None
-        async with self.client.stream("POST", self.url + "/command", headers=self.headers, json=payload, timeout=65) as response:
+        async with self.client.stream("POST", self.url + "/command", headers=self.headers, json=payload, timeout=seconds + 5) as response:
             if response.status_code != 200 or not response.headers.get("content-type", "").startswith("text/event-stream"):
                 raise BrokerError("Execd command stream was refused")
             pending = bytearray()
             received = 0
-            async for chunk in response.aiter_bytes():
+            async for chunk in response.aiter_bytes(chunk_size=16384 if consume is not None else None):
                 received += len(chunk)
-                if received > limit:
+                if (consume is None and received > limit) or len(pending) + len(chunk) > limit:
                     raise BrokerError("Execd command output exceeded its limit")
                 pending.extend(chunk)
                 while (newline := pending.find(b"\n")) != -1:
@@ -256,7 +259,10 @@ class Execd:
                         stdout = event.get("text")
                         if not isinstance(stdout, str):
                             raise BrokerError("Execd returned invalid command output")
-                        output.append(stdout)
+                        if consume is None:
+                            output.append(stdout)
+                        else:
+                            consume(stdout)
                     if kind == "execution_complete":
                         exit_code = event.get("exit_code")
                         if (type(exit_code) is int and exit_code == 0) or (background and "exit_code" not in event):

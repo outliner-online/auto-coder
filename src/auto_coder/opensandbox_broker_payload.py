@@ -12,13 +12,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-SOURCE_PACK_LIMIT = 64 * 1024 * 1024
-TREE_BYTES_LIMIT = 256 * 1024 * 1024
-TREE_ENTRIES_LIMIT = 20_000
-METADATA_LIMIT = 12 * 1024 * 1024
-CHANGE_BYTES_LIMIT = 5 * 1024 * 1024
-CHANGE_COUNT_LIMIT = 512
 REGULAR_MODES = {"100644", "100755"}
 TREE_LEAF_MODES = REGULAR_MODES | {"120000", "160000"}
 GIT_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
@@ -59,7 +54,7 @@ def _git(workspace: Path, *arguments: str) -> str:
     return _git_bytes(workspace, *arguments).decode().strip()
 
 
-def _bounded_git(workspace: Path, *arguments: str) -> bytes:
+def _git_records(workspace: Path, separator: bytes, *arguments: str):
     deadline = time.monotonic() + 30
     output = bytearray()
     with subprocess.Popen(["/usr/bin/git", *arguments], cwd=workspace, stdout=subprocess.PIPE, env=GIT_ENV) as git:
@@ -73,51 +68,48 @@ def _bounded_git(workspace: Path, *arguments: str) -> bytes:
                 if not chunk:
                     break
                 output.extend(chunk)
-                if len(output) > METADATA_LIMIT:
-                    raise RuntimeError("Pinned Git object enumeration exceeded its byte budget")
+                while (end := output.find(separator)) >= 0:
+                    if end > 8192:
+                        raise RuntimeError("Pinned Git record is too long")
+                    yield bytes(output[:end])
+                    del output[: end + 1]
+                if len(output) > 8192:
+                    raise RuntimeError("Pinned Git record is too long")
+            if output:
+                raise RuntimeError("Truncated Git object record")
             if git.wait(timeout=max(0, deadline - time.monotonic())):
                 raise RuntimeError("Could not enumerate the bounded Git tree")
         finally:
             if git.poll() is None:
                 git.kill()
-    return bytes(output)
 
 
 def tree_entries(workspace: Path, commit: str) -> dict[str, tuple[str, str]]:
     """Read exact Git leaf and tree entries, with blob sizes before expansion."""
-    total = 0
     entries: dict[str, tuple[str, str]] = {}
-    output = _bounded_git(workspace, "ls-tree", "-r", "-t", "-l", "-z", commit)
-    records = output.split(b"\0")
-    if records[-1] or len(records) > TREE_ENTRIES_LIMIT + 1:
-        raise RuntimeError("Git tree exceeds the entry budget")
-    for record in records[:-1]:
+    for record in _git_records(workspace, b"\0", "ls-tree", "-r", "-t", "-l", "-z", commit):
         header, name = record.decode().split("\t", 1)
-        mode, kind, oid, size = header.split()
+        mode, _, oid, _ = header.split()
         if not valid_path(name) or mode not in TREE_LEAF_MODES | {"040000"} or not re.fullmatch(r"[0-9a-f]{40}", oid):
             raise RuntimeError("Unsupported path or object in the pinned Git tree")
-        if kind == "blob":
-            total += int(size)
         entries[name] = (mode, oid)
-    if total > TREE_BYTES_LIMIT:
-        raise RuntimeError("Git tree exceeds the expanded byte budget")
     return entries
 
 
-def _prepare(root: Path, commit: str, disposable: frozenset[str]) -> None:
+def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool = False) -> None:
     workspace = root / "checkout"
     pack = root / "source.pack"
     workspace.mkdir()
     _git(workspace, "init", "--quiet", "--object-format=sha1")
     (workspace / ".git/shallow").write_text(commit + "\n", encoding="ascii")
     with pack.open("rb") as source:
-        _git_bytes(workspace, "index-pack", "--strict", f"--max-input-size={SOURCE_PACK_LIMIT}", "--stdin", stdin=source)
+        _git_bytes(workspace, "index-pack", "--strict", "--stdin", stdin=source)
     pack.unlink()
     if _git(workspace, "cat-file", "-t", commit) != "commit":
         raise RuntimeError("Source pack omitted the pinned Git commit")
     entries = tree_entries(workspace, commit)
     expected = {commit, _git(workspace, "rev-parse", f"{commit}^{{tree}}")} | {oid for mode, oid in entries.values() if mode != "160000"}
-    present = set(_bounded_git(workspace, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").decode("ascii").splitlines())
+    present = {record.decode("ascii") for record in _git_records(workspace, b"\n", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)")}
     if present != expected:
         raise RuntimeError("Source pack object inventory differs from the pinned commit and tree")
     _git(workspace, "fsck", "--strict", "--no-reflogs", commit)
@@ -130,7 +122,10 @@ def _prepare(root: Path, commit: str, disposable: frozenset[str]) -> None:
     snapshot = _snapshot(workspace, commit, disposable, retained, gitlinks)
     if {name: entry[0] for name, entry in snapshot.items()} != tracked:
         raise RuntimeError("Materialized checkout does not match the pinned Git tree")
-    _emit(snapshot)
+    if wire:
+        _emit_snapshot(snapshot)
+    else:
+        _emit(snapshot)
 
 
 def _stop_workload(uid: int) -> None:
@@ -194,8 +189,6 @@ def _snapshot(workspace: Path, commit: str, disposable: frozenset[str], retained
     _verify_head(workspace, commit)
     entries: dict[str, tuple[str, int, str]] = {}
     retained_parents = {str(parent) for name in retained for parent in Path(name).parents}
-    size = 0
-    visited = 0
     for directory, subdirs, files in os.walk(workspace, followlinks=False, onerror=_raise_walk_error):
         for name in subdirs + files:
             path = Path(directory) / name
@@ -207,9 +200,8 @@ def _snapshot(workspace: Path, commit: str, disposable: frozenset[str], retained
                 if name in subdirs:
                     subdirs.remove(name)
                 continue
-            visited += 1
-            if visited > TREE_ENTRIES_LIMIT or not valid_path(relative):
-                raise RuntimeError("Checkout contains an unsafe path or exceeds its entry budget")
+            if not valid_path(relative):
+                raise RuntimeError("Checkout contains an unsafe path")
             info = path.lstat()
             if relative in gitlinks:
                 if not stat.S_ISDIR(info.st_mode) or any(path.iterdir()):
@@ -224,9 +216,6 @@ def _snapshot(workspace: Path, commit: str, disposable: frozenset[str], retained
             elif stat.S_ISREG(info.st_mode):
                 stream, opened = _regular_file(path)
                 with stream:
-                    size += opened.st_size
-                    if size > TREE_BYTES_LIMIT:
-                        raise RuntimeError("Checkout exceeds its scan byte budget")
                     digest = hashlib.sha256()
                     remaining = opened.st_size
                     while remaining:
@@ -243,40 +232,126 @@ def _snapshot(workspace: Path, commit: str, disposable: frozenset[str], retained
     return entries
 
 
-def _read_changes(workspace: Path, commit: str, names: list[str]) -> dict[str, str]:
+def _read_slice(workspace: Path, commit: str, name: str, offset: int, length: int) -> str:
     _verify_head(workspace, commit)
-    if not 0 < len(names) <= CHANGE_COUNT_LIMIT or len(set(names)) != len(names):
+    if not valid_path(name) or offset < 0 or not 0 < length <= 256 * 1024:
         raise RuntimeError("Invalid sparse read selection")
-    contents: dict[str, str] = {}
-    size = 0
-    for name in names:
-        if not valid_path(name):
-            raise RuntimeError("Unsafe sparse read path")
-        relative = Path(name)
-        if any(not stat.S_ISDIR((workspace / parent).lstat().st_mode) for parent in reversed(relative.parents)):
-            raise RuntimeError("Sparse read crosses an unsafe parent")
-        stream, info = _regular_file(workspace / relative)
-        with stream:
-            size += info.st_size
-            if size > CHANGE_BYTES_LIMIT:
-                raise RuntimeError("Sparse contents exceed the result byte budget")
-            body = stream.read(info.st_size + 1)
-            if len(body) != info.st_size:
-                raise RuntimeError("Sparse result changed during read")
-        contents[name] = base64.b64encode(body).decode("ascii")
-    return contents
+    relative = Path(name)
+    if any(not stat.S_ISDIR((workspace / parent).lstat().st_mode) for parent in reversed(relative.parents)):
+        raise RuntimeError("Sparse read crosses an unsafe parent")
+    stream, info = _regular_file(workspace / relative)
+    with stream:
+        if offset + length > info.st_size:
+            raise RuntimeError("Sparse read exceeds file size")
+        stream.seek(offset)
+        body = stream.read(length)
+    if len(body) != length:
+        raise RuntimeError("Sparse result changed during read")
+    return base64.b64encode(body).decode("ascii")
 
 
 def _emit(value: object) -> None:
     encoded = json.dumps(value, separators=(",", ":"), sort_keys=True)
-    if len(encoded) > METADATA_LIMIT:
-        raise RuntimeError("Snapshot metadata or sparse output exceeds its wire budget")
     for offset in range(0, len(encoded), 16 * 1024):
         print(encoded[offset : offset + 16 * 1024], flush=True)
 
 
+def _emit_snapshot(entries):
+    for name in sorted(entries):
+        print(json.dumps([name, entries[name]], separators=(",", ":")), flush=True)
+    print("null", flush=True)
+
+
+def _load_policy(path: Path, expected: str):
+    digest = hashlib.sha256()
+    records: list[set[str]] = [set(), set(), set()]
+    stream, _ = _regular_file(path)
+    with stream:
+        while line := stream.readline(32769):
+            if len(line) > 32768 or not line.endswith(b"\n"):
+                raise RuntimeError("Invalid scan policy framing")
+            digest.update(line)
+            index, name = json.loads(line)
+            if type(index) is not int or not 0 <= index < 3 or not isinstance(name, str) or not valid_path(name) or name in records[index]:
+                raise RuntimeError("Invalid scan policy record")
+            records[index].add(name)
+    if digest.hexdigest() != expected:
+        raise RuntimeError("Scan policy digest mismatch")
+    return records
+
+
 def _raise_walk_error(error: OSError) -> None:
     raise error
+
+
+def valid_test_env_name(name: str) -> bool:
+    reserved_prefixes = (
+        "AUTO_CODER_",
+        "CODEX_",
+        "GIT_",
+        "GH_",
+        "GITHUB_",
+        "NODE_",
+        "NPM_",
+        "PYTHON",
+        "LD_",
+        "DYLD_",
+        "BASH_",
+        "DOCKER_",
+        "EXECD_",
+        "AWS_",
+        "GOOGLE_",
+        "OPENAI_",
+        "AZURE_",
+        "KUBECONFIG",
+        "XDG_",
+        "SSH_",
+        "HTTP_",
+        "HTTPS_",
+        "SSL_",
+        "SERVER_TEST_",
+        "PERL",
+        "RUBY",
+        "JAVA",
+        "JDK_",
+        "VIRTUAL_ENV",
+        "BUNDLE_",
+        "GEM_",
+        "ZDOTDIR",
+        "GCONV_",
+        "LOCPATH",
+        "GLIBC_",
+        "MALLOC_",
+    )
+    reserved_names = {"PATH", "HOME", "TMP", "TMPDIR", "SHELL", "ENV", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "NODE", "NODE_PATH", "ALL_PROXY", "NO_PROXY"}
+    return bool(re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", name)) and name not in reserved_names and not name.startswith(reserved_prefixes) and not re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE|CREDENTIAL|CONFIG|COOKIE|COMMAND|PROXY", name)
+
+
+def _require_image_owned(path: Path) -> None:
+    if path.resolve(strict=True) != path or any(item.stat().st_uid != 0 or item.stat().st_mode & 0o022 for item in (path, *path.parents)):
+        raise RuntimeError("Test profile files must be image-owned")
+
+
+def _test_environment(path: Path, names: list[str]) -> dict[str, str]:
+    if not names:
+        return {}
+    _require_image_owned(path)
+    stream, _ = _regular_file(path)
+    with stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise RuntimeError("Image test environment exceeds its file budget")
+    pairs = json.loads(raw, object_pairs_hook=list)
+    if not raw.lstrip().startswith(b"{") or not isinstance(pairs, list) or len(pairs) != len(names):
+        raise RuntimeError("Invalid image test environment")
+    result: dict[str, str] = {}
+    for name, value in pairs:
+        if name not in names or name in result or not valid_test_env_name(name) or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:/@+-]{1,256}", value):
+            raise RuntimeError("Invalid image test environment entry")
+        if name.endswith("_KEY") and not value.startswith(("synthetic-", "dummy-")):
+            raise RuntimeError("Test keys must be synthetic placeholders")
+        result[name] = value
+    return result
 
 
 def main() -> None:
@@ -298,7 +373,7 @@ def main() -> None:
         home.mkdir(mode=0o700)
         (home / ".codex").mkdir(mode=0o700)
     elif mode == "prepare":
-        _prepare(root, commit, frozenset(json.loads(argument)))
+        _prepare(root, commit, frozenset(json.loads(argument)), wire=True)
     elif mode == "test":
         workspace = root / "checkout"
         script = workspace / "scripts/test.sh"
@@ -314,11 +389,32 @@ def main() -> None:
             env={"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "TMPDIR": str(root / "tmp")},
         )
         print(test.returncode)
+    elif mode in {"profile-test", "image-test-setup"}:
+        workspace = root / "checkout"
+        _verify_head(workspace, commit)
+        environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(root / "home"), "TMPDIR": str(root / "tmp")}
+        if mode == "image-test-setup":
+            helper = Path("/opt/auto-coder/prepare-tests")
+            _require_image_owned(helper)
+            argv = [str(helper)]
+            timeout = 45
+        else:
+            script, cases, timeout, files_only, env_names = json.loads(argument)
+            environment["NODE_ENV"] = "test"
+            environment.update(_test_environment(Path("/opt/auto-coder/test-env.json"), env_names))
+            if files_only:
+                environment["SERVER_TEST_FILES_ONLY"] = "1"
+            argv = ["/bin/bash", str(workspace / script), *(str(workspace / name) for name in cases)]
+        with TemporaryDirectory(dir=root) as private:
+            environment.update(HOME=private, TMPDIR=private, npm_config_offline="true")
+            result = subprocess.run(argv, cwd=workspace, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, env=environment, check=mode == "image-test-setup")
+        if mode == "profile-test":
+            print(result.returncode)
     elif mode == "collect":
-        disposable, retained, gitlinks = json.loads(argument)
-        _emit(_snapshot(root / "checkout", commit, frozenset(disposable), set(retained), set(gitlinks)))
+        disposable, retained, gitlinks = _load_policy(root / "scan-policy", argument)
+        _emit_snapshot(_snapshot(root / "checkout", commit, frozenset(disposable), set(retained), set(gitlinks)))
     elif mode == "read-changes":
-        _emit(_read_changes(root / "checkout", commit, json.loads(argument)))
+        _emit(_read_slice(root / "checkout", commit, *json.loads(argument)))
 
 
 if __name__ == "__main__":

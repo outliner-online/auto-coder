@@ -128,16 +128,17 @@ class IssueJobWorkspaceProducer:
                 if relative not in tracked and any(part in DISPOSABLE_DIRECTORY_NAMES for part in Path(relative).parts) and not disposable_maintained:
                     continue
                 if path.is_symlink():
-                    contents = os.fsencode(os.readlink(path))
+                    checksum = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
                     mode = stat.S_IMODE(path.lstat().st_mode)
                     symlink = True
                 else:
                     if not path.is_file():
                         raise IssueJobWorkspaceError(f"unsupported source file type: {relative}")
-                    contents = path.read_bytes()
+                    with path.open("rb") as contents:
+                        checksum = hashlib.file_digest(contents, "sha256").hexdigest()
                     mode = stat.S_IMODE(path.stat().st_mode)
                     symlink = False
-                files[relative] = _FileIdentity(hashlib.sha256(contents).hexdigest(), mode, symlink)
+                files[relative] = _FileIdentity(checksum, mode, symlink)
         return files
 
     def _prepare(self, claim: LocalJobClaim, source: IssueJobSource) -> tuple[Path, str, str]:

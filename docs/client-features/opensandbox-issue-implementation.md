@@ -1,18 +1,21 @@
 # Development OpenSandbox Issue implementation
 
-A development worker can select one exact ordinary Issue for the
+A development worker can select one exact Issue for the
 `codex-opensandbox` route. The worker retains the normal adopted specification,
 repository and destination checks, implementation slot, dispatch claim, private
 Git workspace and publication finalizer. The dispatch claim pins the provider
-across a worker restart. The built-in Codex backend, difficult and operator
-routes, review, and Cloud continuation keep their current selection rules.
+across a worker restart. A fresh difficult Issue additionally requires an
+explicit single-Issue target and the same exact value in both selectors.
+Default difficult selection, Retry, operator dispatch, review, and Cloud
+continuation keep their current selection rules.
 
 Set these variables on a dedicated Linux development worker with no
 `AUTO_CODER_CHANNEL` value set in its environment.
 
 | Variable | Value |
 | --- | --- |
-| `AUTO_CODER_OPENSANDBOX_ISSUE` | Exact canonical `owner/repo#number` for one fresh ordinary implementation |
+| `AUTO_CODER_OPENSANDBOX_ISSUE` | Exact canonical `owner/repo#number` for one fresh implementation |
+| `AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE` | Matching exact Issue for a fresh explicit difficult target on a development worker |
 | `AUTO_CODER_OPENSANDBOX_SOCKET` | Absolute pathname of the operator-owned Unix socket |
 | `AUTO_CODER_OPENSANDBOX_BROKER_UID` | Numeric Linux UID of the trusted broker |
 | `AUTO_CODER_OPENSANDBOX_IMAGE` | Operator-verified workload image reference with an immutable `@sha256:…` digest |
@@ -24,25 +27,24 @@ OpenSandbox service, and broker-owned Codex authentication. The socket is
 private to the configured worker and broker principals, who verify kernel
 peer credentials before exchanging the fixture request.
 
-## Broker protocol v2
+## Broker protocol v3
 
-There is one request and at most one response per Unix stream connection. Each
-frame is an unsigned four-byte big-endian byte count followed by a UTF-8 JSON
-object. Deploy the worker and broker from the same candidate revision. The
-request frame is limited to 86 MiB. The worker does not retry after disconnect, timeout, or ambiguous
-delivery. The broker must accept at most one execution per
-`(job_id, execution_incarnation)` and enforce the lease independently of the
-client connection.
+There is one request and at most one response per Linux Unix stream
+connection. Control and file headers use a four-byte big-endian byte count
+followed by UTF-8 JSON. Deploy the worker and broker from the same revision.
+The broker authenticates the worker UID and accepts at most one execution per
+`(job_id, execution_incarnation)`. It enforces the lease independently of the
+client connection. The worker does not retry ambiguous delivery.
 
-- The request carries `protocol` (integer 2), `job_id`,
+- The request header carries `protocol` (integer 3), `job_id`,
   `execution_incarnation`, `repository`, `issue_number`, `source_commit`,
-  `work_branch`, `image`, `lease_seconds` (900), `prompt` (up to 256 KiB), and
-  `source_pack`. The worker uses objects from its fresh workspace fetch and
-  packs only the pinned commit, the exact trees it references, and their
-  blobs, up to 64 MiB before encoding. The pack contains no ancestor commits.
-  The source is limited to 20,000 Git tree entries and 256 MiB of expanded
-  blobs. No remote URL, workspace path, Git configuration, untracked files,
-  or ambient credentials are sent as transfer fields.
+  `work_branch`, `image`, `lease_seconds` (900), `prompt` (up to 256 KiB) and
+  `source_size` (positive integer). Exactly that many raw pack bytes follow.
+  The worker packs only the admitted commit and its exact trees and blobs from
+  its fresh workspace fetch. It stages the pack on private disk, sends it in
+  chunks, and the broker stages and uploads it as a scoped multipart file.
+  No ancestor commits, remote URL, workspace path, Git configuration,
+  untracked files, or ambient credentials are transferred.
 - The broker verifies the image against its own allowlist and resolves the
   authenticated OpenSandbox lifecycle call to that digest. It creates a fresh,
   unprivileged sibling with a non-root UID, a clean job-private `/tmp`, no host
@@ -73,26 +75,43 @@ client connection.
   `status: "completed"`, integer Linux `uid` greater than zero,
   `cleanup_confirmed: true` and `turn_completed: true`. The broker requires
   completion of the admitted Codex turn, a nonempty verified file delta and
-  the operator-selected acceptance test to pass. The worker allows up to
-  8 MiB for the response and up to 30 seconds beyond the lease for cleanup
-  readback.
-- `changes` contains between 1 and 512 entries with at most 5 MiB of changed
-  file contents in total. The broker compares bounded path, Git mode, size
-  and digest metadata before retrieving only changed regular files. It checks
-  their size and digest against the quiesced checkout. A regular-file addition or
-  replacement is `{"path":"relative/file","data":"<base64>","executable":false}`.
-  A deletion is `{"path":"relative/file","delete":true}`. The worker validates
-  the whole file list before copying bytes to its private workspace. It checks
-  for path traversal, Git metadata, symlinks, special files, duplicate or
-  conflicting paths, malformed data and no-op edits. Ignored and disposable
-  additions cannot enter a successful manifest. The first slice handles
-  regular-file edits only. A rejected import can leave files in the private
-  diagnostic workspace, which has no completed result for publication.
+  the operator-selected acceptance test to pass. Socket I/O is bounded by
+  the worker lease plus a 30-second allowance. The broker bounds upload
+  intake, execution, authenticated cleanup, and result delivery.
+- The broker compares path, Git mode, size and digest metadata and retrieves
+  only changed regular files in slices of at most 256 KiB. It verifies each
+  file's length and SHA-256 against the quiesced checkout and stages the
+  stream privately. Only a confirmed cleanup permits transmission.
+- A completed response header is followed by file records. A regular-file
+  record carries `path`, `size`, `digest` (SHA-256) and `executable`, then
+  exactly `size` raw bytes. A deletion carries `path` and `delete: true`.
+  A zero-length header followed by EOF terminates the stream. The worker
+  stages and checks bytes incrementally before importing the complete stream.
+  Empty, duplicate, conflicting or truncated streams, invalid digests,
+  unsafe paths and no-op edits fail. Ignored and disposable additions cannot
+  enter a successful manifest. A rejected import can leave files in the
+  private diagnostic workspace without a completed result for publication.
 - The result enters the existing filesystem-derived manifest, source,
   incarnation, ownership and publication checks. Raw job diagnostics and prose
   do not enter publication. A generic controller summary accompanies the
   validated changes. A missing broker, failed job, missing cleanup receipt or
   invalid or empty result never starts a second provider.
+
+## Remaining capacity boundaries
+
+The protocol has no aggregate source-pack, expanded-content, or changed-file
+payload limit. Private staging needs disk on the worker and broker, and the
+sibling needs storage for its pack and checkout. The configured lease and
+command deadlines still apply. Git inventory and sibling snapshots use
+incremental, bounded records. Only the path and identity indexes are held
+in memory for exact comparison. The broker sends the scan policy as a
+private scoped upload and supplies its digest to the collector. The remote
+executor's separate 64 MiB per-direction relay budget still applies to model
+tool traffic. Artifact bytes use the authenticated Execd data plane and worker
+socket instead. OpenSandbox/Execd and any deployed HTTP proxy can impose
+multipart request limits and timeouts. The ordinary publication path still
+uses the existing Git remote's push and per-file policies. This change does
+not alter those service limits.
 
 ## Verification
 

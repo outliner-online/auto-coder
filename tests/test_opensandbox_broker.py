@@ -6,17 +6,22 @@ import hashlib
 import json
 import os
 import re
+import struct
+import subprocess
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryFile
 
 import httpx
 import pytest
 
-from auto_coder.opensandbox_broker import Broker, FixtureRequest, LeaseJournal, Settings, _changes, _decode_snapshot, _read_changes
+from auto_coder.opensandbox_broker import Broker, FixtureRequest, LeaseJournal, Settings, SnapshotRecords, _changes, _file_identity, _read_changes, _validate_snapshot
 from auto_coder.opensandbox_broker_payload import _emit
-from auto_coder.opensandbox_broker_payload import _read_changes as read_payload
+from auto_coder.opensandbox_broker_payload import _read_slice as read_payload
 from auto_coder.opensandbox_broker_payload import _snapshot
 from auto_coder.opensandbox_broker_transport import BrokerError, CodexTurn, Execd, SandboxAPI, require_executor_auth
 
@@ -27,12 +32,22 @@ GATEWAY = "172.27.0.1"
 EXECD_WIRE = b'{"type":"init"}\n\n{"type":"ping"}\n\n{"type":"stdout","text":"1000\\n"}\n\n{"type":"execution_complete","exit_code":0}\n\n'
 
 
+def _decode_snapshot(text):
+    return _validate_snapshot({name: _file_identity(name, record) for name, record in json.loads("".join(text.splitlines())).items()})
+
+
+def snapshot_wire(entries):
+    return "".join(json.dumps([name, entries[name]]) + "\n" for name in sorted(entries)) + "null\n"
+
+
 def identity(content, mode="100644"):
     return mode, len(content), hashlib.sha256(content).hexdigest()
 
 
-def edit(path, content):
-    return {"path": path, "data": base64.b64encode(content.encode()).decode(), "executable": False}
+def read_record(spool):
+    (length,) = struct.unpack("!I", spool.read(4))
+    header = json.loads(spool.read(length))
+    return header["path"], spool.read(header["size"])
 
 
 @pytest.fixture
@@ -43,7 +58,7 @@ def settings(tmp_path):
 @pytest.fixture
 def frame():
     return {
-        "protocol": 2,
+        "protocol": 3,
         "job_id": "c" * 64,
         "execution_incarnation": "11111111-1111-4111-8111-111111111111",
         "work_branch": "issue-51-attempt-0",
@@ -53,13 +68,13 @@ def frame():
         "image": IMAGE,
         "lease_seconds": 900,
         "prompt": "Implement the fixture contract",
-        "source_pack": "Zml4dHVyZQ==",
+        "source_size": 7,
     }
 
 
 @pytest.mark.parametrize("field,value", [("image", "fixture:latest"), ("issue_number", 52), ("repository", "actual/repo"), ("source_commit", "0" * 40), ("work_branch", "main"), ("lease_seconds", 901)])
 def test_request_must_match_operator_pins(settings, frame, field, value):
-    assert FixtureRequest.parse(frame, settings).pack == b"fixture"
+    assert FixtureRequest.parse(frame, settings).source_size == 7
     with pytest.raises(BrokerError):
         FixtureRequest.parse({**frame, field: value}, settings)
 
@@ -223,10 +238,10 @@ def test_execd_sends_metadata_as_the_first_scoped_multipart_file(status):
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
             execd = Execd(http, "127.0.0.1:43220/proxy/44772", "job-token")
             if status == 200:
-                await execd.upload_source(path, bundle)
+                await execd.upload_source(path, BytesIO(bundle))
             else:
                 with pytest.raises(BrokerError, match="did not accept the pinned source pack"):
-                    await execd.upload_source(path, bundle)
+                    await execd.upload_source(path, BytesIO(bundle))
 
     asyncio.run(run())
     assert calls == ["/proxy/44772/v1/filesystem/1000/1000/files/upload"]
@@ -309,8 +324,9 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
             journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
             broker = Broker(settings, http, SandboxAPI(http, ORIGIN, "fixture-control", 40000, 60000), journal)
-            result = await broker._run(FixtureRequest.parse(frame, settings))
-            assert result["status"] == "failed" and result["changes"] == []
+            spool = BytesIO()
+            result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"))
+            assert result["status"] == "failed" and not spool.getvalue()
             assert result["cleanup_confirmed"] == (delete_status == 204)
             if delete_status == 503:
                 assert journal.active().sandbox_id == "sandbox-1"
@@ -394,8 +410,8 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         if "X-EXECD-ACCESS-TOKEN" not in request.headers:
             return httpx.Response(401)
         if path.endswith("/files/upload"):
-            assert b"fixture" in request.content
-            operations.append("pack")
+            assert b"fixture" in request.content or b'filename="scan-policy"' in request.content
+            operations.append("policy" if b'filename="scan-policy"' in request.content else "pack")
             return httpx.Response(200)
         payload = json.loads(request.content)
         argv = payload["argv"]
@@ -413,12 +429,12 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         operations.append(mode)
         assert payload["uid"] == (0 if mode in {"collect", "read-changes"} else 1000)
         if mode == "prepare":
-            return sse(json.dumps(source))
+            return sse(snapshot_wire(source))
         if mode == "collect":
-            return sse(json.dumps(changed if "model" in operations else source))
+            return sse(snapshot_wire(changed if "model" in operations else source))
         if mode == "read-changes":
-            assert json.loads(argv[-1]) == ["source.py"]
-            return sse(json.dumps({"source.py": edit("source.py", "after")["data"]}))
+            assert json.loads(argv[-1]) == ["source.py", 0, 5]
+            return sse(json.dumps(base64.b64encode(b"after").decode()))
         if mode == "test":
             return sse("0" if "model" in operations else "1")
         return sse()
@@ -443,19 +459,22 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
             journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
             broker = Broker(settings, http, SandboxAPI(http, ORIGIN, "fixture-control", 43220, 43320, advertised_host=GATEWAY), journal)
-            result = await broker._run(FixtureRequest.parse(frame, settings))
+            spool = BytesIO()
+            result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"))
             assert operations[:4] == ["execd-warming", "execd-starting", "execd-authenticated", "execd-denied"]
             baseline = ["test", "collect"] if require_failing_baseline else []
-            startup = ["init", "pack", "prepare", *baseline, "executor-home", "executor", "executor-close"]
+            startup = ["init", "pack", "prepare", "policy", *baseline, "executor-home", "executor", "executor-close"]
             assert operations[4 : 4 + len(startup)] == startup
             downstream = operations[4 + len(startup) :]
             assert (result["cleanup_confirmed"], result["source_commit"]) == (True, SHA)
             if executor_exits:
-                assert (result["status"], result["changes"], result["uid"]) == ("failed", [], None)
+                assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
                 assert downstream == ["executor-status", "delete", "readback"]
                 assert result["turn_completed"] is False
             else:
-                assert (result["status"], result["changes"], result["uid"]) == ("completed", [edit("source.py", "after")], 1000)
+                assert (result["status"], result["uid"]) == ("completed", 1000)
+                assert read_record(spool) == ("source.py", b"after")
+                assert spool.read() == bytes(4)
                 assert downstream == ["executor-auth", "model", "revocation", "collect", "test", "collect", "read-changes", "delete", "readback"]
                 assert result["turn_completed"] is True
             assert journal.active() is None
@@ -509,7 +528,7 @@ def test_result_protocol_refuses_unsafe_paths(path):
     with pytest.raises(BrokerError):
         _decode_snapshot(json.dumps({path: identity(b"text")}))
     approved = _decode_snapshot(json.dumps({"source.py": identity(b"text")}))
-    with pytest.raises(BrokerError, match="no bounded file changes"):
+    with pytest.raises(BrokerError, match="no file changes"):
         _changes(approved, approved)
 
 
@@ -561,17 +580,19 @@ def test_real_size_scan_transfers_only_the_one_changed_file(tmp_path, capsys):
 
     def answer(request):
         argv = json.loads(request.content)["argv"]
-        assert argv[-4] == "read-changes" and json.loads(argv[-1]) == [name]
-        blob = read_payload(tmp_path, SHA, [name])
-        assert blob == {name: base64.b64encode(b"one genuine change").decode()}
+        assert argv[-4] == "read-changes" and json.loads(argv[-1]) == [name, 0, 18]
+        blob = read_payload(tmp_path, SHA, name, 0, 18)
+        assert blob == base64.b64encode(b"one genuine change").decode()
         records = [{"type": "stdout", "text": json.dumps(blob)}, {"type": "execution_complete", "exit_code": 0}]
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(f"{json.dumps(event)}\n\n" for event in records))
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
             execd = Execd(http, "127.0.0.1:43220/proxy/44772", "job-token")
-            result = await _read_changes(execd, ["fixed", "read-changes", str(tmp_path), SHA], changes)
-            assert result == [edit(name, "one genuine change")]
+            spool = BytesIO()
+            await _read_changes(execd, ["fixed", "read-changes", str(tmp_path), SHA], changes, spool)
+            assert read_record(spool) == (name, b"one genuine change")
+            assert spool.read() == bytes(4)
 
     asyncio.run(run())
 
@@ -589,7 +610,7 @@ def test_snapshot_refuses_changed_symlinks_and_wrong_head(tmp_path):
     with pytest.raises(BrokerError, match="changed a symlink"):
         _changes(before, after)
     with pytest.raises(RuntimeError, match="unsafe parent"):
-        read_payload(tmp_path, SHA, ["link/child"])
+        read_payload(tmp_path, SHA, "link/child", 0, 1)
     os.mkfifo(tmp_path / "unexpected-pipe")
     with pytest.raises(RuntimeError, match="special file"):
         _snapshot(tmp_path, SHA, frozenset(), set(), set())
@@ -602,7 +623,7 @@ def test_broker_refuses_sparse_bytes_that_differ_from_quiesced_metadata():
     changes = _changes({}, _decode_snapshot(json.dumps({"source.py": identity(b"right")})))
 
     def answer(request):
-        data = json.dumps({"source.py": edit("source.py", "wrong")["data"]})
+        data = json.dumps(base64.b64encode(b"wrong").decode())
         stream = json.dumps({"type": "stdout", "text": data}) + '\n\n{"type":"execution_complete","exit_code":0}\n\n'
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream)
 
@@ -610,6 +631,157 @@ def test_broker_refuses_sparse_bytes_that_differ_from_quiesced_metadata():
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
             execd = Execd(http, "127.0.0.1:43220/proxy/44772", "job-token")
             with pytest.raises(BrokerError, match="disagrees with the verified file digest"):
-                await _read_changes(execd, ["fixed", "read-changes", "/tmp/ac-fixture", SHA], changes)
+                await _read_changes(execd, ["fixed", "read-changes", "/tmp/ac-fixture", SHA], changes, BytesIO())
 
     asyncio.run(run())
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+def test_large_sparse_result_crosses_previous_file_and_byte_limits(tmp_path):
+    from auto_coder.opensandbox_issue import _import_changes
+
+    original = tmp_path / "sandbox"
+    original.mkdir()
+    (original / ".git").mkdir()
+    (original / ".git/HEAD").write_text(SHA + "\n")
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    subprocess.run(["git", "init", "--quiet"], cwd=worker, check=True)
+    small = {f"change-{number:04d}.txt": f"line {number}\n".encode() for number in range(520)}
+    contents = {**small, "large.dat": b"a" * (9 * 1024 * 1024 + 17), "another.dat": b"b" * (3 * 1024 * 1024 + 31)}
+    (original / "untouched").write_bytes(b"baseline")
+    before = _snapshot(original, SHA, frozenset(), set(), set())
+    for name, data in contents.items():
+        (original / name).write_bytes(data)
+    after = _snapshot(original, SHA, frozenset(), set(), set())
+    changes = _changes(_decode_snapshot(json.dumps(before)), _decode_snapshot(json.dumps(after)))
+    assert set(changes) == set(contents)
+
+    class Slices:
+        async def command(self, argv, *, uid, limit):
+            assert uid == 0 and limit == 512 * 1024
+            return json.dumps(read_payload(original, SHA, *json.loads(argv[-1])))
+
+    with TemporaryFile(dir=tmp_path) as spool:
+        asyncio.run(_read_changes(Slices(), ["read-changes"], changes, spool))
+
+        def read(size):
+            assert size <= 256 * 1024
+            return spool.read(size)
+
+        def finish():
+            assert spool.read(1) == b""
+
+        _import_changes(worker, read, finish)
+    assert {item.name for item in worker.iterdir()} == {".git", *contents}
+    for name, data in contents.items():
+        assert (worker / name).read_bytes() == data
+
+
+def test_snapshot_stream_exceeds_previous_inventory_envelope():
+    records = SnapshotRecords()
+    transferred = 0
+    for index in range(5000):
+        name = f"{index:05d}/" + "/".join(["a" * 190] * 14)
+        line = json.dumps([name, identity(b"tracked")]) + "\n"
+        transferred += len(line)
+        records.feed(line[:100])
+        records.feed(line[100:])
+    records.feed("null\n")
+    assert transferred > 12 * 1024 * 1024
+    assert len(records.finish()) == 5000
+
+
+@pytest.mark.parametrize("suffix", ["", "null", "null\nnull\n", '["a",["100644",0,"bad"]]\n'])
+def test_snapshot_stream_rejects_incomplete_or_invalid_records(suffix):
+    records = SnapshotRecords()
+    records.feed(json.dumps(["a", identity(b"file")]) + "\n")
+    with pytest.raises(BrokerError):
+        records.feed(suffix)
+        records.finish()
+
+
+def test_scan_policy_exceeds_previous_argv_budget_and_rejects_tampering(tmp_path):
+    from auto_coder.opensandbox_broker_payload import _load_policy
+
+    paths = {f"vendor/tracked-{index:06d}-{'a' * 100}" for index in range(600)}
+    content = b"".join(json.dumps([1, path]).encode() + b"\n" for path in sorted(paths))
+    assert len(content) > 64 * 1024
+    file = tmp_path / "scan-policy"
+    file.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    assert _load_policy(file, digest) == [set(), paths, set()]
+    file.write_bytes(content[:-1])
+    with pytest.raises(RuntimeError, match="framing"):
+        _load_policy(file, digest)
+    file.write_bytes(content.replace(b"vendor/", b"another/"))
+    with pytest.raises(RuntimeError, match="digest mismatch"):
+        _load_policy(file, digest)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"test_args": ("server/case.ts",)},
+        {"test_script": "../outside"},
+        {"test_script": "scripts/server.sh", "test_args": ("--grep",)},
+        {"test_script": "scripts/server.sh", "test_args": ("server/*.ts",)},
+        {"test_script": "scripts/server.sh", "test_seconds": 181},
+        {"test_script": "scripts/server.sh", "test_seconds": 115},
+    ],
+)
+def test_prepared_test_profile_rejects_unscoped_options(settings, options):
+    from auto_coder.opensandbox_broker import _validate_test_profile
+
+    with pytest.raises(ValueError):
+        _validate_test_profile(replace(settings, **options))
+
+
+def test_prepared_test_profile_dispatches_literal_files(tmp_path, monkeypatch, settings):
+    from auto_coder import opensandbox_broker_payload as payload
+    from auto_coder.opensandbox_broker import _validate_test_profile
+
+    script = "scripts/server.sh"
+    cases = ["server/tests/one.ts", "server/tests/two.ts"]
+    _validate_test_profile(replace(settings, test_script=script, test_case=cases[0], test_args=(cases[1],), test_seconds=90, server_test_files_only=True))
+    workspace = tmp_path / "checkout"
+    (workspace / ".git").mkdir(parents=True)
+    (workspace / ".git/HEAD").write_text(SHA + "\n")
+    monkeypatch.setattr(payload, "_verify_mounts", lambda: None)
+    monkeypatch.setattr(payload.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(payload.sys, "argv", ["payload", "profile-test", str(tmp_path), SHA, json.dumps([script, cases, 90, True, []])])
+
+    def run(argv, **options):
+        assert argv == ["/bin/bash", str(workspace / script), *(str(workspace / case) for case in cases)]
+        assert options["cwd"] == workspace and options["timeout"] == 90
+        assert options["env"]["SERVER_TEST_FILES_ONLY"] == "1"
+        assert options["env"]["NODE_ENV"] == "test"
+        assert options["env"]["npm_config_offline"] == "true"
+        assert Path(options["env"]["HOME"]).parent == tmp_path
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(payload.subprocess, "run", run)
+    payload.main()
+
+
+@pytest.mark.parametrize("name", ["GITHUB_TOKEN", "NODE_OPTIONS", "LD_PRELOAD", "PATH", "NODE_ENV", "AWS_REGION", "NPM_CONFIG_USERCONFIG"])
+def test_image_environment_rejects_reserved_names(settings, name):
+    from auto_coder.opensandbox_broker import _validate_test_profile
+
+    with pytest.raises(ValueError):
+        _validate_test_profile(replace(settings, test_script="scripts/server.sh", image_test_env=(name,)))
+
+
+def test_image_environment_only_accepts_exact_synthetic_entries(tmp_path, monkeypatch):
+    from auto_coder import opensandbox_broker_payload as payload
+
+    path = tmp_path / "test-env.json"
+    monkeypatch.setattr(payload, "_require_image_owned", lambda item: None)
+    names = ["OAUTH_ISSUER", "VITE_FIREBASE_API_KEY"]
+    values = {"OAUTH_ISSUER": "http://localhost:2222", "VITE_FIREBASE_API_KEY": "dummy-fixture"}
+    path.write_text(json.dumps(values))
+    assert payload._test_environment(path, names) == values
+    for invalid in ('{"OAUTH_ISSUER":"one","OAUTH_ISSUER":"two"}', json.dumps({**values, "PATH": "/tmp"}), json.dumps({**values, "VITE_FIREBASE_API_KEY": "nonfixture"})):
+        path.write_text(invalid)
+        with pytest.raises(RuntimeError):
+            payload._test_environment(path, names)

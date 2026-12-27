@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64
+import hashlib
 import json
 import os
 import re
@@ -13,20 +13,20 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryFile
-from typing import TYPE_CHECKING
+from tempfile import TemporaryDirectory, TemporaryFile
+from typing import TYPE_CHECKING, BinaryIO, Callable
 
-from .opensandbox_broker_payload import CHANGE_COUNT_LIMIT, GIT_ENV, SOURCE_PACK_LIMIT, _git, tree_entries, valid_path
+from .opensandbox_broker_payload import GIT_ENV, _git, tree_entries, valid_path
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord
 
 OPENSANDBOX_PROVIDER = "codex-opensandbox"
-_PROTOCOL = 2
+_PROTOCOL = 3
 _PROMPT_LIMIT = 256 * 1024
-_REQUEST_LIMIT = 86 * 1024 * 1024
-_RESULT_LIMIT = 8 * 1024 * 1024
+_REQUEST_LIMIT = 6 * _PROMPT_LIMIT + 32 * 1024
+_RESULT_HEADER_LIMIT = 32 * 1024
 _LEASE_SECONDS = 900
 _CLEANUP_SECONDS = 30
 
@@ -41,6 +41,10 @@ def opensandbox_issue_selected(repository: str, number: int) -> bool:
 
 def opensandbox_development_worker() -> bool:
     return "AUTO_CODER_CHANNEL" not in os.environ
+
+
+def opensandbox_difficult_issue_selected(repository: str, number: int) -> bool:
+    return opensandbox_development_worker() and os.environ.get("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE") == f"{repository}#{number}"
 
 
 @dataclass(frozen=True)
@@ -62,7 +66,7 @@ class _Broker:
             raise OpenSandboxIssueError("OpenSandbox requires a digest-pinned job image")
         return cls(path, int(uid), image)
 
-    def execute(self, request: dict[str, object]) -> dict[str, object]:
+    def execute(self, request: dict[str, object], workspace: Path, identity: dict[str, object], pack: BinaryIO) -> None:
         if not hasattr(socket, "SO_PEERCRED"):
             raise OpenSandboxIssueError("OpenSandbox requires Linux Unix-socket peer authentication")
         wire = json.dumps(request, separators=(",", ":")).encode()
@@ -81,15 +85,32 @@ class _Broker:
                 client.sendall(struct.pack("!I", len(wire)))
                 client.settimeout(max(deadline - time.monotonic(), 0))
                 client.sendall(wire)
+                while chunk := pack.read(256 * 1024):
+                    client.settimeout(max(deadline - time.monotonic(), 0))
+                    client.sendall(chunk)
                 (length,) = struct.unpack("!I", _receive(client, 4, deadline))
-                if not 0 < length <= _RESULT_LIMIT:
-                    raise OpenSandboxIssueError("OpenSandbox result exceeds the allowed frame size")
-                result = json.loads(_receive(client, length, deadline).decode("utf-8"))
-        except (OSError, ValueError, RecursionError) as exc:
+                if not 0 < length <= _RESULT_HEADER_LIMIT:
+                    raise OpenSandboxIssueError("OpenSandbox result header exceeds its frame limit")
+                result = json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
+                _validate_result(result, identity)
+
+                def finish() -> None:
+                    client.settimeout(max(deadline - time.monotonic(), 0))
+                    if client.recv(1):
+                        raise OpenSandboxIssueError("OpenSandbox result contains data after its terminal record")
+
+                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
             raise OpenSandboxIssueError("OpenSandbox broker unavailable or returned an unreadable result") from exc
-        if not isinstance(result, dict):
-            raise OpenSandboxIssueError("OpenSandbox returned an invalid result")
-        return result
+
+
+def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for name, value in items:
+        if name in result:
+            raise OpenSandboxIssueError("OpenSandbox returned a JSON object with duplicate fields")
+        result[name] = value
+    return result
 
 
 def _receive(client: socket.socket, length: int, deadline: float) -> bytearray:
@@ -106,7 +127,7 @@ def _receive(client: socket.socket, length: int, deadline: float) -> bytearray:
     return data
 
 
-def _source_pack(job: LocalJobRecord, workspace: Path) -> str:
+def _source_pack(job: LocalJobRecord, workspace: Path, pack: BinaryIO) -> int:
     """Pack the pinned commit and its tree explicitly, without traversing parents."""
     branch = f"refs/heads/{job.work_branch}"
     try:
@@ -117,41 +138,28 @@ def _source_pack(job: LocalJobRecord, workspace: Path) -> str:
         # Gitlinks identify commits in other repositories. Their identifiers
         # are retained in the parent tree, never fetched or packed as objects.
         objects = {job.source_commit, tree} | {oid for mode, oid in entries.values() if mode != "160000"}
-        with TemporaryFile(dir=workspace.parent) as pack:
-            subprocess.run(
-                ["git", "pack-objects", "--stdout", "--window=0", "--no-reuse-delta"],
-                cwd=workspace,
-                input=("\n".join(sorted(objects)) + "\n").encode("ascii"),
-                stdout=pack,
-                stderr=subprocess.DEVNULL,
-                env=GIT_ENV,
-                check=True,
-                timeout=60,
-            )
-            pack.seek(0, os.SEEK_END)
-            if not 0 < pack.tell() <= SOURCE_PACK_LIMIT:
-                raise OpenSandboxIssueError("OpenSandbox pinned source pack is empty or exceeds 64 MiB")
-            pack.seek(0)
-            return base64.b64encode(pack.read()).decode("ascii")
+        subprocess.run(
+            ["git", "pack-objects", "--stdout", "--window=0", "--no-reuse-delta"],
+            cwd=workspace,
+            input=("\n".join(sorted(objects)) + "\n").encode("ascii"),
+            stdout=pack,
+            stderr=subprocess.DEVNULL,
+            env=GIT_ENV,
+            check=True,
+            timeout=60,
+        )
+        size = pack.tell()
+        if not size:
+            raise OpenSandboxIssueError("OpenSandbox pinned source pack is empty")
+        pack.seek(0)
+        return size
     except OpenSandboxIssueError:
         raise
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         raise OpenSandboxIssueError("Could not export the verified OpenSandbox source") from exc
 
 
-@dataclass(frozen=True)
-class _Change:
-    path: Path
-    data: bytes | None = None
-    executable: bool = False
-    new: bool = False
-
-
-def _validate_change(workspace: Path, value: object) -> _Change:
-    if not isinstance(value, dict) or not isinstance(name := value.get("path"), str):
-        raise OpenSandboxIssueError("OpenSandbox returned an invalid file change")
-    # Require canonical relative POSIX paths and protect Git metadata at any depth.
-    parts = name.split("/")
+def _result_path(workspace: Path, name: str) -> Path:
     if not valid_path(name):
         raise OpenSandboxIssueError("OpenSandbox returned an unsafe file path")
     path = workspace / PurePosixPath(name)
@@ -161,44 +169,86 @@ def _validate_change(workspace: Path, value: object) -> _Change:
             raise OpenSandboxIssueError("OpenSandbox result crosses an unsafe parent path")
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise OpenSandboxIssueError("OpenSandbox result targets an unsupported file type")
-    new = not path.exists()
-    if set(value) == {"path", "delete"} and value["delete"] is True and not new:
-        return _Change(path)
-    if set(value) != {"path", "data", "executable"} or not isinstance(value["data"], str) or type(value["executable"]) is not bool:
-        raise OpenSandboxIssueError("OpenSandbox returned an invalid regular-file edit")
-    try:
-        data = base64.b64decode(value["data"], validate=True)
-    except ValueError as exc:
-        raise OpenSandboxIssueError("OpenSandbox returned invalid file data") from exc
-    if new and DISPOSABLE_DIRECTORY_NAMES.intersection(parts):
-        raise OpenSandboxIssueError("OpenSandbox result contains disposable files")
-    executable = value["executable"]
-    if not new:
-        original = path.stat()
-        if original.st_size == len(data) and bool(original.st_mode & stat.S_IXUSR) == executable and path.read_bytes() == data:
-            raise OpenSandboxIssueError("OpenSandbox returned a file edit without changes")
-    return _Change(path, data, executable, new)
+    return path
 
 
-def _import_changes(workspace: Path, raw: object) -> None:
-    if not isinstance(raw, list) or not 0 < len(raw) <= CHANGE_COUNT_LIMIT:
-        raise OpenSandboxIssueError("OpenSandbox result is empty or exceeds the file count limit")
-    changes = [_validate_change(workspace, item) for item in raw]
-    paths = {change.path for change in changes}
-    if len(paths) != len(changes) or any(paths.intersection(path.parents) for path in paths):
-        raise OpenSandboxIssueError("OpenSandbox result contains conflicting paths")
-    for change in changes:
-        if change.data is None:
-            change.path.unlink()
-        else:
-            change.path.parent.mkdir(parents=True, exist_ok=True)
-            change.path.write_bytes(change.data)
-            change.path.chmod(0o755 if change.executable else 0o644)
-    additions = b"".join(os.fsencode(change.path.relative_to(workspace)) + b"\0" for change in changes if change.new)
-    if additions:
-        ignored = subprocess.run(["git", "check-ignore", "--no-index", "-z", "--stdin"], cwd=workspace, input=additions, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        if ignored.returncode != 1:
-            raise OpenSandboxIssueError("OpenSandbox result adds ignored or unverifiable files")
+def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], finish: Callable[[], None]) -> None:
+    with TemporaryDirectory(dir=workspace.parent) as staging, TemporaryFile(dir=staging) as additions:
+        indexed: dict[Path, tuple[Path | None, bool]] = {}
+        while length := struct.unpack("!I", read(4))[0]:
+            if length > _RESULT_HEADER_LIMIT:
+                raise OpenSandboxIssueError("OpenSandbox result record exceeds its frame limit")
+            value = json.loads(read(length), object_pairs_hook=_unique_object)
+            if not isinstance(value, dict) or not isinstance(name := value.get("path"), str):
+                raise OpenSandboxIssueError("OpenSandbox returned an invalid file change")
+            path = _result_path(workspace, name)
+            if path in indexed:
+                raise OpenSandboxIssueError("OpenSandbox result contains duplicate paths")
+            new = not path.exists()
+            if set(value) == {"path", "delete"} and value["delete"] is True and not new:
+                indexed[path] = (None, False)
+                continue
+            if set(value) != {"path", "size", "digest", "executable"}:
+                raise OpenSandboxIssueError("OpenSandbox returned an invalid regular-file edit")
+            size, digest, executable = value["size"], value["digest"], value["executable"]
+            if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or type(executable) is not bool:
+                raise OpenSandboxIssueError("OpenSandbox returned invalid file identity")
+            if new and DISPOSABLE_DIRECTORY_NAMES.intersection(path.relative_to(workspace).parts):
+                raise OpenSandboxIssueError("OpenSandbox result contains disposable files")
+            stage = Path(staging) / str(len(indexed))
+            actual = hashlib.sha256()
+            with stage.open("xb") as output:
+                while size:
+                    chunk = read(min(size, 256 * 1024))
+                    if not chunk:
+                        raise OpenSandboxIssueError("OpenSandbox result contains a truncated file")
+                    output.write(chunk)
+                    actual.update(chunk)
+                    size -= len(chunk)
+            if actual.hexdigest() != digest:
+                raise OpenSandboxIssueError("OpenSandbox result content digest did not match")
+            if new:
+                additions.write(os.fsencode(path.relative_to(workspace)) + b"\0")
+            elif bool(path.stat().st_mode & stat.S_IXUSR) == executable:
+                with path.open("rb") as original:
+                    if hashlib.file_digest(original, "sha256").hexdigest() == digest:
+                        raise OpenSandboxIssueError("OpenSandbox returned a file edit without changes")
+            indexed[path] = (stage, executable)
+        finish()
+        if not indexed or any(parent in indexed for path in indexed for parent in path.parents):
+            raise OpenSandboxIssueError("OpenSandbox result is empty or contains conflicting paths")
+        for path, (staged_file, executable) in indexed.items():
+            if staged_file is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged_file.chmod(0o755 if executable else 0o644)
+                staged_file.replace(path)
+
+        if additions.tell():
+            additions.seek(0)
+            ignored = subprocess.run(
+                ["git", "check-ignore", "--no-index", "-z", "--stdin"],
+                cwd=workspace,
+                stdin=additions,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            if ignored.returncode != 1:
+                raise OpenSandboxIssueError("OpenSandbox result adds ignored or unverifiable files")
+
+
+def _validate_result(result: object, identity: dict[str, object]) -> None:
+    if not isinstance(result, dict) or type(result.get("protocol")) is not int or any(result.get(key) != value for key, value in identity.items()):
+        raise OpenSandboxIssueError("OpenSandbox result does not match the admitted job, source and image")
+    if result.get("cleanup_confirmed") is not True:
+        raise OpenSandboxIssueError("OpenSandbox broker did not confirm revocation and cleanup")
+    uid = result.get("uid")
+    if result.get("status") != "completed" or type(uid) is not int or not 0 < uid < 2**32 - 1:
+        raise OpenSandboxIssueError("OpenSandbox job did not complete as a non-root user")
+    if result.get("turn_completed") is not True:
+        raise OpenSandboxIssueError("OpenSandbox returned no verified turn completion")
 
 
 def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str) -> str:
@@ -213,28 +263,19 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str) 
         "source_commit": job.source_commit,
         "image": broker.image,
     }
-    result = broker.execute(
-        {
-            **identity,
-            "repository": job.repository,
-            "issue_number": job.target_number,
-            "work_branch": job.work_branch,
-            "lease_seconds": _LEASE_SECONDS,
-            "prompt": prompt,
-            "source_pack": _source_pack(job, workspace),
-        }
-    )
-    if type(result.get("protocol")) is not int or any(result.get(key) != value for key, value in identity.items()):
-        raise OpenSandboxIssueError("OpenSandbox result does not match the admitted job, source and image")
-    if result.get("cleanup_confirmed") is not True:
-        raise OpenSandboxIssueError("OpenSandbox broker did not confirm revocation and cleanup")
-    uid = result.get("uid")
-    if result.get("status") != "completed" or type(uid) is not int or not 0 < uid < 2**32 - 1:
-        raise OpenSandboxIssueError("OpenSandbox job did not complete as a non-root user")
-    if result.get("turn_completed") is not True:
-        raise OpenSandboxIssueError("OpenSandbox returned no verified turn completion")
-    try:
-        _import_changes(workspace, result.get("changes"))
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        raise OpenSandboxIssueError("OpenSandbox result could not be imported safely") from exc
+    with TemporaryFile(dir=workspace.parent) as pack:
+        broker.execute(
+            {
+                **identity,
+                "repository": job.repository,
+                "issue_number": job.target_number,
+                "work_branch": job.work_branch,
+                "lease_seconds": _LEASE_SECONDS,
+                "prompt": prompt,
+                "source_size": _source_pack(job, workspace, pack),
+            },
+            workspace,
+            identity,
+            pack,
+        )
     return "ACTION_SUMMARY: Validated OpenSandbox implementation changes"
