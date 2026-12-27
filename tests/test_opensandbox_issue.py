@@ -42,7 +42,7 @@ def configured_route(tmp_path, monkeypatch):
 
 
 @contextmanager
-def broker(path, respond):
+def broker(path, respond, *, expect_no_ack=False):
     def handle(listener):
         with listener.accept()[0] as connection, connection.makefile("rb") as stream:
             connection.settimeout(5)
@@ -51,14 +51,34 @@ def broker(path, respond):
             result = respond(request, stream.read(request["source_size"]))
             if result is not None:
                 changes = result.pop("changes")
+                accepted = result["status"] == "completed" and result["cleanup_confirmed"] and result["turn_completed"] and result["uid"] != 0 and result["source_commit"] == request["source_commit"]
+                missing_receipt = result.pop("missing_receipt", False)
+                if result["status"] == "completed":
+                    result["status"] = "provisional"
+                    result["cleanup_confirmed"] = not accepted
                 encoded = json.dumps(result).encode()
                 connection.sendall(struct.pack("!I", len(encoded)) + encoded)
-                if result["status"] == "completed" and result["cleanup_confirmed"] and result["turn_completed"] and result["uid"] != 0 and result["source_commit"] == request["source_commit"]:
-                    for change in changes:
-                        data = change.pop("data", b"")
-                        header = json.dumps(change).encode()
-                        connection.sendall(struct.pack("!I", len(header)) + header + data)
-                    connection.sendall(struct.pack("!I", 0))
+                if accepted:
+                    try:
+                        for change in changes:
+                            data = change.pop("data", b"")
+                            header = json.dumps(change).encode()
+                            connection.sendall(struct.pack("!I", len(header)) + header + data)
+                        nonce = b"k" * 32
+                        connection.sendall(struct.pack("!I", 0) + nonce)
+                        ack = stream.read(32)
+                    except (BrokenPipeError, ConnectionResetError):
+                        if not expect_no_ack:
+                            raise
+                        ack = b""
+                    if expect_no_ack:
+                        assert ack == b""
+                        return
+                    assert ack == nonce
+                    if not missing_receipt:
+                        receipt = {key: request[key] for key in ("protocol", "job_id", "execution_incarnation", "source_commit", "image")}
+                        encoded = json.dumps({**receipt, "status": "completed", "cleanup_confirmed": True, "ack": nonce.hex()}).encode()
+                        connection.sendall(struct.pack("!I", len(encoded)) + encoded)
 
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
@@ -107,7 +127,7 @@ def test_verified_source_pack_returns_to_the_existing_issue_handoff(configured_r
 
         def respond(request, source):
             assert set(request) == {"protocol", "job_id", "execution_incarnation", "repository", "issue_number", "work_branch", "source_commit", "image", "lease_seconds", "prompt", "source_size"}
-            assert request["protocol"] == 3 and request["lease_seconds"] == 900
+            assert request["protocol"] == 4 and request["lease_seconds"] == 7260
             assert (request["repository"], request["issue_number"], request["image"], request["job_id"]) == (REPO, 1, IMAGE, job_id)
             retained = route.jobs.get(job_id)
             assert retained.provider_entered and retained.execution_incarnation == request["execution_incarnation"]
@@ -167,7 +187,7 @@ def test_sibling_rejects_a_pack_with_unrequested_history(configured_route, tmp_p
     assert not (tmp_path / "checkout/value.txt").exists()
 
 
-@pytest.mark.parametrize("fault", ["missing", "peer", "lost", "failed", "no-turn", "no-cleanup", "wrong-revision", "root", "empty", "unchanged", "escape", "ignored"])
+@pytest.mark.parametrize("fault", ["missing", "peer", "lost", "failed", "no-turn", "no-cleanup", "wrong-revision", "root", "empty", "unchanged", "escape", "ignored", "missing-receipt"])
 def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatch, fault):
     route, socket_path = configured_route
     job_id = route.admit()
@@ -192,6 +212,8 @@ def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatc
             result["changes"] = [edit("value.txt", b"release\n")]
         if fault == "escape":
             result["changes"].append(edit(".git/config"))
+        if fault == "missing-receipt":
+            result["missing_receipt"] = True
         if fault == "ignored":
             result["changes"] = [edit(".gitignore", b"valid.txt\n"), edit("valid.txt")]
         return result
@@ -211,7 +233,7 @@ def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatc
             finally:
                 socket_path.unlink()
     else:
-        with broker(socket_path, respond):
+        with broker(socket_path, respond, expect_no_ack=fault in {"empty", "unchanged", "escape", "ignored"}):
             job = route.run(job_id)
     assert job.invocation_outcome is InvocationOutcome.FAILED
     result = route.jobs.get_result_artifact(job.result_reference)
@@ -311,3 +333,34 @@ def test_difficult_opt_in_rejects_deployment_channel(monkeypatch):
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE", "owner/repo#101")
     monkeypatch.setenv("AUTO_CODER_CHANNEL", "beta")
     assert not opensandbox_difficult_issue_selected("owner/repo", 101)
+
+
+@pytest.mark.parametrize(
+    "duration,selector,channel,expected",
+    [
+        (None, None, None, 7260),
+        ("2100", "owner/repo#1", None, 2160),
+        ("7200", "owner/repo#1", None, 7260),
+        ("7201", "owner/repo#1", None, None),
+        ("180", "owner/repo#1", None, 240),
+        ("59", "owner/repo#1", None, None),
+        ("2100", "owner/repo#2", None, None),
+        ("2100", "owner/repo#1", "beta", None),
+    ],
+)
+def test_worker_extended_handoff_is_bounded_and_exact(monkeypatch, duration, selector, channel, expected):
+    from auto_coder.opensandbox_issue import OpenSandboxIssueError, _worker_handoff_seconds
+
+    for key, value in {
+        "AUTO_CODER_OPENSANDBOX_JOB_SECONDS": duration,
+        "AUTO_CODER_OPENSANDBOX_ISSUE": selector,
+        "AUTO_CODER_CHANNEL": channel,
+    }.items():
+        monkeypatch.delenv(key, raising=False)
+        if value is not None:
+            monkeypatch.setenv(key, value)
+    if expected is None:
+        with pytest.raises(OpenSandboxIssueError, match="exact development Issue"):
+            _worker_handoff_seconds("owner/repo", 1)
+    else:
+        assert _worker_handoff_seconds("owner/repo", 1) == expected

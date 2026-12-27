@@ -1,6 +1,6 @@
 # OpenSandbox operator broker for a development fixture
 
-The broker accepts worker protocol v3 on a Linux Unix socket for development
+The broker accepts worker protocol v4 on a Linux Unix socket for development
 verification. It authorizes one worker UID and one fixture repository, Issue number, source SHA
 and image digest. It exposes one operation, an implementation of that fixture.
 OpenSandbox owns container operations. The broker does not require a Docker
@@ -20,7 +20,7 @@ client, daemon endpoint, or host shell proxy.
   no host network or PID namespace, no privileged runtime, no shared volumes,
   no auth-bearing workload environment, and no auto-renewal. This route uses
   no OpenSandbox configured egress sidecar or credential proxy. The operator
-  must enforce idle sibling expiry and restrict the dedicated bridge's job
+  must validate Docker pause and restrict the dedicated bridge's job
   egress at the host, including access to host services, the control plane
   and private networks. The sibling needs only the inbound broker data-plane
   connections for the canary. Use the Docker configuration supported by the
@@ -121,19 +121,53 @@ outside this route. `--require-failing-baseline` is for deterministic canaries.
 It additionally requires a pre-edit exit 1 and a clean post-baseline scan.
 The worker still validates the sparse delta independently before publication.
 
-Cleanup uses authenticated Docker-backend DELETE plus independent GET.
-A successful handoff requires the synchronous deletion acknowledgment from
-the pinned Docker 1.3.1 implementation and subsequent absence. A bare 404, a
-lost DELETE acknowledgment, or a failed readback never authorizes a result.
-This confirmation depends on the pinned Docker backend executing container
-removal before returning. The generic lifecycle response does not attest
-termination for other backends. On lost create, worker disconnect, or restart,
-the broker reconciles the retained lease instead of submitting again. If
-control connectivity stays down, the server's non-renewed TTL is the
-independent stop path, and the journal keeps admission closed while recovery
-is uncertain. Reusing the state path under another fixture or lifecycle
-endpoint is refused. [Docker deletion implementation](https://raw.githubusercontent.com/opensandbox-group/OpenSandbox/release-1.3.1/server/opensandbox_server/services/docker/docker_service.py#L1147-L1204)
-[Lifecycle deletion contract](https://raw.githubusercontent.com/opensandbox-group/OpenSandbox/release-1.3.1/specs/sandbox-lifecycle.yml#L1060-L1076)
+Protocol v4 sends a provisional result after broker verification. The worker
+must fully validate and import it, including ignored-file checks, before
+echoing the one-time challenge sent after the last file. The broker records
+normal-deletion authority in the lease journal only after receiving that
+acknowledgment. It then deletes the exact sandbox and sends a final receipt
+after authenticated deletion and absence. Publication requires that receipt.
+A lost receipt after acknowledgment fails the worker handoff even if the
+broker completed deletion.
+
+A failure, timeout, missing or invalid acknowledgment, or restart before
+durable normal-deletion intent is reconciled using authenticated pause and
+exact identity and Paused readback. After durable intent, restart may finish
+deletion or reconcile authenticated absence without recreating a receipt
+for the disconnected worker. Creation uses `timeout: null`, so diagnostic
+filesystem data does not expire automatically. The broker never resumes
+retained sandboxes.
+
+Use `--retain-failed-sandboxes` only with a dedicated pause-capable Docker
+service verified by the operator. Check that `timeout: null` is honored and
+that pause retains the filesystem. Model access is closed before containment.
+If pause, exact discovery, or readback fails, the journal blocks further
+admissions and the broker retries containment without deleting the sandbox.
+An unresolved create with no matching visible sandbox requires operator
+reconciliation. Keep the state database and lifecycle service available.
+A paused lease releases capacity for other identities and keeps its
+deduplication record. Diagnostic storage remains until an operator verifies
+and explicitly removes the exact sandbox through the trusted lifecycle API.
+
+Do not use harness traps that delete lifecycle resources or discard the
+private state directory on failure. Per-lease operator-only JSONL evidence
+records redacted public assistant messages and separate terminal records.
+Completed assistant messages are written as received. In-flight public
+deltas spool to an anonymous file in the broker's private scratch and are
+redacted and copied in chunks when the app-server unwinds. Abrupt broker
+death can lose the unfinished message still in scratch. Prompts, hidden
+reasoning, tool events, and raw protocol are excluded. Known bearer values
+and common credential patterns are stripped. Treat the file as sensitive
+model-authored text because pattern redaction cannot recognize arbitrary
+secret formats.
+
+Public evidence is flushed before the broker offers a provisional artifact.
+Any write, flush, or close error on that path fails the job before ACK or
+deletion authorization. There is no aggregate assistant-text cutoff. The
+existing per-RPC framing, event count and lease remain finite. Final evidence
+and paused siblings accumulate until operator action, so size the dedicated
+state volume for the expected jobs and monitor its free space. Disk
+exhaustion fails closed rather than truncating successful evidence.
 
 ## Start the candidate and verify the unpublished handoff
 
@@ -158,8 +192,10 @@ systemd-run --unit=ac-3499-broker --uid="$BROKER_USER" \
   --image "$FIXTURE_IMAGE_DIGEST" --repository "$FIXTURE_REPOSITORY" \
   --issue "$FIXTURE_ISSUE" --revision "$FIXTURE_SHA" \
   --codex "$NATIVE_CODEX_BIN" --codex-home "$BROKER_CODEX_HOME" \
-  --model gpt-6.2-sol --test-case tests/test_fixture.py --require-failing-baseline --job-seconds 180
+  --model gpt-6.2-sol --test-case tests/test_fixture.py --require-failing-baseline --job-seconds 180 --retain-failed-sandboxes
 ```
+
+For this short fixture, set `AUTO_CODER_OPENSANDBOX_JOB_SECONDS=180` on the exact-target worker.
 
 Use the four worker variables in the
 [development Issue feature](opensandbox-issue-implementation.md) and its
@@ -368,3 +404,54 @@ and the public dummy Firebase Web settings `VITE_FIREBASE_API_KEY`,
 synthetic values verified in the rehearsal. Use a `dummy-` or `synthetic-`
 placeholder for an API key. Re-pin the image after baking the file and repeat
 the test through the broker before relying on the profile for publication.
+
+The broker lists every immutable profile path and the offline test invocation
+before the model turn. Add new contract tests in new files. The independent
+acceptance run still compares all protected paths against the pinned snapshot.
+For a harness mutation, the broker logs `reason=protected_harness_changed`
+with the lease, cleanup confirmation, affected count and a bounded sample
+of tracked paths. This log is local to the trusted broker. The job still
+returns a failed result header without an artifact. Use the rejection and
+confirmed cleanup evidence when reconciling the attempt before considering
+fresh admission.
+
+### Two-hour development Issue profile
+
+The opt-in OpenSandbox worker and dedicated broker both default to a
+7,200-second execution budget, including preparation and acceptance. For
+Outliner #6224 either use both defaults or set `--job-seconds 7200` on the
+broker and `AUTO_CODER_OPENSANDBOX_JOB_SECONDS=7200` on the exact-target
+development worker. Keep both exact Issue selectors for this difficult
+Issue. Use matching settings, such as 180 on both sides, for a short
+fixture. The worker duration override requires the exact development Issue.
+The broker rejects a mismatched handoff before accepting the pack or
+creating the sibling.
+
+The default handoff is 7,260 seconds plus a separate 30-second worker socket
+allowance. The broker independently enforces 7,200 seconds for execution,
+uses explicit lifecycle removal and transmits a 7,250,000-millisecond
+background command timeout. Authenticated cleanup has its independent
+25-second deadline and retained sweep. The targeted local-job runner has
+no separate shorter wait. Configure the outer supervisor or Docker wrapper
+for at least 130 minutes from dispatch, with time for startup and orderly
+cleanup. A mismatch, timeout, or ambiguous result authorizes no automatic
+resubmission.
+
+The pinned release documents a configurable lifecycle create cap through
+`server.max_sandbox_timeout_seconds` with no default cap. The pinned Execd
+request schema declares a millisecond int64 timeout and specifies no maximum.
+Verify local service settings and the actual image before dispatch.
+[OpenSandbox 1.3.1 lifecycle configuration](https://raw.githubusercontent.com/opensandbox-group/OpenSandbox/release-1.3.1/server/configuration.md)
+[OpenSandbox 1.3.1 Execd schema](https://raw.githubusercontent.com/opensandbox-group/OpenSandbox/release-1.3.1/specs/execd-api.yaml)
+
+For a short live preflight, have the operator create a disposable sibling
+with the exact pinned image, normal authentication and isolation settings,
+and `timeout: null`. Read back the sandbox ID, image and absent expiry. Through the
+authenticated Execd endpoint, submit background argv
+`["/bin/sleep", "5"]` as UID/GID 1000 with timeout 7250000. Confirm the
+startup receipt and successful command exit. Also verify authenticated pause
+and Paused readback on a synthetic failure sibling. Manually delete the probe siblings
+using authenticated lifecycle requests and confirm absence. This checks
+request acceptance without a model turn and does not measure enforcement
+over two hours. Keep the source export, independent test and publication
+guards and the separate relay budget in force.

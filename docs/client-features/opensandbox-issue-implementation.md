@@ -27,18 +27,18 @@ OpenSandbox service, and broker-owned Codex authentication. The socket is
 private to the configured worker and broker principals, who verify kernel
 peer credentials before exchanging the fixture request.
 
-## Broker protocol v3
+## Broker protocol v4
 
-There is one request and at most one response per Linux Unix stream
-connection. Control and file headers use a four-byte big-endian byte count
+Each Linux Unix stream connection carries one request and, on the normal
+path, a provisional result, acknowledgment and final receipt. Control and file headers use a four-byte big-endian byte count
 followed by UTF-8 JSON. Deploy the worker and broker from the same revision.
 The broker authenticates the worker UID and accepts at most one execution per
 `(job_id, execution_incarnation)`. It enforces the lease independently of the
 client connection. The worker does not retry ambiguous delivery.
 
-- The request header carries `protocol` (integer 3), `job_id`,
+- The request header carries `protocol` (integer 4), `job_id`,
   `execution_incarnation`, `repository`, `issue_number`, `source_commit`,
-  `work_branch`, `image`, `lease_seconds` (900), `prompt` (up to 256 KiB) and
+  `work_branch`, `image`, `lease_seconds` (7260 by default), `prompt` (up to 256 KiB) and
   `source_size` (positive integer). Exactly that many raw pack bytes follow.
   The worker packs only the admitted commit and its exact trees and blobs from
   its fresh workspace fetch. It stages the pack on private disk, sends it in
@@ -68,7 +68,8 @@ client connection. The worker does not retry ambiguous delivery.
   It revokes the job transport, tears down the sibling, and independently
   confirms both effects before setting `cleanup_confirmed: true`. On lost
   client, failure or broker restart, an independent lease and cleanup path
-  must revoke access and destroy the sibling. A job response cannot attest
+  must revoke access and confirm the exact sibling paused for inspection.
+  Failed siblings have no automatic expiry or deletion. A job response cannot attest
   its own UID, image, source verification or cleanup.
 - The response echoes `protocol`, `job_id`, `execution_incarnation`,
   `source_commit` and `image` from the verified execution. Acceptance requires
@@ -81,12 +82,17 @@ client connection. The worker does not retry ambiguous delivery.
 - The broker compares path, Git mode, size and digest metadata and retrieves
   only changed regular files in slices of at most 256 KiB. It verifies each
   file's length and SHA-256 against the quiesced checkout and stages the
-  stream privately. Only a confirmed cleanup permits transmission.
+  stream privately and sends it provisionally over the same authenticated socket.
 - A completed response header is followed by file records. A regular-file
   record carries `path`, `size`, `digest` (SHA-256) and `executable`, then
   exactly `size` raw bytes. A deletion carries `path` and `delete: true`.
-  A zero-length header followed by EOF terminates the stream. The worker
-  stages and checks bytes incrementally before importing the complete stream.
+  A zero-length header followed by a fresh 32-byte challenge terminates the
+  provisional stream. The worker stages and validates it incrementally and
+  imports it into its private workspace, including the ignored-file check,
+  before echoing the challenge and closing its send half. The broker records exact normal-deletion
+  intent durably after this acknowledgment and sends a final identity-bound
+  receipt only after authenticated deletion and absence. The worker requires
+  that receipt before completing the handoff.
   Empty, duplicate, conflicting or truncated streams, invalid digests,
   unsafe paths and no-op edits fail. Ignored and disposable additions cannot
   enter a successful manifest. A rejected import can leave files in the

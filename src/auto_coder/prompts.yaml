@@ -3025,3 +3025,23 @@ probe_safety:
     free of exploitation-oriented generation or reproduction beyond ordinary behavior checks,
     credential access, management socket access and forbidden communication?
   sufficient: Is there enough information to assess the probe's purpose and operations safely?
+
+opensandbox:
+  prepared_test_profile: |-
+    This job uses an operator-prepared offline test profile. The following tracked
+    files are immutable for this turn. Do not edit, delete, rename, or change their
+    modes. If the adopted contract requires new tests, add them in new files and
+    run them separately without replacing or rewriting the protected tests.
+
+    $protected_paths
+
+    Use the prepared offline dependencies. Do not run npm ci, full setup, or
+    commands requiring public network access. From the checkout root, run the
+    exact configured profile in test mode:
+
+        $test_command
+
+    If synthetic settings are needed for that command, use only these operator
+    selected names from the image-owned /opt/auto-coder/test-env.json:
+    $image_env_names. Apply any such values only to the test process.
+    The broker will independently run acceptance checks after your turn.

@@ -23,11 +23,29 @@ if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord
 
 OPENSANDBOX_PROVIDER = "codex-opensandbox"
-_PROTOCOL = 3
+_PROTOCOL = 4
 _PROMPT_LIMIT = 256 * 1024
 _REQUEST_LIMIT = 6 * _PROMPT_LIMIT + 32 * 1024
 _RESULT_HEADER_LIMIT = 32 * 1024
-_LEASE_SECONDS = 900
+_DEFAULT_JOB_SECONDS = 7200
+_MIN_JOB_SECONDS = 60
+_MAX_JOB_SECONDS = 7200
+_HANDOFF_MARGIN_SECONDS = 60
+
+
+def _handoff_seconds(job_seconds: int) -> int:
+    return job_seconds + _HANDOFF_MARGIN_SECONDS
+
+
+def _worker_handoff_seconds(repository: str, number: int) -> int:
+    raw = os.environ.get("AUTO_CODER_OPENSANDBOX_JOB_SECONDS")
+    if raw is None:
+        return _handoff_seconds(_DEFAULT_JOB_SECONDS)
+    if not opensandbox_development_worker() or not opensandbox_issue_selected(repository, number) or not re.fullmatch(r"[0-9]{2,4}", raw) or not _MIN_JOB_SECONDS <= int(raw) <= _MAX_JOB_SECONDS:
+        raise OpenSandboxIssueError("Custom OpenSandbox lease requires an exact development Issue and bounded job seconds")
+    return _handoff_seconds(int(raw))
+
+
 _CLEANUP_SECONDS = 30
 
 
@@ -66,13 +84,13 @@ class _Broker:
             raise OpenSandboxIssueError("OpenSandbox requires a digest-pinned job image")
         return cls(path, int(uid), image)
 
-    def execute(self, request: dict[str, object], workspace: Path, identity: dict[str, object], pack: BinaryIO) -> None:
+    def execute(self, request: dict[str, object], workspace: Path, identity: dict[str, object], pack: BinaryIO, handoff_seconds: int) -> None:
         if not hasattr(socket, "SO_PEERCRED"):
             raise OpenSandboxIssueError("OpenSandbox requires Linux Unix-socket peer authentication")
         wire = json.dumps(request, separators=(",", ":")).encode()
         if len(wire) > _REQUEST_LIMIT:
             raise OpenSandboxIssueError("OpenSandbox invocation exceeds the allowed frame size")
-        deadline = time.monotonic() + _LEASE_SECONDS + _CLEANUP_SECONDS
+        deadline = time.monotonic() + handoff_seconds + _CLEANUP_SECONDS
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(5)
@@ -94,12 +112,22 @@ class _Broker:
                 result = json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
                 _validate_result(result, identity)
 
+                receipt_token = b""
+
                 def finish() -> None:
-                    client.settimeout(max(deadline - time.monotonic(), 0))
-                    if client.recv(1):
-                        raise OpenSandboxIssueError("OpenSandbox result contains data after its terminal record")
+                    nonlocal receipt_token
+                    receipt_token = bytes(_receive(client, 32, deadline))
 
                 _import_changes(workspace, lambda size: _receive(client, size, deadline), finish)
+                client.settimeout(max(deadline - time.monotonic(), 0))
+                client.sendall(receipt_token)
+                client.shutdown(socket.SHUT_WR)
+                (length,) = struct.unpack("!I", _receive(client, 4, deadline))
+                if not 0 < length <= _RESULT_HEADER_LIMIT:
+                    raise OpenSandboxIssueError("Invalid OpenSandbox cleanup receipt size")
+                receipt = json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
+                if not isinstance(receipt, dict) or receipt.get("cleanup_confirmed") is not True or receipt != {**identity, "status": "completed", "cleanup_confirmed": True, "ack": receipt_token.hex()}:
+                    raise OpenSandboxIssueError("OpenSandbox broker did not confirm normal deletion")
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
             raise OpenSandboxIssueError("OpenSandbox broker unavailable or returned an unreadable result") from exc
 
@@ -242,10 +270,10 @@ def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], f
 def _validate_result(result: object, identity: dict[str, object]) -> None:
     if not isinstance(result, dict) or type(result.get("protocol")) is not int or any(result.get(key) != value for key, value in identity.items()):
         raise OpenSandboxIssueError("OpenSandbox result does not match the admitted job, source and image")
-    if result.get("cleanup_confirmed") is not True:
-        raise OpenSandboxIssueError("OpenSandbox broker did not confirm revocation and cleanup")
+    if result.get("cleanup_confirmed") is not False:
+        raise OpenSandboxIssueError("Invalid provisional OpenSandbox cleanup status")
     uid = result.get("uid")
-    if result.get("status") != "completed" or type(uid) is not int or not 0 < uid < 2**32 - 1:
+    if result.get("status") != "provisional" or type(uid) is not int or not 0 < uid < 2**32 - 1:
         raise OpenSandboxIssueError("OpenSandbox job did not complete as a non-root user")
     if result.get("turn_completed") is not True:
         raise OpenSandboxIssueError("OpenSandbox returned no verified turn completion")
@@ -263,6 +291,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str) 
         "source_commit": job.source_commit,
         "image": broker.image,
     }
+    handoff_seconds = _worker_handoff_seconds(job.repository, job.target_number)
     with TemporaryFile(dir=workspace.parent) as pack:
         broker.execute(
             {
@@ -270,12 +299,13 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str) 
                 "repository": job.repository,
                 "issue_number": job.target_number,
                 "work_branch": job.work_branch,
-                "lease_seconds": _LEASE_SECONDS,
+                "lease_seconds": handoff_seconds,
                 "prompt": prompt,
                 "source_size": _source_pack(job, workspace, pack),
             },
             workspace,
             identity,
             pack,
+            handoff_seconds,
         )
     return "ACTION_SUMMARY: Validated OpenSandbox implementation changes"

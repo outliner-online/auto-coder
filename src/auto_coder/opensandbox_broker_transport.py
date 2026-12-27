@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import json
+import mmap
 import os
 import re
 import signal
 import socket
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import AsyncIterator, BinaryIO, Callable
 
 import httpx
@@ -56,8 +59,10 @@ class SandboxAPI:
             except ValueError as exc:
                 raise BrokerError("The advertised data-plane host must be localhost or an IPv4 address") from exc
 
-    async def _json(self, method: str, suffix: str, status: int, *, payload: object = None) -> dict[str, object]:
+    async def _json(self, method: str, suffix: str, status: int, *, payload: object = None, allow_absent: bool = False) -> dict[str, object]:
         async with self.client.stream(method, self.root + suffix, headers=self.headers, json=payload) as response:
+            if allow_absent and response.status_code == 404:
+                return {"_authenticated_absence": True}
             if response.status_code != status:
                 raise BrokerError(f"Unexpected OpenSandbox HTTP status {response.status_code}")
             data = bytearray()
@@ -72,7 +77,7 @@ class SandboxAPI:
             if response.status_code not in {401, 403}:
                 raise BrokerError("OpenSandbox lifecycle endpoint must enforce authentication")
 
-    async def create(self, image: str, label: str, verifier: str, ttl: int) -> str:
+    async def create(self, image: str, label: str, verifier: str, ttl: int | None) -> str:
         value = await self._json(
             "POST",
             "",
@@ -126,6 +131,32 @@ class SandboxAPI:
         if object_response(item.get("metadata")).get("autocoder-lease") != label:
             raise BrokerError("Sandbox lookup did not honor the lease filter")
         return sandbox_identity(item.get("id"))
+
+    async def lease_state(self, identifier: str, image: str, label: str, *, allow_absent: bool = False) -> object:
+        value = await self._json("GET", "/" + identifier, 200, allow_absent=allow_absent)
+        if allow_absent and value == {"_authenticated_absence": True}:
+            return None
+        if value.get("id") != identifier or object_response(value.get("metadata")).get("autocoder-lease") != label or object_response(value.get("image")).get("uri") != image:
+            raise BrokerError("Sandbox contradicts its retained lease identity")
+        state = object_response(value.get("status")).get("state")
+        if not isinstance(state, str):
+            raise BrokerError("Sandbox state missing from lifecycle readback")
+        return state
+
+    async def pause(self, identifier: str, image: str, label: str) -> None:
+        state = await self.lease_state(identifier, image, label)
+        while state == "Pending":
+            await asyncio.sleep(0.4)
+            state = await self.lease_state(identifier, image, label)
+        if state == "Running":
+            async with self.client.stream("POST", f"{self.root}/{identifier}/pause", headers=self.headers) as response:
+                if response.status_code not in {200, 202, 204}:
+                    raise BrokerError("OpenSandbox refused diagnostic pause")
+        while state in {"Running", "Pausing"}:
+            await asyncio.sleep(0.4)
+            state = await self.lease_state(identifier, image, label)
+        if state != "Paused":
+            raise BrokerError("OpenSandbox did not confirm diagnostic pause")
 
     async def remove(self, identifier: str) -> bool:
         url = self.root + "/" + identifier
@@ -191,8 +222,8 @@ class Execd:
     async def snapshot(self, argv: list[str], consume: Callable[[str], None], *, uid: int) -> None:
         await self._command(argv, cwd="/", uid=uid, background=False, limit=128 * 1024, consume=consume)
 
-    async def start_background(self, argv: list[str], *, cwd: str) -> str | None:
-        receipt = await self._command(argv, cwd=cwd, uid=JOB_UID, background=True, limit=16 * 1024)
+    async def start_background(self, argv: list[str], *, cwd: str, seconds: int = 890) -> str | None:
+        receipt = await self._command(argv, cwd=cwd, uid=JOB_UID, background=True, limit=16 * 1024, seconds=seconds)
         return receipt.command_id
 
     async def background_diagnosis(self, command_id: str | None) -> str:
@@ -222,10 +253,10 @@ class Execd:
         return "Execd reports the launcher exited without a usable exit status"
 
     async def _command(self, argv: list[str], *, cwd: str, uid: int, background: bool, limit: int, consume: Callable[[str], None] | None = None, seconds: int = 60) -> _CommandReceipt:
-        payload = {"argv": argv, "cwd": cwd, "uid": uid, "gid": uid, "background": background, "timeout": 890_000 if background else seconds * 1000}
+        payload = {"argv": argv, "cwd": cwd, "uid": uid, "gid": uid, "background": background, "timeout": seconds * 1000}
         output: list[str] = []
         command_id: str | None = None
-        async with self.client.stream("POST", self.url + "/command", headers=self.headers, json=payload, timeout=seconds + 5) as response:
+        async with self.client.stream("POST", self.url + "/command", headers=self.headers, json=payload, timeout=65 if background else seconds + 5) as response:
             if response.status_code != 200 or not response.headers.get("content-type", "").startswith("text/event-stream"):
                 raise BrokerError("Execd command stream was refused")
             pending = bytearray()
@@ -345,10 +376,46 @@ async def executor_relay(port: int) -> AsyncIterator[str]:
         await listener.wait_closed()
 
 
+def _public_redaction(bearer: str) -> re.Pattern[bytes]:
+    pattern = rb"(?:bearer\s+\S+|(?:token|password|secret|api[_ -]?key)\s*[:=]\s*[^\s,]+|(?:sk-|gh[pousr]_)[A-Za-z0-9_-]+)"
+    if bearer:
+        pattern += b"|" + re.escape(bearer.encode())
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def redact_public_output(message: str, bearer: str) -> str:
+    return _public_redaction(bearer).sub(b"[redacted]", message.encode("utf-8", errors="replace")).decode()
+
+
+def _emit_partial_public_output(spool: BinaryIO, bearer: str, emit: Callable[[str], None]) -> None:
+    if not spool.tell():
+        return
+    spool.flush()
+    decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def copy(data: mmap.mmap, start: int, end: int) -> None:
+        for offset in range(start, end, 64 * 1024):
+            text = decoder.decode(data[offset : min(offset + 64 * 1024, end)])
+            if text:
+                emit(text)
+
+    with mmap.mmap(spool.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        start = 0
+        for match in _public_redaction(bearer).finditer(data):
+            copy(data, start, match.start())
+            emit("[redacted]")
+            start = match.end()
+        copy(data, start, len(data))
+    if tail := decoder.decode(b"", final=True):
+        emit(tail)
+
+
 class CodexTurn:
     """Single-controller stdio protocol with an explicitly selected remote executor."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, public_output: Callable[[str], None] | None = None, partial_output: BinaryIO | None = None) -> None:
+        self.public_output = public_output
+        self.partial_output = partial_output
         self.reader = reader
         self.writer = writer
         self.sequence = 0
@@ -370,6 +437,20 @@ class CodexTurn:
     def record(self, message: dict[str, object]) -> None:
         if "id" in message:
             raise BrokerError("Unexpected Codex server request or reply")
+        if self.public_output and message.get("method") == "item/agentMessage/delta":
+            params = message.get("params")
+            if isinstance(params, dict) and self.thread_id and params.get("threadId") == self.thread_id and isinstance(params.get("delta"), str):
+                if self.partial_output is not None:
+                    self.partial_output.write(params["delta"].encode("utf-8", errors="replace"))
+        if self.public_output and message.get("method") == "item/completed":
+            params = message.get("params")
+            if isinstance(params, dict) and self.thread_id and params.get("threadId") == self.thread_id:
+                item = params.get("item")
+                if isinstance(item, dict) and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                    self.public_output(item["text"])
+                    if self.partial_output is not None:
+                        self.partial_output.seek(0)
+                        self.partial_output.truncate()
         if message.get("method") != "turn/completed":
             return
         params = object_response(message.get("params"))
@@ -413,7 +494,7 @@ class CodexTurn:
             raise BrokerError("Codex did not complete the admitted implementation turn")
 
 
-async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str, endpoint: str, bearer: str, prompt: str) -> None:
+async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str, endpoint: str, bearer: str, prompt: str, public_output: Callable[[str], None] | None = None) -> None:
     # Only the trusted app-server receives CODEX_HOME. Its commands are disabled
     # locally even if the remote environment becomes unavailable mid-turn.
     environment = {"PATH": "/usr/bin:/bin", "HOME": working, "CODEX_HOME": str(home), "CODEX_EXEC_SERVER_URL": "none"}
@@ -439,12 +520,32 @@ async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str
         start_new_session=True,
     )
     assert process.stdout is not None and process.stdin is not None
-    try:
-        await CodexTurn(process.stdout, process.stdin).implement(model, cwd, endpoint, bearer, prompt)
-    finally:
-        try:
+
+    async def stop() -> None:
+        with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         async with asyncio.timeout(5):
             await process.communicate()
+
+    partial = None
+    partial_attempted = False
+    try:
+        if public_output is not None:
+            partial = TemporaryFile(dir=working)
+        await CodexTurn(process.stdout, process.stdin, public_output, partial).implement(model, cwd, endpoint, bearer, prompt)
+        await stop()
+        if partial is not None and public_output is not None:
+            partial_attempted = True
+            _emit_partial_public_output(partial, bearer, public_output)
+            partial.close()
+    except BaseException:
+        # Cleanup and partial recovery must not replace the triggering failure.
+        with suppress(Exception, asyncio.CancelledError):
+            await stop()
+        if partial is not None and public_output is not None and not partial.closed:
+            if not partial_attempted:
+                with suppress(Exception):
+                    _emit_partial_public_output(partial, bearer, public_output)
+            with suppress(Exception):
+                partial.close()
+        raise

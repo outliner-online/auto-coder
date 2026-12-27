@@ -58,7 +58,7 @@ def settings(tmp_path):
 @pytest.fixture
 def frame():
     return {
-        "protocol": 3,
+        "protocol": 4,
         "job_id": "c" * 64,
         "execution_incarnation": "11111111-1111-4111-8111-111111111111",
         "work_branch": "issue-51-attempt-0",
@@ -66,7 +66,7 @@ def frame():
         "issue_number": 51,
         "source_commit": SHA,
         "image": IMAGE,
-        "lease_seconds": 900,
+        "lease_seconds": 180,
         "prompt": "Implement the fixture contract",
         "source_size": 7,
     }
@@ -296,8 +296,8 @@ def test_executor_diagnosis_retains_only_the_verified_process_status():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("delete_status", [204, 404, 503])
-def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(tmp_path, settings, frame, delete_status):
+@pytest.mark.parametrize("pause_status", [202, 503])
+def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(tmp_path, settings, frame, pause_status):
     calls = []
     created_label = ""
 
@@ -306,19 +306,21 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
         calls.append(request.method)
         if "OPEN-SANDBOX-API-KEY" not in request.headers:
             return httpx.Response(401)
+        if request.method == "POST" and request.url.path.endswith("/pause"):
+            return httpx.Response(pause_status)
         if request.method == "POST":
             sent = json.loads(request.content)
             created_label = sent["metadata"]["autocoder-lease"]
-            assert sent["timeout"] == 150
+            assert sent["timeout"] is None
             assert set(sent["env"]) == {"EXECD_ACCESS_TOKEN"}
             assert re.fullmatch(r"sha256:[0-9a-f]{64}", sent["env"]["EXECD_ACCESS_TOKEN"])
             raise httpx.ReadTimeout("fixture lost create reply", request=request)
         if request.url.path.endswith("/sandboxes"):
             assert request.url.params["metadata"] == "autocoder-lease=" + created_label
             return httpx.Response(200, json={"items": [{"id": "sandbox-1", "metadata": {"autocoder-lease": created_label}}], "pagination": {"hasNextPage": False}})
-        if request.method == "DELETE":
-            return httpx.Response(delete_status)
-        return httpx.Response(404)
+        assert request.method == "GET"
+        state = "Paused" if calls.count("POST") >= 2 else "Running"
+        return httpx.Response(200, json={"id": "sandbox-1", "image": {"uri": IMAGE}, "metadata": {"autocoder-lease": created_label}, "status": {"state": state}})
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
@@ -327,23 +329,38 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
             spool = BytesIO()
             result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"))
             assert result["status"] == "failed" and not spool.getvalue()
-            assert result["cleanup_confirmed"] == (delete_status == 204)
-            if delete_status == 503:
+            assert result["cleanup_confirmed"] is False
+            if pause_status == 503:
                 assert journal.active().sandbox_id == "sandbox-1"
-                assert calls == ["GET", "POST", "GET", "DELETE"]
+                # Restart reconciliation observes the same lease already paused.
+                restarted = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+                assert await Broker(settings, http, broker.lifecycle, restarted)._try_cleanup(restarted.active()) is False
+                assert restarted.active() is None
             else:
                 assert journal.active() is None
-                assert calls == ["GET", "POST", "GET", "DELETE", "GET"]
+            assert "DELETE" not in calls
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("executor_exits", [False, True])
+@pytest.mark.parametrize(
+    "executor_exits,mutate_harness,model_timeout,test_fails,output_fails", [(False, False, False, False, False), (True, False, False, False, False), (False, True, False, False, False), (False, False, True, False, False), (False, False, False, True, False), (False, False, False, False, True)]
+)
 @pytest.mark.parametrize("require_failing_baseline", [False, True])
-def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, settings, frame, executor_exits, require_failing_baseline):
-    settings = replace(settings, require_failing_baseline=require_failing_baseline)
+@pytest.mark.parametrize("job_seconds", [120, 7200])
+def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, settings, frame, executor_exits, mutate_harness, model_timeout, test_fails, output_fails, require_failing_baseline, job_seconds):
+    settings = replace(settings, require_failing_baseline=require_failing_baseline, job_seconds=job_seconds)
+    if job_seconds == 7200:
+        with pytest.raises(BrokerError):
+            FixtureRequest.parse(frame, settings)
+        for incorrect in (7259, 7261):
+            with pytest.raises(BrokerError):
+                FixtureRequest.parse({**frame, "lease_seconds": incorrect}, settings)
+        frame = {**frame, "lease_seconds": 7260}
     source = {"scripts/test.sh": identity(b"test runner"), "tests/case.py": identity(b"test case"), "source.py": identity(b"before")}
     changed = {**source, "source.py": identity(b"after")}
+    if mutate_harness:
+        changed["tests/case.py"] = identity(b"modified harness")
     operations = []
     label = ""
     verifier = ""
@@ -362,8 +379,12 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
                 return httpx.Response(204)
             if "OPEN-SANDBOX-API-KEY" not in request.headers:
                 return httpx.Response(401)
+            if request.method == "POST" and path.endswith("/pause"):
+                operations.append("pause")
+                return httpx.Response(202)
             if request.method == "POST":
                 creation = json.loads(request.content)
+                assert creation["timeout"] is None
                 label = creation["metadata"]["autocoder-lease"]
                 assert set(creation["env"]) == {"EXECD_ACCESS_TOKEN"}
                 verifier = creation["env"]["EXECD_ACCESS_TOKEN"]
@@ -375,7 +396,7 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             if operations and operations[-1] == "delete":
                 operations.append("readback")
                 return httpx.Response(404)
-            return httpx.Response(200, json={"id": "sandbox-1", "status": {"state": "Running"}, "image": {"uri": IMAGE}, "metadata": {"autocoder-lease": label}})
+            return httpx.Response(200, json={"id": "sandbox-1", "status": {"state": "Paused" if "pause" in operations else "Running"}, "image": {"uri": IMAGE}, "metadata": {"autocoder-lease": label}})
         assert request.url.host == "127.0.0.1"
         if request.url.port == 43264:
             assert request.headers["upgrade"] == "websocket" and "authorization" not in request.headers and "OPEN-SANDBOX-API-KEY" not in request.headers
@@ -416,6 +437,7 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         payload = json.loads(request.content)
         argv = payload["argv"]
         if payload["background"]:
+            assert payload["timeout"] == (job_seconds + 50) * 1000
             assert payload["cwd"].endswith("/checkout") and payload["uid"] == 1000
             assert f"HOME=/home/node/.autocoder-{label}" in argv
             assert f"CODEX_HOME=/home/node/.autocoder-{label}/.codex" in argv
@@ -436,22 +458,45 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             assert json.loads(argv[-1]) == ["source.py", 0, 5]
             return sse(json.dumps(base64.b64encode(b"after").decode()))
         if mode == "test":
-            return sse("0" if "model" in operations else "1")
+            return sse("0" if "model" in operations and not test_fails else "1")
         return sse()
 
     @asynccontextmanager
     async def relay(port):
         assert port == 43264
-        yield "ws://127.0.0.1:45000"
-        operations.append("revocation")
+        try:
+            yield "ws://127.0.0.1:45000"
+        finally:
+            operations.append("revocation")
 
-    async def codex(binary, home, working, model, cwd, endpoint, bearer, prompt):
+    async def codex(binary, home, working, model, cwd, endpoint, bearer, prompt, public_output):
         assert (model, endpoint, prompt) == ("fixture-model", "ws://127.0.0.1:45000", frame["prompt"])
         assert bearer and cwd.endswith("/checkout")
         operations.append("model")
+        if output_fails:
+            # Even if the controller masks the storage error, no handoff is authorized.
+            with pytest.raises(OSError, match="fixture fsync"):
+                public_output("unsaved public output")
+            return
+        public_output(f"Visible status Bearer {bearer}")
+        if not model_timeout:
+            public_output("large public output " + "x" * 12000)
+        if model_timeout:
+            raise TimeoutError
 
     monkeypatch.setattr("auto_coder.opensandbox_broker.executor_relay", relay)
     monkeypatch.setattr("auto_coder.opensandbox_broker.run_codex", codex)
+    if output_fails:
+        from auto_coder import opensandbox_broker as broker_module
+
+        append = broker_module._append_evidence
+
+        def fail_public_write(path, record):
+            if record["type"] == "agent_message":
+                raise OSError("fixture fsync")
+            append(path, record)
+
+        monkeypatch.setattr(broker_module, "_append_evidence", fail_public_write)
     if executor_exits:
         monkeypatch.setattr("auto_coder.opensandbox_broker_transport._EXECUTOR_READY_SECONDS", 0.05)
 
@@ -460,23 +505,46 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
             broker = Broker(settings, http, SandboxAPI(http, ORIGIN, "fixture-control", 43220, 43320, advertised_host=GATEWAY), journal)
             spool = BytesIO()
-            result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"))
+
+            async def acknowledge(provisional):
+                assert provisional["status"] == "provisional"
+                return "a" * 64
+
+            result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"), acknowledge)
             assert operations[:4] == ["execd-warming", "execd-starting", "execd-authenticated", "execd-denied"]
             baseline = ["test", "collect"] if require_failing_baseline else []
             startup = ["init", "pack", "prepare", "policy", *baseline, "executor-home", "executor", "executor-close"]
             assert operations[4 : 4 + len(startup)] == startup
             downstream = operations[4 + len(startup) :]
-            assert (result["cleanup_confirmed"], result["source_commit"]) == (True, SHA)
+            assert (result["cleanup_confirmed"], result["source_commit"]) == (not (executor_exits or mutate_harness or model_timeout or test_fails or output_fails), SHA)
             if executor_exits:
                 assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
-                assert downstream == ["executor-status", "delete", "readback"]
+                assert downstream == ["executor-status", "pause"]
                 assert result["turn_completed"] is False
+            elif output_fails:
+                assert result["status"] == "failed" and not spool.getvalue()
+                assert downstream == ["executor-auth", "model", "revocation", "pause"]
+            elif model_timeout:
+                assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
+                assert downstream == ["executor-auth", "model", "revocation", "pause"]
+                evidence = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text().splitlines()]
+                assert evidence == [
+                    {"type": "agent_message", "text": "Visible status [redacted]"},
+                    {"type": "terminal", "outcome": "timeout", "stage": "model", "deleted": False},
+                ]
+            elif test_fails:
+                assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
+                assert downstream == ["executor-auth", "model", "revocation", "collect", "test", "pause"]
+            elif mutate_harness:
+                assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
+                assert downstream == ["executor-auth", "model", "revocation", "collect", "pause"]
             else:
-                assert (result["status"], result["uid"]) == ("completed", 1000)
+                assert (result["status"], result["ack"]) == ("completed", "a" * 64)
                 assert read_record(spool) == ("source.py", b"after")
                 assert spool.read() == bytes(4)
                 assert downstream == ["executor-auth", "model", "revocation", "collect", "test", "collect", "read-changes", "delete", "readback"]
-                assert result["turn_completed"] is True
+                assert result["cleanup_confirmed"] is True
+                assert "large public output " + "x" * 12000 in next(tmp_path.glob("*.jsonl")).read_text()
             assert journal.active() is None
 
     asyncio.run(run())
@@ -785,3 +853,191 @@ def test_image_environment_only_accepts_exact_synthetic_entries(tmp_path, monkey
         path.write_text(invalid)
         with pytest.raises(RuntimeError):
             payload._test_environment(path, names)
+
+
+def test_profile_prompt_names_exact_harness_and_offline_test_command(settings):
+    from auto_coder.opensandbox_broker import _test_profile_prompt
+
+    harness = {"scripts/run-server.sh", "server/tests/main.ts", "server/tests/other.ts", "server/package-lock.json"}
+    profile = replace(
+        settings,
+        test_script="scripts/run-server.sh",
+        test_case="server/tests/main.ts",
+        test_args=("server/tests/other.ts",),
+        test_protect=("server/package-lock.json",),
+        server_test_files_only=True,
+        image_test_env=("OAUTH_ISSUER",),
+    )
+    assert _test_profile_prompt("Adopted contract", settings, harness) == "Adopted contract"
+    text = _test_profile_prompt("Adopted contract", profile, harness)
+    assert text.startswith("Adopted contract\n\n")
+    assert {line.removeprefix("- `").removesuffix("`") for line in text.splitlines() if line.startswith("- `")} == harness
+    assert 'env NODE_ENV=test npm_config_offline=true SERVER_TEST_FILES_ONLY=1 /bin/bash scripts/run-server.sh "$PWD/server/tests/main.ts" "$PWD/server/tests/other.ts"' in text
+    assert "add them in new files" in text and "Do not run npm ci" in text
+    assert "OAUTH_ISSUER" in text
+
+
+def test_codex_evidence_admits_only_public_messages():
+    messages = []
+    turn = CodexTurn(None, None, messages.append)
+    turn.thread_id = "thread-fixture"
+    for item in (
+        {"type": "reasoning", "text": "private reasoning"},
+        {"type": "commandExecution", "text": "tool auth"},
+        {"type": "agentMessage", "text": "User-facing answer"},
+    ):
+        turn.record({"method": "item/completed", "params": {"threadId": "thread-fixture", "item": item}})
+    assert messages == ["User-facing answer"]
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.parametrize("fault", ["success", "ignored", "early", "invalid", "no-final"])
+def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, monkeypatch, fault):
+    import socket
+    from tempfile import TemporaryDirectory
+
+    from auto_coder.opensandbox_issue import OpenSandboxIssueError, _Broker
+
+    events = []
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    (workspace / ".gitignore").write_text("ignored.txt\n")
+
+    class Lifecycle:
+        async def require_auth(self):
+            pass
+
+        async def create(self, *_args):
+            return "sandbox-1"
+
+        async def wait_ready(self, *_args):
+            pass
+
+        async def endpoint(self, _identifier, port):
+            return "127.0.0.1:43000/proxy/44772" if port == 44772 else "127.0.0.1:43001"
+
+        async def lease_state(self, *_args, **_kwargs):
+            return "Running"
+
+        async def remove(self, *_args):
+            events.append("delete")
+            if fault == "no-final":
+                raise asyncio.CancelledError
+            return True
+
+        async def pause(self, *_args):
+            events.append("pause")
+
+    async def require_auth(_execd):
+        pass
+
+    async def implement(_broker, _execd, _port, _request, _lease, spool, _pack, _progress):
+        content = b"valid edit"
+        name = "ignored.txt" if fault == "ignored" else "new.txt"
+        header = json.dumps({"path": name, "size": len(content), "digest": hashlib.sha256(content).hexdigest(), "executable": False}).encode()
+        spool.write(struct.pack("!I", len(header)) + header + content + bytes(4))
+        spool.seek(0)
+        if fault == "early":
+            await asyncio.sleep(0.1)
+
+    monkeypatch.setattr(Execd, "require_auth", require_auth)
+    monkeypatch.setattr(Broker, "_implement", implement)
+    settings = replace(settings, worker_uid=os.getuid())
+    identity = {key: frame[key] for key in ("protocol", "job_id", "execution_incarnation", "source_commit", "image")}
+
+    async def run(path):
+        async with httpx.AsyncClient() as client:
+            journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+            service_broker = Broker(settings, client, Lifecycle(), journal)
+            done = asyncio.Event()
+
+            async def handle(reader, writer):
+                try:
+                    await service_broker.connection(reader, writer)
+                finally:
+                    done.set()
+
+            async with await asyncio.start_unix_server(handle, path):
+
+                def worker():
+                    if fault in {"early", "invalid"}:
+                        with socket.socket(socket.AF_UNIX) as peer:
+                            peer.settimeout(5)
+                            peer.connect(path)
+                            data = json.dumps(frame).encode()
+                            peer.sendall(struct.pack("!I", len(data)) + data + b"fixture")
+                            if fault == "invalid":
+                                with peer.makefile("rb") as stream:
+                                    size = struct.unpack("!I", stream.read(4))[0]
+                                    assert json.loads(stream.read(size))["status"] == "provisional"
+                                    size = struct.unpack("!I", stream.read(4))[0]
+                                    stream.read(size + len(b"valid edit") + 4 + 32)
+                            peer.sendall(b"x" * 32)
+                        return
+                    caller = _Broker(path, os.getuid(), IMAGE)
+                    if fault == "ignored":
+                        with pytest.raises(OpenSandboxIssueError, match="ignored"):
+                            caller.execute(frame, workspace, identity, BytesIO(b"fixture"), 180)
+                    elif fault == "no-final":
+                        with pytest.raises(OpenSandboxIssueError, match="disconnected"):
+                            caller.execute(frame, workspace, identity, BytesIO(b"fixture"), 180)
+                    else:
+                        caller.execute(frame, workspace, identity, BytesIO(b"fixture"), 180)
+
+                await asyncio.to_thread(worker)
+                await asyncio.wait_for(done.wait(), 5)
+            if fault == "early":
+                assert events in ([], ["pause"])
+            else:
+                assert events == (["delete"] if fault in {"success", "no-final"} else ["pause"])
+            if fault == "no-final":
+                lease = journal.active()
+                assert lease is not None and journal.deletion_authorized(lease)
+            else:
+                assert journal.active() is None
+
+    with TemporaryDirectory(prefix="ac-ack-", dir="/tmp") as directory:
+        asyncio.run(run(directory + "/broker.sock"))
+
+
+def test_partial_public_text_is_streamed_and_redacted_across_chunks():
+    from tempfile import TemporaryFile
+
+    from auto_coder.opensandbox_broker_transport import _emit_partial_public_output
+
+    messages = []
+    with TemporaryFile() as spool:
+        turn = CodexTurn(None, None, messages.append, spool)
+        turn.thread_id = "fixture"
+        prefix = "界" * 24000
+        for delta in (prefix, " Bear", "er ", "secret-", "value ", "tail"):
+            turn.record({"method": "item/agentMessage/delta", "params": {"threadId": "fixture", "delta": delta}})
+        _emit_partial_public_output(spool, "secret-value", messages.append)
+    assert "".join(messages) == prefix + " [redacted] tail"
+    assert len(messages) > 3
+
+
+def test_codex_cleanup_and_partial_write_do_not_mask_original_failure(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from auto_coder import opensandbox_broker_transport as transport
+
+    async def communicate():
+        raise OSError("close failed")
+
+    async def launch(*_args, **_kwargs):
+        return SimpleNamespace(stdin=object(), stdout=object(), pid=42, communicate=communicate)
+
+    async def implement(turn, *_args):
+        turn.partial_output.write(b"partial public text")
+        raise BrokerError("initial failure")
+
+    def failed_write(_text):
+        raise OSError("evidence write failed")
+
+    monkeypatch.setattr(transport.asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(transport.os, "killpg", lambda *_args: None)
+    monkeypatch.setattr(transport.CodexTurn, "implement", implement)
+    with pytest.raises(BrokerError, match="initial failure"):
+        asyncio.run(transport.run_codex(tmp_path / "codex", tmp_path, str(tmp_path), "model", "/checkout", "endpoint", "bearer", "prompt", failed_write))

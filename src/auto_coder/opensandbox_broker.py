@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import sqlite3
@@ -18,18 +19,20 @@ import stat
 import struct
 import subprocess
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
-from typing import BinaryIO, cast
+from typing import Awaitable, BinaryIO, Callable, cast
 
 import httpx
 from loguru import logger
 
 from . import opensandbox_broker_payload
 from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, valid_path
-from .opensandbox_broker_transport import CODEX_VERSION, EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, executor_relay, object_response, require_executor_auth, run_codex
-from .opensandbox_issue import _CLEANUP_SECONDS, _LEASE_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, opensandbox_development_worker
+from .opensandbox_broker_transport import CODEX_VERSION, EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, executor_relay, object_response, redact_public_output, require_executor_auth, run_codex
+from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, opensandbox_development_worker
+from .prompt_loader import render_prompt
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
 
@@ -63,6 +66,35 @@ class Settings:
     image_test_env: tuple[str, ...] = ()
 
 
+@dataclass
+class ExecutionProgress:
+    stage: str = "lifecycle"
+
+
+class ProtectedHarnessChanged(BrokerError):
+    def __init__(self, paths: list[str]) -> None:
+        super().__init__("Codex changed the configured test harness")
+        self.paths = paths
+
+
+def _test_profile_prompt(prompt: str, settings: Settings, harness: set[str]) -> str:
+    if not settings.test_script:
+        return prompt
+    command = ["env", "NODE_ENV=test", "npm_config_offline=true"]
+    if settings.server_test_files_only:
+        command.append("SERVER_TEST_FILES_ONLY=1")
+    command += ["/bin/bash", settings.test_script]
+    cases = " ".join(f'"$PWD/{path}"' for path in (settings.test_case, *settings.test_args))
+    rendered = render_prompt(
+        "opensandbox.prepared_test_profile",
+        include_header=False,
+        protected_paths="\n".join(f"- `{path}`" for path in sorted(harness)),
+        test_command=shlex.join(command) + " " + cases,
+        image_env_names=", ".join(settings.image_test_env) or "none",
+    )
+    return prompt + "\n\n" + rendered
+
+
 @dataclass(frozen=True)
 class FixtureRequest:
     job_id: str
@@ -73,7 +105,7 @@ class FixtureRequest:
     @classmethod
     def parse(cls, value: dict[str, object], settings: Settings) -> FixtureRequest:
         expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "issue_number", "work_branch", "lease_seconds", "prompt", "source_size"}
-        if set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _LEASE_SECONDS:
+        if set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
             raise BrokerError("Unsupported fixture request protocol")
         if (value["image"], value["repository"], value["issue_number"], value["source_commit"]) != (settings.image, settings.repository, settings.issue, settings.revision) or type(value["issue_number"]) is not int:
             raise BrokerError("Request does not match the permitted fixture")
@@ -111,13 +143,17 @@ class LeaseJournal:
             if db.execute("SELECT identity FROM broker_scope WHERE slot=1").fetchone() != (scope,):
                 raise BrokerError("Broker journal belongs to another fixture or lifecycle endpoint")
             db.execute("CREATE TABLE IF NOT EXISTS leases (job TEXT, incarnation TEXT, label TEXT PRIMARY KEY, recover_until REAL, sandbox_id TEXT DEFAULT '', active INTEGER DEFAULT 1, UNIQUE(job, incarnation))")
+            if "disposition" not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
+                db.execute("ALTER TABLE leases ADD COLUMN disposition TEXT NOT NULL DEFAULT 'legacy'")
+            if "normal_ack" not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
+                db.execute("ALTER TABLE leases ADD COLUMN normal_ack TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_active ON leases(active) WHERE active = 1")
 
     def claim(self, job: FixtureRequest, ttl: int) -> Lease:
         lease = Lease(secrets.token_hex(16), time.time() + ttl + 60)
         try:
             with sqlite3.connect(self.path) as db:
-                db.execute("INSERT INTO leases(job, incarnation, label, recover_until) VALUES (?, ?, ?, ?)", (job.job_id, job.incarnation, lease.label, lease.recover_until))
+                db.execute("INSERT INTO leases(job, incarnation, label, recover_until, disposition) VALUES (?, ?, ?, ?, 'pending')", (job.job_id, job.incarnation, lease.label, lease.recover_until))
         except sqlite3.IntegrityError as exc:
             raise BrokerError("Fixture lease is already recorded or cleanup is pending") from exc
         return lease
@@ -133,9 +169,18 @@ class LeaseJournal:
                 raise BrokerError("Fixture lease changed before sandbox binding")
         return Lease(lease.label, lease.recover_until, sandbox_id)
 
-    def retire(self, lease: Lease) -> None:
+    def authorize_delete(self, lease: Lease, ack: str) -> None:
         with sqlite3.connect(self.path) as db:
-            db.execute("UPDATE leases SET active=0 WHERE label=?", (lease.label,))
+            if db.execute("UPDATE leases SET disposition='delete-authorized', normal_ack=? WHERE label=? AND sandbox_id=? AND active=1 AND disposition='pending'", (ack, lease.label, lease.sandbox_id)).rowcount != 1:
+                raise BrokerError("Cannot record normal deletion intent")
+
+    def deletion_authorized(self, lease: Lease) -> bool:
+        with sqlite3.connect(self.path) as db:
+            return db.execute("SELECT disposition FROM leases WHERE label=?", (lease.label,)).fetchone() == ("delete-authorized",)
+
+    def retire(self, lease: Lease, disposition: str = "no-sandbox") -> None:
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE leases SET active=0, disposition=? WHERE label=?", (disposition, lease.label))
 
 
 @dataclass(frozen=True)
@@ -244,6 +289,24 @@ async def _read_changes(execd: Execd, command: list[str], changes: dict[str, Fil
     spool.seek(0)
 
 
+def _append_evidence(path: Path, record: dict[str, object]) -> None:
+    output = os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a", encoding="utf-8")
+    try:
+        output.write(json.dumps(record, ensure_ascii=True) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    except BaseException:
+        with suppress(OSError):
+            output.close()
+        raise
+    output.close()
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 class Broker:
     def __init__(self, settings: Settings, client: httpx.AsyncClient, lifecycle: SandboxAPI, journal: LeaseJournal) -> None:
         self.settings = settings
@@ -254,49 +317,63 @@ class Broker:
         self.operation = asyncio.Lock()
         self.payload = Path(opensandbox_broker_payload.__file__).read_text(encoding="utf-8")
 
-    async def _cleanup(self, lease: Lease) -> bool:
+    async def _cleanup(self, lease: Lease, *, success: bool = False) -> bool:
         if not lease.sandbox_id:
             identifier = await self.lifecycle.find(lease.label)
             if not identifier:
-                if time.time() >= lease.recover_until:
-                    self.journal.retire(lease)
-                return False
+                raise BrokerError("Creation outcome unresolved; verify lease discovery before operator reconciliation")
             lease = self.journal.bind(lease, identifier)
-        acknowledged = await self.lifecycle.remove(lease.sandbox_id)
-        self.journal.retire(lease)
-        logger.info("OpenSandbox fixture lease {} removed sandbox {} (delete receipt: {})", lease.label, lease.sandbox_id, acknowledged)
-        return acknowledged
+        if success:
+            if not self.journal.deletion_authorized(lease):
+                raise BrokerError("Normal deletion lacks durable acknowledgment")
+            state = await self.lifecycle.lease_state(lease.sandbox_id, self.settings.image, lease.label, allow_absent=True)
+            if state is None:
+                self.journal.retire(lease, "absent")
+                return False
+            acknowledged = await self.lifecycle.remove(lease.sandbox_id)
+            self.journal.retire(lease, "deleted" if acknowledged else "absent")
+            logger.info("OpenSandbox fixture lease {} sandbox {} absent (delete receipt: {})", lease.label, lease.sandbox_id, acknowledged)
+            return acknowledged
+        await self.lifecycle.pause(lease.sandbox_id, self.settings.image, lease.label)
+        self.journal.retire(lease, "retained")
+        logger.warning("OpenSandbox retained paused sandbox {} for lease {}", lease.sandbox_id, lease.label)
+        return False
 
     async def sweep(self) -> None:
         while True:
             async with self.operation:
                 lease = self.journal.active()
                 if lease:
-                    await self._try_cleanup(lease)
+                    await self._try_cleanup(lease, success=self.journal.deletion_authorized(lease))
             await asyncio.sleep(5)
 
-    async def _try_cleanup(self, lease: Lease) -> bool:
+    async def _try_cleanup(self, lease: Lease, *, success: bool = False) -> bool:
         try:
             async with asyncio.timeout(25):
-                return await self._cleanup(lease)
+                return await self._cleanup(lease, success=success)
         except (httpx.HTTPError, BrokerError, ValueError, TimeoutError) as exc:
-            logger.warning("OpenSandbox cleanup pending for lease {} ({})", lease.label, type(exc).__name__)
+            logger.warning("OpenSandbox containment pending for lease {} sandbox {} ({})", lease.label, lease.sandbox_id or "unknown", str(exc) if isinstance(exc, BrokerError) else type(exc).__name__)
             return False
 
-    async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO) -> dict[str, object]:
+    async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO, handoff: Callable[[dict[str, object]], Awaitable[str]] | None = None) -> dict[str, object]:
         async with self.operation:
             settings = self.settings
-            ttl = settings.job_seconds + 30
-            lease = self.journal.claim(request, ttl)
+            lease = self.journal.claim(request, settings.job_seconds)
+            evidence = settings.state / f"{lease.label}.jsonl"
+            outcome = "interrupted"
             create_entered = False
             complete = False
+            ack = ""
+            identity = {"protocol": _PROTOCOL, "job_id": request.job_id, "execution_incarnation": request.incarnation, "source_commit": settings.revision, "image": settings.image}
+            progress = ExecutionProgress()
+            rejection: ProtectedHarnessChanged | None = None
             try:
                 async with asyncio.timeout(settings.job_seconds):
                     await self.lifecycle.require_auth()
                     token = secrets.token_urlsafe(32)
                     verifier = hashlib.sha256(token.encode()).hexdigest()
                     create_entered = True
-                    identifier = await self.lifecycle.create(settings.image, lease.label, verifier, ttl)
+                    identifier = await self.lifecycle.create(settings.image, lease.label, verifier, None)
                     lease = self.journal.bind(lease, identifier)
                     await self.lifecycle.wait_ready(identifier, settings.image, lease.label)
                     command_endpoint = await self.lifecycle.endpoint(identifier, EXECD_PORT)
@@ -305,31 +382,51 @@ class Broker:
                         raise BrokerError("OpenSandbox returned overlapping data-plane allocations")
                     execd = Execd(self.client, command_endpoint, token)
                     await execd.require_auth()
-                    await self._implement(execd, int(allocated.split(":")[1]), request, lease, spool, pack)
-                    complete = True
-            except (BrokerError, httpx.HTTPError, OSError, ValueError, RecursionError, TimeoutError) as exc:
+                    await self._implement(execd, int(allocated.split(":")[1]), request, lease, spool, pack, progress)
+                progress.stage = "handoff"
+                if handoff is None:
+                    raise BrokerError("No authenticated artifact handoff")
+                ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True})
+                self.journal.authorize_delete(lease, ack)
+                complete = True
+                outcome = "verified"
+            except TimeoutError:
+                outcome = "timeout"
+                logger.warning("OpenSandbox lease {} timed out (stage={})", lease.label, progress.stage)
+            except ProtectedHarnessChanged as exc:
+                rejection = exc
+                outcome = "protected_harness_changed"
+            except (BrokerError, httpx.HTTPError, OSError, ValueError, RecursionError, asyncio.IncompleteReadError) as exc:
+                outcome = "failed"
                 logger.warning("OpenSandbox execution failed for lease {} ({})", lease.label, str(exc) if isinstance(exc, BrokerError) else type(exc).__name__)
             finally:
                 # This uses the independent trusted API, including after a lost
                 # create response. An unconfirmed result stays journaled for sweep.
                 cleaned = False
                 if create_entered:
-                    cleaned = await self._try_cleanup(lease)
+                    cleaned = await self._try_cleanup(lease, success=complete)
                 else:
                     self.journal.retire(lease)
-            return {
-                "protocol": _PROTOCOL,
-                "job_id": request.job_id,
-                "execution_incarnation": request.incarnation,
-                "source_commit": settings.revision,
-                "image": settings.image,
-                "uid": JOB_UID if complete else None,
-                "status": "completed" if complete and cleaned else "failed",
-                "cleanup_confirmed": cleaned,
-                "turn_completed": complete and cleaned,
-            }
+                try:
+                    _append_evidence(evidence, {"type": "terminal", "outcome": outcome, "stage": progress.stage, "deleted": cleaned})
+                except OSError:
+                    logger.warning("OpenSandbox terminal evidence write failed for lease {}", lease.label)
+                    cleaned = False
+            if rejection is not None:
+                names = json.dumps([path[:200] for path in rejection.paths[:8]], ensure_ascii=True)
+                logger.warning(
+                    "OpenSandbox rejected lease {} (reason=protected_harness_changed cleanup_confirmed={} affected_count={} affected_paths={})",
+                    lease.label,
+                    cleaned,
+                    len(rejection.paths),
+                    names,
+                )
+            if complete and cleaned:
+                return {**identity, "status": "completed", "cleanup_confirmed": True, "ack": ack}
+            return {**identity, "status": "failed", "cleanup_confirmed": False, "uid": None, "turn_completed": False}
 
-    async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease, spool: BinaryIO, pack: BinaryIO) -> None:
+    async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease, spool: BinaryIO, pack: BinaryIO, progress: ExecutionProgress) -> None:
+        progress.stage = "prepare"
         root = f"/tmp/ac-{lease.label}"
         cwd = root + "/checkout"
         revision = self.settings.revision
@@ -378,6 +475,7 @@ class Broker:
                 if await _snapshot_records(execd, collect, uid=0) != expected:
                     raise BrokerError("Image test setup changed the verified checkout")
 
+        progress.stage = "baseline"
         await setup(before)
         if self.settings.require_failing_baseline:
             if (await run_test()).strip() != "1":
@@ -391,6 +489,7 @@ class Broker:
             await execd.command([*fixed, "executor-home", root, revision, executor_home])
         except BrokerError as exc:
             raise BrokerError("Could not prepare the private executor home under /home/node as UID 1000") from exc
+        progress.stage = "executor-start"
         bearer = secrets.token_urlsafe(32)
         try:
             command_id = await execd.start_background(
@@ -413,6 +512,7 @@ class Broker:
                     hashlib.sha256(bearer.encode()).hexdigest(),
                 ],
                 cwd=cwd,
+                seconds=settings.job_seconds + 50,
             )
         except (httpx.HTTPError, BrokerError) as exc:
             raise BrokerError("Execd did not acknowledge the authenticated executor launch") from exc
@@ -422,15 +522,34 @@ class Broker:
             diagnosis = await execd.background_diagnosis(command_id)
             raise BrokerError(f"{exc}. {diagnosis}") from None
         logger.info("OpenSandbox lease {} verified fixture revision {} as UID {}", lease.label, revision, JOB_UID)
+        progress.stage = "model"
         async with executor_relay(port) as endpoint:
             with TemporaryDirectory(dir=self.settings.state) as trusted:
-                await run_codex(self.settings.codex, self.settings.codex_home, trusted, self.settings.model, cwd, endpoint, bearer, request.prompt)
+                output_failure: OSError | None = None
+
+                def public_output(message: str) -> None:
+                    nonlocal output_failure
+                    if output_failure is not None:
+                        raise output_failure
+                    if message:
+                        try:
+                            _append_evidence(settings.state / f"{lease.label}.jsonl", {"type": "agent_message", "text": redact_public_output(message, bearer)})
+                        except OSError as exc:
+                            output_failure = exc
+                            raise
+
+                await run_codex(self.settings.codex, self.settings.codex_home, trusted, self.settings.model, cwd, endpoint, bearer, _test_profile_prompt(request.prompt, settings, harness), public_output)
+                if output_failure is not None:
+                    raise output_failure
         # Collection first removes every job UID writer. The fixed payload drops
         # its own privileges before opening any model-writable path.
+        progress.stage = "collection"
         changed = await _snapshot_records(execd, collect, uid=0)
-        if any(changed.get(path) != before[path] for path in harness):
-            raise BrokerError("Codex changed the configured test harness")
+        affected = sorted(path for path in harness if changed.get(path) != before[path])
+        if affected:
+            raise ProtectedHarnessChanged(affected)
         delta = _changes(before, changed)
+        progress.stage = "acceptance"
         await setup(changed)
         if (await run_test()).strip() != "0":
             raise BrokerError("Configured acceptance test did not pass after implementation")
@@ -438,6 +557,7 @@ class Broker:
         if after != changed:
             raise BrokerError("Configured acceptance test modified the result snapshot")
         logger.info("OpenSandbox lease {} verified acceptance test exit 0 (required failing baseline: {})", lease.label, self.settings.require_failing_baseline)
+        progress.stage = "collection"
         await _read_changes(execd, [*guard, "read-changes", root, revision], delta, spool)
 
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -462,21 +582,38 @@ class Broker:
                         pack.write(chunk)
                         remaining -= len(chunk)
                 pack.seek(0)
-                operation = asyncio.create_task(self._run(request, spool, pack))
+
+                async def send(value: dict[str, object]) -> None:
+                    payload = json.dumps(value).encode()
+                    writer.write(struct.pack("!I", len(payload)) + payload)
+                    await writer.drain()
+
+                async def handoff(provisional: dict[str, object]) -> str:
+                    disconnected.cancel()
+                    premature = (await asyncio.gather(disconnected, return_exceptions=True))[0]
+                    if not isinstance(premature, asyncio.CancelledError):
+                        raise BrokerError("Disconnected or sent data before provisional result")
+                    async with asyncio.timeout(_CLEANUP_SECONDS):
+                        await send(provisional)
+                        while chunk := spool.read(64 * 1024):
+                            writer.write(chunk)
+                            await writer.drain()
+                        challenge = secrets.token_bytes(32)
+                        writer.write(challenge)
+                        await writer.drain()
+                        if await reader.readexactly(len(challenge)) != challenge or await reader.read(1):
+                            raise BrokerError("Invalid artifact acknowledgment")
+                    return challenge.hex()
+
                 disconnected = asyncio.create_task(reader.read(1))
+                operation = asyncio.create_task(self._run(request, spool, pack, handoff))
                 try:
                     done, _ = await asyncio.wait((operation, disconnected), return_when=asyncio.FIRST_COMPLETED)
-                    if disconnected in done:
+                    if disconnected in done and not disconnected.cancelled():
                         return
-                    result = operation.result()
-                    payload = json.dumps(result).encode()
+                    result = await operation
                     async with asyncio.timeout(_CLEANUP_SECONDS):
-                        writer.write(struct.pack("!I", len(payload)) + payload)
-                        await writer.drain()
-                        if result["status"] == "completed":
-                            while chunk := spool.read(64 * 1024):
-                                writer.write(chunk)
-                                await writer.drain()
+                        await send(result)
                 finally:
                     for task in (operation, disconnected):
                         if not task.done():
@@ -572,8 +709,10 @@ def _settings() -> Settings:
     parser.add_argument("--port-min", type=int, default=40000)
     parser.add_argument("--port-max", type=int, default=60000)
     parser.add_argument("--advertised-endpoint-host", default="localhost", help="Expected discovery host (localhost or exact IPv4 address). The broker connects only to 127.0.0.1.")
-    parser.add_argument("--job-seconds", type=int, default=600)
+    parser.add_argument("--retain-failed-sandboxes", action="store_true", required=True, help="Acknowledge a dedicated pause-capable lifecycle endpoint with no automatic expiry")
+    parser.add_argument("--job-seconds", type=int, default=_DEFAULT_JOB_SECONDS)
     options = vars(parser.parse_args())
+    options.pop("retain_failed_sandboxes")
     for key in ("test_args", "test_protect", "image_test_env"):
         options[key] = tuple(options[key])
     settings = Settings(**options)
@@ -582,7 +721,7 @@ def _settings() -> Settings:
     api = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", settings.api)
     if not api or not 0 < int(api[1]) < 65536 or settings.port_min <= int(api[1]) <= settings.port_max:
         parser.error("The lifecycle API must use a distinct numeric IPv4 loopback port")
-    if not (1024 <= settings.port_min <= settings.port_max <= 65535 and 60 <= settings.job_seconds <= 840 and 0 < settings.worker_uid < 2**32 - 1 and 0 <= settings.socket_gid < 2**32 - 1):
+    if not (1024 <= settings.port_min <= settings.port_max <= 65535 and _MIN_JOB_SECONDS <= settings.job_seconds <= _MAX_JOB_SECONDS and 0 < settings.worker_uid < 2**32 - 1 and 0 <= settings.socket_gid < 2**32 - 1):
         parser.error("Invalid job bounds, peer UID or socket GID")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[0-9a-f]{64}", settings.image) or not re.fullmatch(r"[0-9a-f]{40}", settings.revision):
         parser.error("Use a digest-pinned image and exact fixture commit")
