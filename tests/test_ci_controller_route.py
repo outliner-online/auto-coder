@@ -8,9 +8,10 @@ import pytest
 
 from auto_coder import ci_repair_authority, pr_local_job_runtime, pr_processor
 from auto_coder.github_controller_auth import ControllerIdentity
-from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobKind
+from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobKind, LocalJobRecord, LocalJobState
 from auto_coder.local_job_runner import LocalJobProviderEntryRefused
 from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER
 
 _PARTIAL_AUTHORS = {
     "absent_user": {},
@@ -61,7 +62,21 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
     repo = "owner/repo"
     login = "autocoder-controller[bot]"
     head, base = "a" * 40, "b" * 40
-    job = SimpleNamespace(repository=repo, target_number=17, job_id="job", execution_incarnation="run", runner_owner="runner", invocation_input='{"explicit_local_checkout": true}' if case.startswith("explicit") else "{}", adopted_specification_id="spec")
+    job = LocalJobRecord(
+        repository=repo,
+        target_number=17,
+        job_id="job",
+        execution_incarnation="run",
+        runner_owner="runner",
+        kind=LocalJobKind.PR_CI_FAILURE,
+        upstream_attempt="attempt",
+        upstream_incarnation="generation",
+        backend_name="codex",
+        input_identity="input",
+        state=LocalJobState.RUNNING,
+        invocation_input='{"explicit_local_checkout": true}' if case.startswith("explicit") else "{}",
+        adopted_specification_id="spec",
+    )
     store = Mock()
     store.get.return_value = job
     participation = store.get_dependabot_repair_participation_strict
@@ -123,3 +138,36 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
         identity.assert_not_called()
     else:
         identity.assert_called_once_with(repo)
+
+
+@pytest.mark.parametrize("backend,selector", [("codex", "owner/repo#17"), (OPENSANDBOX_PROVIDER, "owner/repo#18")])
+def test_controller_ci_route_refuses_backend_or_selector_substitution(tmp_path, monkeypatch, backend, selector):
+    monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SESSION_PR", selector)
+    job = LocalJobRecord(
+        job_id="job",
+        kind=LocalJobKind.PR_CI_FAILURE,
+        repository="owner/repo",
+        target_number=17,
+        upstream_attempt="attempt",
+        upstream_incarnation="generation",
+        backend_name=backend,
+        input_identity="input",
+        invocation_input="{}",
+        state=LocalJobState.RUNNING,
+        execution_incarnation="run",
+        runner_owner="runner",
+    )
+    store = Mock()
+    store.get.return_value = job
+    store.get_pr_repair_claim.return_value = SimpleNamespace(failed_check_identities=("failure",))
+    github = Mock()
+    adapter = pr_local_job_runtime.build_pr_local_job_adapters(github, SimpleNamespace(), store, repository_path=tmp_path)[LocalJobKind.PR_CI_FAILURE]
+    prepare = Mock()
+    monkeypatch.setattr(adapter._workspace, "prepare", prepare)
+    checkpoint = Mock()
+    with pytest.raises(LocalJobProviderEntryRefused, match="exact OpenSandbox CI repair route changed"):
+        adapter.invoke_at_provider_entry(job, checkpoint)
+    prepare.assert_not_called()
+    checkpoint.assert_not_called()
+    assert not github.mock_calls
