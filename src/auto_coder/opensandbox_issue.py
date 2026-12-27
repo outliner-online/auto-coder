@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord
 
 OPENSANDBOX_PROVIDER = "codex-opensandbox"
-_PROTOCOL = 4
+_PROTOCOL = 5
 _PROMPT_LIMIT = 256 * 1024
 _REQUEST_LIMIT = 6 * _PROMPT_LIMIT + 32 * 1024
 _RESULT_HEADER_LIMIT = 32 * 1024
@@ -91,6 +91,7 @@ class _Broker:
         if len(wire) > _REQUEST_LIMIT:
             raise OpenSandboxIssueError("OpenSandbox invocation exceeds the allowed frame size")
         deadline = time.monotonic() + handoff_seconds + _CLEANUP_SECONDS
+        verified = False
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(5)
@@ -121,14 +122,24 @@ class _Broker:
                 _import_changes(workspace, lambda size: _receive(client, size, deadline), finish)
                 client.settimeout(max(deadline - time.monotonic(), 0))
                 client.sendall(receipt_token)
-                client.shutdown(socket.SHUT_WR)
                 (length,) = struct.unpack("!I", _receive(client, 4, deadline))
                 if not 0 < length <= _RESULT_HEADER_LIMIT:
                     raise OpenSandboxIssueError("Invalid OpenSandbox cleanup receipt size")
                 receipt = json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
-                if not isinstance(receipt, dict) or receipt.get("cleanup_confirmed") is not True or receipt != {**identity, "status": "completed", "cleanup_confirmed": True, "ack": receipt_token.hex()}:
-                    raise OpenSandboxIssueError("OpenSandbox broker did not confirm normal deletion")
+                confirmation = receipt.pop("confirm", None) if isinstance(receipt, dict) else None
+                if not isinstance(confirmation, str) or not re.fullmatch("[0-9a-f]{64}", confirmation) or receipt != {**identity, "status": "completed", "ack": receipt_token.hex()}:
+                    raise OpenSandboxIssueError("OpenSandbox broker did not confirm validated completion")
+                verified = True
+                # Completion is already verified. A lost confirmation conservatively retains the sandbox.
+                try:
+                    client.settimeout(max(deadline - time.monotonic(), 0))
+                    client.sendall(bytes.fromhex(confirmation))
+                    client.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+            if verified:
+                return
             raise OpenSandboxIssueError("OpenSandbox broker unavailable or returned an unreadable result") from exc
 
 

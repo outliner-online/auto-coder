@@ -1,6 +1,6 @@
 # OpenSandbox operator broker for a development fixture
 
-The broker accepts worker protocol v4 on a Linux Unix socket for development
+The broker accepts worker protocol v5 on a Linux Unix socket for development
 verification. It authorizes one worker UID and one fixture repository, Issue number, source SHA
 and image digest. It exposes one operation, an implementation of that fixture.
 OpenSandbox owns container operations. The broker does not require a Docker
@@ -121,22 +121,21 @@ outside this route. `--require-failing-baseline` is for deterministic canaries.
 It additionally requires a pre-edit exit 1 and a clean post-baseline scan.
 The worker still validates the sparse delta independently before publication.
 
-Protocol v4 sends a provisional result after broker verification. The worker
+Protocol v5 sends a provisional result after broker verification. The worker
 must fully validate and import it, including ignored-file checks, before
-echoing the one-time challenge sent after the last file. The broker records
-normal-deletion authority in the lease journal only after receiving that
-acknowledgment. It then deletes the exact sandbox and sends a final receipt
-after authenticated deletion and absence. Publication requires that receipt.
-A lost receipt after acknowledgment fails the worker handoff even if the
-broker completed deletion.
+echoing the first challenge. The broker flushes essential evidence before
+handoff and issues an authenticated, identity-bound completion receipt only
+after validating that ACK. The completion receipt establishes handoff success
+independently of sibling removal. After accepting it, the worker echoes a
+second one-time challenge and closes its send half. Only that confirmation
+authorizes durable normal-deletion intent and authenticated removal.
 
-A failure, timeout, missing or invalid acknowledgment, or restart before
-durable normal-deletion intent is reconciled using authenticated pause and
-exact identity and Paused readback. After durable intent, restart may finish
-deletion or reconcile authenticated absence without recreating a receipt
-for the disconnected worker. Creation uses `timeout: null`, so diagnostic
-filesystem data does not expire automatically. The broker never resumes
-retained sandboxes.
+Lost or invalid completion receipt leaves the sandbox on the pause-and-retain
+path. A lost confirmation may leave a successfully handed-off sandbox retained.
+Restart before durable deletion intent also retains the sandbox. After intent,
+restart may finish deletion or reconcile authenticated absence. Cleanup logs
+after deletion do not determine handoff success. Creation uses `timeout: null`
+and the broker never resumes retained sandboxes.
 
 Use `--retain-failed-sandboxes` only with a dedicated pause-capable Docker
 service verified by the operator. Check that `timeout: null` is honored and

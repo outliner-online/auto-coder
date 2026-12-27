@@ -387,6 +387,7 @@ class Broker:
                 progress.stage = "handoff"
                 if handoff is None:
                     raise BrokerError("No authenticated artifact handoff")
+                _append_evidence(evidence, {"type": "terminal", "outcome": "verified", "stage": progress.stage, "deleted": False})
                 ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True})
                 self.journal.authorize_delete(lease, ack)
                 complete = True
@@ -409,10 +410,9 @@ class Broker:
                 else:
                     self.journal.retire(lease)
                 try:
-                    _append_evidence(evidence, {"type": "terminal", "outcome": outcome, "stage": progress.stage, "deleted": cleaned})
+                    _append_evidence(evidence, {"type": "cleanup" if complete else "terminal", "outcome": outcome, "stage": progress.stage, "deleted": cleaned})
                 except OSError:
                     logger.warning("OpenSandbox terminal evidence write failed for lease {}", lease.label)
-                    cleaned = False
             if rejection is not None:
                 names = json.dumps([path[:200] for path in rejection.paths[:8]], ensure_ascii=True)
                 logger.warning(
@@ -422,8 +422,8 @@ class Broker:
                     len(rejection.paths),
                     names,
                 )
-            if complete and cleaned:
-                return {**identity, "status": "completed", "cleanup_confirmed": True, "ack": ack}
+            if complete:
+                return {**identity, "status": "completed", "cleanup_confirmed": cleaned, "ack": ack}
             return {**identity, "status": "failed", "cleanup_confirmed": False, "uid": None, "turn_completed": False}
 
     async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease, spool: BinaryIO, pack: BinaryIO, progress: ExecutionProgress) -> None:
@@ -596,7 +596,10 @@ class Broker:
                     writer.write(struct.pack("!I", len(payload)) + payload)
                     await writer.drain()
 
+                completion_sent = False
+
                 async def handoff(provisional: dict[str, object]) -> str:
+                    nonlocal completion_sent
                     disconnected.cancel()
                     premature = (await asyncio.gather(disconnected, return_exceptions=True))[0]
                     if not isinstance(premature, asyncio.CancelledError):
@@ -609,8 +612,15 @@ class Broker:
                         challenge = secrets.token_bytes(32)
                         writer.write(challenge)
                         await writer.drain()
-                        if await reader.readexactly(len(challenge)) != challenge or await reader.read(1):
+                        if await reader.readexactly(len(challenge)) != challenge:
                             raise BrokerError("Invalid artifact acknowledgment")
+                    confirmation = secrets.token_bytes(32)
+                    identity = {key: provisional[key] for key in ("protocol", "job_id", "execution_incarnation", "source_commit", "image")}
+                    async with asyncio.timeout(_CLEANUP_SECONDS):
+                        await send({**identity, "status": "completed", "ack": challenge.hex(), "confirm": confirmation.hex()})
+                        completion_sent = True
+                        if await reader.readexactly(len(confirmation)) != confirmation or await reader.read(1):
+                            raise BrokerError("Invalid completion acknowledgment")
                     return challenge.hex()
 
                 disconnected = asyncio.create_task(reader.read(1))
@@ -620,8 +630,9 @@ class Broker:
                     if disconnected in done and not disconnected.cancelled():
                         return
                     result = await operation
-                    async with asyncio.timeout(_CLEANUP_SECONDS):
-                        await send(result)
+                    if not completion_sent:
+                        async with asyncio.timeout(_CLEANUP_SECONDS):
+                            await send(result)
                 finally:
                     for task in (operation, disconnected):
                         if not task.done():

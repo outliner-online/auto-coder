@@ -77,8 +77,10 @@ def broker(path, respond, *, expect_no_ack=False):
                     assert ack == nonce
                     if not missing_receipt:
                         receipt = {key: request[key] for key in ("protocol", "job_id", "execution_incarnation", "source_commit", "image")}
-                        encoded = json.dumps({**receipt, "status": "completed", "cleanup_confirmed": True, "ack": nonce.hex()}).encode()
+                        confirmation = b"c" * 32
+                        encoded = json.dumps({**receipt, "status": "completed", "confirm": confirmation.hex(), "ack": nonce.hex()}).encode()
                         connection.sendall(struct.pack("!I", len(encoded)) + encoded)
+                        assert stream.read(32) == confirmation
 
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
@@ -127,7 +129,7 @@ def test_verified_source_pack_returns_to_the_existing_issue_handoff(configured_r
 
         def respond(request, source):
             assert set(request) == {"protocol", "job_id", "execution_incarnation", "repository", "issue_number", "work_branch", "source_commit", "image", "lease_seconds", "prompt", "source_size"}
-            assert request["protocol"] == 4 and request["lease_seconds"] == 7260
+            assert request["protocol"] == 5 and request["lease_seconds"] == 7260
             assert (request["repository"], request["issue_number"], request["image"], request["job_id"]) == (REPO, 1, IMAGE, job_id)
             retained = route.jobs.get(job_id)
             assert retained.provider_entered and retained.execution_incarnation == request["execution_incarnation"]

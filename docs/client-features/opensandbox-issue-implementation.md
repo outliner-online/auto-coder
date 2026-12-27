@@ -27,16 +27,16 @@ OpenSandbox service, and broker-owned Codex authentication. The socket is
 private to the configured worker and broker principals, who verify kernel
 peer credentials before exchanging the fixture request.
 
-## Broker protocol v4
+## Broker protocol v5
 
 Each Linux Unix stream connection carries one request and, on the normal
-path, a provisional result, acknowledgment and final receipt. Control and file headers use a four-byte big-endian byte count
+path, a provisional result, acknowledgment, completion receipt and deletion confirmation. Control and file headers use a four-byte big-endian byte count
 followed by UTF-8 JSON. Deploy the worker and broker from the same revision.
 The broker authenticates the worker UID and accepts at most one execution per
 `(job_id, execution_incarnation)`. It enforces the lease independently of the
 client connection. The worker does not retry ambiguous delivery.
 
-- The request header carries `protocol` (integer 4), `job_id`,
+- The request header carries `protocol` (integer 5), `job_id`,
   `execution_incarnation`, `repository`, `issue_number`, `source_commit`,
   `work_branch`, `image`, `lease_seconds` (7260 by default), `prompt` (up to 256 KiB) and
   `source_size` (positive integer). Exactly that many raw pack bytes follow.
@@ -66,15 +66,15 @@ client connection. The worker does not retry ambiguous delivery.
 - The trusted broker checks model completion, source identity at return, and
   the end of all command writers before collecting the sparse set of changes.
   It revokes the job transport, tears down the sibling, and independently
-  confirms both effects before setting `cleanup_confirmed: true`. On lost
+  confirms the deletion and absence separately from handoff success. On lost
   client, failure or broker restart, an independent lease and cleanup path
   must revoke access and confirm the exact sibling paused for inspection.
   Failed siblings have no automatic expiry or deletion. A job response cannot attest
   its own UID, image, source verification or cleanup.
 - The response echoes `protocol`, `job_id`, `execution_incarnation`,
   `source_commit` and `image` from the verified execution. Acceptance requires
-  `status: "completed"`, integer Linux `uid` greater than zero,
-  `cleanup_confirmed: true` and `turn_completed: true`. The broker requires
+  a provisional header with a non-root Linux `uid` and verified turn completion,
+  followed by a matching `status: "completed"` receipt. The broker requires
   completion of the admitted Codex turn, a nonempty verified file delta and
   the operator-selected acceptance test to pass. Socket I/O is bounded by
   the worker lease plus a 30-second allowance. The broker bounds upload
@@ -89,14 +89,11 @@ client connection. The worker does not retry ambiguous delivery.
   A zero-length header followed by a fresh 32-byte challenge terminates the
   provisional stream. The worker stages and validates it incrementally and
   imports it into its private workspace, including the ignored-file check,
-  before echoing the challenge and closing its send half. The broker records exact normal-deletion
-  intent durably after this acknowledgment and sends a final identity-bound
-  receipt only after authenticated deletion and absence. The worker requires
-  that receipt before completing the handoff.
-  Empty, duplicate, conflicting or truncated streams, invalid digests,
-  unsafe paths and no-op edits fail. Ignored and disposable additions cannot
-  enter a successful manifest. A rejected import can leave files in the
-  private diagnostic workspace without a completed result for publication.
+  before echoing the challenge. It requires the broker's authenticated
+  completion receipt before reporting success. An exact echo of the
+  receipt's second challenge followed by EOF authorizes durable normal
+  deletion. Essential evidence is already durable at that point.
+
 - The result enters the existing filesystem-derived manifest, source,
   incarnation, ownership and publication checks. Raw job diagnostics and prose
   do not enter publication. A generic controller summary accompanies the

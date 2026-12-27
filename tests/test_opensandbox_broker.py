@@ -58,7 +58,7 @@ def settings(tmp_path):
 @pytest.fixture
 def frame():
     return {
-        "protocol": 4,
+        "protocol": 5,
         "job_id": "c" * 64,
         "execution_incarnation": "11111111-1111-4111-8111-111111111111",
         "work_branch": "issue-51-attempt-0",
@@ -344,7 +344,8 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
 
 
 @pytest.mark.parametrize(
-    "executor_exits,mutate_harness,model_timeout,test_fails,output_fails", [(False, False, False, False, False), (True, False, False, False, False), (False, True, False, False, False), (False, False, True, False, False), (False, False, False, True, False), (False, False, False, False, True)]
+    "executor_exits,mutate_harness,model_timeout,test_fails,output_fails",
+    [(False, False, False, False, False), (True, False, False, False, False), (False, True, False, False, False), (False, False, True, False, False), (False, False, False, True, False), (False, False, False, False, "public"), (False, False, False, False, "terminal")],
 )
 @pytest.mark.parametrize("require_failing_baseline", [False, True])
 @pytest.mark.parametrize("job_seconds", [120, 7200])
@@ -496,7 +497,7 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         assert prompt.startswith(frame["prompt"]) if profile_logs else prompt == frame["prompt"]
         assert bearer and cwd.endswith("/checkout")
         operations.append("model")
-        if output_fails:
+        if output_fails == "public":
             # Even if the controller masks the storage error, no handoff is authorized.
             with pytest.raises(OSError, match="fixture fsync"):
                 public_output("unsaved public output")
@@ -515,7 +516,7 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         append = broker_module._append_evidence
 
         def fail_public_write(path, record):
-            if record["type"] == "agent_message":
+            if (output_fails == "public" and record["type"] == "agent_message") or (output_fails == "terminal" and record.get("outcome") == "verified"):
                 raise OSError("fixture fsync")
             append(path, record)
 
@@ -545,8 +546,8 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
                 assert downstream == ["executor-status", "pause"]
                 assert result["turn_completed"] is False
             elif output_fails:
-                assert result["status"] == "failed" and not spool.getvalue()
-                assert downstream == ["executor-auth", "model", "revocation", "pause"]
+                assert result["status"] == "failed"
+                assert downstream == ["executor-auth", "model", "revocation", *(["collect", test_mode, "collect", "read-changes"] if output_fails == "terminal" else []), "pause"]
             elif model_timeout:
                 assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
                 assert downstream == ["executor-auth", "model", "revocation", "pause"]
@@ -917,7 +918,7 @@ def test_codex_evidence_admits_only_public_messages():
 
 
 @pytest.mark.usefixtures("_use_real_commands")
-@pytest.mark.parametrize("fault", ["success", "ignored", "early", "invalid", "no-final"])
+@pytest.mark.parametrize("fault", ["success", "ignored", "early", "invalid", "no-final", "terminal-fsync"])
 def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, monkeypatch, fault):
     import socket
     from tempfile import TemporaryDirectory
@@ -948,8 +949,8 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
 
         async def remove(self, *_args):
             events.append("delete")
-            if fault == "no-final":
-                raise asyncio.CancelledError
+            evidence = next(tmp_path.glob("*.jsonl")).read_text()
+            assert "visible fixture output" in evidence and '"outcome": "verified"' in evidence
             return True
 
         async def pause(self, *_args):
@@ -959,6 +960,9 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
         pass
 
     async def implement(_broker, _execd, _port, _request, _lease, spool, _pack, _progress):
+        from auto_coder.opensandbox_broker import _append_evidence
+
+        _append_evidence(tmp_path / f"{_lease.label}.jsonl", {"type": "agent_message", "text": "visible fixture output"})
         content = b"valid edit"
         name = "ignored.txt" if fault == "ignored" else "new.txt"
         header = json.dumps({"path": name, "size": len(content), "digest": hashlib.sha256(content).hexdigest(), "executable": False}).encode()
@@ -969,6 +973,17 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
 
     monkeypatch.setattr(Execd, "require_auth", require_auth)
     monkeypatch.setattr(Broker, "_implement", implement)
+    if fault == "terminal-fsync":
+        from auto_coder import opensandbox_broker as module
+
+        append = module._append_evidence
+
+        def fail_terminal(path, record):
+            if record.get("outcome") == "verified":
+                raise OSError("fixture terminal fsync")
+            append(path, record)
+
+        monkeypatch.setattr(module, "_append_evidence", fail_terminal)
     settings = replace(settings, worker_uid=os.getuid())
     identity = {key: frame[key] for key in ("protocol", "job_id", "execution_incarnation", "source_commit", "image")}
 
@@ -979,6 +994,16 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
             done = asyncio.Event()
 
             async def handle(reader, writer):
+                if fault == "no-final":
+                    original_write = writer.write
+
+                    def drop_completion(data):
+                        if b'"status": "completed"' in data:
+                            writer.close()
+                            raise BrokenPipeError
+                        original_write(data)
+
+                    writer.write = drop_completion
                 try:
                     await service_broker.connection(reader, writer)
                 finally:
@@ -1005,8 +1030,8 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
                     if fault == "ignored":
                         with pytest.raises(OpenSandboxIssueError, match="ignored"):
                             caller.execute(frame, workspace, identity, BytesIO(b"fixture"), 180)
-                    elif fault == "no-final":
-                        with pytest.raises(OpenSandboxIssueError, match="disconnected"):
+                    elif fault in {"no-final", "terminal-fsync"}:
+                        with pytest.raises(OpenSandboxIssueError):
                             caller.execute(frame, workspace, identity, BytesIO(b"fixture"), 180)
                     else:
                         caller.execute(frame, workspace, identity, BytesIO(b"fixture"), 180)
@@ -1016,12 +1041,8 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
             if fault == "early":
                 assert events in ([], ["pause"])
             else:
-                assert events == (["delete"] if fault in {"success", "no-final"} else ["pause"])
-            if fault == "no-final":
-                lease = journal.active()
-                assert lease is not None and journal.deletion_authorized(lease)
-            else:
-                assert journal.active() is None
+                assert events == (["delete"] if fault == "success" else ["pause"])
+            assert journal.active() is None
 
     with TemporaryDirectory(prefix="ac-ack-", dir="/tmp") as directory:
         asyncio.run(run(directory + "/broker.sock"))
