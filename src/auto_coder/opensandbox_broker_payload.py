@@ -185,14 +185,42 @@ def _regular_file(path: Path):
     return stream, info
 
 
-def _snapshot(workspace: Path, commit: str, disposable: frozenset[str], retained: set[str], gitlinks: set[str]) -> dict[str, tuple[str, int, str]]:
+def valid_test_log_path(name: str) -> bool:
+    return bool(re.fullmatch(r"(?:client|server)/logs/(?:test-[a-z0-9-]{1,80}|log-service)\.log", name))
+
+
+def _check_disposable_logs(workspace: Path, names: frozenset[str] | set[str]) -> None:
+    for name in sorted(names):
+        if not valid_test_log_path(name):
+            raise RuntimeError("Invalid disposable test log path")
+        relative = Path(name)
+        for parent in reversed(relative.parents):
+            try:
+                info = (workspace / parent).lstat()
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(info.st_mode):
+                raise RuntimeError(f"Disposable test log crosses an unsafe parent: {name}")
+        try:
+            stream, info = _regular_file(workspace / relative)
+        except FileNotFoundError:
+            continue
+        with stream:
+            if info.st_mode & 0o111:
+                raise RuntimeError(f"Disposable test log is executable: {name}")
+
+
+def _snapshot(workspace: Path, commit: str, disposable: frozenset[str], retained: set[str], gitlinks: set[str], test_logs: frozenset[str] | set[str] = frozenset()) -> dict[str, tuple[str, int, str]]:
     _verify_head(workspace, commit)
+    _check_disposable_logs(workspace, test_logs)
     entries: dict[str, tuple[str, int, str]] = {}
     retained_parents = {str(parent) for name in retained for parent in Path(name).parents}
     for directory, subdirs, files in os.walk(workspace, followlinks=False, onerror=_raise_walk_error):
         for name in subdirs + files:
             path = Path(directory) / name
             relative = path.relative_to(workspace).as_posix()
+            if relative in test_logs:
+                continue
             if relative == ".git":
                 subdirs.remove(name)
                 continue
@@ -264,7 +292,7 @@ def _emit_snapshot(entries):
 
 def _load_policy(path: Path, expected: str):
     digest = hashlib.sha256()
-    records: list[set[str]] = [set(), set(), set()]
+    records: list[set[str]] = [set(), set(), set(), set()]
     stream, _ = _regular_file(path)
     with stream:
         while line := stream.readline(32769):
@@ -272,7 +300,7 @@ def _load_policy(path: Path, expected: str):
                 raise RuntimeError("Invalid scan policy framing")
             digest.update(line)
             index, name = json.loads(line)
-            if type(index) is not int or not 0 <= index < 3 or not isinstance(name, str) or not valid_path(name) or name in records[index]:
+            if type(index) is not int or not 0 <= index < len(records) or not isinstance(name, str) or not valid_path(name) or name in records[index]:
                 raise RuntimeError("Invalid scan policy record")
             records[index].add(name)
     if digest.hexdigest() != expected:
@@ -411,8 +439,8 @@ def main() -> None:
         if mode == "profile-test":
             print(result.returncode)
     elif mode == "collect":
-        disposable, retained, gitlinks = _load_policy(root / "scan-policy", argument)
-        _emit_snapshot(_snapshot(root / "checkout", commit, frozenset(disposable), set(retained), set(gitlinks)))
+        disposable, retained, gitlinks, test_logs = _load_policy(root / "scan-policy", argument)
+        _emit_snapshot(_snapshot(root / "checkout", commit, frozenset(disposable), retained, gitlinks, test_logs))
     elif mode == "read-changes":
         _emit(_read_slice(root / "checkout", commit, *json.loads(argument)))
 

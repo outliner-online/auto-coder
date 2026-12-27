@@ -60,6 +60,7 @@ class Settings:
     test_script: str = ""
     test_args: tuple[str, ...] = ()
     test_protect: tuple[str, ...] = ()
+    disposable_test_logs: tuple[str, ...] = ()
     test_seconds: int = 45
     image_test_setup: bool = False
     server_test_files_only: bool = False
@@ -439,6 +440,10 @@ class Broker:
         await execd.upload_source(root + "/source.pack", pack)
         before = await _snapshot_records(execd, [*fixed, "prepare", root, revision, disposable], uid=JOB_UID)
         settings = self.settings
+        test_logs = settings.disposable_test_logs
+        _check_test_log_source(test_logs, before)
+        if test_logs:
+            logger.info("OpenSandbox lease {} excludes declared untracked test logs {}", lease.label, json.dumps(test_logs))
         harness = {settings.test_script or "scripts/test.sh", settings.test_case, *settings.test_args, *settings.test_protect}
         if any(name not in before or before[name].mode not in REGULAR_MODES for name in harness):
             raise BrokerError("Pinned checkout has no regular configured test harness")
@@ -460,7 +465,7 @@ class Broker:
         gitlinks = [name for name, entry in before.items() if entry.mode == "160000"]
         policy_digest = hashlib.sha256()
         with TemporaryFile(dir=self.settings.state) as policy:
-            for index, names in enumerate((sorted(DISPOSABLE_DIRECTORY_NAMES), tracked_disposable, gitlinks)):
+            for index, names in enumerate((sorted(DISPOSABLE_DIRECTORY_NAMES), tracked_disposable, gitlinks, test_logs)):
                 for name in names:
                     line = json.dumps([index, name]).encode() + b"\n"
                     policy.write(line)
@@ -555,6 +560,9 @@ class Broker:
             raise BrokerError("Configured acceptance test did not pass after implementation")
         after = await _snapshot_records(execd, collect, uid=0)
         if after != changed:
+            affected_names = sorted(name for name in after.keys() | changed.keys() if after.get(name) != changed.get(name))
+            sample = json.dumps([name[:200] for name in affected_names[:8]])
+            logger.warning("OpenSandbox lease {} acceptance snapshot changed (affected_count={} affected_paths={})", lease.label, len(affected_names), sample)
             raise BrokerError("Configured acceptance test modified the result snapshot")
         logger.info("OpenSandbox lease {} verified acceptance test exit 0 (required failing baseline: {})", lease.label, self.settings.require_failing_baseline)
         progress.stage = "collection"
@@ -664,11 +672,17 @@ async def _serve(settings: Settings, key: str, journal: LeaseJournal) -> None:
                 settings.socket_path.unlink(missing_ok=True)
 
 
+def _check_test_log_source(test_logs: tuple[str, ...], before: dict[str, FileIdentity]) -> None:
+    for name in test_logs:
+        if name in before or any(str(parent) in before for parent in PurePosixPath(name).parents) or any(path.startswith(name + "/") for path in before):
+            raise BrokerError(f"Disposable test log overlaps pinned source: {name}")
+
+
 def _validate_test_profile(settings: Settings) -> None:
     paths = (settings.test_case, *settings.test_args, *settings.test_protect)
     if settings.test_script:
         paths += (settings.test_script,)
-    elif settings.test_args or settings.test_protect or settings.image_test_setup or settings.image_test_env or settings.server_test_files_only or settings.test_seconds != 45:
+    elif settings.test_args or settings.test_protect or settings.disposable_test_logs or settings.image_test_setup or settings.image_test_env or settings.server_test_files_only or settings.test_seconds != 45:
         raise ValueError("Configure --test-script to enable a prepared test profile")
     if any(not valid_path(path) or path.startswith("-") for path in paths):
         raise ValueError("Test profile paths must be safe relative files")
@@ -676,6 +690,9 @@ def _validate_test_profile(settings: Settings) -> None:
         raise ValueError("Prepared test profiles require literal file paths")
     if len(set(paths)) != len(paths) or len(json.dumps(paths)) > 16384:
         raise ValueError("Duplicate or oversized test profile")
+    logs = settings.disposable_test_logs
+    if len(logs) > 16 or len(set(logs)) != len(logs) or any(not opensandbox_broker_payload.valid_test_log_path(name) for name in logs):
+        raise ValueError("Disposable test logs require unique exact client/logs or server/logs test log paths")
     if len(settings.image_test_env) > 32 or len(set(settings.image_test_env)) != len(settings.image_test_env) or any(not opensandbox_broker_payload.valid_test_env_name(name) for name in settings.image_test_env):
         raise ValueError("Invalid image test environment names")
     if not 1 <= settings.test_seconds <= 180 or settings.test_seconds + 10 >= settings.job_seconds:
@@ -700,6 +717,7 @@ def _settings() -> Settings:
     parser.add_argument("--test-case", required=True)
     parser.add_argument("--test-script", default="")
     parser.add_argument("--test-arg", dest="test_args", action="append", default=[])
+    parser.add_argument("--disposable-test-log", dest="disposable_test_logs", action="append", default=[])
     parser.add_argument("--test-protect", action="append", default=[])
     parser.add_argument("--test-seconds", type=int, default=45)
     parser.add_argument("--image-test-env", action="append", default=[])
@@ -713,7 +731,7 @@ def _settings() -> Settings:
     parser.add_argument("--job-seconds", type=int, default=_DEFAULT_JOB_SECONDS)
     options = vars(parser.parse_args())
     options.pop("retain_failed_sandboxes")
-    for key in ("test_args", "test_protect", "image_test_env"):
+    for key in ("test_args", "test_protect", "image_test_env", "disposable_test_logs"):
         options[key] = tuple(options[key])
     settings = Settings(**options)
     if not all(path.is_absolute() for path in (settings.socket_path, settings.state, settings.key_file, settings.codex, settings.codex_home)):

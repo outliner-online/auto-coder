@@ -455,3 +455,24 @@ using authenticated lifecycle requests and confirm absence. This checks
 request acceptance without a model turn and does not measure enforcement
 over two hours. Keep the source export, independent test and publication
 guards and the separate relay budget in force.
+
+For the pinned #6224 profile, the operator can declare the four verified
+untracked test outputs with these exact broker options:
+
+```text
+--disposable-test-log client/logs/test-browser.log
+--disposable-test-log client/logs/test-telemetry.log
+--disposable-test-log server/logs/log-service.log
+--disposable-test-log server/logs/test-mcp-diagnostics.log
+```
+
+These options require a prepared test profile. They accept exact names in
+the reviewed `client/logs/` and `server/logs/` namespaces for `test-*.log`
+and `log-service.log`. The wildcard here describes allowed names only.
+No directory or pattern is excluded. The broker refuses declarations
+overlapping the pinned source tree. At each quiesced collection, any declared
+file must have real directory parents and be a non-executable regular file
+with a single link. These files stay in the sibling and are omitted from the
+result. Undeclared paths still undergo the ordinary snapshot comparison,
+which logs a bounded list of affected paths on acceptance mismatch. Worker
+ignored-file and publication checks still apply to the returned delta.

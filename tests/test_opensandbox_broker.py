@@ -357,6 +357,12 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             with pytest.raises(BrokerError):
                 FixtureRequest.parse({**frame, "lease_seconds": incorrect}, settings)
         frame = {**frame, "lease_seconds": 7260}
+    profile_logs = job_seconds == 7200 and not any((executor_exits, mutate_harness, model_timeout, test_fails, output_fails))
+    unexpected_log = profile_logs and not require_failing_baseline
+    model_log, acceptance_log = "client/logs/test-browser.log", "server/logs/log-service.log"
+    test_mode = "profile-test" if profile_logs else "test"
+    if profile_logs:
+        settings = replace(settings, test_script="scripts/test.sh", disposable_test_logs=(model_log, acceptance_log))
     source = {"scripts/test.sh": identity(b"test runner"), "tests/case.py": identity(b"test case"), "source.py": identity(b"before")}
     changed = {**source, "source.py": identity(b"after")}
     if mutate_harness:
@@ -432,6 +438,9 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             return httpx.Response(401)
         if path.endswith("/files/upload"):
             assert b"fixture" in request.content or b'filename="scan-policy"' in request.content
+            if profile_logs and b'filename="scan-policy"' in request.content:
+                assert json.dumps([3, model_log]).encode() in request.content
+                assert json.dumps([3, acceptance_log]).encode() in request.content
             operations.append("policy" if b'filename="scan-policy"' in request.content else "pack")
             return httpx.Response(200)
         payload = json.loads(request.content)
@@ -453,11 +462,24 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         if mode == "prepare":
             return sse(snapshot_wire(source))
         if mode == "collect":
+            if profile_logs and "model" in operations:
+                workspace = tmp_path / "fixture-tree"
+                (workspace / ".git").mkdir(parents=True, exist_ok=True)
+                (workspace / ".git/HEAD").write_text(SHA + "\n")
+                (workspace / "source.py").write_bytes(b"after")
+                for name in (model_log, acceptance_log) if operations.count(test_mode) > int(require_failing_baseline) else (model_log,):
+                    log = workspace / name
+                    log.parent.mkdir(parents=True, exist_ok=True)
+                    log.write_text("test output")
+                if unexpected_log and test_mode in operations:
+                    (workspace / "client/logs/test-unexpected.log").write_text("unapproved log")
+                snapshot = _snapshot(workspace, SHA, frozenset(), set(), set(), set(settings.disposable_test_logs))
+                return sse(snapshot_wire({**source, **snapshot}))
             return sse(snapshot_wire(changed if "model" in operations else source))
         if mode == "read-changes":
             assert json.loads(argv[-1]) == ["source.py", 0, 5]
             return sse(json.dumps(base64.b64encode(b"after").decode()))
-        if mode == "test":
+        if mode == test_mode:
             return sse("0" if "model" in operations and not test_fails else "1")
         return sse()
 
@@ -470,7 +492,8 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             operations.append("revocation")
 
     async def codex(binary, home, working, model, cwd, endpoint, bearer, prompt, public_output):
-        assert (model, endpoint, prompt) == ("fixture-model", "ws://127.0.0.1:45000", frame["prompt"])
+        assert (model, endpoint) == ("fixture-model", "ws://127.0.0.1:45000")
+        assert prompt.startswith(frame["prompt"]) if profile_logs else prompt == frame["prompt"]
         assert bearer and cwd.endswith("/checkout")
         operations.append("model")
         if output_fails:
@@ -512,11 +535,11 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
 
             result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"), acknowledge)
             assert operations[:4] == ["execd-warming", "execd-starting", "execd-authenticated", "execd-denied"]
-            baseline = ["test", "collect"] if require_failing_baseline else []
+            baseline = [test_mode, "collect"] if require_failing_baseline else []
             startup = ["init", "pack", "prepare", "policy", *baseline, "executor-home", "executor", "executor-close"]
             assert operations[4 : 4 + len(startup)] == startup
             downstream = operations[4 + len(startup) :]
-            assert (result["cleanup_confirmed"], result["source_commit"]) == (not (executor_exits or mutate_harness or model_timeout or test_fails or output_fails), SHA)
+            assert (result["cleanup_confirmed"], result["source_commit"]) == (not (executor_exits or mutate_harness or model_timeout or test_fails or output_fails or unexpected_log), SHA)
             if executor_exits:
                 assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
                 assert downstream == ["executor-status", "pause"]
@@ -535,6 +558,9 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             elif test_fails:
                 assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
                 assert downstream == ["executor-auth", "model", "revocation", "collect", "test", "pause"]
+            elif unexpected_log:
+                assert result["status"] == "failed" and not spool.getvalue()
+                assert downstream == ["executor-auth", "model", "revocation", "collect", test_mode, "collect", "pause"]
             elif mutate_harness:
                 assert (result["status"], spool.getvalue(), result["uid"]) == ("failed", b"", None)
                 assert downstream == ["executor-auth", "model", "revocation", "collect", "pause"]
@@ -542,7 +568,7 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
                 assert (result["status"], result["ack"]) == ("completed", "a" * 64)
                 assert read_record(spool) == ("source.py", b"after")
                 assert spool.read() == bytes(4)
-                assert downstream == ["executor-auth", "model", "revocation", "collect", "test", "collect", "read-changes", "delete", "readback"]
+                assert downstream == ["executor-auth", "model", "revocation", "collect", test_mode, "collect", "read-changes", "delete", "readback"]
                 assert result["cleanup_confirmed"] is True
                 assert "large public output " + "x" * 12000 in next(tmp_path.glob("*.jsonl")).read_text()
             assert journal.active() is None
@@ -778,7 +804,7 @@ def test_scan_policy_exceeds_previous_argv_budget_and_rejects_tampering(tmp_path
     file = tmp_path / "scan-policy"
     file.write_bytes(content)
     digest = hashlib.sha256(content).hexdigest()
-    assert _load_policy(file, digest) == [set(), paths, set()]
+    assert _load_policy(file, digest) == [set(), paths, set(), set()]
     file.write_bytes(content[:-1])
     with pytest.raises(RuntimeError, match="framing"):
         _load_policy(file, digest)
@@ -1041,3 +1067,37 @@ def test_codex_cleanup_and_partial_write_do_not_mask_original_failure(tmp_path, 
     monkeypatch.setattr(transport.CodexTurn, "implement", implement)
     with pytest.raises(BrokerError, match="initial failure"):
         asyncio.run(transport.run_codex(tmp_path / "codex", tmp_path, str(tmp_path), "model", "/checkout", "endpoint", "bearer", "prompt", failed_write))
+
+
+@pytest.mark.parametrize("kind", ["tracked", "unexpected", "symlink", "hardlink", "executable", "parent-symlink"])
+def test_disposable_log_constraints(tmp_path, kind):
+    from auto_coder.opensandbox_broker import _check_test_log_source
+
+    name = "client/logs/test-browser.log"
+    if kind == "tracked":
+        with pytest.raises(BrokerError, match="overlaps pinned source"):
+            _check_test_log_source((name,), _decode_snapshot(json.dumps({name: identity(b"pinned")})))
+        return
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git/HEAD").write_text(SHA + "\n")
+    log = tmp_path / name
+    log.parent.mkdir(parents=True)
+    if kind == "unexpected":
+        other = log.with_name("test-unexpected.log")
+        other.write_text("not declared")
+        assert set(_snapshot(tmp_path, SHA, frozenset(), set(), set(), {name})) == {"client/logs/test-unexpected.log"}
+        return
+    if kind == "symlink":
+        log.symlink_to("missing")
+    elif kind == "hardlink":
+        other = log.with_name("other")
+        other.write_text("shared")
+        os.link(other, log)
+    elif kind == "parent-symlink":
+        log.parent.rmdir()
+        log.parent.symlink_to("missing")
+    else:
+        log.write_text("executable")
+        log.chmod(0o650)
+    with pytest.raises((RuntimeError, OSError)):
+        _snapshot(tmp_path, SHA, frozenset(), set(), set(), {name})
