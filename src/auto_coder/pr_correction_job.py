@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Callable
 from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobResultArtifact, LocalJobState, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult
+from .local_llm_observability import observe_local_llm_call
 from .local_review_repair import (
     LocalRepairAllowanceAuthority,
     LocalReviewRepairClaim,
@@ -25,6 +26,8 @@ from .local_review_repair import (
     recover_confirmed_local_review_repair,
 )
 from .muse_background_observation import bind_muse_job_observation
+from .opensandbox_ci_repair import resolve_session_publication
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
 from .review_feedback_marker import is_adjudication_feedback
 
 if TYPE_CHECKING:
@@ -183,10 +186,25 @@ class PRCorrectionJobAdapter:
     def authorize_provider_entry(self, job: LocalJobRecord) -> bool:
         with self._executor_lock:
             self._executors.pop(job.job_id, None)
+        native_session = job.backend_name == OPENSANDBOX_PROVIDER
+        if native_session != opensandbox_session_pr(job.repository, job.target_number):
+            return False
         authorized = self._authority_is_current(job)
         if authorized:
             request = self._request(job)
-            executor = self.executor_factory(job.backend_name, request)
+            if native_session:
+                publication = resolve_session_publication(self.job_store, job, head_repository=request.head_repository, head_ref=request.head_ref, head_sha=request.head_sha)
+
+                def native_executor(current: LocalReviewRepairRequest, worktree: str) -> str:
+                    execution = self.job_store.get(job.job_id)
+                    if execution is None or not execution.provider_entered or execution.source_commit != current.head_sha or not self._authority_is_current(job, prepared_provider=True):
+                        raise RuntimeError("OpenSandbox review authority changed before isolated entry")
+                    with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
+                        return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=publication)
+
+                executor: Callable[[LocalReviewRepairRequest, str], str] = native_executor
+            else:
+                executor = self.executor_factory(job.backend_name, request)
             with self._executor_lock:
                 self._executors[job.job_id] = executor
         return authorized
@@ -236,10 +254,18 @@ class PRCorrectionJobAdapter:
                 return False
         elif route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
             return False
+        if job.backend_name == OPENSANDBOX_PROVIDER and (not opensandbox_session_pr(job.repository, job.target_number) or route.backend_name != OPENSANDBOX_PROVIDER or not request.feedback_identities or not request.scoped_input or not request.scoped_discussions):
+            return False
         if route.evidence != metadata:
             return False
         threads = self.github_client.get_pr_review_threads_strict(request.repository, request.pr_number)  # type: ignore[attr-defined]
-        if request.scoped_input:
+        if job.backend_name == OPENSANDBOX_PROVIDER:
+            from .pr_processor import _opensandbox_review_scope
+
+            scope = _opensandbox_review_scope(self.github_client, route, threads, set(request.feedback_identities), job.adopted_specification_id)
+            if (scope.reconciliation_key, scope.base_sha, scope.contract, scope.discussions) != (request.scoped_input, request.scoped_base_sha, request.scoped_contract, request.scoped_discussions):
+                return False
+        elif request.scoped_input:
             from .controller_identity_history import controller_author_set_for_client
             from .pr_processor import _scoped_local_contract_identity
             from .review_thread_validation import substantive_discussion_digest
@@ -339,7 +365,7 @@ class PRCorrectionJobAdapter:
 
         from .llm_backend_config import get_llm_config
 
-        backend_type = get_llm_config(repo_name=job.repository).resolve_backend_type(job.backend_name)
+        backend_type = OPENSANDBOX_PROVIDER if job.backend_name == OPENSANDBOX_PROVIDER else get_llm_config(repo_name=job.repository).resolve_backend_type(job.backend_name)
         observe_job = backend_type == "muse" or (backend_type == "codex-exec-cloud" and job.cloud_edit_transport == "push")
 
         def observed_executor(current_request: LocalReviewRepairRequest, worktree: str) -> str:
@@ -369,7 +395,7 @@ class PRCorrectionJobAdapter:
         outcome = execute_local_review_repair(
             request,
             store=store,
-            executor=observed_executor if observe_job or request.recovered_origin else executor,
+            executor=observed_executor if observe_job or request.recovered_origin or backend_type == OPENSANDBOX_PROVIDER else executor,
             allowance_authority=authority,
             accepted_claim=LocalReviewRepairClaim(True, "executing", request.attempt_id, incarnation),
             local_job_id=job.job_id,

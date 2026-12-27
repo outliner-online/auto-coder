@@ -100,6 +100,33 @@ def test_journal_reopens_without_allowing_replay_or_changed_authority(tmp_path, 
     assert restored.claim(next_job, 120).sandbox_id == ""
 
 
+def test_native_session_frames_require_broker_opt_in_and_exact_source(settings, frame):
+    durable = replace(settings, retain_codex_session=True, repair_test_case="tests/repair.py")
+    initial = {**frame, "durable_session": True}
+    assert FixtureRequest.parse(initial, durable).repair is None
+    with pytest.raises(BrokerError, match="Unsupported"):
+        FixtureRequest.parse(initial, settings)
+    with pytest.raises(BrokerError, match="Unsupported"):
+        FixtureRequest.parse(frame, durable)
+    head = "e" * 40
+    publication = dict(
+        repository=settings.repository,
+        issue=settings.issue,
+        job=frame["job_id"],
+        incarnation=frame["execution_incarnation"],
+        source=settings.revision,
+        pr=72,
+        ref=frame["work_branch"],
+        head=head,
+    )
+    repair = {**initial, "job_id": "d" * 64, "source_commit": head, "repair": publication}
+    assert FixtureRequest.parse(repair, durable).repair.head == head
+    with pytest.raises(BrokerError, match="permitted fixture publication"):
+        FixtureRequest.parse({**repair, "repair": {**publication, "repository": "synthetic/foreign"}}, durable)
+    with pytest.raises(BrokerError, match="permitted fixture"):
+        FixtureRequest.parse({**repair, "source_commit": "f" * 40}, durable)
+
+
 @pytest.mark.parametrize("address", ["public.example:42080", "localhost:42080/proxy/8080", "127.0.0.1:4900", "127.0.0.1:42080?route=public", "172.27.0.1:43264"])
 def test_endpoint_must_be_a_plain_allocated_local_port(address):
     def answer(request):
@@ -577,8 +604,16 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("status,error", [("completed", None), ("failed", None), ("completed", {"message": "turn failed"})])
-def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status, error):
+@pytest.mark.parametrize(
+    "workspace,status,error",
+    [
+        ("file:///tmp/fixture", "completed", None),
+        ("file:///tmp/fixture", "failed", None),
+        ("file:///tmp/fixture", "completed", {"message": "turn failed"}),
+        ("file:///tmp/previous-sibling", "completed", None),
+    ],
+)
+def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(workspace, status, error):
     class Writer:
         def __init__(self):
             self.messages = []
@@ -594,7 +629,7 @@ def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status
         response = [
             {"id": 1, "result": {}},
             {"id": 2, "result": {}},
-            {"id": 3, "result": {"cwd": "file:///tmp/fixture"}},
+            {"id": 3, "result": {"cwd": workspace}},
             {"id": 4, "result": {"thread": {"id": "thread-1"}, "cwd": "/tmp/fixture", "model": "fixture-model", "approvalPolicy": "never"}},
             {"method": "item/completed", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "agentMessage", "text": "Ordinary model prose."}}},
             {"id": 5, "result": {"turn": {"id": "turn-1"}}},
@@ -605,6 +640,11 @@ def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status
         stream.feed_eof()
         writer = Writer()
         turn = CodexTurn(stream, writer)
+        if workspace != "file:///tmp/fixture":
+            with pytest.raises(BrokerError, match="remote executor did not confirm the job workspace"):
+                await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt")
+            assert [message["method"] for message in writer.messages] == ["initialize", "initialized", "environment/add", "environment/info"]
+            return
         if status == "completed" and error is None:
             assert await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt") is None
         else:
@@ -612,6 +652,8 @@ def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status
                 await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt")
         assert [message["method"] for message in writer.messages] == ["initialize", "initialized", "environment/add", "environment/info", "thread/start", "turn/start"]
         assert writer.messages[2]["params"]["authBearerToken"] == "job-bearer"
+        assert writer.messages[4]["params"]["ephemeral"] is True
+        assert writer.messages[5]["params"]["threadId"] == "thread-1"
         for message in writer.messages[-2:]:
             assert message["params"]["environments"] == [{"environmentId": "fixture", "cwd": "/tmp/fixture"}]
 
@@ -1073,7 +1115,8 @@ def test_codex_cleanup_and_partial_write_do_not_mask_original_failure(tmp_path, 
     async def communicate():
         raise OSError("close failed")
 
-    async def launch(*_args, **_kwargs):
+    async def launch(*_args, **kwargs):
+        assert kwargs["env"] == {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "CODEX_HOME": str(tmp_path), "CODEX_EXEC_SERVER_URL": "none"}
         return SimpleNamespace(stdin=object(), stdout=object(), pid=42, communicate=communicate)
 
     async def implement(turn, *_args):
@@ -1122,3 +1165,66 @@ def test_disposable_log_constraints(tmp_path, kind):
         log.chmod(0o650)
     with pytest.raises((RuntimeError, OSError)):
         _snapshot(tmp_path, SHA, frozenset(), set(), set(), {name})
+
+
+def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, settings, frame):
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    async def run():
+        durable = replace(settings, retain_codex_session=True)
+        ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture")
+        initial = FixtureRequest.parse(frame, settings)
+        ledger.reserve_session(initial)
+        first = ledger.bind(ledger.claim(initial, 120), "original")
+        ledger.complete_session(initial, first, Evidence("original", "thread-1", "turn-1"))
+        ledger.authorize_delete(first, "ack")
+        ledger.retire(first, "deleted")
+        publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
+        ledger.bind_session(publication)
+
+        class Lifecycle:
+            calls = 0
+
+            async def require_auth(self):
+                self.calls += 1
+                raise BrokerError("definite lifecycle rejection")
+
+        lifecycle = Lifecycle()
+        broker = Broker(durable, None, lifecycle, ledger)
+        pending = ledger.claim(replace(initial, job_id="9" * 64), 120)
+        with pytest.raises(BrokerError, match="cleanup is pending"):
+            await broker._run(replace(initial, job_id="8" * 64, repair=publication), BytesIO(), BytesIO())
+        assert lifecycle.calls == 0
+        ledger.retire(pending)
+        for job_id in ("d" * 64, "e" * 64):
+            repair = replace(initial, job_id=job_id, repair=publication)
+            assert (await broker._run(repair, BytesIO(), BytesIO()))["status"] == "failed"
+            assert ledger.active() is None
+        assert lifecycle.calls == 2
+        # A distinct, admitted execution can enter exactly once. An uncertain
+        # resume transport failure after this checkpoint cannot reopen it.
+        from auto_coder.opensandbox_native_session import PersistentTurn
+
+        lease = ledger.bind(ledger.claim(replace(initial, job_id="7" * 64), 120), "replacement")
+        prior = ledger.available_session(publication)
+
+        class FailingResume(PersistentTurn):
+            async def attach_executor(self, cwd, endpoint, bearer):
+                return [{"environmentId": "fixture", "cwd": cwd}]
+
+            async def call(self, method, params):
+                assert method == "thread/resume" and params["threadId"] == "thread-1"
+                with pytest.raises(BrokerError, match="consumed"):
+                    ledger.available_session(publication)
+                raise OSError("resume send outcome unknown")
+
+        turn = FailingResume(None, None, tmp_path, lambda _: None, Evidence("replacement"), prior, before_resume=lambda: ledger.consume_session(publication))
+        with pytest.raises(OSError, match="outcome unknown"):
+            await turn.implement("fixture-model", "/fixture", "endpoint", "bearer", "repair")
+        ledger.retire(lease, "retained")
+        with pytest.raises(BrokerError, match="consumed"):
+            await broker._run(replace(initial, job_id="6" * 64, repair=publication), BytesIO(), BytesIO())
+        assert lifecycle.calls == 2
+
+    asyncio.run(run())

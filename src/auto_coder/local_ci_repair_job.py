@@ -17,10 +17,14 @@ from .local_ci_repair_execution import (
 )
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
+from .local_llm_observability import observe_local_llm_call
 from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
+from .opensandbox_ci_repair import resolve_session_publication
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
 from .pr_processing_evidence import begin_invocation_observation, observed_invocations
 from .pr_repair_workspace import PreparedPRRepairWorkspace, PRRepairSource, PRRepairWorkspaceProducer
+from .prompt_loader import render_prompt
 
 
 @dataclass(frozen=True)
@@ -91,19 +95,24 @@ class LocalCIRepairJobAdapter:
         retained = self._store.get_pr_repair_claim(job.job_id)
         if retained is None or not retained.failed_check_identities:
             raise LocalJobProviderEntryRefused("retained CI failure authority is unavailable")
+        session = job.backend_name == OPENSANDBOX_PROVIDER
+        if session != opensandbox_session_pr(job.repository, job.target_number):
+            raise LocalJobProviderEntryRefused("exact OpenSandbox CI repair route changed")
         try:
             prepared = self._workspace.prepare(claim, self._ports.source(job))
             cloud_ci = isinstance(job, LocalJobRecord) and follows_pr_head(job)
             if cloud_ci:
                 retained = prepared.authority
-            correction = self._ports.correction(job, prepared)
+            if session and cloud_ci:
+                raise LocalJobProviderEntryRefused("OpenSandbox cannot participate in Cloud repair")
+            correction = None if session else self._ports.correction(job, prepared)
             github = self._ports.github_client(job)
         except Exception as exc:
             raise LocalJobProviderEntryRefused(f"CI repair preparation unavailable: {exc}") from exc
-        if correction is None or github is None or correction.request.expected_head != retained.head_sha:
+        if github is None or (not session and (correction is None or correction.request.expected_head != retained.head_sha)):
             raise LocalJobProviderEntryRefused("captured backend or correction inputs are unavailable")
 
-        controller_authority = correction.controller_ci_authority
+        controller_authority = correction.controller_ci_authority if correction is not None else None
         if cloud_ci:
             # Native failure evidence belongs to the tested revision, even
             # when the verified branch advanced before workspace preparation.
@@ -118,7 +127,7 @@ class LocalCIRepairJobAdapter:
             authority_context: AbstractContextManager[CIRepairAuthority | None] = nullcontext(None)
         else:
             authority_context = self._ports.authority(github, job.repository, job.target_number, retained.head_sha)
-        with authority_context as authority, correction.entry_reads():
+        with authority_context as authority, correction.entry_reads() if correction is not None else nullcontext():
             if authority is not None and (not authority.allowed or authority.failure_identities != retained.failed_check_identities):
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
             if controller_authority is not None:
@@ -143,6 +152,24 @@ class LocalCIRepairJobAdapter:
                     raise LocalJobProviderEntryRefused(f"fresh PR route read unavailable: {exc}") from exc
                 if not routed:
                     raise LocalJobProviderEntryRefused("PR head, base, open state, or local repair route changed")
+            if session:
+                try:
+                    publication = resolve_session_publication(self._store, job, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha)
+                    prompt = render_prompt("opensandbox.session_ci_repair", include_header=False, pr=job.target_number, head=retained.head_sha, checks="\n".join(retained.failed_check_identities))
+                except Exception as exc:
+                    raise LocalJobProviderEntryRefused("OpenSandbox publication or CI repair inputs are unavailable") from exc
+                if not checkpoint():
+                    raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
+                execution = self._claim(job).record
+                if not execution.provider_entered or execution.source_commit != retained.head_sha or Path(execution.workspace_path).resolve() != prepared.workspace:
+                    raise RuntimeError("OpenSandbox CI repair workspace or checkpoint changed")
+                with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
+                    output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=publication)
+                manifest = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=observed_invocations())
+                if not manifest.changed_files:
+                    return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "", "OpenSandbox repair produced no changed files")
+                return LocalJobExecutionResult(InvocationOutcome.COMPLETED, manifest.to_json(), "publication pending")
+            assert correction is not None
             if not checkpoint():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
             observed_job = self._store.get(job.job_id)

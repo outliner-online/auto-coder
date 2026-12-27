@@ -20,7 +20,7 @@ import struct
 import subprocess
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Awaitable, BinaryIO, Callable, cast
@@ -31,7 +31,9 @@ from loguru import logger
 from . import opensandbox_broker_payload
 from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, valid_path
 from .opensandbox_broker_transport import CODEX_VERSION, EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, executor_relay, object_response, redact_public_output, require_executor_auth, run_codex
-from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, opensandbox_development_worker
+from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, _unique_object, opensandbox_development_worker
+from .opensandbox_native_session import Evidence, PersistentTurn
+from .opensandbox_session_binding import SessionPublication
 from .prompt_loader import render_prompt
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
@@ -65,11 +67,15 @@ class Settings:
     image_test_setup: bool = False
     server_test_files_only: bool = False
     image_test_env: tuple[str, ...] = ()
+    retain_codex_session: bool = False
+    repair_test_case: str = ""
 
 
 @dataclass
 class ExecutionProgress:
     stage: str = "lifecycle"
+    native: Evidence | None = None
+    prior: Evidence | None = None
 
 
 class ProtectedHarnessChanged(BrokerError):
@@ -102,14 +108,25 @@ class FixtureRequest:
     incarnation: str
     prompt: str
     source_size: int
+    repair: SessionPublication | None = None
+    branch: str = ""
 
     @classmethod
     def parse(cls, value: dict[str, object], settings: Settings) -> FixtureRequest:
         expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "issue_number", "work_branch", "lease_seconds", "prompt", "source_size"}
-        if set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
+        durable = value.get("durable_session") is True
+        repair = SessionPublication.parse(value["repair"]) if "repair" in value else None
+        if durable:
+            expected.add("durable_session")
+        if repair:
+            expected.add("repair")
+        if durable != settings.retain_codex_session or (repair and not durable) or set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
             raise BrokerError("Unsupported fixture request protocol")
-        if (value["image"], value["repository"], value["issue_number"], value["source_commit"]) != (settings.image, settings.repository, settings.issue, settings.revision) or type(value["issue_number"]) is not int:
+        revision = repair.head if repair else settings.revision
+        if (value["image"], value["repository"], value["issue_number"], value["source_commit"]) != (settings.image, settings.repository, settings.issue, revision) or type(value["issue_number"]) is not int:
             raise BrokerError("Request does not match the permitted fixture")
+        if repair and (repair.repository, repair.issue, repair.source, repair.ref) != (settings.repository, settings.issue, settings.revision, value["work_branch"]):
+            raise BrokerError("Repair does not match the permitted fixture publication")
         job_id, incarnation, branch = (value[key] for key in ("job_id", "execution_incarnation", "work_branch"))
         if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{64}", job_id):
             raise BrokerError("Invalid Issue job identifier")
@@ -123,7 +140,7 @@ class FixtureRequest:
         size = value["source_size"]
         if type(size) is not int or size <= 0:
             raise BrokerError("Invalid pinned source size")
-        return cls(job_id, incarnation, prompt, size)
+        return cls(job_id, incarnation, prompt, size, repair, branch)
 
 
 @dataclass(frozen=True)
@@ -149,6 +166,74 @@ class LeaseJournal:
             if "normal_ack" not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
                 db.execute("ALTER TABLE leases ADD COLUMN normal_ack TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_active ON leases(active) WHERE active = 1")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS codex_session (slot INTEGER PRIMARY KEY CHECK(slot=1), job TEXT, incarnation TEXT, ref TEXT, expires REAL, "
+                "thread TEXT DEFAULT '', turn TEXT DEFAULT '', sandbox TEXT DEFAULT '', lease_label TEXT DEFAULT '', publication TEXT DEFAULT '', used INTEGER DEFAULT 0, "
+                "repair_turn TEXT DEFAULT '', repair_sandbox TEXT DEFAULT '' )"
+            )
+
+    def reserve_session(self, request: FixtureRequest) -> None:
+        with sqlite3.connect(self.path) as db:
+            if db.execute("INSERT OR IGNORE INTO codex_session(slot,job,incarnation,ref,expires) VALUES(1,?,?,?,?)", (request.job_id, request.incarnation, request.branch, time.time() + 86400)).rowcount != 1:
+                raise BrokerError("A native session was already reserved")
+
+    def complete_session(self, request: FixtureRequest, lease: Lease, evidence: Evidence) -> None:
+        if not evidence.thread or not evidence.turn or evidence.sandbox != lease.sandbox_id or not lease.sandbox_id:
+            raise BrokerError("Native session evidence is incomplete")
+        with sqlite3.connect(self.path) as db:
+            if (
+                db.execute(
+                    "UPDATE codex_session SET thread=?,turn=?,sandbox=?,lease_label=? WHERE job=? AND incarnation=? AND thread='' AND expires>? " "AND EXISTS (SELECT 1 FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND job=? AND incarnation=?)",
+                    (evidence.thread, evidence.turn, evidence.sandbox, lease.label, request.job_id, request.incarnation, time.time(), lease.label, lease.sandbox_id, request.job_id, request.incarnation),
+                ).rowcount
+                != 1
+            ):
+                raise BrokerError("Native session completion could not be recorded")
+
+    def bind_session(self, publication: SessionPublication) -> None:
+        binding = json.dumps(asdict(publication), sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            if (
+                db.execute(
+                    "UPDATE codex_session SET publication=? WHERE job=? AND incarnation=? AND ref=? AND thread<>'' AND expires>? AND publication IN ('',?) "
+                    "AND EXISTS (SELECT 1 FROM leases WHERE label=codex_session.lease_label AND sandbox_id=codex_session.sandbox AND active=0 AND disposition='deleted' AND normal_ack<>'')",
+                    (binding, publication.job, publication.incarnation, publication.ref, time.time(), binding),
+                ).rowcount
+                != 1
+            ):
+                raise BrokerError("Native session publication cannot be bound")
+
+    def available_session(self, publication: SessionPublication) -> Evidence:
+        with sqlite3.connect(self.path) as db:
+            row = db.execute(
+                "SELECT sandbox,thread,turn FROM codex_session WHERE publication=? AND used=0 AND expires>?",
+                (json.dumps(asdict(publication), sort_keys=True), time.time()),
+            ).fetchone()
+            if row is None:
+                raise BrokerError("Native session publication is unavailable, expired or consumed")
+            return Evidence(*row)
+
+    def consume_session(self, publication: SessionPublication) -> Evidence:
+        binding = json.dumps(asdict(publication), sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            row = db.execute(
+                "UPDATE codex_session SET used=1 WHERE publication=? AND used=0 AND expires>? RETURNING sandbox,thread,turn",
+                (binding, time.time()),
+            ).fetchone()
+            if row is None:
+                raise BrokerError("Native session publication is unavailable, expired or consumed")
+            return Evidence(*row)
+
+    def complete_repair(self, publication: SessionPublication, evidence: Evidence) -> None:
+        with sqlite3.connect(self.path) as db:
+            if (
+                db.execute(
+                    "UPDATE codex_session SET repair_turn=?,repair_sandbox=? WHERE publication=? AND used=1 AND thread=? AND turn<>? AND sandbox<>? AND repair_turn=''",
+                    (evidence.turn, evidence.sandbox, json.dumps(asdict(publication), sort_keys=True), evidence.thread, evidence.turn, evidence.sandbox),
+                ).rowcount
+                != 1
+            ):
+                raise BrokerError("Native repair completion could not be recorded")
 
     def claim(self, job: FixtureRequest, ttl: int) -> Lease:
         lease = Lease(secrets.token_hex(16), time.time() + ttl + 60)
@@ -309,11 +394,12 @@ def _append_evidence(path: Path, record: dict[str, object]) -> None:
 
 
 class Broker:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient, lifecycle: SandboxAPI, journal: LeaseJournal) -> None:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, lifecycle: SandboxAPI, journal: LeaseJournal, *, turn_runner: Callable[..., Awaitable[None]] | None = None) -> None:
         self.settings = settings
         self.client = client
         self.lifecycle = lifecycle
         self.journal = journal
+        self.turn_runner = turn_runner
         self.busy = False
         self.operation = asyncio.Lock()
         self.payload = Path(opensandbox_broker_payload.__file__).read_text(encoding="utf-8")
@@ -359,14 +445,22 @@ class Broker:
     async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO, handoff: Callable[[dict[str, object]], Awaitable[str]] | None = None) -> dict[str, object]:
         async with self.operation:
             settings = self.settings
+            progress = ExecutionProgress()
+            if settings.retain_codex_session:
+                if request.repair:
+                    # Read-only preflight. The single active lease reserves
+                    # setup and containment; only native resume spends it.
+                    progress.prior = self.journal.available_session(request.repair)
+                else:
+                    self.journal.reserve_session(request)
+            revision = request.repair.head if request.repair else settings.revision
             lease = self.journal.claim(request, settings.job_seconds)
             evidence = settings.state / f"{lease.label}.jsonl"
             outcome = "interrupted"
             create_entered = False
             complete = False
             ack = ""
-            identity = {"protocol": _PROTOCOL, "job_id": request.job_id, "execution_incarnation": request.incarnation, "source_commit": settings.revision, "image": settings.image}
-            progress = ExecutionProgress()
+            identity = {"protocol": _PROTOCOL, "job_id": request.job_id, "execution_incarnation": request.incarnation, "source_commit": revision, "image": settings.image}
             rejection: ProtectedHarnessChanged | None = None
             try:
                 async with asyncio.timeout(settings.job_seconds):
@@ -376,6 +470,8 @@ class Broker:
                     create_entered = True
                     identifier = await self.lifecycle.create(settings.image, lease.label, verifier, None)
                     lease = self.journal.bind(lease, identifier)
+                    if progress.prior is not None and identifier == progress.prior.sandbox:
+                        raise BrokerError("Continuation did not receive a distinct sandbox")
                     await self.lifecycle.wait_ready(identifier, settings.image, lease.label)
                     command_endpoint = await self.lifecycle.endpoint(identifier, EXECD_PORT)
                     allocated = await self.lifecycle.endpoint(identifier, EXEC_SERVER_PORT)
@@ -387,6 +483,13 @@ class Broker:
                 progress.stage = "handoff"
                 if handoff is None:
                     raise BrokerError("No authenticated artifact handoff")
+                if settings.retain_codex_session and progress.native is None:
+                    raise BrokerError("Native session did not supply completed history")
+                if progress.native is not None:
+                    if request.repair:
+                        self.journal.complete_repair(request.repair, progress.native)
+                    else:
+                        self.journal.complete_session(request, lease, progress.native)
                 _append_evidence(evidence, {"type": "terminal", "outcome": "verified", "stage": progress.stage, "deleted": False})
                 ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True})
                 self.journal.authorize_delete(lease, ack)
@@ -430,7 +533,7 @@ class Broker:
         progress.stage = "prepare"
         root = f"/tmp/ac-{lease.label}"
         cwd = root + "/checkout"
-        revision = self.settings.revision
+        revision = request.repair.head if request.repair else self.settings.revision
         disposable = json.dumps(sorted(DISPOSABLE_DIRECTORY_NAMES))
         clean = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin"]
         non_root = [*clean, "/usr/bin/setpriv", "--no-new-privs"]
@@ -440,6 +543,10 @@ class Broker:
         await execd.upload_source(root + "/source.pack", pack)
         before = await _snapshot_records(execd, [*fixed, "prepare", root, revision, disposable], uid=JOB_UID)
         settings = self.settings
+        if request.repair:
+            settings = replace(settings, test_case=settings.repair_test_case, test_protect=(*settings.test_protect, settings.test_case))
+        elif settings.retain_codex_session:
+            settings = replace(settings, test_protect=(*settings.test_protect, settings.repair_test_case))
         test_logs = settings.disposable_test_logs
         _check_test_log_source(test_logs, before)
         if test_logs:
@@ -543,7 +650,40 @@ class Broker:
                             output_failure = exc
                             raise
 
-                await run_codex(self.settings.codex, self.settings.codex_home, trusted, self.settings.model, cwd, endpoint, bearer, _test_profile_prompt(request.prompt, settings, harness), public_output)
+                prompt = _test_profile_prompt(request.prompt, settings, harness)
+                if settings.retain_codex_session:
+                    if not settings.test_script:
+                        prompt += "\n\n" + render_prompt(
+                            "opensandbox.session_acceptance",
+                            include_header=False,
+                            command=shlex.join(["bash", "scripts/test.sh", settings.test_case]),
+                            protected_paths="\n".join(f"- `{path}`" for path in sorted(harness)),
+                        )
+                    native = Evidence(lease.sandbox_id)
+
+                    def enter_resume() -> None:
+                        if request.repair is None or self.journal.active() != lease:
+                            raise BrokerError("Continuation lost its active sandbox lease")
+                        self.journal.consume_session(request.repair)
+
+                    await run_codex(
+                        settings.codex,
+                        settings.codex_home,
+                        trusted,
+                        settings.model,
+                        cwd,
+                        endpoint,
+                        bearer,
+                        prompt,
+                        public_output,
+                        turn_factory=lambda reader, writer, output, partial: PersistentTurn(reader, writer, settings.codex_home, lambda _entry: None, native, progress.prior, output, partial, before_resume=enter_resume),
+                    )
+                    if not native.thread or not native.turn:
+                        raise BrokerError("Native session did not confirm a completed turn")
+                    progress.native = native
+                else:
+                    runner = self.turn_runner or run_codex
+                    await runner(settings.codex, settings.codex_home, trusted, settings.model, cwd, endpoint, bearer, prompt, public_output)
                 if output_failure is not None:
                     raise output_failure
         # Collection first removes every job UID writer. The fixed payload drops
@@ -581,7 +721,18 @@ class Broker:
                 (length,) = struct.unpack("!I", await reader.readexactly(4))
                 if not 0 < length <= _REQUEST_LIMIT:
                     return
-                request = FixtureRequest.parse(object_response(json.loads((await reader.readexactly(length)).decode("utf-8"))), self.settings)
+                header = object_response(json.loads((await reader.readexactly(length)).decode("utf-8"), object_pairs_hook=_unique_object))
+                if set(header) == {"protocol", "bind_session"} and type(header["protocol"]) is int and header["protocol"] == _PROTOCOL and self.settings.retain_codex_session:
+                    publication = SessionPublication.parse(header["bind_session"])
+                    if (publication.repository, publication.issue, publication.source) != (self.settings.repository, self.settings.issue, self.settings.revision):
+                        raise BrokerError("Publication is outside the broker scope")
+                    async with self.operation:
+                        self.journal.bind_session(publication)
+                    payload = json.dumps(header, separators=(",", ":")).encode()
+                    writer.write(struct.pack("!I", len(payload)) + payload)
+                    await writer.drain()
+                    return
+                request = FixtureRequest.parse(header, self.settings)
             with TemporaryFile(dir=self.settings.state) as spool, TemporaryFile(dir=self.settings.state) as pack:
                 async with asyncio.timeout(self.settings.job_seconds):
                     remaining = request.source_size
@@ -638,7 +789,7 @@ class Broker:
                         if not task.done():
                             task.cancel()
                     await asyncio.gather(operation, disconnected, return_exceptions=True)
-        except (OSError, ValueError, BrokerError, TimeoutError, RecursionError, asyncio.IncompleteReadError) as exc:
+        except (OSError, ValueError, BrokerError, TimeoutError, RecursionError, asyncio.IncompleteReadError, sqlite3.Error) as exc:
             logger.warning("OpenSandbox broker connection refused ({})", type(exc).__name__)
         finally:
             if admitted:
@@ -735,6 +886,8 @@ def _settings() -> Settings:
     parser.add_argument("--image-test-setup", action="store_true")
     parser.add_argument("--server-test-files-only", action="store_true")
     parser.add_argument("--require-failing-baseline", action="store_true", help="Require exit 1 before editing for a deterministic canary.")
+    parser.add_argument("--retain-codex-session", action="store_true", help="Enable private durable Codex state for this dedicated development fixture.")
+    parser.add_argument("--repair-test-case", default="", help="Independent pinned acceptance case for the CI continuation.")
     parser.add_argument("--port-min", type=int, default=40000)
     parser.add_argument("--port-max", type=int, default=60000)
     parser.add_argument("--advertised-endpoint-host", default="localhost", help="Expected discovery host (localhost or exact IPv4 address). The broker connects only to 127.0.0.1.")
@@ -758,6 +911,12 @@ def _settings() -> Settings:
         parser.error("Invalid fixture repository, Issue or model")
     try:
         _validate_test_profile(settings)
+        if settings.retain_codex_session:
+            if settings.repair_test_case == settings.test_case:
+                raise ValueError("Use distinct implementation and repair acceptance cases")
+            _validate_test_profile(replace(settings, test_case=settings.repair_test_case))
+        elif settings.repair_test_case:
+            raise ValueError("Repair acceptance requires a durable session")
     except ValueError as exc:
         parser.error(str(exc))
     return settings
@@ -791,7 +950,10 @@ def main() -> None:
                 version = subprocess.check_output([str(settings.codex), "--version"], cwd=trusted, env={"PATH": "/usr/bin:/bin", "HOME": trusted}, stderr=subprocess.DEVNULL, timeout=5, text=True).strip()
             if version != CODEX_VERSION:
                 raise BrokerError("Broker requires Codex CLI 0.179.0")
-            scope = json.dumps([settings.api, settings.image, settings.repository, settings.issue, settings.revision, settings.worker_uid])
+            identity = [settings.api, settings.image, settings.repository, settings.issue, settings.revision, settings.worker_uid]
+            if settings.retain_codex_session:
+                identity.extend(["durable-session", str(settings.codex_home), settings.model, settings.test_case, settings.repair_test_case])
+            scope = json.dumps(identity)
             asyncio.run(_serve(settings, key, LeaseJournal(settings.state / "leases.sqlite", scope)))
     except (BrokerError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         raise SystemExit(str(exc) if isinstance(exc, BrokerError) else f"OpenSandbox broker startup or service failed ({type(exc).__name__})") from None

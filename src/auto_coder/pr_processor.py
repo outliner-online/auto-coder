@@ -2674,6 +2674,10 @@ def _dispatch_cloud_conflict_repair(
     *,
     resolved_origin: Optional["CloudTaskOrigin"] = None,
 ) -> PRRepairResult:
+    from .opensandbox_issue import opensandbox_session_pr
+
+    if opensandbox_session_pr(repo_name, int(pr_data["number"])):
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only ordinary CI continuation")
     legacy_origin = None if resolved_origin is not None else _resolve_cloud_conflict_origin(repo_name, pr_data, github_client)
     if resolved_origin is None and legacy_origin is None:
         provider = ""
@@ -2958,17 +2962,23 @@ def _offer_selected_local_pr_repair(
 ) -> Optional[PRRepairResult]:
     """Stop a selected local route at its durable first-effect boundary."""
     from .local_pr_repair_job import LocalPRRepairAdmissionDiagnostic, LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
     from .pr_repair_dispatch import LocalPRRepairHandoff
 
+    native_session = opensandbox_session_pr(repo_name, int(pr_data["number"]))
+    if native_session and (kind is not RepairKind.CI_FAILURE or cloud_followup is not None):
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only ordinary CI continuation")
     publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True) if kind is RepairKind.CI_FAILURE else None
     if selected_publication is not None and publication != selected_publication:
         return PRRepairResult(RepairDisposition.DEFERRED, reason="Synchronous publication authority changed before CI admission")
     if publication and publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE):
         return PRRepairResult(RepairDisposition.DEFERRED, reason=publication.reason)
     origin = publication.recovered_origin if publication else ""
+    if native_session and (origin or _is_codex_or_claude_pr(pr_data)):
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session conflicts with provider ownership")
     context = _local_pr_repair_context.get()
     if context is None or not context.implementation_execution_id:
-        return PRRepairResult(RepairDisposition.DEFERRED, reason="Cloud correction requires durable PR admission") if origin else None
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="Correction requires durable PR admission") if origin or native_session else None
     if store is None:
         store = context.store
 
@@ -2978,7 +2988,7 @@ def _offer_selected_local_pr_repair(
     # authority always supplies a snapshot and therefore cannot bypass durable
     # admission through this compatibility boundary.
     if kind is RepairKind.CI_FAILURE and getattr(ci_authority, "snapshot", None) is None:
-        return PRRepairResult(RepairDisposition.DEFERRED, reason="Cloud correction requires current CI evidence") if origin else None
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="Correction requires current CI evidence") if origin or native_session else None
 
     head = pr_data.get("head") or {}
     base = pr_data.get("base") or {}
@@ -3023,7 +3033,7 @@ def _offer_selected_local_pr_repair(
         return PRRepairResult(RepairDisposition.DEFERRED, reason=f"Local repair awaits the adopted specification: {exc}")
     adoption_id = managed.adoption.adoption_id if managed else ""
     evidence_identity = local_pr_repair_evidence_identity(adoption_id, head_sha, base_identity, kind, failed)
-    backend_name = publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
+    backend_name = OPENSANDBOX_PROVIDER if native_session else publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
     try:
         if cloud_followup:
             from .cloud_pr_followup import ci_followup_attempt
@@ -5665,6 +5675,10 @@ def _admit_ordinary_cloud_conflict_handoff(
     github_client: Any,
 ) -> Optional[PRRepairResult]:
     """Route an exact, freshly confirmed conflict before checkout preparation."""
+    from .opensandbox_issue import opensandbox_session_pr
+
+    if opensandbox_session_pr(repo_name, pr_number):
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only ordinary CI continuation")
     if any(marker in str(admitted.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS):
         return None
     resolution = _resolve_cloud_task_origin(repo_name, admitted, github_client)
@@ -11267,6 +11281,14 @@ def _handle_pr_merge(
 
         # Resolve controller publication before body hints and checkout state.
         publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True)
+        from .opensandbox_issue import opensandbox_session_pr
+
+        if opensandbox_session_pr(repo_name, pr_number) and (publication.source_role is None or publication.recovered_origin or _is_codex_or_claude_pr(pr_data)):
+            reason = "OpenSandbox CI continuation awaits an exact local publication without competing provider ownership"
+            actions.append(reason)
+            actions.repair_result = PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
+            _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.DEFERRED, {"effect": "ci-failure-repair", "reason": reason})
+            return actions
         if publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE):
             actions.append(f"Deferred CI repair: {publication.reason}")
             actions.repair_result = PRRepairResult(RepairDisposition.DEFERRED, reason=publication.reason)
@@ -13028,6 +13050,7 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
     from .issue_publication_recovery import is_local_job_publication_key, resolve_recovered_publication_origin
     from .llm_backend_config import get_llm_config
     from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState, LocalJobStore, default_local_job_db_path
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
     from .workflow_pr_binding import WorkflowPrPurpose
 
     cloud = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CLOUD, "no authoritative explicit local declaration", evidence)
@@ -13075,6 +13098,18 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
         admission = IssueDispatchGuard().inspect(IssueAttemptIdentity(owner, name, record.target_number, record.upstream_attempt), import_legacy=False)
         if not admission or not admission.provider or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
             raise ValueError("published implementation admission is unavailable or contradictory")
+        if opensandbox_session_pr(repo_name, int(pr_data["number"])) and record.backend_name == admission.provider == OPENSANDBOX_PROVIDER:
+            if (role.repository, role.pr_number, role.members, role.head_repository, role.head_ref, role.target_branch) != (repo_name, int(pr_data["number"]), (record.target_number,), repo_name, record.work_branch, record.implementation_target_branch):
+                raise ValueError("OpenSandbox workflow publication role changed")
+            if CloudManager(repo_name).read_bindings_strict().get(str(pr_data["number"])) is not None:
+                raise ValueError("OpenSandbox PR has overlapping provider ownership")
+            if CodexPrAttributionRepository(repo_name).get(int(pr_data["number"])).disposition is not AttributionDisposition.UNRESOLVED:
+                raise ValueError("OpenSandbox PR has conflicting or unavailable Codex attribution")
+            if ci:
+                return replace(cloud, source_role=role)
+            if evidence is None or (evidence.repository, evidence.number, evidence.state, evidence.head_repository, evidence.head_ref) != (repo_name, role.pr_number, "open", repo_name, role.head_ref):
+                raise ValueError("OpenSandbox review target is unavailable or changed")
+            return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "Exact OpenSandbox publication requires local review correction", evidence, backend_name=OPENSANDBOX_PROVIDER, source_role=role)
         config = get_llm_config(repo_name=repo_name)
         current_type = config.resolve_backend_type(record.backend_name)
         if current_type != admission.provider.casefold():
@@ -13684,6 +13719,67 @@ class ScopedLocalFeedback:
     exact_adversarial_roots: frozenset[str] = frozenset()
 
 
+def _opensandbox_review_scope(client, route: ReviewRepairRouteDecision, threads: Sequence[ReviewThread], identities: set[str], adoption: str) -> ScopedLocalFeedback:
+    """Build a fresh exact-head scope from native discussions and open blockers."""
+    from .ordinary_correction_references import correction_scope_fingerprint
+
+    evidence, role = route.evidence, route.source_role
+    if evidence is None or role is None or not adoption or not identities:
+        return ScopedLocalFeedback()
+    repository, number, head = evidence.repository, evidence.number, evidence.head_sha
+    live = client.get_pull_request_metadata_strict(repository, number)
+    current_head, base = live["head"], live["base"]
+    if (
+        (role.repository, role.pr_number, role.head_repository, role.head_ref, role.implementation_adoption) != (repository, number, repository, evidence.head_ref, adoption)
+        or (live["number"], live["state"], current_head["repo"]["full_name"], current_head["ref"], current_head["sha"]) != (number, "open", repository, evidence.head_ref, head)
+        or live.get("merged")
+        or live.get("merged_at")
+        or (base["repo"]["full_name"], base["ref"]) != (repository, role.target_branch)
+        or not base["sha"]
+    ):
+        return ScopedLocalFeedback()
+    authors = controller_author_set_for_client(client, repository)
+    snapshot = CanonicalPRBlockerLedger().get_snapshot("https://api.github.com", repository, number, require_retained_state=True)
+    opened = {blocker.blocker_id for blocker in snapshot.get_open_blockers()}
+    found: set[str] = set()
+    proofs = []
+    discussions = {}
+    for thread in threads:
+        if thread.is_resolved or thread.is_outdated or thread.comments_truncated or is_change_provenance_thread(thread):
+            continue
+        for index, comment in enumerate(thread.comments):
+            identity = _review_feedback_identity(f"{repository}#{number}:local:", thread, index)
+            if identity not in identities:
+                continue
+            if identity in found or not thread.id or comment.database_id is None:
+                return ScopedLocalFeedback()
+            aliases = snapshot.get_blockers_for_alias("external_review_comment", f"comment:{comment.database_id}")
+            if not aliases and index == 0:
+                aliases = snapshot.get_blockers_for_alias("github_thread", thread.id)
+            matching = [
+                blocker
+                for blocker in aliases
+                if blocker.blocker_id in opened
+                and blocker.transitions
+                and blocker.transitions[-1].reviewed_head_sha == head
+                and (index != 0 or (comment.database_id in blocker.get_root_comment_ids() and any(alias.alias_type == "github_thread" and alias.alias_value == thread.id for alias in blocker.aliases)))
+            ]
+            if len(matching) != 1:
+                return ScopedLocalFeedback()
+            blocker = matching[0]
+            digest = substantive_discussion_digest(thread, authors)
+            if not digest:
+                return ScopedLocalFeedback()
+            found.add(identity)
+            discussions[thread.id] = digest
+            proofs.append((identity, thread.id, comment.database_id, digest, blocker.blocker_id, blocker.last_updated_revision, correction_scope_fingerprint(blocker)))
+    if found != identities:
+        return ScopedLocalFeedback()
+    material = (repository, number, role.publication_attempt, evidence.head_ref, head, base["ref"], base["sha"], adoption, sorted(proofs))
+    key = hashlib.sha256(repr(material).encode()).hexdigest()
+    return ScopedLocalFeedback(reconciliation_key=key, base_sha=base["sha"], discussions=tuple(sorted(discussions.items())), contract=adoption)
+
+
 def _ordinary_scoped_local_feedback(client, repo_name: str, pr_data: dict, threads: Sequence[ReviewThread], *, canonical: bool = False, reviewed_feedback: bool = False, fresh: bool = False) -> ScopedLocalFeedback:
     from .durable_repair_allowance import RepairAllowanceLedger, RepairAllowanceUninitializedError
     from .local_review_validation import retained_scoped_feedback
@@ -13817,7 +13913,12 @@ def _delegate_cloud_review_thread_repair(
     route creates a new branch or pull request.
     """
     pr_number = int(pr_data["number"])
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
+
+    native_session = opensandbox_session_pr(repo_name, pr_number)
     route = _select_review_repair_route(repo_name, pr_data, github_client)
+    if native_session and (github_client is None or route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED or route.backend_name != OPENSANDBOX_PROVIDER):
+        return CloudReviewRepairResult(["Exact OpenSandbox review publication is unavailable"], deferred=True)
     if route.pending_correction and config is not None and not validated_head_sha:
         from .pr_correction_job import recover_disconnected_review
 
@@ -13900,6 +14001,13 @@ def _delegate_cloud_review_thread_repair(
                         return _verified_local_scope_wait(pr_number, route, scoped_feedback.reconciliation_key)
                 elif scoped_selection is not None:
                     scoped_feedback = scoped_selection
+                if native_session and github_client is not None:
+                    live_threads = github_client.get_pr_review_threads_strict(repo_name, pr_number)
+                    selected_threads = {thread_id for thread_id, _, _ in feedback_entries}
+                    planned = [thread for thread in unresolved_threads if thread.id in selected_threads]
+                    observed = [thread for thread in live_threads if thread.id in selected_threads]
+                    if len(planned) != len(selected_threads) or sorted(planned, key=lambda item: item.id) != sorted(observed, key=lambda item: item.id):
+                        return CloudReviewRepairResult(["OpenSandbox review discussion changed before retention"], deferred=True)
                 ledger = CanonicalPRBlockerLedger()
                 selected_identities = {identity for _thread_id, _body, identity in feedback_entries}
                 for thread in unresolved_threads:
@@ -13922,7 +14030,7 @@ def _delegate_cloud_review_thread_repair(
             bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, scope_blocker_ids, target, manifest_revision=manifest_revision, ledger_revision=strong_source.ledger_revision if strong_source else None)
             if manifest_revision and not bounded_scope:
                 raise RuntimeError("The reviewed Strong correction scope is unavailable or changed")
-            if external_ids and not bounded_scope:
+            if (external_ids or native_session) and not bounded_scope:
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback scope is unavailable"], route_disposition="LOCAL_REQUIRED")
             if bounded_scope:
                 feedback = f"{bounded_scope}\n\n{feedback}"
@@ -13931,8 +14039,20 @@ def _delegate_cloud_review_thread_repair(
             contract = managed.render() if managed is not None else get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
             details = render_prompt("pr.local_review_correction", actionable_feedback=feedback, linked_issue_contract=contract)
             prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
+            if native_session and github_client is not None:
+                try:
+                    live_threads = github_client.get_pr_review_threads_strict(repo_name, pr_number)
+                    planned_scope = _opensandbox_review_scope(github_client, route, unresolved_threads, selected_identities, managed.adoption.adoption_id if managed else "")
+                    current = _opensandbox_review_scope(github_client, route, live_threads, selected_identities, managed.adoption.adoption_id if managed else "")
+                    if planned_scope != current:
+                        return CloudReviewRepairResult(["OpenSandbox review discussion or proof changed"], deferred=True)
+                    scoped_feedback = replace(current, epoch=scoped_feedback.epoch)
+                except Exception:
+                    return CloudReviewRepairResult(["OpenSandbox review scope is unavailable"], deferred=True)
             selected_threads = {thread_id for thread_id, _, _ in feedback_entries}
             scoped_discussions = tuple(item for item in scoped_feedback.discussions if item[0] in selected_threads)
+            if native_session and (not scoped_feedback.reconciliation_key or {item[0] for item in scoped_discussions} != selected_threads):
+                return CloudReviewRepairResult(["OpenSandbox review correction requires exact scoped discussions"], deferred=True)
             request = LocalReviewRepairRequest(
                 repository=repo_name,
                 pr_number=pr_number,
@@ -13975,7 +14095,7 @@ def _delegate_cloud_review_thread_repair(
                     route_disposition="LOCAL_EXECUTION",
                     local_phase="not_admitted",
                 )
-            candidates = [route.backend_name] if route.disposition is ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS else select_local_review_repair_candidates(repo_name)
+            candidates = [route.backend_name] if native_session or route.disposition is ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS else select_local_review_repair_candidates(repo_name)
             if not candidates:
                 return CloudReviewRepairResult(
                     [f"Local review repair was not admitted for PR #{pr_number}: no configured synchronous local backend is available"],
