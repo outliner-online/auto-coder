@@ -1380,6 +1380,7 @@ def _dispatch_issue_candidates(
     local_job_store: Optional["LocalJobStore"] = None,
     implementation_execution_id: str = "",
     require_supervised: bool = False,
+    opensandbox: bool = False,
 ) -> IssueDispatchExecution:
     """Dispatch one ranked ordinary sequence through the adapter composition."""
     from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
@@ -1461,6 +1462,7 @@ def _dispatch_issue_candidates(
             implementation_execution_id=implementation_execution_id,
             require_supervised=require_supervised,
             specification_pair=specification_pair,
+            opensandbox=opensandbox,
         )
     )
 
@@ -1510,7 +1512,7 @@ def _is_local_issue_publication(job: "LocalJobRecord") -> bool:
         return False
     # Hosted execution shares the local job queue, including same-thread follow-ups.
     provider = dispatch.provider.casefold()
-    return not job.cloud_predecessor and not job.cloud_hosted_check and provider in OrdinaryIssueAdapterComposition._LOCAL_TYPES and provider != "codex-exec-cloud"
+    return not job.cloud_predecessor and not job.cloud_hosted_check and provider in OrdinaryIssueAdapterComposition.LOCAL_JOB_PROVIDERS and provider != "codex-exec-cloud"
 
 
 def _create_pr_for_issue(

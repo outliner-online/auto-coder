@@ -7842,8 +7842,10 @@ class AutomationEngine:
                     if config.cloud_followup and (is_difficult or not manual_retry or retry_authority is None or retry_authority.request_id != config.cloud_followup.request_id):
                         raise ValueError("Cloud follow-up requires the exact ordinary retry authority")
                     from .managed_implementation_contract import is_operator_dispatch
+                    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_issue_selected
 
                     operator = explicit_only and manual_retry and not config.cloud_followup and is_operator_dispatch(retry_authority)
+                    sibling = not (is_difficult or manual_retry or retry_authority or config.cloud_followup) and opensandbox_issue_selected(repo_name, item_number)
                     operator_candidates = None
                     if operator:
                         from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
@@ -7886,6 +7888,8 @@ class AutomationEngine:
                         )
                     else:
                         route = "operator" if operator else "ordinary"
+                        if sibling:
+                            route = OPENSANDBOX_PROVIDER
                         get_trace_logger().log("Dispatch", f"Dispatching issue #{item_number} through the {route} backend pool", item_type="issue", item_number=item_number, details={"mode": route})
                         _record_issue_stage_result(item_number, "issue.dispatch-route", f"issue#{item_number} dispatch route", Outcome.COMPLETED, {"route": route})
                         from .issue_processor import _dispatch_issue_candidates, _ordinary_issue_candidates
@@ -7895,13 +7899,14 @@ class AutomationEngine:
                             candidate.data,
                             config,
                             self.github,
-                            operator_candidates if operator_candidates is not None else _ordinary_issue_candidates(repo_name),
+                            [OPENSANDBOX_PROVIDER] if sibling else operator_candidates if operator_candidates is not None else _ordinary_issue_candidates(repo_name),
                             require_supervised=manual_retry and not config.cloud_followup,
                             label_context=should_process,
                             implementation_slots=implementation_slots,
                             retry_authority=retry_authority,
-                            local_job_store=(self._get_local_job_store() if explicit_only or self.local_job_store is not None else None),
+                            local_job_store=(self._get_local_job_store() if sibling or explicit_only or self.local_job_store is not None else None),
                             implementation_execution_id=implementation_slots.current_execution_id(ImplementationOwner("issue", item_number)) or "",
+                            **({"opensandbox": True} if sibling else {}),
                         )
                         result.actions = dispatch.actions
                         result.dispatch_result = dispatch.result
@@ -7919,8 +7924,9 @@ class AutomationEngine:
                         DispatchOutcome.REMOTE_ACCEPTED,
                     }:
                         result.success = False
-                        result.outcome = PRProcessingOutcome.DEFERRED
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        failed_sibling = sibling and result.dispatch_result.outcome is DispatchOutcome.FAILED
+                        result.outcome = PRProcessingOutcome.FAILED if failed_sibling else PRProcessingOutcome.DEFERRED
+                        result.target_outcome = ExplicitTargetOutcome.FAILED if failed_sibling else ExplicitTargetOutcome.DEFERRED
                         result.target_reason = result.dispatch_result.diagnostic
                         result.error = result.dispatch_result.diagnostic
                         read_deferral = result.dispatch_result.read_deferral

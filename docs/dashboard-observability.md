@@ -6546,3 +6546,29 @@ Run `tests/test_specification_merge_attribution.py` for the scheduler and
 transport regression using isolated Git and durable state. The fixture checks
 the adopted revision, attribution, merge effect state and implementation gate
 after restart. It uses controlled GitHub responses.
+
+## Development OpenSandbox Issue execution (#3499)
+
+The Issue detail shows `issue.dispatch-route` with
+`route=codex-opensandbox` and `issue.dispatch.local-job` with the durable job
+ID after acceptance. The independent runner emits a scoped
+`issue.opensandbox` execution keyed by job ID and verified source commit.
+Its `llm.local-execution` result shows completion of the broker call and
+validated import, or failure. A completion here records the execution
+handoff. Publication still belongs to the existing completion stages. The
+trace carries no broker socket, raw job response, or credential.
+
+The operator broker logs the lease, verified revision, workload UID, passing
+acceptance test, whether a failing baseline was required, and authenticated
+deletion evidence. The log correlates via the
+lease and sandbox it created. The worker's existing trace stages carry the
+job ID and execution outcome. An executor startup failure records the auth
+probe outcome and a bounded launcher status when available. These fields
+exclude raw subprocess output. Broker output cannot report PR publication.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_broker.py tests/test_opensandbox_issue.py`
+for the broker's authenticated startup and cleanup receipts, plus the
+production dispatch, runner, and mounted Issue detail with a synthetic socket
+peer. Broker readiness failures reach the existing failed execution stage.
+The live verification procedure is in the
+[development OpenSandbox feature](client-features/opensandbox-issue-implementation.md).
