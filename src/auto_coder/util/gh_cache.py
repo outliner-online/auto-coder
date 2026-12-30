@@ -64,6 +64,7 @@ logger = get_logger(__name__)
 IMPLEMENTATION_READY_LABEL = "implementation-ready"
 _ORIGINAL_HTTPX_GET = httpx.get
 _ATTEMPT_LOG_PATH = re.compile(r"/repos/[^/?#]+/[^/?#]+/actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*/logs")
+_JOB_LOG_PATH = re.compile(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/jobs/[1-9][0-9]*/logs")
 _ARTIFACT_ZIP_PATH = re.compile(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/artifacts/[1-9][0-9]*/zip")
 
 
@@ -98,12 +99,12 @@ def _attempt_download_diagnostics() -> Iterator[None]:
             sink.removeFilter(redactor)
 
 
-def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes: int, max_seconds: float, admission_hook: AdmissionHook | None, observation_hook: ObservationHook | None, subsystem: str, artifact: bool = False) -> bytes:
+def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes: int, max_seconds: float, admission_hook: AdmissionHook | None, observation_hook: ObservationHook | None, subsystem: str, artifact: bool = False, job_log: bool = False) -> bytes:
     """One governed API redirect and one credential-free bounded storage read."""
     if type(max_bytes) is not int or max_bytes <= 0 or not 0 < max_seconds <= 300:
         raise ValueError("Invalid attempt archive transfer budget")
     origin = httpx.URL(url)
-    path = _ARTIFACT_ZIP_PATH if artifact else _ATTEMPT_LOG_PATH
+    path = _JOB_LOG_PATH if job_log else _ARTIFACT_ZIP_PATH if artifact else _ATTEMPT_LOG_PATH
     if origin.scheme != "https" or origin.host != "api.github.com" or origin.port not in (None, 443) or origin.userinfo or origin.query or origin.fragment or not path.fullmatch(origin.path):
         raise ValueError("Invalid native attempt archive endpoint")
     deadline = time.monotonic() + max_seconds
@@ -168,13 +169,13 @@ def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes
                         raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: actual byte limit")
                     if len(chunk) > accepted_bytes - len(result):
                         raise ValueError("Attempt archive exceeds transfer byte budget")
-                    if len(result) < 4:
+                    if not job_log and len(result) < 4:
                         prefix = bytes(result) + chunk[: 4 - len(result)]
                         if len(prefix) == 4 and prefix != b"PK\x03\x04":
                             raise ValueError("Malformed attempt archive header")
                     result.extend(chunk)
                 remaining()
-                if len(result) < 4 or (length is not None and len(result) != int(length)):
+                if len(result) < (1 if job_log else 4) or (length is not None and len(result) != int(length)):
                     raise ValueError("Empty or incomplete attempt archive")
                 return bytes(result)
     except (AttemptArchiveBudgetExceeded, GitHubReadCancelled, GitHubRequestError):
@@ -920,15 +921,15 @@ def get_ghapi_client(
                 else:
                     url = path
 
-            # Attempt archives alone bypass eager CachedGhApi body buffering.
-            # Keep native identity/catalog reads and all other routes unchanged.
-            if verb == "GET" and "/attempts/" in url and _ATTEMPT_LOG_PATH.fullmatch(httpx.URL(url).path):
+            # Only explicitly budgeted job logs opt into the archive transport.
+            job_log = max_response_bytes is not None and _JOB_LOG_PATH.fullmatch(httpx.URL(url).path) is not None
+            if verb == "GET" and (job_log or ("/attempts/" in url and _ATTEMPT_LOG_PATH.fullmatch(httpx.URL(url).path))):
                 if query or data is not None:
                     raise ValueError("Unexpected attempt archive request arguments")
                 with _attempt_download_diagnostics():
-                    return _download_attempt_archive(url, headers, max_bytes=max_response_bytes if max_response_bytes is not None else 32 * 1024 * 1024, max_seconds=max_download_seconds, admission_hook=effective_admission, observation_hook=effective_observation, subsystem=subsystem)
+                    return _download_attempt_archive(url, headers, max_bytes=max_response_bytes if max_response_bytes is not None else 32 * 1024 * 1024, max_seconds=max_download_seconds, admission_hook=effective_admission, observation_hook=effective_observation, subsystem=subsystem, job_log=job_log)
             if max_response_bytes is not None:
-                raise ValueError("Transfer budgets are supported only for attempt archives")
+                raise ValueError("Transfer budgets are supported only for attempt archives and job logs")
 
             # Handle data arg for httpx (json vs content)
             json_data = None

@@ -20,6 +20,7 @@ from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefu
 from .local_llm_observability import observe_local_llm_call
 from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
+from .opensandbox_ci_diagnostics import session_diagnostics
 from .opensandbox_ci_repair import original_publication, require_session_target, resolve_session_publication
 from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
 from .opensandbox_session_binding import SessionPublication
@@ -169,7 +170,11 @@ class LocalCIRepairJobAdapter:
                     if authority is None or authority.head_sha != retained.head_sha:
                         raise LocalJobProviderEntryRefused("Missing exact CI authority")
                     source = resolve_session_publication(self._store, job, github=github, base_sha=retained.base_identity, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha)
-                    prompt = render_prompt("opensandbox.session_ci_repair", include_header=False, pr=job.target_number, head=retained.head_sha, checks="\n".join(retained.failed_check_identities))
+                    subject = authority.snapshot.subject if authority.snapshot else None
+                    if subject is None or subject.api_origin != "https://api.github.com" or (subject.repository, subject.pr_number, subject.head_sha) != (job.repository, job.target_number, retained.head_sha):
+                        raise LocalJobProviderEntryRefused("Mismatched CI observation")
+                    diagnostics = session_diagnostics(github, authority, metadata)
+                    prompt = render_prompt("opensandbox.session_ci_repair", include_header=False, repository=job.repository, pr=job.target_number, head=retained.head_sha, evidence=diagnostics.render(retained.failed_check_identities))
                 except Exception as exc:
                     raise LocalJobProviderEntryRefused("OpenSandbox publication or CI repair inputs are unavailable") from exc
                 if not checkpoint():
@@ -186,9 +191,11 @@ class LocalCIRepairJobAdapter:
                         return False
                     if original_publication(self._store, job, retained.head_repository, retained.head_ref) != source.publication:
                         return False
+                    if diagnostics.current is not None and not diagnostics.current():
+                        return False
                     current_target(source.publication)
                     fresh = admission.enter_context(self._ports.authority(github, job.repository, job.target_number, retained.head_sha))
-                    return fresh.allowed and fresh.head_sha == retained.head_sha and fresh.failure_identities == retained.failed_check_identities
+                    return fresh.allowed and fresh.head_sha == retained.head_sha and fresh.failure_identities == retained.failed_check_identities and fresh.snapshot is not None and fresh.snapshot.subject == subject
 
                 with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
                     output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair)
