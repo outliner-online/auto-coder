@@ -146,10 +146,11 @@ request. The worker has no fallback provider.
 ### Integrated development CI continuation
 
 The integrated trial covers one ordinary CI continuation on the exact initial
-published head. The broker reserves one native session before launching the
-first model and permits one continuation for that binding within 24 hours.
+published head or its verified direct successor. The broker reserves one
+native session before launching the first model and permits one
+continuation for that binding within 24 hours.
 A consumed claim remains consumed on failure, timeout or an unknown response.
-A moved head, an expired binding, a conflicting publication, or a second
+An unverified head, an expired binding, a conflicting publication, or a second
 repair request cannot start another model. Unscoped review and merge-conflict repair
 defer while the exact PR selector is active.
 
@@ -203,8 +204,8 @@ defer while the exact PR selector is active.
      --only "https://github.com/$FIXTURE_REPOSITORY/pull/$FIXTURE_PR" \
      --review-without-merge --no-auto-merge --disable-webhook
    ```
-6. Verify the same GitHub PR has a new head whose parent is the initial
-   published head and whose tree contains the exact repair. Check the
+6. Verify the same GitHub PR has a new head whose parent is the admitted
+   repair head and whose tree contains the exact repair. Check the
    normal repair artifact, commit, push and wake records. On the broker
    verify the private `codex_session` row contains one thread, distinct
    completed turn IDs, identical sandbox IDs, a consumed repair and a
@@ -303,11 +304,8 @@ queued local execution check durable ownership. A local publication role
 whose job evidence is missing also blocks fallback pending reconciliation.
 Ownership evidence alone never authorizes resumption.
 
-CI and review share the broker's atomic continuation claim. This version
-supports either lane on the exact initial published head within the session
-window. A further turn requires a durable successor proof linking the
-ordinary repair publication and subsequent exact GitHub head to the prior
-native turn. Until that proof is implemented, a moved head stays deferred.
+CI and review share the broker's atomic continuation claim. Both lanes
+require the same [publication and repair source](#first-repair-after-a-direct-branch-advance).
 
 The first ordinary OpenSandbox review derives a fresh scope from still-open
 canonical blockers and a fresh native discussion read. It binds the exact
@@ -343,3 +341,33 @@ cannot continue. There is no replacement fallback and no cross-job return.
 Keep both exact session selectors and the Issue selector configured on
 the development worker for [merge reconciliation](opensandbox-retained-merge-evidence.md).
 Unpublished work and diagnostic siblings remain paused for investigation.
+
+## First repair after a direct branch advance
+
+The original implementation job, incarnation, source revision, PR, branch
+and published head remain fixed. The controller matches the completed
+commit, push, association, PR and session effects to one settled Issue job
+and the confirmed implementation role. It checks the same adopted contract,
+native open PR, repository, head branch, base and current revision. Review
+findings or failed CI must authorize that exact current revision.
+
+A different head is eligible only for a single nonempty direct child of the
+publication. The worker reads the uncached native comparison between the
+two full SHAs, including counts, base, merge base, sole parent and tree.
+It checks the fetched Git commit header and compares both trees locally.
+A formatter's name, message or textual patch supplies no permission.
+The authenticated worker sends the original binding in `repair`, the current
+head in `source_commit`, and for this case the native `successor_tree` and
+Git-derived `successor_paths`. The broker refuses changes to protected test
+inputs. The shallow pack still carries only the admitted snapshot. The fixed
+payload checks the raw parent and tree again before checkout and applies
+the ordinary harness, scan and acceptance rules to that snapshot.
+
+The worker rechecks authority after export. A stale target or changed
+ownership blocks publication. The controller uses its ordinary conditional
+push on the admitted head. Only after durable send entry may readback
+observe the exact controller candidate on the same branch within the
+development revision fence. This grants no edit or merge authority. The
+broker matches the admitted head on the accepted repair lease before
+recording the resulting commit. A second repair, a merge commit as input,
+missing evidence or a conflicting receipt cannot advance the session.

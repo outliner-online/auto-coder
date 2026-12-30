@@ -13123,7 +13123,7 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
             if CodexPrAttributionRepository(repo_name).get(int(pr_data["number"])).disposition is not AttributionDisposition.UNRESOLVED:
                 raise ValueError("OpenSandbox PR has conflicting or unavailable Codex attribution")
             if ci:
-                return replace(cloud, source_role=role)
+                return replace(cloud, source_role=role, backend_name=OPENSANDBOX_PROVIDER)
             if evidence is None or (evidence.repository, evidence.number, evidence.state, evidence.head_repository, evidence.head_ref) != (repo_name, role.pr_number, "open", repo_name, role.head_ref):
                 raise ValueError("OpenSandbox review target is unavailable or changed")
             return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "Exact OpenSandbox publication requires local review correction", evidence, backend_name=OPENSANDBOX_PROVIDER, source_role=role)
@@ -13751,6 +13751,8 @@ def _opensandbox_review_scope(client, route: ReviewRepairRouteDecision, threads:
         or (live["number"], live["state"], current_head["repo"]["full_name"], current_head["ref"], current_head["sha"]) != (number, "open", repository, evidence.head_ref, head)
         or live.get("merged")
         or live.get("merged_at")
+        or live.get("draft")
+        or _is_codex_or_claude_pr(live)
         or (base["repo"]["full_name"], base["ref"]) != (repository, role.target_branch)
         or not base["sha"]
     ):

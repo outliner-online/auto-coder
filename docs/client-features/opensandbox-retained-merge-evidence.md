@@ -13,6 +13,9 @@ sends it after exact PR candidate readback. The review publisher checks its
 retained published result against the current PR before sending the same
 receipt. The broker joins the repair job and incarnation to its own completed
 turn, accepted retention, exact reattached lease and original publication.
+The repair lease records the admitted source independently of the original
+publication. For a verified direct advance, only the repair result on top
+of that source can authorize cleanup. Neither earlier SHA suffices.
 An identical replay is idempotent. A competing resulting head or job has no
 authority. The resulting head is the one to compare with canonical merged
 delivery. A failed receipt leaves downstream reconciliation pending or

@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .local_conflict_repair_job import EditorFactory, LocalConflictRepairJobAdapter, build_conflict_editor
-from .local_job_handoff import LocalJobKind, LocalJobStore
+from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobStore
 from .local_job_runner import LocalJobDomainAdapter
 from .pr_automation_guard import assess_pr_automation
 from .pr_correction_job import PRCorrectionJobAdapter, build_captured_executor
-from .pr_repair_workspace import PRRepairSource, PRRepairWorkspaceProducer
+from .pr_repair_workspace import PRRepairResultManifest, PRRepairSource, PRRepairWorkspaceProducer
 
 
 def read_conflict_repair_metadata(github_client: Any, repository: str, number: int) -> dict[str, Any]:
@@ -37,6 +37,18 @@ def build_pr_repair_finalizer(
 
     def observe(repository: str, number: int, *, conflict: bool = False) -> PRRepairTargetObservation:
         metadata = read_conflict_repair_metadata(github_client, repository, number) if conflict else github_client.get_pull_request_metadata_strict(repository, number)
+        return target(repository, number, metadata)
+
+    def session_target(job: LocalJobRecord, manifest: PRRepairResultManifest, expected: str) -> PRRepairTargetObservation:
+        from .managed_implementation_contract import ManagedImplementationContracts
+        from .opensandbox_ci_repair import original_publication, require_session_target
+
+        publication = original_publication(store, job, manifest.head_repository, manifest.head_ref)
+        ManagedImplementationContracts(github_client).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
+        metadata = require_session_target(github_client, job, publication, expected, manifest.base_sha)
+        return target(job.repository, job.target_number, metadata)
+
+    def target(repository: str, number: int, metadata: dict) -> PRRepairTargetObservation:
         head = metadata.get("head") or {}
         base = metadata.get("base") or {}
         return PRRepairTargetObservation(
@@ -62,6 +74,7 @@ def build_pr_repair_finalizer(
         wake,
         observe_conflict_target=lambda repository, number: observe(repository, number, conflict=True),
         finish_execution=finish_execution,
+        session_target=session_target,
         new_effect_authorizer=lambda repository, number: assess_pr_automation(github_client, repository, number),
     )
 

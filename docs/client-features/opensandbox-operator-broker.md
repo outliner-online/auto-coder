@@ -585,3 +585,25 @@ fixtures. Product repair checkout selection is unchanged.
 The wait uses the existing broker lifecycle timeout and failure outcomes.
 The request stays broker-private, and existing execution and containment
 events retain their schemas. No dashboard consumer reads this receipt.
+
+## Upgrade before the first repair
+
+Quiesce the selected worker and verify there is no active lease, unresolved
+lifecycle operation or merge cleanup. The original session must be unspent,
+unexpired and bound to its accepted paused sibling. Stop the idle broker
+gracefully. Preserve its private state directory, journal and archives,
+Codex home with the original rollout, lifecycle service, physical sibling,
+executor capability, instance marker and original attachment bytes. Keep
+the same service identity, protected paths, image, model, test profile,
+bridge configuration and original Issue `--revision`. Use the updated
+broker and worker together. Changing the broker revision to the PR head
+would conflict with the journal scope.
+
+On open, the journal adds an empty `repair_head` column to old leases.
+New repair claims pin their own input SHA. Startup does not rebind the
+original session, renew its 24-hour deadline, recreate the sandbox or
+reissue receipts. Verify the same accepted lease and original publication
+before enabling a normal authorized correction. Closed-bridge reactivation
+still needs a fresh operator attestation for the new generation. A missing
+rollout, missing capability, changed physical identity, ambiguous state or
+expired session requires operator inspection. Do not reset or replay it.

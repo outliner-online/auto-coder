@@ -2527,6 +2527,33 @@ class GitHubClient:
             raise ValueError("Recovery requires one unambiguous existing open PR")
         return self.get_pr_details(api.pulls.get(owner, repo, pr_number))
 
+    def get_direct_successor_tree_strict(self, repo_name: str, original: str, head: str) -> str:
+        """Read the native, nonempty single-parent edge and its exact target tree."""
+        if original == head or any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (original, head)):
+            raise ValueError("Expected two distinct publication commits")
+        credential = self._credential_for(repo_name, {"contents": "read"})
+        headers = {"Authorization": f"Bearer {credential.token}", "Accept": "application/vnd.github+json", "Cache-Control": "no-cache"}
+        response = _strict_request("GET", f"https://api.github.com/repos/{repo_name}/compare/{original}...{head}", headers=headers, follow_redirects=False, timeout=30)
+        response.raise_for_status()
+        comparison = response.json()
+        commits = comparison["commits"]
+        if (
+            comparison["status"] != "ahead"
+            or any(type(comparison[key]) is not int or comparison[key] != expected for key, expected in (("ahead_by", 1), ("behind_by", 0), ("total_commits", 1)))
+            or comparison["base_commit"]["sha"] != original
+            or comparison["merge_base_commit"]["sha"] != original
+            or not isinstance(commits, list)
+            or len(commits) != 1
+            or commits[0]["sha"] != head
+            or [parent["sha"] for parent in commits[0]["parents"]] != [original]
+        ):
+            raise ValueError("No unambiguous direct native publication successor")
+        previous = comparison["base_commit"]["commit"]["tree"]["sha"]
+        tree = commits[0]["commit"]["tree"]["sha"]
+        if previous == tree or any(not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid) for oid in (previous, tree)):
+            raise ValueError("No distinct native successor tree")
+        return tree
+
     def require_pr_publication_descendant_strict(self, repo_name: str, original: str, head: str) -> None:
         """Prove a continued managed PR head without relabeling its publication."""
         if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (original, head)):
