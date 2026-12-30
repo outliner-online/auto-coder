@@ -6558,3 +6558,37 @@ provider with the response shape observed in #3505. It checks the pending
 diagnostic and absence of a merge attempt when the policy read fails or provides
 no enabled method, and the exact-head send and native adoption when an explicit
 method is available.
+
+## Development OpenSandbox Issue execution (#3499)
+
+The Issue detail shows `issue.dispatch-route` with
+`route=codex-opensandbox` and `issue.dispatch.local-job` with the durable job
+ID after acceptance. The independent runner emits a scoped
+`issue.opensandbox` execution keyed by job ID and verified source commit.
+Its `llm.local-execution` result shows completion of the broker call and
+validated import, or failure. A completion here records the execution
+handoff. Publication still belongs to the existing completion stages. The
+trace carries no broker socket, raw job response, or credential.
+
+A fresh difficult Issue explicitly targeted by a development worker with
+both matching selectors emits the same OpenSandbox route and handoff events.
+Other difficult targets continue to emit the high-score Cloud route. The
+routing cases are exercised in `tests/test_high_score_cloud_backend.py`.
+
+The operator broker logs the lease, verified revision, workload UID, passing
+acceptance test, whether a failing baseline was required, and authenticated
+pause of the exact sibling. The pause log includes the lease, sandbox ID
+and whether the broker received final confirmation. A pending containment
+warning requires reconciliation. The private archive and journal stay on
+the broker. The worker's existing trace stages carry the
+job ID and execution outcome. An executor startup failure records the auth
+probe outcome and a bounded launcher status when available. These fields
+exclude raw subprocess output. Broker output cannot report PR publication.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_broker.py tests/test_opensandbox_issue.py`
+for the broker's package checks, authenticated pause, restart reconciliation
+and accepted versus diagnostic retention, plus the
+production dispatch, runner, and mounted Issue detail with a synthetic socket
+peer. Broker readiness failures reach the existing failed execution stage.
+The live verification procedure is in the
+[development OpenSandbox feature](client-features/opensandbox-issue-implementation.md).

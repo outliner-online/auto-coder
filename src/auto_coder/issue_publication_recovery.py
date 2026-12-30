@@ -218,7 +218,7 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
     contracts = ManagedImplementationContracts(github)
     organization, name = repository.split("/")
     admission = contracts.dispatch_guard.inspect(IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt), import_legacy=False)
-    if admission is None or admission.provider.casefold() not in OrdinaryIssueAdapterComposition._LOCAL_TYPES or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
+    if admission is None or admission.provider.casefold() not in OrdinaryIssueAdapterComposition.LOCAL_JOB_PROVIDERS or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
         raise ValueError("Publication has no matching local implementation admission")
     if ingress and receipt is None:
         # Resolve the provider from durable dispatch ownership, never the PR author.

@@ -8,15 +8,17 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Protocol
 
 from .attempt_manager import get_current_attempt
+from .execution_trace import Outcome, get_trace_collector
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_destination import implementation_branch
-from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+from .issue_dispatch import DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 from .issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceError, IssueJobWorkspaceProducer
 from .local_issue_start_notification import LocalIssueStartNotifier
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobContinuation, LocalJobRecord, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
-from .local_llm_observability import bind_local_llm_start_callback, reset_local_llm_start_callback
+from .local_llm_observability import bind_local_llm_start_callback, observe_local_llm_call, reset_local_llm_start_callback
 from .muse_background_observation import bind_muse_job_observation
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue
 from .prompt_loader import render_prompt
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
@@ -82,6 +84,15 @@ class IssueLocalJobAdapter:
     def authorize_provider_entry(self, job: LocalJobRecord) -> bool:
         return self._authorize_job(job, for_start=True)
 
+    @staticmethod
+    def _dispatch_authority(job: LocalJobRecord) -> DispatchResult | None:
+        repository_owner, repository_name = job.repository.split("/", 1)
+        identity = IssueAttemptIdentity(repository_owner, repository_name, job.target_number, job.upstream_attempt)
+        authority = IssueDispatchGuard().inspect_local_job_authority(identity)
+        if authority is None or authority.claim_incarnation != job.upstream_incarnation:
+            return None
+        return authority
+
     def _authorize_job(self, job: LocalJobRecord, *, for_start: bool) -> bool:
         if job.repository != self._repository:
             return False
@@ -107,15 +118,8 @@ class IssueLocalJobAdapter:
         # dispatch incarnation below rather than the unrelated numeric counter.
         if job.upstream_attempt.isdigit() and str(get_current_attempt(job.repository, job.target_number)) != job.upstream_attempt:
             return False
-        repository_owner, repository_name = job.repository.split("/", 1)
-        identity = IssueAttemptIdentity(
-            repository_owner,
-            repository_name,
-            job.target_number,
-            job.upstream_attempt,
-        )
-        authority = IssueDispatchGuard().inspect_local_job_authority(identity)
-        if authority is None or authority.claim_incarnation != job.upstream_incarnation:
+        authority = self._dispatch_authority(job)
+        if authority is None:
             return False
         owner = ImplementationOwner("issue", job.target_number)
         if not job.implementation_execution_id or job.implementation_execution_id not in self._slots.active_execution_ids(owner):
@@ -309,6 +313,16 @@ class IssueLocalJobAdapter:
             entered_job = self._store.get(job.job_id)
             if entered_job is None or entered_job != replace(observed_job, provider_entered=True):
                 raise RuntimeError("Issue job authority changed during provider entry")
+            if job.backend_name == OPENSANDBOX_PROVIDER:
+                authority = self._dispatch_authority(entered_job)
+                if authority is None or authority.backend_name != job.backend_name or authority.admitted or authority.provider_reference not in {"", job.job_id}:
+                    raise RuntimeError("OpenSandbox job lost its durable provider handoff")
+                if authority.provider == OPENSANDBOX_PROVIDER:
+                    trace = get_trace_collector().start_execution(job.repository, "issue", job.target_number, origin="local-backend", stage_id="issue.opensandbox", label="OpenSandbox Issue execution", facts={"job_id": job.job_id, "source_commit": entered_job.source_commit})
+                    with trace, observe_local_llm_call(backend=job.backend_name, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=False, is_noedit=False):
+                        output = invoke_opensandbox_issue(entered_job, workspace, prompt)
+                        trace.set_outcome(Outcome.COMPLETED)
+                        return output
             config = get_llm_config(repo_name=job.repository)
             model = config.get_model_for_backend(job.backend_name) or ""
             manager = build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model})

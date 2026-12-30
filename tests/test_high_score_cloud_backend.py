@@ -280,10 +280,21 @@ class TestDifficultIssueHandling:
         assert len(actions) == 1 and expected in actions[0]
         take_actions.assert_not_called()
 
+    @pytest.mark.parametrize("selection,explicit", [(None, False), ("owner/repo#101", False), ("owner/repo#102", True), ("owner/repo#101", True)])
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
-    def test_automation_engine_routes_difficult_issue_to_high_score_cloud(self, mock_high_score_cloud, mock_label_manager):
+    def test_automation_engine_routes_difficult_issue_to_high_score_cloud(self, mock_high_score_cloud, mock_label_manager, monkeypatch, selection, explicit):
         """Test that candidate with difficult label skips cloud mode and routes to high score cloud."""
+        from unittest.mock import patch
+
+        from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
+        from auto_coder.issue_processor import IssueDispatchExecution
+
+        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_ISSUE", "owner/repo#101")
+        monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE", raising=False)
+        monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
+        if selection:
+            monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE", selection)
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
         mock_ctx.__bool__.return_value = True
@@ -315,18 +326,18 @@ class TestDifficultIssueHandling:
 
         use_adopted_engine_issue(engine, candidate)
 
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            candidate,
-            config,
-            cloud_mode=True,  # cloud mode is ON
-        )
-
-        # Should NOT call cloud mode because difficult label is present
-        # Should call high score cloud instead
-        mock_high_score_cloud.assert_called_once()
-        assert result.success is True
-        assert result.actions == ["High score cloud action"]
+        dispatch = IssueDispatchExecution(DispatchResult(IssueAttemptIdentity("owner", "repo", 101, "0"), DispatchOutcome.DEFERRED), [])
+        with patch("auto_coder.issue_processor._dispatch_issue_candidates", return_value=dispatch) as sibling:
+            result = engine._process_single_candidate_unified("owner/repo", candidate, config, cloud_mode=True, explicit_only=explicit)
+        if explicit and selection == "owner/repo#101":
+            mock_high_score_cloud.assert_not_called()
+            sibling.assert_called_once()
+            assert sibling.call_args.args[4] == ["codex-opensandbox"]
+            assert sibling.call_args.kwargs["opensandbox"] is True
+        else:
+            sibling.assert_not_called()
+            mock_high_score_cloud.assert_called_once()
+            assert result.success is True
 
     @patch("auto_coder.automation_engine.LabelManager")
     def test_difficult_issue_production_route_defers_before_unconfigured_local_fallback(self, mock_label_manager, tmp_path, monkeypatch):
