@@ -37,3 +37,33 @@ class SessionPublication:
         if result.head == result.source:
             raise ValueError("OpenSandbox publication must change the source head")
         return result
+
+
+@dataclass(frozen=True)
+class RepairPublication:
+    repository: str
+    pr: int
+    ref: str
+    job: str
+    incarnation: str
+    admitted_head: str
+    resulting_head: str
+
+    @classmethod
+    def parse(cls, value: object) -> RepairPublication:
+        if not isinstance(value, dict) or set(value) != set(cls.__dataclass_fields__):
+            raise ValueError("Invalid repair publication identity")
+        result = cls(**value)
+        if type(result.pr) is not int or result.pr < 1 or result.admitted_head == result.resulting_head:
+            raise ValueError("Invalid repair publication target")
+        for field, pattern in (
+            (result.repository, r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+"),
+            (result.ref, r"issue-[1-9][0-9]*-attempt-(?:0|[1-9][0-9]{0,8})"),
+            (result.job, r"[0-9a-f]{64}"),
+            (result.incarnation, r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
+            (result.admitted_head, r"[0-9a-f]{40}"),
+            (result.resulting_head, r"[0-9a-f]{40}"),
+        ):
+            if not isinstance(field, str) or not re.fullmatch(pattern, field):
+                raise ValueError("Invalid repair publication field")
+        return result

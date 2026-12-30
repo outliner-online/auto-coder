@@ -1,4 +1,4 @@
-"""Bounded OpenSandbox 1.3.1 and Codex 0.179.0 transports for the fixture broker."""
+"""Bounded OpenSandbox 1.3.1 and Codex app-server transports for the fixture broker."""
 
 from __future__ import annotations
 
@@ -16,20 +16,31 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import AsyncIterator, BinaryIO, Callable
+from typing import AsyncIterator, Awaitable, BinaryIO, Callable
 
 import httpx
 
 EXECD_PORT = 44772
 EXEC_SERVER_PORT = 8080
 JOB_UID = 1000
-CODEX_VERSION = "codex-cli 0.179.0"
 _EXECD_READY_SECONDS = 15
 _EXECUTOR_READY_SECONDS = 10
 
 
 class BrokerError(RuntimeError):
     """A broker failure whose message contains no remote response or credentials."""
+
+
+def codex_version(version: str) -> str:
+    value = version.strip()
+    if not re.fullmatch(r"codex-cli (?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value):
+        raise BrokerError("Expected an official stable Codex CLI version diagnostic")
+    return value
+
+
+def require_codex_options(help_text: str, *options: str) -> None:
+    if not all(re.search(r"(?m)^\s*(?:-[A-Za-z],\s*)?" + re.escape(option) + r"(?:[ =]|$)", help_text) for option in options):
+        raise BrokerError("Codex binary lacks required remote execution options")
 
 
 def object_response(value: object) -> dict[str, object]:
@@ -143,9 +154,23 @@ class SandboxAPI:
             raise BrokerError("Sandbox state missing from lifecycle readback")
         return state
 
+    async def resume(self, identifier: str, image: str, label: str) -> None:
+        if await self.lease_state(identifier, image, label) != "Paused":
+            raise BrokerError("Retained sandbox is not paused")
+        async with self.client.stream("POST", f"{self.root}/{identifier}/resume", headers=self.headers) as response:
+            if response.status_code != 202:
+                raise BrokerError("OpenSandbox refused retained sandbox resume")
+        while True:
+            state = await self.lease_state(identifier, image, label)
+            if state == "Running":
+                return
+            if state not in {"Paused", "Resuming"}:
+                raise BrokerError("Retained sandbox did not resume")
+            await asyncio.sleep(0.4)
+
     async def pause(self, identifier: str, image: str, label: str) -> None:
         state = await self.lease_state(identifier, image, label)
-        while state == "Pending":
+        while state in {"Pending", "Resuming"}:
             await asyncio.sleep(0.4)
             state = await self.lease_state(identifier, image, label)
         if state == "Running":
@@ -302,14 +327,14 @@ class Execd:
         raise BrokerError("Execd omitted its terminal command receipt")
 
 
-async def require_executor_auth(client: httpx.AsyncClient, port: int) -> None:
+async def require_executor_auth(client: httpx.AsyncClient, port: int, *, host: str = "127.0.0.1") -> None:
     headers = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode()}
     last_probe = "no HTTP response"
     try:
         async with asyncio.timeout(_EXECUTOR_READY_SECONDS):
             while True:
                 try:
-                    async with client.stream("GET", f"http://127.0.0.1:{port}/", headers=headers) as response:
+                    async with client.stream("GET", f"http://{host}:{port}/", headers=headers) as response:
                         if response.status_code not in {401, 403}:
                             raise BrokerError(f"Remote executor did not reject an unauthenticated connection (HTTP {response.status_code})")
                         return
@@ -323,7 +348,7 @@ async def require_executor_auth(client: httpx.AsyncClient, port: int) -> None:
 
 
 @asynccontextmanager
-async def executor_relay(port: int) -> AsyncIterator[str]:
+async def executor_relay(port: int, *, host: str = "127.0.0.1", authorize: Callable[[], Awaitable[str]] | None = None) -> AsyncIterator[str]:
     """Relay a few short-lived connections to exactly one discovered loopback port."""
     sessions: set[asyncio.Task[None]] = set()
     connection_count = 0
@@ -339,7 +364,9 @@ async def executor_relay(port: int) -> AsyncIterator[str]:
 
     async def forward(source: asyncio.StreamReader, client: asyncio.StreamWriter) -> None:
         try:
-            incoming, remote = await asyncio.open_connection("127.0.0.1", port)
+            if authorize is not None and await authorize() != host:
+                raise BrokerError("Executor relay admission changed")
+            incoming, remote = await asyncio.open_connection(host, port)
             try:
                 async with asyncio.TaskGroup() as group:
                     read = group.create_task(copy(incoming, client))
@@ -349,7 +376,7 @@ async def executor_relay(port: int) -> AsyncIterator[str]:
                         task.cancel()
             finally:
                 remote.transport.abort()
-        except (OSError, ExceptionGroup):
+        except (OSError, BrokerError, ExceptionGroup):
             pass
         finally:
             client.transport.abort()

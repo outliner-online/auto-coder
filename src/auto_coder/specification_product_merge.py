@@ -359,6 +359,46 @@ class ProductMergePolicy:
         """Resolve a previously ordered finalization before deciding a competing disposition."""
         return self._recover_reservation(final)
 
+    def verified_retained_delivery(self, repository: str, pr_number: int, *, expected_head: str, publication_attempt: str) -> TerminalDecision | None:
+        """Project a settled delivery only while fresh native merge facts agree."""
+        try:
+            head = full_sha(expected_head)
+            role = self.contracts.product_role(repository, pr_number, require_managed=True)
+            if role is None or not publication_attempt or role.publication_attempt != publication_attempt or len(role.members) != 1:
+                return None
+            issue = role.members[0]
+            work = self.work.work(repository, issue)
+            decision = work.terminal
+            if decision is None or self._delivered(decision, role).status != "delivered":
+                return None
+            target = decision.target
+            if (
+                target is None
+                or work.adopted is None
+                or (decision.repository, decision.issue_number, decision.adoption_id) != (repository, issue, work.adopted.adoption_id)
+                or (role.implementation_adoption and role.implementation_adoption != decision.adoption_id)
+                or (target.branch, target.sha) != (role.target_branch, head)
+            ):
+                return None
+            merged_sha = full_sha(decision.result_sha)
+            live = self.github.get_pull_request_metadata_strict(repository, pr_number)
+            source, base = live["head"], live["base"]
+            if (
+                live["number"] != pr_number
+                or live["state"] != "closed"
+                or live.get("merged") is not True
+                or not live.get("merged_at")
+                or live.get("merge_commit_sha") != merged_sha
+                or (source["repo"]["full_name"], source["ref"], source["sha"]) != (role.head_repository, role.head_ref, head)
+                or (base["repo"]["full_name"], base["ref"]) != (repository, role.target_branch)
+                or self.contracts.product_role(repository, pr_number, require_managed=True) != role
+                or self.work.work(repository, issue).terminal != decision
+            ):
+                return None
+            return decision
+        except Exception:
+            return None
+
     def reconcile(self, repository: str, pr_number: int, *, observe_external: bool = False, observed: Mapping | None = None) -> ProductMergeOutcome:
         """Read native facts and settle only locally attributable product deliveries."""
         try:

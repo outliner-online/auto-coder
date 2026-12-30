@@ -1358,6 +1358,24 @@ class LocalJobStore:
         if row:
             raise ValueError("A retained local job contradicts the Issue destination")
 
+    def issue_publications(self, repository: str, pr: int) -> tuple[LocalJobRecord, ...]:
+        """Find Issue owners by final result or current-incarnation publication effects."""
+        with self._operation_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT j.* FROM local_jobs j
+                WHERE j.repository=? AND j.kind=? AND (
+                    j.diagnostic=? OR EXISTS (
+                        SELECT 1 FROM local_job_effects e
+                        WHERE e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation
+                          AND e.name IN ('pr','association') AND e.evidence=?
+                    )
+                )
+                """,
+                (repository, LocalJobKind.ISSUE_IMPLEMENTATION.value, f"pr:{pr}", str(pr)),
+            )
+            return tuple(self._record(row) for row in rows)
+
     def issue_job_evidence(self, repository: str, issue_number: int) -> tuple[LocalIssueJobEvidence, ...]:
         """Read all retained jobs and effects for one exact repository/Issue.
 

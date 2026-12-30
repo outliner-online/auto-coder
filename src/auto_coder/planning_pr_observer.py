@@ -8,7 +8,7 @@ import json
 import os
 import threading
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, cast
 
@@ -155,6 +155,13 @@ class PlanningPrRoleHandoffStore(PlanningPrObservationStore):
         self.put(observation)
         return True
 
+    def pending_binding(self, binding_id: str) -> PlanningPrObservation | None:
+        with file_lock(self._lock_path):
+            observations = self._read()["observations"]
+            assert isinstance(observations, dict)
+            raw = observations.get(binding_id)
+            return self._observation(raw) if isinstance(raw, dict) else None
+
     def pending_for_role(self, role: str) -> tuple[PlanningPrObservation, ...]:
         return tuple(observation for observation in self.pending() if observation.role == role)
 
@@ -171,32 +178,65 @@ class PlanningPrRoleConsumer:
         self._current: dict[tuple[str, str], PlanningPrObservation] = {}
         self._offered: set[tuple[str, str]] = set()
 
-    def refresh(self, authoritative: tuple[PlanningPrObservation, ...], *, binding_id: str | None = None) -> None:
-        """Offer only revisions authoritatively refreshed in the current pass."""
-        if binding_id is not None and any(item.binding_id != binding_id for item in authoritative):
+        self._pass = object()
+        self._targeted: dict[str, object] = {}
+        self._delivery_lock = threading.Lock()
+
+    def begin_refresh(self, binding_id: str | None) -> object:
+        """Fence late completions, including a full pass overtaken by a final read."""
+        token = object()
+        if binding_id is None:
+            self._pass = token
+            self._targeted.clear()
+        else:
+            self._targeted[binding_id] = token
+        return token
+
+    def owns_refresh(self, binding_id: str, token: object) -> bool:
+        return self._targeted.get(binding_id, self._pass) is token
+
+    def withdraw_missing(self, registered: set[str], token: object) -> None:
+        for identity in tuple(self._current):
+            if identity[1] not in registered and self.owns_refresh(identity[1], token):
+                self._withdraw_identity(identity)
+
+    def deliver(self, observer: PlanningPrObserver, snapshot: PlanningPrObservation, token: object) -> PlanningPrObservation | None:
+        # Serialize only durable writes, never GitHub reads. An older read must
+        # not replace a newer occurrence in either file, even after restart.
+        with self._delivery_lock:
+            if not self.owns_refresh(snapshot.binding_id, token):
+                return None
+            return observer.deliver(snapshot)
+
+    def refresh(self, binding_id: str, authoritative: PlanningPrObservation | None) -> PlanningPrObservation | None:
+        """Offer the durable occurrence for this binding without replacing peers."""
+        if authoritative is None:
+            for identity in tuple(self._current):
+                if identity[1] == binding_id:
+                    self._withdraw_identity(identity)
+            return None
+        if authoritative.binding_id != binding_id:
             raise ValueError("Targeted refresh includes a different planning PR")
-        if not authoritative and binding_id is None:
-            self._withdraw_offers()
-            return
         try:
-            durable = {(item.binding_id, item.revision): item for item in self.store.pending()}
+            pending = self.store.pending_binding(binding_id)
         except Exception:
-            # A failed inbox read cannot leave an offer from an earlier pass
-            # represented as current. The durable file itself is untouched.
             self._withdraw_offers()
             raise
-        pending = tuple(durable[(item.binding_id, item.revision)] for item in authoritative if (item.binding_id, item.revision) in durable)
-        current_identities = {(item.role, item.binding_id) for item in pending}
-        for identity in tuple(self._current):
-            if (binding_id is None or identity[1] == binding_id) and identity not in current_identities:
+        # Staging may have acknowledged this revision already. Only the
+        # matching durable role offer supplies its occurrence in that case.
+        identity = (authoritative.role, binding_id)
+        if pending is None or not pending.delivery_id or pending != replace(authoritative, delivery_id=authoritative.delivery_id or pending.delivery_id):
+            if identity in self._current:
                 self._withdraw_identity(identity)
-        for observation in pending:
-            identity = (observation.role, observation.binding_id)
-            self._current[identity] = observation
-            offered = (observation.binding_id, observation.delivery_id)
-            if offered not in self._offered:
-                self._offered.add(offered)
-                self._queues[observation.role].put_nowait(observation)
+            return None
+        if identity in self._current and self._current[identity].delivery_id != pending.delivery_id:
+            self._withdraw_identity(identity)
+        self._current[identity] = pending
+        offered = (binding_id, pending.delivery_id)
+        if offered not in self._offered:
+            self._offered.add(offered)
+            self._queues[pending.role].put_nowait(pending)
+        return pending
 
     def _withdraw_identity(self, identity: tuple[str, str]) -> None:
         """Withdraw one unavailable binding without disturbing other role work."""
@@ -228,7 +268,7 @@ class PlanningPrRoleConsumer:
     def current(self, role: str) -> tuple[PlanningPrObservation, ...]:
         if role not in self._queues:
             raise ValueError("unsupported planning PR role")
-        return tuple(item for (item_role, _), item in self._current.items() if item_role == role)
+        return tuple(item for (item_role, _), item in self._current.copy().items() if item_role == role)
 
     async def receive(self, role: str) -> PlanningPrObservation:
         """Return only a revision that remains current in the durable inbox."""
@@ -246,7 +286,7 @@ class PlanningPrRoleConsumer:
         acknowledged = self.store.acknowledge(observation.binding_id, observation.revision, observation.delivery_id)
         self._offered.discard((observation.binding_id, observation.delivery_id))
         if acknowledged:
-            self._current.pop((observation.role, observation.binding_id), None)
+            self._withdraw_identity((observation.role, observation.binding_id))
         return acknowledged
 
 
@@ -306,6 +346,9 @@ class PlanningPrObserver:
         )
 
     def observe(self, binding: WorkflowPrBinding) -> PlanningPrObservation:
+        return self.deliver(self.read(binding))
+
+    def read(self, binding: WorkflowPrBinding) -> PlanningPrObservation:
         if binding.pr_number is None:
             raise ValueError("confirmed planning binding has no PR number")
         payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
@@ -319,7 +362,9 @@ class PlanningPrObserver:
         confirmed_payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
         if self._authoritative_identity(payload) != self._authoritative_identity(confirmed_payload):
             raise RuntimeError("planning PR changed while its observation was being assembled")
-        observation = self._snapshot(binding, payload, reviews, checks, conversation)
+        return self._snapshot(binding, payload, reviews, checks, conversation)
+
+    def deliver(self, observation: PlanningPrObservation) -> PlanningPrObservation:
         pending = self.store.put(observation)
         if pending is not None and self.consumer is not None and self.consumer(pending):
             self.store.acknowledge(pending.binding_id, pending.revision, pending.delivery_id)

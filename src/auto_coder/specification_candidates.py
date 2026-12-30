@@ -504,16 +504,15 @@ class SpecificationCandidateService:
             raise FamilyDeferred("The complete original Issue evidence differs from the passing review")
 
     async def _refresh(self, engine: AutomationEngine, binding_id: str, *, published: PublishedPass | None = None, require_open: bool = False) -> _Review:
-        if published:
-            await engine._reconcile_registered_planning_prs(self.repository, binding_id=binding_id)
-        else:
-            await engine._reconcile_registered_planning_prs(self.repository)
-        fresh = next((item for item in engine.current_planning_pr_observations(self.repository, "specification") if item.binding_id == binding_id), None)
+        fresh = await engine._reconcile_registered_planning_prs(self.repository, binding_id=binding_id)
         if fresh is None:
             self.state.invalidate(binding_id)
             raise ValueError("The registered specification PR is unavailable for a current decision")
         try:
-            return await asyncio.to_thread(self._review, engine, fresh, published=published, require_open=require_open)
+            review = await asyncio.to_thread(self._review, engine, fresh, published=published, require_open=require_open)
+            if engine.is_draining or fresh not in engine.current_planning_pr_observations(self.repository, "specification"):
+                raise ValueError("The specification observation was withdrawn during verification")
+            return review
         except (FamilyBlocked, FamilyDeferred, CandidateIdentityError) as exc:
             self.state.invalidate(binding_id, family_conflict=not isinstance(exc, FamilyDeferred))
             raise

@@ -1,10 +1,12 @@
 """Replay the #3403 credential-class failure at the registered specification scheduler."""
 
 import json
+from copy import copy
 from pathlib import Path
 
 import httpx
 import pytest
+from loguru import logger
 
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.github_controller_auth import ControllerAppConfig, GitHubAppControllerAuth
@@ -32,6 +34,7 @@ class Replay:
         self.fixture = httpx.MockTransport(self.route)
         self.app_paths = []
         self.permission_reads = []
+        self.policy_reads = []
         self.merge_requests = []
         self.hidden_actor = False
         self.dropped = False
@@ -53,6 +56,18 @@ class Replay:
         patch.setattr("auto_coder.util.gh_cache.github_http_client", self.client)
         patch.setattr("auto_coder.util.gh_cache.get_caching_client", self.client)
         planning.api.repos.get_collaborator_permission_level = real.api_for(SPEC, required_permissions={"metadata": "read"}).repos.get_collaborator_permission_level
+        fixture_api_for = planning.api_for
+
+        def api_for(repository, **options):
+            api = fixture_api_for(repository, **options)
+            if options.get("required_permissions") not in ({"metadata": "read"}, {"contents": "write"}):
+                return api
+            api = copy(api)
+            api.repos = copy(api.repos)
+            api.repos.get = real.api_for(repository, **options).repos.get
+            return api
+
+        patch.setattr(planning, "api_for", api_for)
 
     def client(self, **kwargs):
         kwargs.setdefault("subsystem", "fixture-rest")
@@ -75,8 +90,9 @@ class Replay:
             grant = json.loads(request.content)
             assert grant["repositories"] == [SPEC.split("/")[1]]
             write = grant["permissions"] == {"contents": "write"}
+            metadata = grant["permissions"] == {"metadata": "read"}
             body = {
-                "token": "spec-write" if write else "spec-read",
+                "token": "spec-write" if write else "spec-metadata" if metadata else "spec-read",
                 "expires_at": "2030-01-01T00:00:00Z",
                 "permissions": {"contents": "read"} if write and self.fault == "grant" else grant["permissions"],
                 "repository_selection": "selected",
@@ -85,6 +101,26 @@ class Replay:
         elif path == "/users/test-specification-controller[bot]":
             assert method == "GET" and token == "spec-write"
             body = {**APP, "id": 91} if self.fault == "identity" else APP
+        elif path == f"/repos/{SPEC}":
+            assert method == "GET" and request.headers["Cache-Control"] == "no-cache"
+            self.policy_reads.append(token)
+            body = {"full_name": SPEC, "id": PAIR.specification.repository_id, "archived": False}
+            # The Beta metadata response contained identity, but no merge flags.
+            if token in {"spec-write", "available-personal-token"}:
+                if self.fault == "policy-forbidden":
+                    return httpx.Response(403, json={"message": "Resource not accessible by integration"}, request=request)
+                if self.fault == "policy-disabled":
+                    body.update(allow_squash_merge=False, allow_merge_commit=False, allow_rebase_merge=False, allow_auto_merge=True)
+                elif self.fault == "policy-unknown":
+                    body.update(allow_squash_merge=False, allow_merge_commit="true")
+                elif self.fault != "policy-omitted":
+                    body.update(allow_squash_merge=True, allow_merge_commit=True, allow_rebase_merge=True, allow_auto_merge=False)
+                if self.fault == "policy-wrong-id":
+                    body["id"] = PAIR.implementation.repository_id
+                elif self.fault == "policy-wrong-name":
+                    body["full_name"] = PRODUCT
+            else:
+                assert token == "spec-metadata"
         elif path == pulls:
             assert method == "GET" and token == ("available-personal-token" if self.fault == "personal" else "spec-read")
             body = self.native(SPEC, 61)
@@ -104,7 +140,7 @@ class Replay:
                 raise httpx.ReadTimeout("Fixture response lost after the PUT", request=request)
             return response
         elif path == f"/repos/{SPEC}/collaborators/{HUMAN['login']}/permission":
-            assert method == "GET" and token == "spec-read"
+            assert method == "GET" and token == "spec-metadata"
             self.permission_reads.append(path)
             body = {"permission": "read" if self.fault == "authorization" else "write", "user": {**HUMAN, "id": 666} if self.fault == "actor-mismatch" else HUMAN}
         else:
@@ -141,6 +177,48 @@ class Replay:
         return operation.effect(EffectName.MERGE) if operation else None
 
 
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("", ""),
+        ("policy-disabled", "No supported synchronous merge method is enabled in the specification repository"),
+        ("policy-unknown", "Synchronous merge policy is unavailable for the specification repository"),
+        ("policy-omitted", "Synchronous merge policy is unavailable for the specification repository"),
+        ("policy-wrong-id", "Native specification repository differs from the recorded target"),
+        ("policy-wrong-name", "Native specification repository differs from the recorded target"),
+        ("policy-forbidden", "GitHub request failed: forbidden_unclassified"),
+    ],
+    ids=["enabled", "explicitly-disabled", "incomplete", "omitted", "wrong-id", "wrong-name", "forbidden"],
+)
+async def test_scheduler_reads_live_repository_merge_policy_with_existing_contents_grant(tmp_path, monkeypatch, fault, reason):
+    replay = Replay(tmp_path, monkeypatch, fault)
+    seen = await replay.reviewed()
+    replay.connect(monkeypatch)
+    messages = []
+    sink = logger.add(messages.append, format="{message}", filter="auto_coder.automation_engine")
+    try:
+        await replay.env.engine._advance_registered_specification_merges(PRODUCT)
+    finally:
+        logger.remove(sink)
+
+    work = WorkStateStore()
+    if reason:
+        assert any(f"Specification merge for {SPEC}#61 remains pending:" in line and reason in line for line in messages), messages
+        assert work.work(PRODUCT, 7).adopted is None
+        assert replay.effect() is None
+        assert replay.merge_requests == [] and replay.env.sends == []
+    else:
+        operation = work.specification(seen.binding_id)
+        assert operation.reason == "Verified Controller App merge", messages
+        assert replay.merge_requests == [("PUT", "spec-write")]
+        assert replay.env.sends == [seen.head_sha]
+        effect = replay.effect()
+        assert effect.state is EffectState.CONFIRMED_COMPLETE
+        assert effect.receipt.target_head_sha == seen.head_sha
+        assert effect.receipt.merge_commit_sha == operation.result_sha
+    assert replay.policy_reads == ["spec-write"]
+
+
 @pytest.mark.parametrize("fault", ["", "repository", "grant", "personal", "identity"])
 async def test_scheduler_checks_destination_app_grant_before_mutation_and_confirms_native_actor(tmp_path, monkeypatch, fault):
     replay = Replay(tmp_path, monkeypatch, fault)
@@ -150,6 +228,7 @@ async def test_scheduler_checks_destination_app_grant_before_mutation_and_confir
     await replay.env.engine._advance_registered_specification_merges(PRODUCT)
     if fault:
         assert replay.merge_requests == [] and replay.env.sends == []
+        assert replay.policy_reads == {"grant": [], "repository": [], "identity": ["spec-write"], "personal": ["available-personal-token"]}[fault]
         assert replay.effect() is None
         assert replay.permission_reads == []
         assert WorkStateStore().work(PRODUCT, 7).adopted is None

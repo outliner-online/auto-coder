@@ -19,6 +19,7 @@ from .controller_git_identity import ControllerGitIdentity, ControllerGitIdentit
 from .git_branch import git_commit_with_retry
 from .git_commit import git_push
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, record_session_repair_publication
 from .pr_automation_guard import PRGuardDecision, assess_local_pr_automation
 from .pr_repair_workspace import PRRepairResultManifest, PRRepairWorkspaceError, PRRepairWorkspaceProducer
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
@@ -340,6 +341,11 @@ class PRRepairJobFinalizer:
             return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "downstream state was not retained")
         record = self._store.get(job_id) or record
         claim = LocalJobClaim(record, True)
+        if record.backend_name == OPENSANDBOX_PROVIDER:
+            try:
+                record_session_repair_publication(record, ref=manifest.head_ref, admitted_head=manifest.head_sha, resulting_head=candidate)
+            except (RuntimeError, ValueError, OSError):
+                return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "broker repair publication receipt is unconfirmed")
         wake = self._store.get_effect_strict(job_id, record.execution_incarnation, "ci_wake")
         if wake is None or wake.state != "completed":
             identity = self._evidence(repository=record.repository, pr_number=record.target_number, head_sha=candidate)

@@ -27,7 +27,7 @@ from .local_review_repair import (
 )
 from .muse_background_observation import bind_muse_job_observation
 from .opensandbox_ci_repair import resolve_session_publication
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr, record_session_repair_publication
 from .review_feedback_marker import is_adjudication_feedback
 
 if TYPE_CHECKING:
@@ -199,8 +199,17 @@ class PRCorrectionJobAdapter:
                     execution = self.job_store.get(job.job_id)
                     if execution is None or not execution.provider_entered or execution.source_commit != current.head_sha or not self._authority_is_current(job, prepared_provider=True):
                         raise RuntimeError("OpenSandbox review authority changed before isolated entry")
+
+                    def authorize_repair() -> bool:
+                        return (
+                            current == request
+                            and self.job_store.get(job.job_id) == execution
+                            and resolve_session_publication(self.job_store, job, head_repository=request.head_repository, head_ref=request.head_ref, head_sha=request.head_sha) == publication
+                            and self._authority_is_current(job, prepared_provider=True)
+                        )
+
                     with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
-                        return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=publication)
+                        return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=publication, authorize_repair=authorize_repair)
 
                 executor: Callable[[LocalReviewRepairRequest, str], str] = native_executor
             else:
@@ -348,6 +357,26 @@ class PRCorrectionJobAdapter:
         ManagedImplementationContracts(self.github_client).resolve_repair(request.repository, request.pr_number, request.adopted_specification_id)
         return assess_pr_automation(self.github_client, request.repository, request.pr_number).allowed
 
+    def _confirm_native_publication(self, job: LocalJobRecord, request: LocalReviewRepairRequest, store: LocalReviewRepairStore) -> bool:
+        try:
+            retained = store.get(request)
+            if retained is None or retained.local_job_id != job.job_id or retained.phase != "awaiting_validation" or not self._publication_allowed(request):
+                return False
+            live = self.github_client.get_pull_request_metadata_strict(request.repository, request.pr_number)  # type: ignore[attr-defined]
+            head, base = live["head"], live["base"]
+            if (
+                (live["number"], live["state"], head["repo"]["full_name"], head["ref"], head["sha"]) != (request.pr_number, "open", request.repository, request.head_ref, retained.result_sha)
+                or live.get("merged")
+                or live.get("merged_at")
+                or base["sha"] != request.scoped_base_sha
+                or base["repo"]["full_name"] != request.repository
+            ):
+                return False
+            record_session_repair_publication(job, ref=request.head_ref, admitted_head=request.head_sha, resulting_head=retained.result_sha)
+            return True
+        except Exception:
+            return False
+
     def invoke(self, job: LocalJobRecord) -> LocalJobExecutionResult:
         """Invoke directly while preserving the durable entry checkpoint."""
         return self.invoke_at_provider_entry(job, lambda: self.job_store.mark_provider_entered(LocalJobClaim(job, True)))
@@ -403,6 +432,8 @@ class PRCorrectionJobAdapter:
             provider_entry_checkpoint=checkpoint,
             publication_authorizer=lambda: self._publication_allowed(request),
         )
+        if job.backend_name == OPENSANDBOX_PROVIDER and outcome.published and not self._confirm_native_publication(job, request, store):
+            return LocalJobExecutionResult(InvocationOutcome.FAILED, json.dumps(asdict(outcome), sort_keys=True), "broker repair publication receipt is unconfirmed")
         result = InvocationOutcome.COMPLETED
         if outcome.phase == "terminal_failure":
             result = InvocationOutcome.CANNOT_FIX
@@ -450,6 +481,8 @@ class PRCorrectionJobAdapter:
         else:
             outcome = execute_local_review_repair(request, store=store, allowance_authority=authority, publication_authorizer=lambda: self._publication_allowed(request))
         if outcome.phase == "publication_pending":
+            return None
+        if job.backend_name == OPENSANDBOX_PROVIDER and outcome.published and not self._confirm_native_publication(job, request, store):
             return None
         result = InvocationOutcome.FAILED if outcome.phase == "indeterminate" else InvocationOutcome.COMPLETED
         return LocalJobExecutionResult(result, json.dumps(asdict(outcome), sort_keys=True), outcome.reason)

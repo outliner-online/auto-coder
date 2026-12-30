@@ -102,6 +102,64 @@ def test_immediate_native_send_reconciles_its_ordered_delivery_after_lost_respon
     assert len(env.sends) == 1
 
 
+def test_retained_delivery_requires_exact_current_native_merge_after_restart(tmp_path, monkeypatch):
+    env = Scenario(tmp_path, monkeypatch)
+    attempt = env.contract.binding.publication_attempt
+    env.policy().capture_approval(PRODUCT, 31, env.head)
+    assert env.send().kind is AdapterOutcomeKind.INDETERMINATE
+    assert env.policy().verified_retained_delivery(PRODUCT, 31, expected_head=env.head, publication_attempt=attempt) is None
+    outcome = env.policy().reconcile(PRODUCT, 31)
+    assert outcome.status == "delivered"
+    reopened = env.policy()
+
+    from auto_coder.opensandbox_session_binding import RepairPublication
+
+    repair = RepairPublication(PRODUCT, 31, "issue-17-attempt-1", "a" * 64, "11111111-1111-4111-8111-111111111111", env.base, env.head)
+
+    def verified(head=repair.resulting_head, publication=attempt):
+        return reopened.verified_retained_delivery(PRODUCT, 31, expected_head=head, publication_attempt=publication)
+
+    assert verified() == outcome.decision
+    from auto_coder.local_job_handoff import LocalJobKind
+    from auto_coder.managed_work_settlement import ManagedWorkSettlementService
+    from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, _Broker
+
+    controls = []
+    monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SESSION_PR", f"{PRODUCT}#31")
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_ISSUE", f"{PRODUCT}#17")
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SESSION_ISSUE", f"{PRODUCT}#17")
+    monkeypatch.setattr("auto_coder.specification_product_merge.product_merge_policy", lambda _: reopened)
+    job = SimpleNamespace(job_id=attempt, kind=LocalJobKind.ISSUE_IMPLEMENTATION, backend_name=OPENSANDBOX_PROVIDER, repository=PRODUCT, target_number=17)
+    monkeypatch.setattr("auto_coder.local_job_handoff.LocalJobStore", lambda: SimpleNamespace(get=lambda _: job))
+    rejected = True
+
+    def authorize(proof):
+        if rejected:
+            raise RuntimeError("Broker unavailable before durable acceptance")
+        controls.append(proof)
+
+    monkeypatch.setattr(_Broker, "configured", classmethod(lambda _: SimpleNamespace(authorize_merge_cleanup=authorize)))
+    store = SimpleNamespace(work=env.work, by_work=lambda *_: None)
+    cleanup = SimpleNamespace(store=store, advance=lambda *_: (_ for _ in ()).throw(RuntimeError("fixture cleanup disabled")))
+    monkeypatch.setattr(ManagedWorkSettlementService, "_projector", lambda *_: (_ for _ in ()).throw(RuntimeError("fixture projection disabled")))
+    ManagedWorkSettlementService(env.github, cleanup=cleanup).advance(PRODUCT, 17)
+    assert not controls
+    rejected = False
+    # The startup sweep enumerates terminal work and calls advance on a fresh service.
+    for item in env.work.terminal_work(PRODUCT):
+        ManagedWorkSettlementService(env.github, cleanup=cleanup).advance(PRODUCT, item.issue_number)
+    assert controls == [dict(repository=PRODUCT, pr=31, publication_attempt=attempt, head=env.head, merge=outcome.decision.result_sha)]
+    assert verified(publication="another-job") is None
+    assert verified(head=env.base) is None
+    original = dict(env.github.pr)
+    for drift in ({"merged": False}, {"state": "open"}, {"merge_commit_sha": env.base}, {"head": {**original["head"], "sha": env.base}}, {"number": 32}):
+        env.github.pr.update({**original, **drift})
+        assert verified() is None
+        ManagedWorkSettlementService(env.github, cleanup=cleanup).advance(PRODUCT, 17)
+        assert len(controls) == 1
+
+
 @pytest.mark.parametrize("fault", ["queued", "auto_merge", "foreign-closer", "foreign-title", "foreign-commit", "stale-routes", "missing-ci", "unavailable", "moved-head", "cancelled", "amended"])
 def test_native_adapter_refuses_before_wire_for_ineligible_work(tmp_path, monkeypatch, fault):
     env = Scenario(tmp_path, monkeypatch)

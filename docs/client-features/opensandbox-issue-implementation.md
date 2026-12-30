@@ -30,7 +30,8 @@ peer credentials before exchanging the fixture request.
 ## Broker protocol v5
 
 Each Linux Unix stream connection carries one request and, on the normal
-path, a provisional result, acknowledgment, completion receipt and deletion confirmation. Control and file headers use a four-byte big-endian byte count
+path, a provisional result, acknowledgment, completion receipt and final
+confirmation. Control and file headers use a four-byte big-endian byte count
 followed by UTF-8 JSON. Deploy the worker and broker from the same revision.
 The broker authenticates the worker UID and accepts at most one execution per
 `(job_id, execution_incarnation)`. It enforces the lease independently of the
@@ -46,7 +47,7 @@ client connection. The worker does not retry ambiguous delivery.
   No ancestor commits, remote URL, workspace path, Git configuration,
   untracked files, or ambient credentials are transferred.
 - The broker verifies the image against its own allowlist and resolves the
-  authenticated OpenSandbox lifecycle call to that digest. It creates a fresh,
+  authenticated OpenSandbox lifecycle call to that digest. For implementation it creates a fresh,
   unprivileged sibling with a non-root UID, a clean job-private `/tmp`, no host
   mounts, no Docker socket, and no reusable control or model credentials.
   It transfers the pack over the authenticated job data channel. Inside the
@@ -57,20 +58,20 @@ client connection. The worker does not retry ambiguous delivery.
   placeholder in the checkout. Changes to either type are refused.
 - The authenticated Codex app-server runs outside the sibling. The broker must
   register one job-private exec-server with `environment/add` and select that
-  environment explicitly in `thread/start` and `turn/start`. Use the verified
-  Codex 0.179.0 protocol and disable controller command fallback with
+  environment explicitly in `thread/start` and `turn/start`. Verify matching
+  official stable [Codex packages](opensandbox-operator-broker.md#codex-runtime-compatibility)
+  on both sides and disable controller command fallback with
   `CODEX_EXEC_SERVER_URL=none`. Any relay must be bounded to that job's
   exec-server and authenticate with a fresh job-scoped bearer. Keep lifecycle,
   GitHub and model authentication on the trusted side. No host command proxy or
   ambient command fallback is part of this protocol.
 - The trusted broker checks model completion, source identity at return, and
   the end of all command writers before collecting the sparse set of changes.
-  It revokes the job transport, tears down the sibling, and independently
-  confirms the deletion and absence separately from handoff success. On lost
-  client, failure or broker restart, an independent lease and cleanup path
-  must revoke access and confirm the exact sibling paused for inspection.
-  Failed siblings have no automatic expiry or deletion. A job response cannot attest
-  its own UID, image, source verification or cleanup.
+  It revokes the job transport and preserves redacted public Codex output
+  outside the sibling. On success, failure, expiry or disconnect, the broker
+  requests an authenticated pause and verifies the exact sibling's identity
+  and `Paused` state. Unresolved containment blocks further admission across
+  restart. A job cannot attest its own UID, image, source or containment.
 - The response echoes `protocol`, `job_id`, `execution_incarnation`,
   `source_commit` and `image` from the verified execution. Acceptance requires
   a provisional header with a non-root Linux `uid` and verified turn completion,
@@ -78,7 +79,7 @@ client connection. The worker does not retry ambiguous delivery.
   completion of the admitted Codex turn, a nonempty verified file delta and
   the operator-selected acceptance test to pass. Socket I/O is bounded by
   the worker lease plus a 30-second allowance. The broker bounds upload
-  intake, execution, authenticated cleanup, and result delivery.
+  intake, execution, authenticated pause, and result delivery.
 - The broker compares path, Git mode, size and digest metadata and retrieves
   only changed regular files in slices of at most 256 KiB. It verifies each
   file's length and SHA-256 against the quiesced checkout and stages the
@@ -91,13 +92,16 @@ client connection. The worker does not retry ambiguous delivery.
   imports it into its private workspace, including the ignored-file check,
   before echoing the challenge. It requires the broker's authenticated
   completion receipt before reporting success. An exact echo of the
-  receipt's second challenge followed by EOF authorizes durable normal
-  deletion. Essential evidence is already durable at that point.
-
+  receipt's second challenge followed by EOF lets the broker record an
+  accepted handoff. Essential evidence is already durable at that point.
+  The broker records `accepted-retained` only after confirming pause.
+  Failed and unconfirmed handoffs stay `retained` for investigation after
+  pause. Only the bound first repair can resume the accepted sibling.
+  [Verified merge](opensandbox-retained-merge-evidence.md) governs deletion.
 - The result enters the existing filesystem-derived manifest, source,
   incarnation, ownership and publication checks. Raw job diagnostics and prose
   do not enter publication. A generic controller summary accompanies the
-  validated changes. A missing broker, failed job, missing cleanup receipt or
+  validated changes. A missing broker, failed job, missing completion receipt or
   invalid or empty result never starts a second provider.
 
 ## Remaining capacity boundaries
@@ -122,93 +126,24 @@ Outliner #6297 started an ephemeral Codex thread. The successful sibling was
 deleted after handoff. That execution cannot supply a resumable thread for a
 repair trial. Protocol v5 carries no thread or turn identity in its receipt.
 
-The native Codex 0.179.0 experimental JSON schema exposes `ephemeral` on
-`thread/start`, `threadId` and `cwd` on `thread/resume`, and
-`environments` on `thread/settings/update` and `turn/start`.
-`thread/resume` has no `environments` field. The pinned cold-resume handler
-loads persisted history through its ordinary thread startup options. The
-operator verified cold resume and remote executor rebinding after the original
-executor had been removed.
-[Pinned thread protocol](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)
-[Pinned cold-resume handler](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4470-L4484)
+The historical standalone cold-resume probe showed that Codex could
+restore a persisted rollout with a different executor. That unpublished
+probe used two disposable siblings. It supplies no evidence of retained
+sibling continuity. The integrated development route below requires one
+physical sibling with two separate execution leases.
 
-### Standalone operator probe
-
-Run this from the reviewed development checkout as the dedicated non-root
-broker account. Use the pinned OpenSandbox 1.3.1 Docker/Execd service, workload
-image and access controls from the [operator runbook](opensandbox-operator-broker.md).
-The workload image also needs `cmp` for the exact-byte acceptance cases.
-Root must confirm the dedicated service and private state have no competing
-admissions. Use a separate broker-owned `0700` state directory and a separate
-broker-owned `0700` authenticated Codex home reserved for this trial. Keep its
-config free of project trust, hooks, connectors and custom executors. Use a
-restricted lifecycle key file and service-manager cgroup cleanup with time for
-the broker's 25-second containment window. Leave `AUTO_CODER_CHANNEL` unset.
-
-```sh
-"$CHECKOUT_VENV_PYTHON" .agent-tmp/3502-cold-resume/opensandbox_cold_resume_probe.py \
-  --state-dir "$PROBE_STATE_DIR" --codex-home "$PROBE_CODEX_HOME" \
-  --codex "$NATIVE_CODEX_BIN" --model "$PROBE_MODEL" \
-  --opensandbox-origin http://127.0.0.1:8090 \
-  --api-key-file "$LIFECYCLE_KEY_FILE" --image "$FIXTURE_IMAGE_DIGEST" \
-  --port-min 40000 --port-max 60000 \
-  --advertised-endpoint-host "${EXECD_ADVERTISED_HOST:-localhost}" \
-  --job-seconds 180 --retain-failed-sandboxes
-```
-
-The command creates its own synthetic local fixture with no Git remote. It
-uses the broker's lifecycle, execution lease, Execd transport, pinned source
-pack, protected baseline and acceptance tests, and sparse artifact collection.
-Its in-process verifier replaces the Unix socket worker handoff for this trial.
-It checks the sole changed file's path, mode, exact bytes and digest before
-allowing ordinary authenticated deletion. Phase two uses the accepted first
-edit as its new source revision and a separate independent acceptance case.
-The probe keeps the existing app-server's local executor disabled and retains
-private Codex storage outside both siblings.
-
-The first turn uses the verified `environment/info` workspace and the
-explicit single environment from `thread/start`. If the start response
-reports an environment selection, the probe checks it against that workspace.
-The first `thread/read` follows turn completion, when the rollout must
-exist. The second phase still reads back history and the newly bound
-executor before sending its turn.
-
-Check the printed directory's `trial.jsonl` for `passed`, two distinct
-`sandbox_deleted` records, the same thread ID and two distinct completed turn
-IDs. The first `app_server_stopped` and `sandbox_deleted` must precede
-`cold_resume_history_verified`. For phase two, that record and
-`executor_verified` precede the second turn. The completed lifecycle and
-sparse artifact supply the evidence for tool execution. Model prose supplies
-no acceptance signal.
-
-A failure exits nonzero and leaves the last verified stage in
-`trial.jsonl`. A cold-resume or rebind refusal therefore leaves no second
-completed turn. App-server RPC rejection logs include the method, numeric
-code when available and a fixed classification. Public agent messages use
-the broker's existing redacted per-lease archive. The broker pauses a failed sibling and records its disposition
-in `leases.sqlite`. If the lease remains active, containment was unresolved.
-Keep the run directory intact and have the owner reconcile the exact journaled
-identity or lease label using the authenticated lifecycle API. Use a new run
-only after that reconciliation. The probe has no path to reuse an existing
-sibling or resume after an ambiguous run.
-
-Run the maintained app-server regressions with the repository test entry point.
-The historical probe command above requires the operator's ignored probe
-bundle, which is absent from a clean product checkout.
-
-```sh
-bash scripts/test.sh --ci-tests-only \
-  tests/test_opensandbox_broker.py::test_codex_rpc_uses_matching_turn_status_independently_of_model_prose \
-  tests/test_opensandbox_broker.py::test_codex_cleanup_and_partial_write_do_not_mask_original_failure
-```
+On the selected route the worker adds `durable_session: true` to the
+implementation request and later includes the exact initial publication
+in the repair request. The broker starts a persistent thread and keeps
+the rollout in its private Codex home. Before sending a correction it
+verifies the remote workspace, resumes the original thread, checks its
+exact completed history, sets the new executor with
+`thread/settings/update`, and reads back the singleton binding. After the
+turn it checks the same binding, thread and complete two-turn history.
+A missing rollout, conflicting identity or ambiguous response fails the
+request. The worker has no fallback provider.
 
 ### Integrated development CI continuation
-
-The Linux live probe verified two distinct completed turns on the same native
-Codex thread. Both independently verified one-file deltas were accepted before
-normal sibling deletion. The first app-server stopped and the first sibling
-was gone before the second app-server resumed. The probe had no GitHub
-publication.
 
 The integrated trial covers one ordinary CI continuation on the exact initial
 published head. The broker reserves one native session before launching the
@@ -250,7 +185,8 @@ defer while the exact PR selector is active.
    Compare the actual GitHub repository, PR number, head ref and head SHA
    with the completed `pr`, `association`, `commit`, `push` and
    `opensandbox_session` effects for the exact Issue job incarnation.
-   Check the broker's private journal and independent deletion evidence.
+   Check the broker's private journal for accepted retention and verify
+   the original sandbox ID and paused state independently.
    A pending association or binding supplies no repair authority.
 5. After the ordinary CI observation reports the fixture failure on that
    exact head, set
@@ -271,8 +207,10 @@ defer while the exact PR selector is active.
    published head and whose tree contains the exact repair. Check the
    normal repair artifact, commit, push and wake records. On the broker
    verify the private `codex_session` row contains one thread, distinct
-   completed turn and sandbox IDs, and a consumed repair. Confirm actual
-   sibling deletion separately. Public agent messages remain in the
+   completed turn IDs, identical sandbox IDs, a consumed repair and a
+   matching publication receipt. Check the accepted repair lease and
+   authenticated pause. Leave the sibling in place until verified merge.
+   Public agent messages remain in the
    redacted per-lease archive. The worker receives no thread ID, rollout
    path, transcript or credentials from broker session storage.
 
@@ -284,8 +222,11 @@ bash scripts/test.sh --ci-tests-only tests/test_opensandbox_session_publication.
 
 The offline regression uses disposable Git repositories and synthetic
 broker/GitHub boundaries through the Issue finalizer, CI admission and runner,
-and repair finalizer. The integrated GitHub and live model trial requires
-root's separate execution. Outliner #6297 remains unrecoverable.
+and repair finalizer. Live verification requires separate operator
+evidence. The operator reported an initial Outliner #6324 publication and
+a first correction at `8ec07013` on the original thread and physical sibling.
+The product test still failed. That observation establishes neither product
+acceptance nor merge cleanup. Outliner #6297 remains unrecoverable.
 
 ## Verification
 
@@ -307,7 +248,7 @@ controller workspace. Its response is synthetic. The operator-owned service is
 required for every live step below.
 
 1. On uf, provision a dedicated broker instance with OpenSandbox 1.3.1, a
-   verified image digest and a private route to Codex 0.179.0. Limit the
+   verified image digest and matching official stable Codex packages. Limit the
    instance to a synthetic fixture repository, its adopted specification and
    the worker UID. Give the fixture a deterministic failing test and a
    permitted one-file fix. Enable `--require-failing-baseline` on the broker
@@ -324,7 +265,8 @@ required for every live step below.
    sibling before and after the edit. Verify the failing and passing exit
    statuses, the exact source SHA, the non-root UID, absence of host mounts
    and credentials, and the single remote exec environment. Confirm that the
-   broker invalidated its relay and that the sandbox is gone.
+   broker invalidated its relay, preserved redacted output, and recorded
+   `accepted-retained` for the exact paused sibling after acknowledgment.
 4. Read `LocalJobStore.get(job_id)` and its `get_result_artifact` before
    finalization. Require `DOWNSTREAM_EFFECTS_PENDING`, `COMPLETED` and a
    manifest with the verified source SHA and only the expected file change.
@@ -334,7 +276,8 @@ required for every live step below.
    unavailable broker or failed sandbox and another with an empty result or
    an intentionally invalid synthetic response. Require a failed job and no
    completed result, no worker-local model call, and no publication. For a
-   started sibling confirm cleanup separately from any returned output.
+   started sibling confirm pause, diagnostic retention and availability of
+   any public output. Exercise lease expiry and a rejected handoff separately.
 
 ### Ordinary review correction on the selected PR
 
@@ -347,6 +290,18 @@ retained correction prompt to the broker and imports the verified delta into
 its existing detached worktree. The normal review publisher owns the commit,
 push and independent validation. A native turn completion alone cannot close
 a discussion or approve a PR.
+
+After exporting the source pack, the worker rechecks the publication,
+adopted specification, open PR, head, base and selected route before sending
+a repair. CI requires the same failing checks and attempts under a fresh
+read. Review requires the same canonical blockers and unresolved discussion
+content. A failed check leaves the broker continuation unspent.
+
+Removing or changing the PR selector cannot transfer an OpenSandbox Issue
+publication to a merge-conflict editor. Both local and Cloud admission and
+queued local execution check durable ownership. A local publication role
+whose job evidence is missing also blocks fallback pending reconciliation.
+Ownership evidence alone never authorizes resumption.
 
 CI and review share the broker's atomic continuation claim. This version
 supports either lane on the exact initial published head within the session
@@ -371,7 +326,20 @@ consumed. The broker never replays the same job and incarnation. The worker
 currently treats a failed handoff generically; this change does not authorize
 automatic worker retry or replay of an existing repair job.
 
-The standalone probe sources, prompt and probe-only tests are disposable
-operator material under ignored `.agent-tmp/3502-cold-resume/` in the development
-workspace. They are excluded from the product change. The shared native
-session implementation and broker regressions remain product code.
+## Retained sibling identity
+
+An initial Issue publication can bind the accepted retained sibling's native
+session. On an eligible ordinary review or CI repair, the broker claims a new
+exclusive lease for that same lifecycle identity. It verifies paused and
+running readbacks, authenticates Execd with the capability kept only in the
+private broker journal, and checks the root-owned instance marker before
+stopping prior workload writers. It prepares the verified PR head in a fresh
+checkout subdirectory of the original sibling and registers a fresh remote
+executor bearer. Native history verification still precedes the repair turn.
+An uncertain lifecycle resume blocks admission until reconciled. This path
+requires the dedicated Docker backend with in-place unpause semantics.
+Older sibling records without the private capability or instance marker
+cannot continue. There is no replacement fallback and no cross-job return.
+Keep both exact session selectors and the Issue selector configured on
+the development worker for [merge reconciliation](opensandbox-retained-merge-evidence.md).
+Unpublished work and diagnostic siblings remain paused for investigation.

@@ -6536,7 +6536,9 @@ bash scripts/test.sh --ci-tests-only tests/test_managed_specification_workflow.p
 
 The registered specification scheduler logs the native commit and adoption
 source on its existing adoption transition. Pending diagnostics identify
-credential, delivery or independent evidence failures. A pending merge response
+credential, delivery or independent evidence failures. The merge-policy
+diagnostic distinguishes unavailable evidence from a repository with all
+synchronous methods explicitly disabled. A pending merge response
 or a timeout has no Controller completion outcome. A verified manual adoption
 can release implementation eligibility while its Controller attempt remains
 unresolved. The scheduler keeps the existing merge notification and structured
@@ -6546,6 +6548,16 @@ Run `tests/test_specification_merge_attribution.py` for the scheduler and
 transport regression using isolated Git and durable state. The fixture checks
 the adopted revision, attribution, merge effect state and implementation gate
 after restart. It uses controlled GitHub responses.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_specification_merge_attribution.py::test_scheduler_reads_live_repository_merge_policy_with_existing_contents_grant
+```
+
+The policy regression exercises the ordinary scheduler and repository-bound App
+provider with the response shape observed in #3505. It checks the pending
+diagnostic and absence of a merge attempt when the policy read fails or provides
+no enabled method, and the exact-head send and native adoption when an explicit
+method is available.
 
 ## Development OpenSandbox Issue execution (#3499)
 
@@ -6565,14 +6577,17 @@ routing cases are exercised in `tests/test_high_score_cloud_backend.py`.
 
 The operator broker logs the lease, verified revision, workload UID, passing
 acceptance test, whether a failing baseline was required, and authenticated
-deletion evidence. The log correlates via the
-lease and sandbox it created. The worker's existing trace stages carry the
+pause of the exact sibling. The pause log includes the lease, sandbox ID
+and whether the broker received final confirmation. A pending containment
+warning requires reconciliation. The private archive and journal stay on
+the broker. The worker's existing trace stages carry the
 job ID and execution outcome. An executor startup failure records the auth
 probe outcome and a bounded launcher status when available. These fields
 exclude raw subprocess output. Broker output cannot report PR publication.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_broker.py tests/test_opensandbox_issue.py`
-for the broker's authenticated startup and cleanup receipts, plus the
+for the broker's package checks, authenticated pause, restart reconciliation
+and accepted versus diagnostic retention, plus the
 production dispatch, runner, and mounted Issue detail with a synthetic socket
 peer. Broker readiness failures reach the existing failed execution stage.
 The live verification procedure is in the
@@ -6605,3 +6620,23 @@ The existing review publication and independent validation own subsequent
 review outcomes. CI and review share the same private broker continuation
 claim. `tests/test_opensandbox_session_publication.py` covers the review
 executor's refusal of a missing publication and disabled selector.
+
+The broker journals accepted retention after the final acknowledgment
+and authenticated pause. An uncertain reactivation leaves the lease active.
+The existing execution stage reports a failed handoff if the broker refuses
+a continuation. A missing repair receipt leaves CI publication pending or
+review publication unconfirmed. Canonical delivery stays final if the
+separate cleanup handoff fails. The controller logs pending reconciliation
+and the broker keeps the cleanup intent and quarantine state in its private
+journal. These records, private bridge attestations and executor capabilities
+are outside dashboard events. No event schema changes.
+
+A retained owner blocks conflict fallback through the existing deferred
+repair result, including after selector drift. A failed authority check
+after source export uses the existing execution failure path. The worker
+checkpoint alone does not prove that the broker received a repair. The
+publication regressions below verify that distinction for CI and review.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py tests/test_opensandbox_session_publication.py tests/test_opensandbox_broker.py tests/test_specification_product_merge.py::test_retained_delivery_requires_exact_current_native_merge_after_restart
+```

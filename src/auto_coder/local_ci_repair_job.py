@@ -127,7 +127,28 @@ class LocalCIRepairJobAdapter:
             authority_context: AbstractContextManager[CIRepairAuthority | None] = nullcontext(None)
         else:
             authority_context = self._ports.authority(github, job.repository, job.target_number, retained.head_sha)
-        with authority_context as authority, correction.entry_reads() if correction is not None else nullcontext():
+
+        def current_target() -> dict[str, object]:
+            try:
+                ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
+                metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
+                base = metadata.get("base") or {}
+                head = metadata.get("head") or {}
+                base_repo = (base.get("repo") or {}).get("full_name")
+                exact_base = base_repo == retained.base_repository and base.get("ref") == retained.base_ref and (base.get("sha") or base.get("identity")) == retained.base_identity
+                exact_head = (head.get("repo") or {}).get("full_name") == retained.head_repository and head.get("ref") == retained.head_ref and head.get("sha") == retained.head_sha
+                open_pr = metadata.get("state") == "open" and not metadata.get("merged_at") and not metadata.get("merged")
+                routed = exact_head and exact_base and open_pr and self._ports.local_route(job, metadata)
+            except Exception as exc:
+                raise LocalJobProviderEntryRefused(f"fresh PR route read unavailable: {exc}") from exc
+            if not routed:
+                raise LocalJobProviderEntryRefused("PR head, base, open state, or local repair route changed")
+            return metadata
+
+        with ExitStack() as admission:
+            authority = admission.enter_context(authority_context)
+            if correction is not None:
+                admission.enter_context(correction.entry_reads())
             if authority is not None and (not authority.allowed or authority.failure_identities != retained.failed_check_identities):
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
             if controller_authority is not None:
@@ -138,20 +159,7 @@ class LocalCIRepairJobAdapter:
                 if not allowed:
                     raise LocalJobProviderEntryRefused("Controller Cloud CI route changed before entry")
             if not cloud_ci:
-                try:
-                    ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
-                    metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
-                    base = metadata.get("base") or {}
-                    head = metadata.get("head") or {}
-                    base_repo = (base.get("repo") or {}).get("full_name")
-                    exact_base = base_repo == retained.base_repository and base.get("ref") == retained.base_ref and (base.get("sha") or base.get("identity")) == retained.base_identity
-                    exact_head = (head.get("repo") or {}).get("full_name") == retained.head_repository and head.get("ref") == retained.head_ref and head.get("sha") == retained.head_sha
-                    open_pr = metadata.get("state") == "open" and not metadata.get("merged_at") and not metadata.get("merged")
-                    routed = exact_head and exact_base and open_pr and self._ports.local_route(job, metadata)
-                except Exception as exc:
-                    raise LocalJobProviderEntryRefused(f"fresh PR route read unavailable: {exc}") from exc
-                if not routed:
-                    raise LocalJobProviderEntryRefused("PR head, base, open state, or local repair route changed")
+                metadata = current_target()
             if session:
                 try:
                     publication = resolve_session_publication(self._store, job, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha)
@@ -163,8 +171,21 @@ class LocalCIRepairJobAdapter:
                 execution = self._claim(job).record
                 if not execution.provider_entered or execution.source_commit != retained.head_sha or Path(execution.workspace_path).resolve() != prepared.workspace:
                     raise RuntimeError("OpenSandbox CI repair workspace or checkpoint changed")
+                # Export can be slow. Release the original CI read phase and hold
+                # a new one from the final failure check through broker entry.
+                admission.close()
+
+                def authorize_repair() -> bool:
+                    if self._store.get(job.job_id) != execution or self._store.get_pr_repair_claim(job.job_id) != retained:
+                        return False
+                    if resolve_session_publication(self._store, job, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha) != publication:
+                        return False
+                    current_target()
+                    fresh = admission.enter_context(self._ports.authority(github, job.repository, job.target_number, retained.head_sha))
+                    return fresh.allowed and fresh.head_sha == retained.head_sha and fresh.failure_identities == retained.failed_check_identities
+
                 with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
-                    output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=publication)
+                    output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=publication, authorize_repair=authorize_repair)
                 manifest = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=observed_invocations())
                 if not manifest.changed_files:
                     return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "", "OpenSandbox repair produced no changed files")

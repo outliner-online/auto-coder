@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import httpx
 
 if TYPE_CHECKING:
+    from .specification_candidate_state import CandidateTicket
+    from .specification_merge import SpecificationMergeTarget
     from .specification_product_merge import ProductMergeOutcome
 
 from . import fix_to_pass_tests_runner as fix_to_pass_tests_runner_module
@@ -208,7 +210,7 @@ from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, Gi
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
-from .workflow_pr_binding import WorkflowPrBindingRepository
+from .workflow_pr_binding import WorkflowPrBinding, WorkflowPrBindingRepository
 
 logger = get_logger(__name__)
 
@@ -274,6 +276,7 @@ def _reconciliation_request_error(error: BaseException) -> GitHubRequestError | 
 
 LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS = 60 * 60
 MAINTENANCE_INTERVAL_SECONDS = 60
+PLANNING_PR_WORKERS = 2
 OPEN_PR_DISCOVERY_INTERVAL_SECONDS = 60 * 60
 CAPACITY_STATE_CHECK_INTERVAL_SECONDS = 1
 REFILL_RETRY_INTERVAL_SECONDS = 60
@@ -863,6 +866,14 @@ class RefillFault:
     exception_class: str
     disposition: str
     retry_not_before: Optional[float]
+
+
+@dataclasses.dataclass
+class _SpecificationProgression:
+    """Coordination for the workers of one ordinary maintenance pass."""
+
+    families: dict[str, asyncio.Lock] = dataclasses.field(default_factory=dict)
+    targets: dict[tuple[str, str], "SpecificationMergeTarget"] = dataclasses.field(default_factory=dict)
 
 
 class AutomationEngine:
@@ -3538,10 +3549,10 @@ class AutomationEngine:
             binding_store = WorkflowPrBindingRepository(pair.specification.canonical_name)
             yield from binding_store.active_registered_planning_prs(repo_name)
 
-    def _planning_pr_role_consumer(self, repo_name: str, role_handoffs: Optional[PlanningPrRoleHandoffStore] = None) -> PlanningPrRoleConsumer:
+    def _planning_pr_role_consumer(self, repo_name: str) -> PlanningPrRoleConsumer:
         consumer = self._planning_pr_role_consumers.get(repo_name.casefold())
         if consumer is None:
-            consumer = PlanningPrRoleConsumer(role_handoffs or PlanningPrRoleHandoffStore(repo_name))
+            consumer = PlanningPrRoleConsumer(PlanningPrRoleHandoffStore(repo_name))
             self._planning_pr_role_consumers[repo_name.casefold()] = consumer
         return consumer
 
@@ -3565,44 +3576,83 @@ class AutomationEngine:
         """Acknowledge only the exact revision accepted by its role consumer."""
         return self._planning_pr_role_consumer(observation.implementation_repository).acknowledge(observation)
 
-    async def _reconcile_registered_planning_prs(self, repo_name: str, *, binding_id: str | None = None) -> None:
-        """Refresh registered planning PRs without admitting planning candidates."""
-        role_handoffs = PlanningPrRoleHandoffStore(repo_name)
-        role_consumer = self._planning_pr_role_consumer(repo_name, role_handoffs)
-        from .specification_repository import workflow_repository_client
+    def current_specification_occurrence(self, repo_name: str, ticket: "CandidateTicket") -> PlanningPrObservation | None:
+        identity = ticket.identity
+        for seen in self.current_planning_pr_observations(repo_name, "specification"):
+            if (seen.binding_id, seen.head_sha, seen.revision, seen.delivery_id) == (identity.binding_id, identity.head_sha, identity.observation_revision, identity.delivery_id):
+                return seen
+        return None
 
-        observations = PlanningPrObservationStore(repo_name)
+    async def _progress_registered_planning_prs(self, repo_name: str) -> None:
+        await self._reconcile_registered_planning_prs(repo_name, progression=_SpecificationProgression())
+
+    async def _reconcile_registered_planning_prs(self, repo_name: str, *, binding_id: str | None = None, progression: _SpecificationProgression | None = None) -> PlanningPrObservation | None:
+        """Only the periodic pass drives merges. Candidate revalidation only refreshes."""
+        from .specification_repository import workflow_repository_read_client
+
+        consumer = self._planning_pr_role_consumer(repo_name)
+        token = consumer.begin_refresh(binding_id)
         try:
-            bindings = await asyncio.to_thread(lambda: tuple(self._registered_planning_bindings(repo_name)))
+            bindings = await asyncio.to_thread(lambda: {b.binding_id: b for b in self._registered_planning_bindings(repo_name)})
         except Exception as exc:
-            # Enumeration is part of the authoritative refresh.  Keep the
-            # durable handoff pending, but do not continue offering a snapshot
-            # from an earlier pass as current while the registered set is
-            # unavailable.
-            if self.planning_pr_observation_consumer is None:
-                role_consumer.refresh((), binding_id=binding_id)
             logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
-            return
-        authoritative: list[PlanningPrObservation] = []
-        for binding in bindings:
-            if binding_id is not None and binding.binding_id != binding_id:
-                continue
+            bindings = {}
+        consumer.withdraw_missing(set(bindings), token)
+        if not bindings:
+            return None
+        observations = PlanningPrObservationStore(repo_name)
+
+        def observe(binding: WorkflowPrBinding) -> PlanningPrObservation | None:
+            with workflow_repository_read_client(self.github, binding.repository) as planning:
+                observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or consumer.store.accept)
+                snapshot = observer.read(binding)
+                if self.is_draining:
+                    return None
+                return consumer.deliver(observer, snapshot, token)
+
+        async def refresh(binding: WorkflowPrBinding) -> PlanningPrObservation | None:
+            key = binding.binding_id
+            if self.is_draining or not consumer.owns_refresh(key, token):
+                return None
             try:
-                planning = await asyncio.to_thread(workflow_repository_client, self.github, binding.repository)
-                observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or role_handoffs.accept)
-                authoritative.append(await asyncio.to_thread(observer.observe, binding))
+                seen = await asyncio.to_thread(observe, binding)
             except Exception as exc:
-                # The last durable snapshot remains pending.  An unavailable
-                # read is never translated into a close/pass observation.
-                logger.opt(exception=True).warning(
-                    "Could not observe registered planning PR {}#{} ({}): {}",
-                    binding.repository,
-                    binding.pr_number,
-                    binding.binding_id,
-                    exc,
-                )
-        if self.planning_pr_observation_consumer is None:
-            role_consumer.refresh(tuple(authoritative), binding_id=binding_id)
+                logger.opt(exception=True).warning("Could not observe registered planning PR {}#{} ({}): {}", binding.repository, binding.pr_number, key, exc)
+                seen = None
+            if self.planning_pr_observation_consumer is not None or not consumer.owns_refresh(key, token):
+                return None
+            return consumer.refresh(key, seen)
+
+        if binding_id is not None:
+            fresh = await refresh(bindings[binding_id]) if binding_id in bindings else None
+            if not consumer.owns_refresh(binding_id, token):
+                raise ValueError("A newer planning PR refresh superseded this decision")
+            return fresh
+
+        if progression is None:
+            for binding in bindings.values():
+                await refresh(binding)
+            return None
+
+        # Each worker takes the next binding as soon as it finishes. No batch
+        # barrier between a durable handoff and that occurrence's decision.
+        remaining = iter(bindings.values())
+
+        async def worker() -> None:
+            for binding in remaining:
+                if self.is_draining:
+                    return
+                try:
+                    current = await refresh(binding)
+                    if current and current.role == "specification" and not self.is_draining:
+                        await self._advance_registered_specification_merges(repo_name, occurrence=current, progression=progression)
+                except Exception as exc:
+                    logger.opt(exception=True).warning("Planning PR {}#{} awaits retry: {}", binding.repository, binding.pr_number, exc)
+
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(PLANNING_PR_WORKERS, len(bindings))):
+                group.create_task(worker())
+        return None
 
     async def _discover_changed_submissions(self, repository: str) -> None:
         from .managed_issue_intake import ManagedIssueIntake
@@ -3661,52 +3711,57 @@ class AutomationEngine:
                 logger.warning("Managed family {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
         return routed_members
 
-    async def _advance_registered_specification_merges(self, repo_name: str) -> None:
-        """Drive confirmed S roles outside refresh, which is also used by the final authorizer."""
+    async def _advance_registered_specification_merges(self, repo_name: str, *, occurrence: PlanningPrObservation | None = None, progression: _SpecificationProgression | None = None) -> None:
+        """Advance only the handed-off occurrence when called by a progression worker."""
+        from .managed_family import ManagedFamilyStore
         from .specification_adoption import SpecificationAdoptionService
         from .specification_candidates import PublishedPass
-        from .specification_merge import SpecificationMergeService
+        from .specification_merge import SpecificationMergeService, SpecificationMergeTarget
         from .specification_merge_runtime import specification_candidates_for_pair
         from .specification_work_state import WorkStateStore
 
-        for observation in self.current_planning_pr_observations(repo_name, "specification"):
+        scope = progression or _SpecificationProgression()
+        offers = (occurrence,) if occurrence else self.current_planning_pr_observations(repo_name, "specification")
+        for observation in offers:
             try:
-                work = WorkStateStore()
+                work = await asyncio.to_thread(WorkStateStore)
                 registered = await asyncio.to_thread(work.specification, observation.binding_id)
                 if registered is None or registered.pair.implementation.canonical_name.casefold() != repo_name.casefold():
                     continue
-                candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
-                published = None
-                if registered.state not in {"adopted", "withdrawn", "rejected"} and observation.state == "open" and await asyncio.to_thread(work.possible_spec_merge, observation.binding_id) is None:
-                    from .managed_family import ManagedFamilyStore
-
-                    if await asyncio.to_thread(ManagedFamilyStore(work).for_issue, repo_name, registered.binding.members[0]):
+                review = registered.state not in {"adopted", "withdrawn", "rejected"} and observation.state == "open" and await asyncio.to_thread(work.possible_spec_merge, observation.binding_id) is None
+                plan = await asyncio.to_thread(ManagedFamilyStore(work).for_issue, repo_name, registered.binding.members[0]) if review else None
+                guard = scope.families.setdefault(plan.plan_id, asyncio.Lock()) if plan else nullcontext()
+                async with guard:
+                    if self.is_draining or observation not in self.current_planning_pr_observations(repo_name, "specification"):
+                        continue
+                    candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
+                    published = None
+                    if plan:
                         assessment = await candidates.assess_for_merge(self, observation)
                         if isinstance(assessment, PublishedPass):
                             published = assessment
                         elif assessment.status != "ready" or assessment.ticket is None:
                             logger.info("Specification review for {}#{} is {}: {}", observation.repository, observation.pr_number, assessment.status, assessment.detail)
                             continue
-                service = SpecificationMergeService(SpecificationAdoptionService(candidates, work))
-                if published is None:
-                    result = await service.advance(self, observation)
-                else:
-                    result = await service.advance(self, observation, published=published)
-                    if result.status == "adopted":
-                        # Only acknowledge the exact occurrence authorized inside the sender.
-                        settled = await asyncio.to_thread(work.specification, observation.binding_id)
-                        if settled and settled.ticket:
-                            ticket = settled.ticket.identity
-                            observation = next(
-                                (seen for seen in self.current_planning_pr_observations(repo_name, "specification") if (seen.binding_id, seen.head_sha, seen.revision, seen.delivery_id) == (ticket.binding_id, ticket.head_sha, ticket.observation_revision, ticket.delivery_id)), observation
-                            )
-                if result.status in {"adopted", "withdrawn", "rejected"}:
-                    self.acknowledge_planning_pr_observation(observation)
-                    if result.status == "adopted" and registered.state != "adopted":
-                        logger.info("Specification adoption for {}#{} at {}: {}", observation.repository, observation.pr_number, result.revisions[0].commit, result.reason)
-                        self.notify_pr_merged_or_closed()
-                elif result.reason:
-                    logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
+                    destination = registered.pair.specification
+                    target = scope.targets.setdefault((destination.canonical_name.casefold(), destination.target_branch), SpecificationMergeTarget())
+                    service = SpecificationMergeService(SpecificationAdoptionService(candidates, work), target=target)
+                    if published is None:
+                        result = await service.advance(self, observation)
+                    else:
+                        result = await service.advance(self, observation, published=published)
+                        if result.status == "adopted":
+                            # Only acknowledge the exact occurrence authorized inside the sender.
+                            settled = await asyncio.to_thread(work.specification, observation.binding_id)
+                            if settled and settled.ticket:
+                                observation = self.current_specification_occurrence(repo_name, settled.ticket) or observation
+                    if result.status in {"adopted", "withdrawn", "rejected"}:
+                        self.acknowledge_planning_pr_observation(observation)
+                        if result.status == "adopted" and registered.state != "adopted":
+                            logger.info("Specification adoption for {}#{} at {}: {}", observation.repository, observation.pr_number, result.revisions[0].commit, result.reason)
+                            self.notify_pr_merged_or_closed()
+                    elif result.reason:
+                        logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
             except Exception as exc:
                 logger.warning("Registered specification merge for {}#{} remains pending: {}", observation.repository, observation.pr_number, exc)
 
@@ -3768,21 +3823,23 @@ class AutomationEngine:
         The existing observation, ticket, and adoption stores remain the handoff;
         a restart does not need an in-memory notification to recover either lane.
         """
+        from .specification_repository import reuse_workflow_read_auth
+
         while not self.is_draining:
-            for operation in (
-                self._discover_changed_submissions,
-                self._reconcile_registered_planning_prs,
-                self._advance_registered_specification_merges,
-                self._advance_managed_specifications,
-            ):
-                if self.is_draining:
-                    return
-                try:
-                    await operation(repo_name)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.opt(exception=True).warning("Specification progression {} for {} awaits retry: {}", operation.__name__, repo_name, exc)
+            with reuse_workflow_read_auth():
+                for operation in (
+                    self._discover_changed_submissions,
+                    self._progress_registered_planning_prs,
+                    self._advance_managed_specifications,
+                ):
+                    if self.is_draining:
+                        return
+                    try:
+                        await operation(repo_name)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.opt(exception=True).warning("Specification progression {} for {} awaits retry: {}", operation.__name__, repo_name, exc)
             if self.is_draining:
                 return
             await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)

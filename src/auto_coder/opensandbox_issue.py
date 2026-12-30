@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -17,11 +18,11 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING, BinaryIO, Callable
 
 from .opensandbox_broker_payload import GIT_ENV, _git, tree_entries, valid_path
-from .opensandbox_session_binding import SessionPublication
+from .opensandbox_session_binding import RepairPublication, SessionPublication
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
 if TYPE_CHECKING:
-    from .local_job_handoff import LocalJobRecord
+    from .local_job_handoff import LocalJobRecord, LocalJobStore
 
 OPENSANDBOX_PROVIDER = "codex-opensandbox"
 OPENSANDBOX_DURABLE_OUTPUT = "ACTION_SUMMARY: Validated durable OpenSandbox implementation changes"
@@ -71,6 +72,33 @@ def opensandbox_session_pr(repository: str, number: int) -> bool:
     return opensandbox_development_worker() and os.environ.get("AUTO_CODER_OPENSANDBOX_SESSION_PR") == f"{repository}#{number}"
 
 
+def opensandbox_conflict_blocked(repository: str, number: int, store: LocalJobStore | None = None) -> bool:
+    """Veto replacement editors independently of current selection. Never authorize a resume."""
+    from .issue_job_finalizer import IssueJobFinalizer
+    from .issue_publication_recovery import is_local_job_publication_key
+    from .local_job_handoff import LocalJobStore, LocalJobStoreUnavailable, default_local_job_db_path
+    from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+    if opensandbox_session_pr(repository, number):
+        return True
+    try:
+        if store is None and default_local_job_db_path().is_file():
+            store = LocalJobStore()
+        owners = store.issue_publications(repository, number) if store is not None else ()
+        if any(owner.backend_name == OPENSANDBOX_PROVIDER for owner in owners):
+            return True
+
+        # A local product role survives a missing job database or lost publication effects.
+        ledger = IssueJobFinalizer.publication_ledger(repository, store) if store is not None else WorkflowPrBindingRepository(repository)
+        located = ledger.get_by_pr(number)
+        if located.disposition in (WorkflowBindingDisposition.UNAVAILABLE, WorkflowBindingDisposition.CONFLICT):
+            return True
+        role = located.binding
+        return bool(role and role.purpose == WorkflowPrPurpose.IMPLEMENTATION.value and is_local_job_publication_key(role.publication_attempt) and not any(owner.job_id == role.publication_attempt for owner in owners))
+    except (LocalJobStoreUnavailable, OSError, sqlite3.Error, ValueError):
+        return True
+
+
 def opensandbox_difficult_issue_selected(repository: str, number: int) -> bool:
     return opensandbox_development_worker() and os.environ.get("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE") == f"{repository}#{number}"
 
@@ -90,7 +118,16 @@ class _Broker:
             raise OpenSandboxIssueError("OpenSandbox broker peer UID did not match configuration")
 
     def bind_session(self, publication: SessionPublication) -> None:
-        request = {"protocol": _PROTOCOL, "bind_session": asdict(publication)}
+        self._publication_request("bind_session", asdict(publication))
+
+    def record_repair_publication(self, receipt: RepairPublication) -> None:
+        self._publication_request("repair_publication", asdict(receipt))
+
+    def authorize_merge_cleanup(self, proof: dict[str, object]) -> None:
+        self._publication_request("merge_cleanup", proof)
+
+    def _publication_request(self, operation: str, payload: dict[str, object]) -> None:
+        request = {"protocol": _PROTOCOL, operation: payload}
         wire = json.dumps(request, separators=(",", ":")).encode()
         deadline = time.monotonic() + 10
         try:
@@ -323,7 +360,7 @@ def _validate_result(result: object, identity: dict[str, object]) -> None:
         raise OpenSandboxIssueError("OpenSandbox returned no verified turn completion")
 
 
-def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: SessionPublication | None = None) -> str:
+def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: SessionPublication | None = None, authorize_repair: Callable[[], bool] | None = None) -> str:
     """Submit one isolated turn and import a cleaned-up, exact-source result."""
     broker = _Broker.configured()
     if len(prompt.encode()) > _PROMPT_LIMIT or not re.fullmatch("[0-9a-f]{40}", job.source_commit):
@@ -345,6 +382,16 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
             raise OpenSandboxIssueError("OpenSandbox repair selectors are unavailable")
         session["repair"] = asdict(repair)
     with TemporaryFile(dir=workspace.parent) as pack:
+        size = _source_pack(job, workspace, pack, detached=True) if repair and job.kind.value == "pr_review_correction" else _source_pack(job, workspace, pack)
+        if repair:
+            # The worker has already checkpointed entry. A failed read here
+            # must finish this attempt, never release an unentered claim.
+            try:
+                authorized = authorize_repair is not None and authorize_repair()
+            except Exception as exc:
+                raise OpenSandboxIssueError("OpenSandbox repair authority unavailable after export") from exc
+            if not authorized or not opensandbox_session_issue(job.repository, issue) or not opensandbox_session_pr(job.repository, job.target_number):
+                raise OpenSandboxIssueError("OpenSandbox repair authority changed during export")
         broker.execute(
             {
                 **identity,
@@ -354,7 +401,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
                 "work_branch": repair.ref if repair else job.work_branch,
                 "lease_seconds": handoff_seconds,
                 "prompt": prompt,
-                "source_size": _source_pack(job, workspace, pack, detached=True) if repair and job.kind.value == "pr_review_correction" else _source_pack(job, workspace, pack),
+                "source_size": size,
             },
             workspace,
             identity,
@@ -364,3 +411,19 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
     if session and not repair:
         return OPENSANDBOX_DURABLE_OUTPUT
     return "ACTION_SUMMARY: Validated OpenSandbox changes" if repair else "ACTION_SUMMARY: Validated OpenSandbox implementation changes"
+
+
+def record_session_repair_publication(job: LocalJobRecord, *, ref: str, admitted_head: str, resulting_head: str) -> None:
+    """Send the controller's verified publication, never a model assertion."""
+    receipt = RepairPublication.parse(
+        dict(
+            repository=job.repository,
+            pr=job.target_number,
+            ref=ref,
+            job=job.job_id,
+            incarnation=job.execution_incarnation,
+            admitted_head=admitted_head,
+            resulting_head=resulting_head,
+        )
+    )
+    _Broker.configured().record_repair_publication(receipt)

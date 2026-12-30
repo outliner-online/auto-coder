@@ -114,10 +114,13 @@ class PersistentTurn(CodexTurn):
                 self.verify_environment(thread["environments"], cwd)
         else:
             self.audit({"stage": "cold_resume_history_verified", **vars(self.prior), "new_sandbox": self.current.sandbox})
+            # Resume restores history. Select the authenticated host explicitly
+            # before execution, then confirm the singleton binding by readback.
             await self.call("thread/settings/update", {"threadId": self.thread_id, "cwd": cwd, "environments": environments})
             bound = self.inspect_thread(await self.call("thread/read", {"threadId": self.thread_id, "includeTurns": True}), self.thread_id, prior_turns)
             self.verify_environment(bound.get("environments"), cwd)
         self.audit({"stage": "executor_verified", "thread": self.thread_id, "sandbox": self.current.sandbox})
         turn = await self.complete_turn(environments, prompt, previous_turn=prior_turns[0] if prior_turns else "")
-        self.inspect_thread(await self.call("thread/read", {"threadId": self.thread_id, "includeTurns": True}), self.thread_id, (*prior_turns, turn))
+        completed = self.inspect_thread(await self.call("thread/read", {"threadId": self.thread_id, "includeTurns": True}), self.thread_id, (*prior_turns, turn))
+        self.verify_environment(completed.get("environments"), cwd)
         self.current.thread, self.current.turn = self.thread_id, turn

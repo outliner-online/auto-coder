@@ -80,7 +80,7 @@ def build_pr_local_job_adapters(
     from .cloud_manager import CloudManager
     from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
     from .local_ci_repair_job import LocalCIRepairJobPorts, build_local_ci_repair_job_adapter
-    from .opensandbox_issue import opensandbox_session_pr
+    from .opensandbox_issue import opensandbox_conflict_blocked
     from .pr_processor import (
         ReviewRepairRouteDisposition,
         _has_local_implementation_origin,
@@ -143,7 +143,7 @@ def build_pr_local_job_adapters(
         return _is_local_llm_pr(metadata, identity)
 
     def conflict_route(job: Any, metadata: dict[str, Any]) -> bool:
-        if opensandbox_session_pr(job.repository, job.target_number):
+        if opensandbox_conflict_blocked(job.repository, job.target_number, store):
             return False
         participating = participating_dependabot(job, metadata)
         return participating or not (_is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))

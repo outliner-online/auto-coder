@@ -683,3 +683,58 @@ def test_normal_controller_routes_cleanup_observation_only_to_cleanup_role_lane(
     assert delivered.role == "cancellation_cleanup"
     assert engine.acknowledge_planning_pr_observation(delivered) is True
     assert engine.current_planning_pr_observations("owner/app", "cancellation_cleanup") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer_available", [True, False])
+async def test_late_full_pass_cannot_replace_or_revive_a_targeted_refresh(tmp_path, monkeypatch, newer_available):
+    github = Github()
+    # Replay the reported head as opaque metadata on a synthetic role only.
+    github.head = "931465736c7d5a17e8281d7f64686047127fd739"
+    engine = AutomationEngine(github)
+    repo = "owner/app"
+    target = binding()
+    peer = binding("spec-18", pr_number=18)
+    # The same confirmed role can be enumerated through multiple retained pairs.
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda _: iter((target, target, peer)))
+    observation_path(monkeypatch, tmp_path)
+    inbox = PlanningPrRoleHandoffStore(repo, role_handoff_path(monkeypatch, tmp_path))
+    await engine._reconcile_registered_planning_prs(repo)
+    prior, unaffected = engine.current_planning_pr_observations(repo, "specification")
+    assert github.reads == [("owner/spec", 17)] * 2 + [("owner/spec", 18)] * 2
+    github.reads.clear()
+    native = github.get_pull_request_metadata_strict
+    held, release = threading.Event(), threading.Event()
+
+    def metadata(repository, number):
+        result = native(repository, number)
+        if number == 17 and len(github.reads) == 2:
+            held.set()
+            assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(github, "get_pull_request_metadata_strict", metadata)
+    full = asyncio.create_task(engine._reconcile_registered_planning_prs(repo))
+    try:
+        assert await asyncio.to_thread(held.wait, 3)
+        if newer_available:
+            github.head = "b" * 40
+        else:
+            github.fail_numbers.add(17)
+        newer = await asyncio.wait_for(engine._reconcile_registered_planning_prs(repo, binding_id=target.binding_id), 3)
+        assert not full.done()
+        assert unaffected in engine.current_planning_pr_observations(repo, "specification")
+        assert github.reads == [("owner/spec", 17)] * (4 if newer_available else 3)
+        github.head = prior.head_sha
+    finally:
+        release.set()
+        await full
+    current = engine.current_planning_pr_observations(repo, "specification")
+    if newer_available:
+        assert newer.head_sha == "b" * 40 and newer.delivery_id != prior.delivery_id
+        assert {o.binding_id: o for o in current} == {target.binding_id: newer, peer.binding_id: unaffected}
+        assert engine.acknowledge_planning_pr_observation(prior) is False
+        assert set(o.delivery_id for o in inbox.pending()) == {newer.delivery_id, unaffected.delivery_id}
+    else:
+        assert newer is None and current == (unaffected,)
+        assert set(o.delivery_id for o in inbox.pending()) == {prior.delivery_id, unaffected.delivery_id}

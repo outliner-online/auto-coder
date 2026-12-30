@@ -2667,6 +2667,17 @@ def _dispatch_codex_ci_failure_repair(
     return dispatch_pr_repair(request, execute)
 
 
+def _conflict_ownership_deferral(repository: str, number: int, store: Optional[LocalJobStore] = None) -> Optional[PRRepairResult]:
+    from .opensandbox_issue import opensandbox_conflict_blocked
+
+    context = _local_pr_repair_context.get()
+    if store is None and context is not None:
+        store = context.store
+    if opensandbox_conflict_blocked(repository, number, store):
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox ownership cannot be excluded for merge conflict repair")
+    return None
+
+
 def _dispatch_cloud_conflict_repair(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -2674,10 +2685,9 @@ def _dispatch_cloud_conflict_repair(
     *,
     resolved_origin: Optional["CloudTaskOrigin"] = None,
 ) -> PRRepairResult:
-    from .opensandbox_issue import opensandbox_session_pr
-
-    if opensandbox_session_pr(repo_name, int(pr_data["number"])):
-        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only ordinary CI continuation")
+    deferred = _conflict_ownership_deferral(repo_name, int(pr_data["number"]))
+    if deferred is not None:
+        return deferred
     legacy_origin = None if resolved_origin is not None else _resolve_cloud_conflict_origin(repo_name, pr_data, github_client)
     if resolved_origin is None and legacy_origin is None:
         provider = ""
@@ -2965,7 +2975,13 @@ def _offer_selected_local_pr_repair(
     from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
     from .pr_repair_dispatch import LocalPRRepairHandoff
 
-    native_session = opensandbox_session_pr(repo_name, int(pr_data["number"]))
+    if kind is RepairKind.MERGE_CONFLICT:
+        deferred = _conflict_ownership_deferral(repo_name, int(pr_data["number"]), store)
+        if deferred is not None:
+            return deferred
+        native_session = False
+    else:
+        native_session = opensandbox_session_pr(repo_name, int(pr_data["number"]))
     if native_session and (kind is not RepairKind.CI_FAILURE or cloud_followup is not None):
         return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only ordinary CI continuation")
     publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True) if kind is RepairKind.CI_FAILURE else None
@@ -5675,10 +5691,9 @@ def _admit_ordinary_cloud_conflict_handoff(
     github_client: Any,
 ) -> Optional[PRRepairResult]:
     """Route an exact, freshly confirmed conflict before checkout preparation."""
-    from .opensandbox_issue import opensandbox_session_pr
-
-    if opensandbox_session_pr(repo_name, pr_number):
-        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only ordinary CI continuation")
+    deferred = _conflict_ownership_deferral(repo_name, pr_number)
+    if deferred is not None:
+        return deferred
     if any(marker in str(admitted.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS):
         return None
     resolution = _resolve_cloud_task_origin(repo_name, admitted, github_client)
@@ -13098,7 +13113,9 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
         admission = IssueDispatchGuard().inspect(IssueAttemptIdentity(owner, name, record.target_number, record.upstream_attempt), import_legacy=False)
         if not admission or not admission.provider or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
             raise ValueError("published implementation admission is unavailable or contradictory")
-        if opensandbox_session_pr(repo_name, int(pr_data["number"])) and record.backend_name == admission.provider == OPENSANDBOX_PROVIDER:
+        if record.backend_name == OPENSANDBOX_PROVIDER:
+            if admission.provider != OPENSANDBOX_PROVIDER or not opensandbox_session_pr(repo_name, int(pr_data["number"])):
+                raise ValueError("OpenSandbox publication no longer has an exact session selection")
             if (role.repository, role.pr_number, role.members, role.head_repository, role.head_ref, role.target_branch) != (repo_name, int(pr_data["number"]), (record.target_number,), repo_name, record.work_branch, record.implementation_target_branch):
                 raise ValueError("OpenSandbox workflow publication role changed")
             if CloudManager(repo_name).read_bindings_strict().get(str(pr_data["number"])) is not None:
