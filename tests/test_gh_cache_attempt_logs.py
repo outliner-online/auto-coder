@@ -287,3 +287,17 @@ def test_ordinary_archive_refusal_has_no_wire_or_per_job_fallback(monkeypatch, t
     assert len(admissions) == 1 and len(observed) == (0 if cancelled else 1)
     assert sent == [] and stream.reads == 0
     eager.request.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["text", "too_large", "foreign"])
+def test_budgeted_job_log_uses_credential_free_storage(monkeypatch, case):
+    path = "/repos/owner/repo/actions/jobs/11/logs"
+    stream = ArchiveStream([b"Error: ", b"timeout"])
+    api, sent, admitted, observed, eager = _transport(monkeypatch, stream, path=path, location="https://attacker.example/log" if case == "foreign" else SIGNED)
+    if case == "text":
+        assert api(path, verb="GET", max_response_bytes=14) == b"Error: timeout"
+    else:
+        with pytest.raises(gh_cache.AttemptArchiveBudgetExceeded if case == "too_large" else ValueError):
+            api(path, verb="GET", max_response_bytes=13)
+    _assert_one_governed_send(sent, admitted, observed, eager, foreign=case != "foreign")
+    assert stream.reads == (0 if case == "foreign" else 2)
