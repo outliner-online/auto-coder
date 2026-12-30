@@ -324,6 +324,7 @@ class CleanupStore:
             current = self._active(db, record)
             if current.attempt or current.reviewed_head != attempt.head_sha:
                 raise CleanupConflict("The native cleanup attempt does not own the reviewed head or is already claimed")
+            self.work._require_idle_specification_target(db, current.pair.specification)
             try:
                 db.execute("INSERT INTO cleanup_native_attempts VALUES(?,?,?,'possible')", (key, current.cleanup_id, _encoded(asdict(attempt))))
             except sqlite3.IntegrityError as exc:

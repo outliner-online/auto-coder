@@ -22,8 +22,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import httpx
 
 if TYPE_CHECKING:
+    from .specification_adoption import AdoptionOutcome
     from .specification_candidate_state import CandidateTicket
-    from .specification_merge import SpecificationMergeTarget
+    from .specification_candidates import CandidateResult
+    from .specification_operator_progression import SpecificationSelection
     from .specification_product_merge import ProductMergeOutcome
 
 from . import fix_to_pass_tests_runner as fix_to_pass_tests_runner_module
@@ -870,10 +872,9 @@ class RefillFault:
 
 @dataclasses.dataclass
 class _SpecificationProgression:
-    """Coordination for the workers of one ordinary maintenance pass."""
+    """Coordination for one registered planning progression pass."""
 
     families: dict[str, asyncio.Lock] = dataclasses.field(default_factory=dict)
-    targets: dict[tuple[str, str], "SpecificationMergeTarget"] = dataclasses.field(default_factory=dict)
 
 
 class AutomationEngine:
@@ -883,6 +884,8 @@ class AutomationEngine:
         self,
         github_client: GitHubClient,
         config: Optional[AutomationConfig] = None,
+        *,
+        specification_selection: "SpecificationSelection | None" = None,
     ) -> None:
         """Initialize automation engine."""
         self.github = github_client
@@ -982,6 +985,7 @@ class AutomationEngine:
         self._next_local_job_workspace_reclamation = time.monotonic() + LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS
         self.planning_pr_observation_consumer: Optional[Callable[[PlanningPrObservation], bool]] = None
         self._planning_pr_role_consumers: Dict[str, PlanningPrRoleConsumer] = {}
+        self._specification_selection = specification_selection
 
         # Note: Report directories are created per repository,
         # so we do not create one here (created in _save_report)
@@ -3587,16 +3591,24 @@ class AutomationEngine:
         await self._reconcile_registered_planning_prs(repo_name, progression=_SpecificationProgression())
 
     async def _reconcile_registered_planning_prs(self, repo_name: str, *, binding_id: str | None = None, progression: _SpecificationProgression | None = None) -> PlanningPrObservation | None:
-        """Only the periodic pass drives merges. Candidate revalidation only refreshes."""
+        """Refresh observations. The periodic pass also drives each eligible occurrence."""
+        from .specification_merge_runtime import claim_specification_progression
         from .specification_repository import workflow_repository_read_client
 
+        selection = self._specification_selection
+        if selection and (repo_name, binding_id) != (selection.binding.implementation_repository, selection.binding.binding_id):
+            raise ValueError("Refresh is outside the selected specification PR")
         consumer = self._planning_pr_role_consumer(repo_name)
         token = consumer.begin_refresh(binding_id)
-        try:
-            bindings = await asyncio.to_thread(lambda: {b.binding_id: b for b in self._registered_planning_bindings(repo_name)})
-        except Exception as exc:
-            logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
-            bindings = {}
+        if selection:
+            await asyncio.to_thread(selection.require_current)
+            bindings = {selection.binding.binding_id: selection.binding}
+        else:
+            try:
+                bindings = await asyncio.to_thread(lambda: {b.binding_id: b for b in self._registered_planning_bindings(repo_name)})
+            except Exception as exc:
+                logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
+                bindings = {}
         consumer.withdraw_missing(set(bindings), token)
         if not bindings:
             return None
@@ -3605,9 +3617,11 @@ class AutomationEngine:
         def observe(binding: WorkflowPrBinding) -> PlanningPrObservation | None:
             with workflow_repository_read_client(self.github, binding.repository) as planning:
                 observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or consumer.store.accept)
-                snapshot = observer.read(binding)
+                snapshot = observer.read(binding, expected_head=selection.head if selection else None)
                 if self.is_draining:
                     return None
+                if selection:
+                    selection.require_current()
                 return consumer.deliver(observer, snapshot, token)
 
         async def refresh(binding: WorkflowPrBinding) -> PlanningPrObservation | None:
@@ -3617,6 +3631,8 @@ class AutomationEngine:
             try:
                 seen = await asyncio.to_thread(observe, binding)
             except Exception as exc:
+                if selection:
+                    raise
                 logger.opt(exception=True).warning("Could not observe registered planning PR {}#{} ({}): {}", binding.repository, binding.pr_number, key, exc)
                 seen = None
             if self.planning_pr_observation_consumer is not None or not consumer.owns_refresh(key, token):
@@ -3643,9 +3659,15 @@ class AutomationEngine:
                 if self.is_draining:
                     return
                 try:
-                    current = await refresh(binding)
-                    if current and current.role == "specification" and not self.is_draining:
-                        await self._advance_registered_specification_merges(repo_name, occurrence=current, progression=progression)
+                    if binding.purpose == "specification":
+                        with claim_specification_progression(binding) as claimed:
+                            if not claimed:
+                                continue
+                            current = await refresh(binding)
+                            if current and not self.is_draining:
+                                await self._advance_registered_specification_merges(repo_name, occurrence=current, progression=progression)
+                    else:
+                        await refresh(binding)
                 except Exception as exc:
                     logger.opt(exception=True).warning("Planning PR {}#{} awaits retry: {}", binding.repository, binding.pr_number, exc)
 
@@ -3713,57 +3735,62 @@ class AutomationEngine:
 
     async def _advance_registered_specification_merges(self, repo_name: str, *, occurrence: PlanningPrObservation | None = None, progression: _SpecificationProgression | None = None) -> None:
         """Advance only the handed-off occurrence when called by a progression worker."""
-        from .managed_family import ManagedFamilyStore
-        from .specification_adoption import SpecificationAdoptionService
-        from .specification_candidates import PublishedPass
-        from .specification_merge import SpecificationMergeService, SpecificationMergeTarget
-        from .specification_merge_runtime import specification_candidates_for_pair
-        from .specification_work_state import WorkStateStore
-
         scope = progression or _SpecificationProgression()
         offers = (occurrence,) if occurrence else self.current_planning_pr_observations(repo_name, "specification")
         for observation in offers:
             try:
-                work = await asyncio.to_thread(WorkStateStore)
-                registered = await asyncio.to_thread(work.specification, observation.binding_id)
-                if registered is None or registered.pair.implementation.canonical_name.casefold() != repo_name.casefold():
-                    continue
-                review = registered.state not in {"adopted", "withdrawn", "rejected"} and observation.state == "open" and await asyncio.to_thread(work.possible_spec_merge, observation.binding_id) is None
-                plan = await asyncio.to_thread(ManagedFamilyStore(work).for_issue, repo_name, registered.binding.members[0]) if review else None
-                guard = scope.families.setdefault(plan.plan_id, asyncio.Lock()) if plan else nullcontext()
-                async with guard:
-                    if self.is_draining or observation not in self.current_planning_pr_observations(repo_name, "specification"):
-                        continue
-                    candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
-                    published = None
-                    if plan:
-                        assessment = await candidates.assess_for_merge(self, observation)
-                        if isinstance(assessment, PublishedPass):
-                            published = assessment
-                        elif assessment.status != "ready" or assessment.ticket is None:
-                            logger.info("Specification review for {}#{} is {}: {}", observation.repository, observation.pr_number, assessment.status, assessment.detail)
-                            continue
-                    destination = registered.pair.specification
-                    target = scope.targets.setdefault((destination.canonical_name.casefold(), destination.target_branch), SpecificationMergeTarget())
-                    service = SpecificationMergeService(SpecificationAdoptionService(candidates, work), target=target)
-                    if published is None:
-                        result = await service.advance(self, observation)
-                    else:
-                        result = await service.advance(self, observation, published=published)
-                        if result.status == "adopted":
-                            # Only acknowledge the exact occurrence authorized inside the sender.
-                            settled = await asyncio.to_thread(work.specification, observation.binding_id)
-                            if settled and settled.ticket:
-                                observation = self.current_specification_occurrence(repo_name, settled.ticket) or observation
-                    if result.status in {"adopted", "withdrawn", "rejected"}:
-                        self.acknowledge_planning_pr_observation(observation)
-                        if result.status == "adopted" and registered.state != "adopted":
-                            logger.info("Specification adoption for {}#{} at {}: {}", observation.repository, observation.pr_number, result.revisions[0].commit, result.reason)
-                            self.notify_pr_merged_or_closed()
-                    elif result.reason:
-                        logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
+                await self._advance_registered_specification_occurrence(repo_name, observation, scope)
             except Exception as exc:
                 logger.warning("Registered specification merge for {}#{} remains pending: {}", observation.repository, observation.pr_number, exc)
+
+    async def _advance_registered_specification_occurrence(self, repo_name: str, observation: PlanningPrObservation, progression: _SpecificationProgression | None = None) -> "AdoptionOutcome | CandidateResult":
+        """Advance one current handoff through the normal review and merge authority."""
+        from .managed_family import ManagedFamilyStore
+        from .specification_adoption import AdoptionOutcome, SpecificationAdoptionService
+        from .specification_candidates import PublishedPass
+        from .specification_merge import SpecificationMergeService
+        from .specification_merge_runtime import claim_specification_family, specification_candidates_for_pair
+        from .specification_work_state import WorkStateStore
+
+        scope = progression or _SpecificationProgression()
+        work = await asyncio.to_thread(WorkStateStore)
+        registered = await asyncio.to_thread(work.specification, observation.binding_id)
+        if registered is None or registered.pair.implementation.canonical_name.casefold() != repo_name.casefold():
+            return AdoptionOutcome("pending", observation.binding_id, "No matching registered specification operation")
+        review = registered.state not in {"adopted", "withdrawn", "rejected"} and observation.state == "open" and await asyncio.to_thread(work.possible_spec_merge, observation.binding_id) is None
+        plan = await asyncio.to_thread(ManagedFamilyStore(work).for_issue, repo_name, registered.binding.members[0]) if review else None
+        guard = scope.families.setdefault(plan.plan_id, asyncio.Lock()) if plan else nullcontext()
+        async with guard:
+            family = claim_specification_family(repo_name, plan.root.issue) if plan and plan.tracking else nullcontext(True)
+            with family as claimed:
+                if not claimed:
+                    return AdoptionOutcome("pending", observation.binding_id, "Another progression is active for this specification family")
+                if self.is_draining or observation not in self.current_planning_pr_observations(repo_name, "specification"):
+                    return AdoptionOutcome("pending", observation.binding_id, "The registered specification observation is no longer current")
+                candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
+                published = None
+                if plan:
+                    assessment = await candidates.assess_for_merge(self, observation)
+                    if isinstance(assessment, PublishedPass):
+                        published = assessment
+                    elif assessment.status != "ready" or assessment.ticket is None:
+                        logger.info("Specification review for {}#{} is {}: {}", observation.repository, observation.pr_number, assessment.status, assessment.detail)
+                        return assessment
+                service = SpecificationMergeService(SpecificationAdoptionService(candidates, work))
+                result = await service.advance(self, observation, published=published)
+                if published and result.status == "adopted":
+                    # Only acknowledge the exact occurrence authorized inside the sender.
+                    settled = await asyncio.to_thread(work.specification, observation.binding_id)
+                    if settled and settled.ticket:
+                        observation = self.current_specification_occurrence(repo_name, settled.ticket) or observation
+                if result.status in {"adopted", "withdrawn", "rejected"}:
+                    self.acknowledge_planning_pr_observation(observation)
+                    if result.status == "adopted" and registered.state != "adopted":
+                        logger.info("Specification adoption for {}#{} at {}: {}", observation.repository, observation.pr_number, result.revisions[0].commit, result.reason)
+                        self.notify_pr_merged_or_closed()
+                elif result.reason:
+                    logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
+                return result
 
     async def _reconcile_terminal_specification_cleanup(self, repo_name: str) -> None:
         """Resume terminal effects even when the product Issue is already closed."""

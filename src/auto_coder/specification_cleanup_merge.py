@@ -12,7 +12,7 @@ from .specification_candidate_checks import candidate_feedback
 from .specification_candidate_publication import _checkout_objects, _git, _sha
 from .specification_cleanup_publication import CleanupPublicationConflict, CleanupPublisher
 from .specification_cleanup_state import CleanupConflict, CleanupOwnership, CleanupRecord, CleanupStore
-from .specification_merge import PlanningMergeRejected, check_planning_merge, send_planning_merge
+from .specification_merge import PlanningMergeRejected, check_planning_merge, confirm_claimed_planning_base, send_planning_merge
 from .specification_work_state import SpecificationMergeAttempt
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrPurpose
 
@@ -199,8 +199,12 @@ class CleanupMergeService:
                 target = self.ownership.inspect(reviewed)
                 if not target.present:
                     raise ValueError("The terminal specification file is already absent before send")
-                check_planning_merge(self.github, self.checkout, binding, reviewed.pair.specification, observation.pr_number, observation.head_sha)
+                destination = reviewed.pair.specification
+                base = check_planning_merge(self.github, self.checkout, binding, destination, observation.pr_number, observation.head_sha)
+                if target.target_sha != base:
+                    raise ValueError("The specification branch differs from the verified cleanup base")
                 record = self.store.claim(reviewed, SpecificationMergeAttempt(identity.repository, identity.pr_number, observation.head_sha, generation, attempt_id))
+                confirm_claimed_planning_base(self.github, destination, binding, identity.pr_number, observation.head_sha, base)
 
             send_planning_merge(self.operations, self.github, record.pair.specification, observation, scope, lambda native: self._retire_unclaimed(reviewed, scope, native), authorize)
             if record.attempt is None:

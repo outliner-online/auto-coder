@@ -6566,6 +6566,33 @@ diagnostic and absence of a merge attempt when the policy read fails or provides
 no enabled method, and the exact-head send and native adoption when an explicit
 method is available.
 
+The [explicit registered specification pass](client-features/operator-specification-progression.md)
+reports its outcome on the management CLI. It uses the existing registered
+review and adoption diagnostics. It opens no product execution scope and
+publishes no implementation-readiness display, so there is no new dashboard
+origin, outcome, or event field. The ordinary display reconciler can project a
+verified adoption when it resumes.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_specification_operator_progression.py
+```
+
+The regression drives the public CLI against temporary controller state and
+local Git histories. A second registered PR retains its hold and receives no
+review or merge. A lost native response leaves the selected PR pending even
+when the fixture's GitHub transport has performed the merge.
+The cross-process cases run competing operator and periodic entry points for
+different PRs against the same work store and destination. They observe a
+definitely unsent competing attempt. A changed destination after the final
+checks also produces an unsent attempt. Both use the existing pending merge
+diagnostics and introduce no dashboard event fields.
+
+`tests/test_specification_cleanup_merge.py` also verifies that a destination
+accepts later specification and cleanup claims after native cleanup settlement
+while retaining the historical attempt. It verifies that inconsistent evidence
+and an unresolved cleanup whose process has exited leave the existing pending
+merge diagnostic available to operators.
+
 ## Development OpenSandbox Issue execution (#3499)
 
 The Issue detail shows `issue.dispatch-route` with

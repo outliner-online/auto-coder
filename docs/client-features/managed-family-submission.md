@@ -488,3 +488,5 @@ revisions cannot perform this conversion.
 The registered specification scheduler verifies the
 [Controller merge attribution or independent human adoption](specification-merge-attribution.md)
 before it releases the adopted revision for ordinary implementation.
+When ordinary processing is paused, an operator can
+[advance one registered specification PR](operator-specification-progression.md).

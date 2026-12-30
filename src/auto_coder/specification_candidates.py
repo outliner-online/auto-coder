@@ -517,11 +517,11 @@ class SpecificationCandidateService:
             self.state.invalidate(binding_id, family_conflict=not isinstance(exc, FamilyDeferred))
             raise
 
-    async def ready_for_adoption(self, engine: AutomationEngine, ticket: CandidateTicket) -> bool:
+    async def ready_for_adoption(self, engine: AutomationEngine, ticket: CandidateTicket, *, expected_base: str | None = None) -> bool:
         """Return readiness only with a successful fresh read of the exact reviewed occurrence."""
         try:
             current = await self._refresh(engine, ticket.identity.binding_id, require_open=True)
-            return current.ticket == ticket and self.state.ready(ticket)
+            return (expected_base is None or current.base_sha == expected_base) and current.ticket == ticket and self.state.ready(ticket)
         except (OSError, RuntimeError, ValueError):
             return False
 
