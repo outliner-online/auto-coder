@@ -7,6 +7,18 @@ account. A missing installation, grant or account identity defers before the
 merge request. The scheduler retains its registered role, whole-member review,
 CI, branch and native merge checks.
 
+GitHub's repository endpoint can return identity to a Metadata read token while
+omitting merge settings. The scheduler reads current settings with the
+repository-bound Contents write scope already required for a synchronous merge.
+See [Get a repository](https://docs.github.com/en/rest/repos/repos#get-a-repository).
+
+The scheduler verifies the recorded repository identity and selects only a
+method explicitly enabled by GitHub. It reports distinct deferral reasons for
+three explicitly disabled methods and incomplete policy with no enabled method.
+Switching away from a rejected method on the same head requires an explicit
+false for that method and an explicitly enabled alternative. A missing Contents
+write grant leaves automatic merge pending.
+
 The durable attempt records the destination PR, reviewed head, App,
 installation and bot account. A successful HTTP response remains pending until
 a fresh native PR read identifies the same head, merge commit and App bot
