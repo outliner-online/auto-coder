@@ -20,7 +20,7 @@ import struct
 import subprocess
 import time
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Awaitable, BinaryIO, Callable, cast
@@ -31,7 +31,10 @@ from loguru import logger
 from . import opensandbox_broker_payload
 from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, check_codex_distribution, valid_path
 from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
-from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, opensandbox_development_worker
+from .opensandbox_closed_bridge import load_attachment, load_repair_attachment, verify_attachment
+from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, _unique_object, opensandbox_development_worker
+from .opensandbox_native_session import Evidence, PersistentTurn
+from .opensandbox_session_binding import RepairPublication, SessionPublication
 from .prompt_loader import render_prompt
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
@@ -65,12 +68,19 @@ class Settings:
     image_test_setup: bool = False
     server_test_files_only: bool = False
     image_test_env: tuple[str, ...] = ()
+    retain_codex_session: bool = False
+    repair_test_case: str = ""
+    closed_bridge_receipts: Path | None = None
+    closed_bridge_network: str = ""
+    closed_bridge_subnet: str = ""
     controller_version: str = ""
 
 
 @dataclass
 class ExecutionProgress:
     stage: str = "lifecycle"
+    native: Evidence | None = None
+    prior: Evidence | None = None
 
 
 class ProtectedHarnessChanged(BrokerError):
@@ -103,14 +113,25 @@ class FixtureRequest:
     incarnation: str
     prompt: str
     source_size: int
+    repair: SessionPublication | None = None
+    branch: str = ""
 
     @classmethod
     def parse(cls, value: dict[str, object], settings: Settings) -> FixtureRequest:
         expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "issue_number", "work_branch", "lease_seconds", "prompt", "source_size"}
-        if set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
+        durable = value.get("durable_session") is True
+        repair = SessionPublication.parse(value["repair"]) if "repair" in value else None
+        if durable:
+            expected.add("durable_session")
+        if repair:
+            expected.add("repair")
+        if durable != settings.retain_codex_session or (repair and not durable) or set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
             raise BrokerError("Unsupported fixture request protocol")
-        if (value["image"], value["repository"], value["issue_number"], value["source_commit"]) != (settings.image, settings.repository, settings.issue, settings.revision) or type(value["issue_number"]) is not int:
+        revision = repair.head if repair else settings.revision
+        if (value["image"], value["repository"], value["issue_number"], value["source_commit"]) != (settings.image, settings.repository, settings.issue, revision) or type(value["issue_number"]) is not int:
             raise BrokerError("Request does not match the permitted fixture")
+        if repair and (repair.repository, repair.issue, repair.source, repair.ref) != (settings.repository, settings.issue, settings.revision, value["work_branch"]):
+            raise BrokerError("Repair does not match the permitted fixture publication")
         job_id, incarnation, branch = (value[key] for key in ("job_id", "execution_incarnation", "work_branch"))
         if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{64}", job_id):
             raise BrokerError("Invalid Issue job identifier")
@@ -124,7 +145,7 @@ class FixtureRequest:
         size = value["source_size"]
         if type(size) is not int or size <= 0:
             raise BrokerError("Invalid pinned source size")
-        return cls(job_id, incarnation, prompt, size)
+        return cls(job_id, incarnation, prompt, size, repair, branch)
 
 
 @dataclass(frozen=True)
@@ -132,6 +153,7 @@ class Lease:
     label: str
     recover_until: float
     sandbox_id: str = ""
+    lifecycle_label: str = ""
 
 
 class LeaseJournal:
@@ -149,7 +171,156 @@ class LeaseJournal:
                 db.execute("ALTER TABLE leases ADD COLUMN disposition TEXT NOT NULL DEFAULT 'legacy'")
             if "normal_ack" not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
                 db.execute("ALTER TABLE leases ADD COLUMN normal_ack TEXT NOT NULL DEFAULT ''")
+            for name in ("lifecycle_label", "execd_token"):
+                if name not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
+                    db.execute(f"ALTER TABLE leases ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_active ON leases(active) WHERE active = 1")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS codex_session (slot INTEGER PRIMARY KEY CHECK(slot=1), job TEXT, incarnation TEXT, ref TEXT, expires REAL, "
+                "thread TEXT DEFAULT '', turn TEXT DEFAULT '', sandbox TEXT DEFAULT '', lease_label TEXT DEFAULT '', publication TEXT DEFAULT '', used INTEGER DEFAULT 0, "
+                "repair_turn TEXT DEFAULT '', repair_sandbox TEXT DEFAULT '' )"
+            )
+
+            for name in ("repair_lease", "repair_publication"):
+                if name not in {row[1] for row in db.execute("PRAGMA table_info(codex_session)")}:
+                    db.execute(f"ALTER TABLE codex_session ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+
+            db.execute("CREATE TABLE IF NOT EXISTS merge_cleanup (slot INTEGER PRIMARY KEY CHECK(slot=1), proof TEXT NOT NULL, " "sandbox TEXT NOT NULL, label TEXT NOT NULL, state TEXT NOT NULL)")
+
+    def bind_closed_bridge(self, lease: Lease, digest: str, *, fresh: bool) -> None:
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS closed_bridge (slot INTEGER PRIMARY KEY CHECK(slot=1), sandbox TEXT, label TEXT, digest TEXT)")
+            identity = (lease.sandbox_id, lease.lifecycle_label or lease.label, digest)
+            if fresh:
+                db.execute("INSERT OR IGNORE INTO closed_bridge VALUES(1,?,?,?)", identity)
+            if db.execute("SELECT sandbox,label,digest FROM closed_bridge").fetchone() != identity:
+                raise BrokerError("Closed-bridge admission changed or belongs to another sibling")
+
+    def bind_repair_attachment(self, lease: Lease, generation: str, digest: str) -> None:
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS closed_bridge_repair (lease TEXT PRIMARY KEY, generation TEXT UNIQUE, digest TEXT)")
+            if db.execute("SELECT 1 FROM leases WHERE label=? AND sandbox_id=? AND lifecycle_label=? AND active=1 AND disposition='pending'", (lease.label, lease.sandbox_id, lease.lifecycle_label)).fetchone() is None:
+                raise BrokerError("Repair attestation has no active resumed lease")
+            db.execute("INSERT OR IGNORE INTO closed_bridge_repair VALUES(?,?,?)", (lease.label, generation, digest))
+            if db.execute("SELECT generation,digest FROM closed_bridge_repair WHERE lease=?", (lease.label,)).fetchone() != (generation, digest):
+                raise BrokerError("Repair attestation changed or was already used")
+
+    def reserve_closed_bridge_pause(self, lease: Lease) -> None:
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS closed_bridge_pause (label TEXT PRIMARY KEY)")
+            if not db.execute("INSERT OR IGNORE INTO closed_bridge_pause VALUES(?)", (lease.label,)).rowcount:
+                raise BrokerError("Closed-bridge pause was already requested; readback required")
+
+    def authorize_merge_cleanup(self, proof: dict[str, object]) -> None:
+        payload = json.dumps(proof, sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            saved = db.execute("SELECT proof FROM merge_cleanup WHERE slot=1").fetchone()
+            if saved is not None:
+                if saved[0] != payload:
+                    raise BrokerError("Merge cleanup proof conflicts with its durable intent")
+                return
+            if db.execute("SELECT 1 FROM leases WHERE active=1").fetchone():
+                raise BrokerError("Merge cleanup cannot overlap an active lease")
+            row = db.execute("SELECT publication,used,repair_publication,sandbox,lease_label,repair_lease FROM codex_session WHERE publication<>''").fetchone()
+            if row is None:
+                raise BrokerError("No exact retained publication for merge cleanup")
+            original = SessionPublication.parse(json.loads(row[0]))
+            if (proof["repository"], proof["pr"], proof["publication_attempt"]) != (original.repository, original.pr, original.job):
+                raise BrokerError("Merge cleanup contradicts the original publication")
+            head = original.head
+            accepted_label = row[4]
+            if row[1]:
+                if not row[2]:
+                    raise BrokerError("A consumed repair lacks verified publication")
+                repair = RepairPublication.parse(json.loads(row[2]))
+                head, accepted_label = repair.resulting_head, row[5]
+            if (
+                proof["head"] != head
+                or db.execute(
+                    "SELECT 1 FROM leases WHERE label=? AND sandbox_id=? AND disposition='accepted-retained' AND active=0",
+                    (accepted_label, row[3]),
+                ).fetchone()
+                is None
+            ):
+                raise BrokerError("Merge cleanup does not match the accepted lease and observed head")
+            db.execute("INSERT INTO merge_cleanup VALUES(1,?,?,?,'pending')", (payload, row[3], row[4]))
+
+    def merge_cleanup(self) -> tuple[str, str, str] | None:
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("SELECT sandbox,label,state FROM merge_cleanup WHERE slot=1 AND state<>'deleted'").fetchone()
+            return tuple(row) if row else None
+
+    def checkpoint_merge_cleanup(self, expected: str, state: str) -> None:
+        with sqlite3.connect(self.path) as db:
+            if db.execute("UPDATE merge_cleanup SET state=? WHERE slot=1 AND state=?", (state, expected)).rowcount != 1:
+                raise BrokerError("Merge cleanup checkpoint changed")
+            if state == "deleted":
+                db.execute("UPDATE leases SET execd_token='' WHERE sandbox_id=(SELECT sandbox FROM merge_cleanup WHERE slot=1)")
+
+    def reserve_session(self, request: FixtureRequest) -> None:
+        with sqlite3.connect(self.path) as db:
+            if db.execute("INSERT OR IGNORE INTO codex_session(slot,job,incarnation,ref,expires) VALUES(1,?,?,?,?)", (request.job_id, request.incarnation, request.branch, time.time() + 86400)).rowcount != 1:
+                raise BrokerError("A native session was already reserved")
+
+    def complete_session(self, request: FixtureRequest, lease: Lease, evidence: Evidence) -> None:
+        if not evidence.thread or not evidence.turn or evidence.sandbox != lease.sandbox_id or not lease.sandbox_id:
+            raise BrokerError("Native session evidence is incomplete")
+        with sqlite3.connect(self.path) as db:
+            if (
+                db.execute(
+                    "UPDATE codex_session SET thread=?,turn=?,sandbox=?,lease_label=? WHERE job=? AND incarnation=? AND thread='' AND expires>? " "AND EXISTS (SELECT 1 FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND job=? AND incarnation=?)",
+                    (evidence.thread, evidence.turn, evidence.sandbox, lease.label, request.job_id, request.incarnation, time.time(), lease.label, lease.sandbox_id, request.job_id, request.incarnation),
+                ).rowcount
+                != 1
+            ):
+                raise BrokerError("Native session completion could not be recorded")
+
+    def bind_session(self, publication: SessionPublication) -> None:
+        binding = json.dumps(asdict(publication), sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            if (
+                db.execute(
+                    "UPDATE codex_session SET publication=? WHERE job=? AND incarnation=? AND ref=? AND thread<>'' AND expires>? AND publication IN ('',?) "
+                    "AND EXISTS (SELECT 1 FROM leases WHERE label=codex_session.lease_label AND sandbox_id=codex_session.sandbox AND active=0 AND disposition='accepted-retained' AND normal_ack<>'')",
+                    (binding, publication.job, publication.incarnation, publication.ref, time.time(), binding),
+                ).rowcount
+                != 1
+            ):
+                raise BrokerError("Native session publication cannot be bound")
+
+    def available_session(self, publication: SessionPublication) -> Evidence:
+        with sqlite3.connect(self.path) as db:
+            row = db.execute(
+                "SELECT sandbox,thread,turn FROM codex_session WHERE publication=? AND used=0 AND expires>? AND NOT EXISTS (SELECT 1 FROM merge_cleanup)",
+                (json.dumps(asdict(publication), sort_keys=True), time.time()),
+            ).fetchone()
+            if row is None:
+                raise BrokerError("Native session publication is unavailable, expired or consumed")
+            return Evidence(*row)
+
+    def consume_session(self, publication: SessionPublication) -> Evidence:
+        binding = json.dumps(asdict(publication), sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            row = db.execute(
+                "UPDATE codex_session SET used=1 WHERE publication=? AND used=0 AND expires>? RETURNING sandbox,thread,turn",
+                (binding, time.time()),
+            ).fetchone()
+            if row is None:
+                raise BrokerError("Native session publication is unavailable, expired or consumed")
+            return Evidence(*row)
+
+    def complete_repair(self, publication: SessionPublication, evidence: Evidence, lease: Lease) -> None:
+        with sqlite3.connect(self.path) as db:
+            if (
+                db.execute(
+                    "UPDATE codex_session SET repair_turn=?,repair_sandbox=?,repair_lease=? WHERE publication=? AND used=1 AND thread=? AND turn<>? AND sandbox=? AND repair_turn='' "
+                    "AND EXISTS (SELECT 1 FROM leases WHERE label=? AND active=1 AND sandbox_id=codex_session.sandbox AND lifecycle_label=codex_session.lease_label AND disposition='pending')",
+                    (evidence.turn, evidence.sandbox, lease.label, json.dumps(asdict(publication), sort_keys=True), evidence.thread, evidence.turn, evidence.sandbox, lease.label),
+                ).rowcount
+                != 1
+            ):
+                raise BrokerError("Native repair completion could not be recorded")
 
     def claim(self, job: FixtureRequest, ttl: int) -> Lease:
         lease = Lease(secrets.token_hex(16), time.time() + ttl + 60)
@@ -160,9 +331,55 @@ class LeaseJournal:
             raise BrokerError("Fixture lease is already recorded or cleanup is pending") from exc
         return lease
 
+    def record_repair_publication(self, receipt: RepairPublication) -> None:
+        payload = json.dumps(asdict(receipt), sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT publication FROM codex_session JOIN leases ON leases.label=codex_session.repair_lease "
+                "WHERE repair_turn<>'' AND repair_turn<>turn AND repair_sandbox=codex_session.sandbox AND repair_sandbox=leases.sandbox_id "
+                "AND leases.lifecycle_label=codex_session.lease_label AND leases.job=? AND leases.incarnation=? "
+                "AND leases.active=0 AND leases.disposition='accepted-retained' AND leases.normal_ack<>'' AND repair_publication IN ('',?)",
+                (receipt.job, receipt.incarnation, payload),
+            ).fetchone()
+            if row is None:
+                raise BrokerError("Exact accepted repair lease or receipt is unavailable")
+            original = SessionPublication.parse(json.loads(row[0]))
+            if (original.repository, original.pr, original.ref, original.head) != (receipt.repository, receipt.pr, receipt.ref, receipt.admitted_head):
+                raise BrokerError("Repair publication contradicts the original session binding")
+            db.execute("UPDATE codex_session SET repair_publication=? WHERE slot=1", (payload,))
+
+    def retain_execd_token(self, lease: Lease, token: str) -> None:
+        with sqlite3.connect(self.path) as db:
+            if db.execute("UPDATE leases SET execd_token=? WHERE label=? AND active=1 AND execd_token=''", (token, lease.label)).rowcount != 1:
+                raise BrokerError("Cannot retain the executor capability")
+
+    def attach_repair(self, lease: Lease, publication: SessionPublication, prior: Evidence) -> tuple[Lease, str]:
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT leases.label, leases.execd_token FROM codex_session JOIN leases ON leases.label=codex_session.lease_label "
+                "WHERE publication=? AND used=0 AND expires>? AND NOT EXISTS (SELECT 1 FROM merge_cleanup) AND sandbox=? AND thread=? AND turn=? "
+                "AND leases.sandbox_id=? AND leases.disposition='accepted-retained' AND leases.active=0 AND leases.execd_token<>''",
+                (json.dumps(asdict(publication), sort_keys=True), time.time(), prior.sandbox, prior.thread, prior.turn, prior.sandbox),
+            ).fetchone()
+            if row is None or db.execute("UPDATE leases SET sandbox_id=?,lifecycle_label=?,disposition='resume-pending' WHERE label=? AND active=1 AND sandbox_id=''", (prior.sandbox, row[0], lease.label)).rowcount != 1:
+                raise BrokerError("Original retained sandbox attribution or executor capability is unavailable")
+            db.execute("UPDATE leases SET disposition='reattached' WHERE label=?", (row[0],))
+        return replace(lease, sandbox_id=prior.sandbox, lifecycle_label=row[0]), row[1]
+
+    def confirm_reactivation(self, lease: Lease) -> None:
+        with sqlite3.connect(self.path) as db:
+            if db.execute("UPDATE leases SET disposition='pending' WHERE label=? AND active=1 AND disposition='resume-pending'", (lease.label,)).rowcount != 1:
+                raise BrokerError("Reactivation checkpoint unavailable")
+
+    def reactivation_uncertain(self, lease: Lease) -> bool:
+        with sqlite3.connect(self.path) as db:
+            return db.execute("SELECT disposition FROM leases WHERE label=?", (lease.label,)).fetchone() == ("resume-pending",)
+
     def active(self) -> Lease | None:
         with sqlite3.connect(self.path) as db:
-            row = db.execute("SELECT label, recover_until, sandbox_id FROM leases WHERE active=1").fetchone()
+            row = db.execute("SELECT label, recover_until, sandbox_id, lifecycle_label FROM leases WHERE active=1").fetchone()
         return Lease(*row) if row else None
 
     def bind(self, lease: Lease, sandbox_id: str) -> Lease:
@@ -185,6 +402,27 @@ class LeaseJournal:
         with sqlite3.connect(self.path) as db:
             # A pre-upgrade confirmed handoff can only authorize retention on restart.
             return db.execute("SELECT disposition FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND normal_ack<>''", (lease.label, lease.sandbox_id)).fetchone() in {("retain-authorized",), ("delete-authorized",)}
+
+    def retire_contained_repair(self, lease: Lease) -> None:
+        """Retire a paused repair and restore only its unspent accepted lineage."""
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (
+                db.execute(
+                    "UPDATE leases SET active=0,disposition='retained' WHERE label=? AND sandbox_id=? " "AND lifecycle_label=? AND lifecycle_label<>'' AND active=1 AND disposition='pending'",
+                    (lease.label, lease.sandbox_id, lease.lifecycle_label),
+                ).rowcount
+                != 1
+            ):
+                raise BrokerError("Contained repair no longer owns the pending lease")
+            db.execute(
+                "UPDATE leases SET disposition='accepted-retained' WHERE label=? AND sandbox_id=? AND active=0 "
+                "AND disposition='reattached' AND normal_ack<>'' AND execd_token<>'' "
+                "AND EXISTS (SELECT 1 FROM codex_session WHERE lease_label=leases.label AND sandbox=leases.sandbox_id "
+                "AND publication<>'' AND used=0 AND repair_turn='' AND repair_lease='') "
+                "AND NOT EXISTS (SELECT 1 FROM merge_cleanup)",
+                (lease.lifecycle_label, lease.sandbox_id),
+            )
 
     def retire(self, lease: Lease, disposition: str = "no-sandbox") -> None:
         with sqlite3.connect(self.path) as db:
@@ -316,14 +554,32 @@ def _append_evidence(path: Path, record: dict[str, object]) -> None:
 
 
 class Broker:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient, lifecycle: SandboxAPI, journal: LeaseJournal) -> None:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, lifecycle: SandboxAPI, journal: LeaseJournal, *, turn_runner: Callable[..., Awaitable[None]] | None = None) -> None:
         self.settings = settings
         self.client = client
         self.lifecycle = lifecycle
         self.journal = journal
+        self.turn_runner = turn_runner
         self.busy = False
         self.operation = asyncio.Lock()
         self.payload = Path(opensandbox_broker_payload.__file__).read_text(encoding="utf-8")
+
+    async def _closed_bridge_attachment(self, lease: Lease, state: str, *, fresh: bool = False) -> tuple[dict[str, object], str]:
+        settings = self.settings
+        assert settings.closed_bridge_receipts is not None
+        receipt, digest = load_attachment(settings.closed_bridge_receipts, settings.closed_bridge_network, settings.closed_bridge_subnet)
+        await verify_attachment(self.lifecycle, receipt, lease.sandbox_id, lease.lifecycle_label or lease.label, settings.image, state)
+        self.journal.bind_closed_bridge(lease, digest, fresh=fresh)
+        return receipt, digest
+
+    async def _closed_bridge_address(self, lease: Lease, state: str, *, fresh: bool = False, generation: str = "") -> str:
+        receipt, digest = await self._closed_bridge_attachment(lease, state, fresh=fresh)
+        if generation:
+            directory = self.settings.closed_bridge_receipts
+            assert directory is not None
+            repair_digest = load_repair_attachment(directory, receipt, digest, lease.label, generation)
+            self.journal.bind_repair_attachment(lease, generation, repair_digest)
+        return str(receipt["ip"])
 
     async def _cleanup(self, lease: Lease, *, success: bool = False) -> bool:
         if not lease.sandbox_id:
@@ -333,10 +589,44 @@ class Broker:
             lease = self.journal.bind(lease, identifier)
         if success and not self.journal.retention_authorized(lease):
             raise BrokerError("Accepted retention lacks durable acknowledgment")
-        await self.lifecycle.pause(lease.sandbox_id, self.settings.image, lease.label)
-        self.journal.retire(lease, "accepted-retained" if success else "retained")
+        label = lease.lifecycle_label or lease.label
+        if self.settings.closed_bridge_receipts is not None:
+            state = await self.lifecycle.lease_state(lease.sandbox_id, self.settings.image, label)
+            if state != "Paused":
+                if state != "Running":
+                    raise BrokerError("Closed-bridge pause awaits exact lifecycle readback")
+                self.journal.reserve_closed_bridge_pause(lease)
+                await self.lifecycle.pause(lease.sandbox_id, self.settings.image, label)
+        else:
+            await self.lifecycle.pause(lease.sandbox_id, self.settings.image, label)
+        if self.journal.reactivation_uncertain(lease):
+            raise BrokerError("Retained sandbox resume requires operator reconciliation")
+        if lease.lifecycle_label and not success:
+            self.journal.retire_contained_repair(lease)
+        else:
+            self.journal.retire(lease, "accepted-retained" if success else "retained")
         logger.info("OpenSandbox retained paused sandbox {} for lease {} (accepted={})", lease.sandbox_id, lease.label, success)
         return success
+
+    async def _reconcile_merge_cleanup(self) -> None:
+        pending = self.journal.merge_cleanup()
+        if pending is None:
+            return
+        identifier, label, stage = pending
+        try:
+            async with asyncio.timeout(25):
+                await self.lifecycle.require_auth()
+                state = await self.lifecycle.lease_state(identifier, self.settings.image, label, allow_absent=True)
+                if state is None:
+                    self.journal.checkpoint_merge_cleanup(stage, "deleted")
+                elif stage == "pending" and state == "Paused":
+                    if self.settings.closed_bridge_receipts is not None:
+                        await self._closed_bridge_address(Lease(label, 0, identifier), "Paused")
+                    self.journal.checkpoint_merge_cleanup("pending", "quarantined")
+                    await self.lifecycle.remove(identifier)
+                    self.journal.checkpoint_merge_cleanup("quarantined", "deleted")
+        except (BrokerError, httpx.HTTPError, OSError, TimeoutError):
+            logger.warning("Merged OpenSandbox sibling cleanup awaits reconciliation")
 
     async def sweep(self) -> None:
         while True:
@@ -344,6 +634,7 @@ class Broker:
                 lease = self.journal.active()
                 if lease:
                     await self._try_cleanup(lease, success=self.journal.retention_authorized(lease))
+                await self._reconcile_merge_cleanup()
             await asyncio.sleep(5)
 
     async def _try_cleanup(self, lease: Lease, *, success: bool = False) -> bool:
@@ -357,34 +648,117 @@ class Broker:
     async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO, handoff: Callable[[dict[str, object]], Awaitable[str]] | None = None) -> dict[str, object]:
         async with self.operation:
             settings = self.settings
+            progress = ExecutionProgress()
+            if settings.retain_codex_session:
+                if request.repair:
+                    # Read-only preflight. The single active lease reserves
+                    # setup and containment; only native resume spends it.
+                    progress.prior = self.journal.available_session(request.repair)
+                else:
+                    self.journal.reserve_session(request)
+            revision = request.repair.head if request.repair else settings.revision
             lease = self.journal.claim(request, settings.job_seconds)
             evidence = settings.state / f"{lease.label}.jsonl"
             outcome = "interrupted"
             create_entered = False
             complete = False
             ack = ""
-            identity = {"protocol": _PROTOCOL, "job_id": request.job_id, "execution_incarnation": request.incarnation, "source_commit": settings.revision, "image": settings.image}
-            progress = ExecutionProgress()
+            identity = {"protocol": _PROTOCOL, "job_id": request.job_id, "execution_incarnation": request.incarnation, "source_commit": revision, "image": settings.image}
             rejection: ProtectedHarnessChanged | None = None
+            generation = ""
             try:
                 async with asyncio.timeout(settings.job_seconds):
                     await self.lifecycle.require_auth()
-                    token = secrets.token_urlsafe(32)
-                    verifier = hashlib.sha256(token.encode()).hexdigest()
-                    create_entered = True
-                    identifier = await self.lifecycle.create(settings.image, lease.label, verifier, None)
-                    lease = self.journal.bind(lease, identifier)
-                    await self.lifecycle.wait_ready(identifier, settings.image, lease.label)
-                    command_endpoint = await self.lifecycle.endpoint(identifier, EXECD_PORT)
-                    allocated = await self.lifecycle.endpoint(identifier, EXEC_SERVER_PORT)
-                    if command_endpoint.split("/")[0] == allocated:
-                        raise BrokerError("OpenSandbox returned overlapping data-plane allocations")
-                    execd = Execd(self.client, command_endpoint, token)
-                    await execd.require_auth()
-                    await self._implement(execd, int(allocated.split(":")[1]), request, lease, spool, pack, progress)
+                    if request.repair is not None and progress.prior is not None:
+                        lease, token = self.journal.attach_repair(lease, request.repair, progress.prior)
+                        identifier = lease.sandbox_id
+                        create_entered = True
+                        if settings.closed_bridge_receipts is not None:
+                            await self._closed_bridge_address(lease, "Paused")
+                        await self.lifecycle.resume(identifier, settings.image, lease.lifecycle_label)
+                        self.journal.confirm_reactivation(lease)
+                        if settings.closed_bridge_receipts is not None:
+                            progress.stage = "repair-attachment"
+                            original, digest = await self._closed_bridge_attachment(lease, "Running")
+                            generation = secrets.token_hex(16)
+                            _append_evidence(
+                                settings.state / "closed-bridge-repair-request.jsonl",
+                                {
+                                    **original,
+                                    "original_digest": digest,
+                                    "repair_lease": lease.label,
+                                    "repair_generation": generation,
+                                },
+                            )
+                    else:
+                        token = secrets.token_urlsafe(32)
+                        verifier = hashlib.sha256(token.encode()).hexdigest()
+                        create_entered = True
+                        identifier = await self.lifecycle.create(settings.image, lease.label, verifier, None)
+                        lease = self.journal.bind(lease, identifier)
+                        if settings.retain_codex_session:
+                            self.journal.retain_execd_token(lease, token)
+                        await self.lifecycle.wait_ready(identifier, settings.image, lease.label)
+                        if settings.closed_bridge_receipts is not None:
+                            native = await self.lifecycle._json("GET", "/" + identifier, 200)
+                            created = native.get("createdAt")
+                            if (
+                                not isinstance(created, str)
+                                or not created
+                                or native.get("id") != identifier
+                                or object_response(native.get("metadata")).get("autocoder-lease") != lease.label
+                                or object_response(native.get("image")).get("uri") != settings.image
+                                or object_response(native.get("status")).get("state") != "Running"
+                            ):
+                                raise BrokerError("Closed-bridge lifecycle creation identity is unavailable")
+                            _append_evidence(
+                                settings.state / "closed-bridge-request.jsonl",
+                                {
+                                    "sandbox": identifier,
+                                    "label": lease.label,
+                                    "image": settings.image,
+                                    "created_at": created,
+                                    "network": settings.closed_bridge_network,
+                                    "subnet": settings.closed_bridge_subnet,
+                                },
+                            )
+                    if settings.closed_bridge_receipts is None:
+                        command_endpoint = await self.lifecycle.endpoint(identifier, EXECD_PORT)
+                        allocated = await self.lifecycle.endpoint(identifier, EXEC_SERVER_PORT)
+                        if command_endpoint.split("/")[0] == allocated:
+                            raise BrokerError("OpenSandbox returned overlapping data-plane allocations")
+                        execd = Execd(self.client, command_endpoint, token)
+                        await execd.require_auth()
+                        await self._implement(execd, int(allocated.split(":")[1]), request, lease, spool, pack, progress)
+                    else:
+                        while True:
+                            try:
+                                host = await self._closed_bridge_address(lease, "Running", fresh=request.repair is None, generation=generation)
+                                break
+                            except FileNotFoundError:
+                                await asyncio.sleep(0.25)
+
+                        async def authorize() -> str:
+                            return await self._closed_bridge_address(lease, "Running", generation=generation)
+
+                        async def guard(request: httpx.Request) -> None:
+                            if (request.url.scheme, request.url.host, request.url.port) != ("http", await authorize(), EXECD_PORT):
+                                raise BrokerError("Closed-bridge Execd request escaped its admitted route")
+
+                        async with httpx.AsyncClient(timeout=httpx.Timeout(12, read=20), trust_env=False, follow_redirects=False, event_hooks={"request": [guard]}) as data_client:
+                            execd = Execd(data_client, f"{host}:{EXECD_PORT}", token)
+                            await execd.require_auth()
+                            await self._implement(execd, EXEC_SERVER_PORT, request, lease, spool, pack, progress, executor_host=host, authorize_executor=authorize)
                 progress.stage = "handoff"
                 if handoff is None:
                     raise BrokerError("No authenticated artifact handoff")
+                if settings.retain_codex_session and progress.native is None:
+                    raise BrokerError("Native session did not supply completed history")
+                if progress.native is not None:
+                    if request.repair:
+                        self.journal.complete_repair(request.repair, progress.native, lease)
+                    else:
+                        self.journal.complete_session(request, lease, progress.native)
                 _append_evidence(evidence, {"type": "terminal", "outcome": "verified", "stage": progress.stage, "deleted": False})
                 ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True})
                 self.journal.authorize_retention(lease, ack)
@@ -424,20 +798,27 @@ class Broker:
                 return {**identity, "status": "completed", "cleanup_confirmed": cleaned, "ack": ack}
             return {**identity, "status": "failed", "cleanup_confirmed": False, "uid": None, "turn_completed": False}
 
-    async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease, spool: BinaryIO, pack: BinaryIO, progress: ExecutionProgress) -> None:
+    async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease, spool: BinaryIO, pack: BinaryIO, progress: ExecutionProgress, *, executor_host: str | None = None, authorize_executor: Callable[[], Awaitable[str]] | None = None) -> None:
         progress.stage = "prepare"
         root = f"/tmp/ac-{lease.label}"
         cwd = root + "/checkout"
-        revision = self.settings.revision
+        revision = request.repair.head if request.repair else self.settings.revision
         disposable = json.dumps(sorted(DISPOSABLE_DIRECTORY_NAMES))
         clean = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin"]
         non_root = [*clean, "/usr/bin/setpriv", "--no-new-privs"]
         python = ["/usr/bin/python3", "-I", "-S", "-c", self.payload]
         fixed = [*non_root, *python]
+        if self.settings.retain_codex_session:
+            marker_mode = "verify-instance" if lease.lifecycle_label else "seal-instance"
+            await execd.command([*clean, *python, marker_mode, root, revision, lease.lifecycle_label or lease.label], uid=0)
         await execd.command([*fixed, "init", root, revision, ""])
         await execd.upload_source(root + "/source.pack", pack)
         before = await _snapshot_records(execd, [*fixed, "prepare", root, revision, disposable], uid=JOB_UID)
         settings = self.settings
+        if request.repair:
+            settings = replace(settings, test_case=settings.repair_test_case, test_protect=(*settings.test_protect, settings.test_case))
+        elif settings.retain_codex_session:
+            settings = replace(settings, test_protect=(*settings.test_protect, settings.repair_test_case))
         test_logs = settings.disposable_test_logs
         _check_test_log_source(test_logs, before)
         if test_logs:
@@ -529,13 +910,19 @@ class Broker:
         except (httpx.HTTPError, BrokerError) as exc:
             raise BrokerError("Execd did not acknowledge the authenticated executor launch") from exc
         try:
-            await require_executor_auth(self.client, port)
+            if executor_host is None:
+                await require_executor_auth(self.client, port)
+            else:
+                if authorize_executor is None or await authorize_executor() != executor_host:
+                    raise BrokerError("Closed-bridge executor admission changed")
+                await require_executor_auth(self.client, port, host=executor_host)
         except BrokerError as exc:
             diagnosis = await execd.background_diagnosis(command_id)
             raise BrokerError(f"{exc}. {diagnosis}") from None
         logger.info("OpenSandbox lease {} verified fixture revision {} as UID {}", lease.label, revision, JOB_UID)
         progress.stage = "model"
-        async with executor_relay(port) as endpoint:
+        relay = executor_relay(port) if executor_host is None else executor_relay(port, host=executor_host, authorize=authorize_executor)
+        async with relay as endpoint:
             with TemporaryDirectory(dir=self.settings.state) as trusted:
                 output_failure: OSError | None = None
 
@@ -550,7 +937,40 @@ class Broker:
                             output_failure = exc
                             raise
 
-                await run_codex(self.settings.codex, self.settings.codex_home, trusted, self.settings.model, cwd, endpoint, bearer, _test_profile_prompt(request.prompt, settings, harness), public_output)
+                prompt = _test_profile_prompt(request.prompt, settings, harness)
+                if settings.retain_codex_session:
+                    if not settings.test_script:
+                        prompt += "\n\n" + render_prompt(
+                            "opensandbox.session_acceptance",
+                            include_header=False,
+                            command=shlex.join(["bash", "scripts/test.sh", settings.test_case]),
+                            protected_paths="\n".join(f"- `{path}`" for path in sorted(harness)),
+                        )
+                    native = Evidence(lease.sandbox_id)
+
+                    def enter_resume() -> None:
+                        if request.repair is None or self.journal.active() != lease:
+                            raise BrokerError("Continuation lost its active sandbox lease")
+                        self.journal.consume_session(request.repair)
+
+                    await run_codex(
+                        settings.codex,
+                        settings.codex_home,
+                        trusted,
+                        settings.model,
+                        cwd,
+                        endpoint,
+                        bearer,
+                        prompt,
+                        public_output,
+                        turn_factory=lambda reader, writer, output, partial: PersistentTurn(reader, writer, settings.codex_home, lambda _entry: None, native, progress.prior, output, partial, before_resume=enter_resume),
+                    )
+                    if not native.thread or not native.turn:
+                        raise BrokerError("Native session did not confirm a completed turn")
+                    progress.native = native
+                else:
+                    runner = self.turn_runner or run_codex
+                    await runner(settings.codex, settings.codex_home, trusted, settings.model, cwd, endpoint, bearer, prompt, public_output)
                 if output_failure is not None:
                     raise output_failure
         # Collection first removes every job UID writer. The fixed payload drops
@@ -588,7 +1008,29 @@ class Broker:
                 (length,) = struct.unpack("!I", await reader.readexactly(4))
                 if not 0 < length <= _REQUEST_LIMIT:
                     return
-                request = FixtureRequest.parse(object_response(json.loads((await reader.readexactly(length)).decode("utf-8"))), self.settings)
+                header = object_response(json.loads((await reader.readexactly(length)).decode("utf-8"), object_pairs_hook=_unique_object))
+                control_kind = next((name for name in ("bind_session", "repair_publication", "merge_cleanup") if set(header) == {"protocol", name}), None)
+                if control_kind is not None and type(header["protocol"]) is int and header["protocol"] == _PROTOCOL and self.settings.retain_codex_session:
+                    async with self.operation:
+                        if control_kind == "bind_session":
+                            publication = SessionPublication.parse(header[control_kind])
+                            if (publication.repository, publication.issue, publication.source) != (self.settings.repository, self.settings.issue, self.settings.revision):
+                                raise BrokerError("Publication is outside the broker scope")
+                            self.journal.bind_session(publication)
+                        elif control_kind == "merge_cleanup":
+                            proof = object_response(header[control_kind])
+                            if set(proof) != {"repository", "pr", "publication_attempt", "head", "merge"} or proof["repository"] != self.settings.repository or type(proof["pr"]) is not int:
+                                raise BrokerError("Invalid merge cleanup scope")
+                            if any(not isinstance(proof[key], str) or not re.fullmatch(pattern, str(proof[key])) for key, pattern in (("publication_attempt", r"[0-9a-f]{64}"), ("head", r"[0-9a-f]{40}"), ("merge", r"[0-9a-f]{40}"))):
+                                raise BrokerError("Invalid merge cleanup identity")
+                            self.journal.authorize_merge_cleanup(proof)
+                        else:
+                            self.journal.record_repair_publication(RepairPublication.parse(header[control_kind]))
+                    payload = json.dumps(header, separators=(",", ":")).encode()
+                    writer.write(struct.pack("!I", len(payload)) + payload)
+                    await writer.drain()
+                    return
+                request = FixtureRequest.parse(header, self.settings)
             with TemporaryFile(dir=self.settings.state) as spool, TemporaryFile(dir=self.settings.state) as pack:
                 async with asyncio.timeout(self.settings.job_seconds):
                     remaining = request.source_size
@@ -645,7 +1087,7 @@ class Broker:
                         if not task.done():
                             task.cancel()
                     await asyncio.gather(operation, disconnected, return_exceptions=True)
-        except (OSError, ValueError, BrokerError, TimeoutError, RecursionError, asyncio.IncompleteReadError) as exc:
+        except (OSError, ValueError, BrokerError, TimeoutError, RecursionError, asyncio.IncompleteReadError, sqlite3.Error) as exc:
             logger.warning("OpenSandbox broker connection refused ({})", type(exc).__name__)
         finally:
             if admitted:
@@ -742,6 +1184,11 @@ def _settings() -> Settings:
     parser.add_argument("--image-test-setup", action="store_true")
     parser.add_argument("--server-test-files-only", action="store_true")
     parser.add_argument("--require-failing-baseline", action="store_true", help="Require exit 1 before editing for a deterministic canary.")
+    parser.add_argument("--retain-codex-session", action="store_true", help="Enable private durable Codex state for this dedicated development fixture.")
+    parser.add_argument("--closed-bridge-receipts", type=Path)
+    parser.add_argument("--closed-bridge-network", default="")
+    parser.add_argument("--closed-bridge-subnet", default="")
+    parser.add_argument("--repair-test-case", default="", help="Independent pinned acceptance case for the CI continuation.")
     parser.add_argument("--port-min", type=int, default=40000)
     parser.add_argument("--port-max", type=int, default=60000)
     parser.add_argument("--advertised-endpoint-host", default="localhost", help="Expected discovery host (localhost or exact IPv4 address). The broker connects only to 127.0.0.1.")
@@ -763,8 +1210,17 @@ def _settings() -> Settings:
         parser.error("Use a digest-pinned image and exact fixture commit")
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", settings.repository) or settings.issue < 1 or not re.fullmatch(r"[a-zA-Z0-9_.-]+", settings.model):
         parser.error("Invalid fixture repository, Issue or model")
+    if settings.closed_bridge_receipts is not None or settings.closed_bridge_network or settings.closed_bridge_subnet:
+        if not (settings.closed_bridge_receipts is not None and settings.closed_bridge_receipts.is_absolute() and re.fullmatch(r"[0-9a-f]{64}", settings.closed_bridge_network) and settings.closed_bridge_subnet and settings.retain_codex_session):
+            parser.error("Closed bridge requires an operator receipt directory, exact network, subnet and retention")
     try:
         _validate_test_profile(settings)
+        if settings.retain_codex_session:
+            if settings.repair_test_case == settings.test_case:
+                raise ValueError("Use distinct implementation and repair acceptance cases")
+            _validate_test_profile(replace(settings, test_case=settings.repair_test_case))
+        elif settings.repair_test_case:
+            raise ValueError("Repair acceptance requires a durable session")
     except ValueError as exc:
         parser.error(str(exc))
     return settings
@@ -807,7 +1263,12 @@ def main() -> None:
                 logger.info("OpenSandbox controller reports {}", version)
                 require_codex_options(diagnostic("app-server", "--help"), "--listen")
                 settings = replace(settings, controller_version=version)
-            scope = json.dumps([settings.api, settings.image, settings.repository, settings.issue, settings.revision, settings.worker_uid])
+            identity = [settings.api, settings.image, settings.repository, settings.issue, settings.revision, settings.worker_uid]
+            if settings.retain_codex_session:
+                identity.extend(["durable-session", str(settings.codex_home), settings.model, settings.test_case, settings.repair_test_case])
+            if settings.closed_bridge_receipts is not None:
+                identity.extend(["closed-bridge", str(settings.closed_bridge_receipts), settings.closed_bridge_network, settings.closed_bridge_subnet])
+            scope = json.dumps(identity)
             asyncio.run(_serve(settings, key, LeaseJournal(settings.state / "leases.sqlite", scope)))
     except (BrokerError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         raise SystemExit(str(exc) if isinstance(exc, BrokerError) else f"OpenSandbox broker startup or service failed ({type(exc).__name__})") from None

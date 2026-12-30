@@ -6592,3 +6592,51 @@ production dispatch, runner, and mounted Issue detail with a synthetic socket
 peer. Broker readiness failures reach the existing failed execution stage.
 The live verification procedure is in the
 [development OpenSandbox feature](client-features/opensandbox-issue-implementation.md).
+
+### OpenSandbox exact development CI continuation (#3502)
+
+The ordinary CI repair admission emits `pr.repair-delegation` with the existing
+`local-pr-repair-admission` effect and backend `codex-opensandbox`. The admitted
+runner records the existing `llm.local-execution` stage in continuation mode.
+Its completion reports a verified execution handoff. The independent repair
+publisher remains responsible for the commit, exact-head push and new-head wake.
+The Issue finalizer records the private binding as an `opensandbox_session`
+effect. An unavailable binding leaves publication settlement pending. Native
+thread and turn identifiers stay in the private broker journal and do not
+enter dashboard events. The existing generic renderer can display the backend,
+invocation mode and outcome without schema changes.
+
+`tests/test_opensandbox_session_publication.py` drives the production Issue
+finalizer, CI job admission, CI runner and PR repair finalizer with real
+disposable Git repositories and synthetic GitHub and broker boundaries. It
+checks stale publication, moved head, ambiguous execution and exact repair
+publication. See the
+[operator trial](client-features/opensandbox-issue-implementation.md#integrated-development-ci-continuation)
+for independent live verification.
+
+For the selected development PR, the ordinary scoped review correction also
+uses `codex-opensandbox` and emits `llm.local-execution` in continuation mode.
+The existing review publication and independent validation own subsequent
+review outcomes. CI and review share the same private broker continuation
+claim. `tests/test_opensandbox_session_publication.py` covers the review
+executor's refusal of a missing publication and disabled selector.
+
+The broker journals accepted retention after the final acknowledgment
+and authenticated pause. An uncertain reactivation leaves the lease active.
+The existing execution stage reports a failed handoff if the broker refuses
+a continuation. A missing repair receipt leaves CI publication pending or
+review publication unconfirmed. Canonical delivery stays final if the
+separate cleanup handoff fails. The controller logs pending reconciliation
+and the broker keeps the cleanup intent and quarantine state in its private
+journal. These records, private bridge attestations and executor capabilities
+are outside dashboard events. No event schema changes.
+
+A retained owner blocks conflict fallback through the existing deferred
+repair result, including after selector drift. A failed authority check
+after source export uses the existing execution failure path. The worker
+checkpoint alone does not prove that the broker received a repair. The
+publication regressions below verify that distinction for CI and review.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py tests/test_opensandbox_session_publication.py tests/test_opensandbox_broker.py tests/test_specification_product_merge.py::test_retained_delivery_requires_exact_current_native_merge_after_restart
+```

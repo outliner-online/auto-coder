@@ -47,7 +47,7 @@ client connection. The worker does not retry ambiguous delivery.
   No ancestor commits, remote URL, workspace path, Git configuration,
   untracked files, or ambient credentials are transferred.
 - The broker verifies the image against its own allowlist and resolves the
-  authenticated OpenSandbox lifecycle call to that digest. It creates a fresh,
+  authenticated OpenSandbox lifecycle call to that digest. For implementation it creates a fresh,
   unprivileged sibling with a non-root UID, a clean job-private `/tmp`, no host
   mounts, no Docker socket, and no reusable control or model credentials.
   It transfers the pack over the authenticated job data channel. Inside the
@@ -96,8 +96,8 @@ client connection. The worker does not retry ambiguous delivery.
   accepted handoff. Essential evidence is already durable at that point.
   The broker records `accepted-retained` only after confirming pause.
   Failed and unconfirmed handoffs stay `retained` for investigation after
-  pause. This development route cannot resume, reuse or delete a sibling.
-  Accepted siblings await separate cleanup after verified merge.
+  pause. Only the bound first repair can resume the accepted sibling.
+  [Verified merge](opensandbox-retained-merge-evidence.md) governs deletion.
 - The result enters the existing filesystem-derived manifest, source,
   incarnation, ownership and publication checks. Raw job diagnostics and prose
   do not enter publication. A generic controller summary accompanies the
@@ -119,6 +119,114 @@ socket instead. OpenSandbox/Execd and any deployed HTTP proxy can impose
 multipart request limits and timeouts. The ordinary publication path still
 uses the existing Git remote's push and per-file policies. This change does
 not alter those service limits.
+
+## Same-thread repair investigation for Issue #3502
+
+Outliner #6297 started an ephemeral Codex thread. The successful sibling was
+deleted after handoff. That execution cannot supply a resumable thread for a
+repair trial. Protocol v5 carries no thread or turn identity in its receipt.
+
+The historical standalone cold-resume probe showed that Codex could
+restore a persisted rollout with a different executor. That unpublished
+probe used two disposable siblings. It supplies no evidence of retained
+sibling continuity. The integrated development route below requires one
+physical sibling with two separate execution leases.
+
+On the selected route the worker adds `durable_session: true` to the
+implementation request and later includes the exact initial publication
+in the repair request. The broker starts a persistent thread and keeps
+the rollout in its private Codex home. Before sending a correction it
+verifies the remote workspace, resumes the original thread, checks its
+exact completed history, sets the new executor with
+`thread/settings/update`, and reads back the singleton binding. After the
+turn it checks the same binding, thread and complete two-turn history.
+A missing rollout, conflicting identity or ambiguous response fails the
+request. The worker has no fallback provider.
+
+### Integrated development CI continuation
+
+The integrated trial covers one ordinary CI continuation on the exact initial
+published head. The broker reserves one native session before launching the
+first model and permits one continuation for that binding within 24 hours.
+A consumed claim remains consumed on failure, timeout or an unknown response.
+A moved head, an expired binding, a conflicting publication, or a second
+repair request cannot start another model. Unscoped review and merge-conflict repair
+defer while the exact PR selector is active.
+
+1. Root prepares a **separate synthetic development repository and adopted
+   test Issue** with an ordinary CI check and two tracked acceptance cases.
+   The initial implementation must satisfy its pinned case. The CI check
+   must expose a deterministic, repairable gap in the synthetic fixture.
+   The second pinned case checks that correction independently. Keep both
+   cases and the runner immutable across both turns. If requiring a failing
+   baseline, arrange for each case to exit 1 on its own source revision.
+   Check duplicate Issue/attempt/branch/PR ownership before dispatch.
+2. Provision a fresh dedicated broker service, private state and private
+   authenticated Codex home following the operator runbook. Pin the broker's
+   Issue, image digest and initial source SHA. Add
+   `--retain-codex-session --test-case "$ISSUE_TEST_CASE" --repair-test-case "$CI_TEST_CASE"`
+   to the broker invocation. Keep `--retain-failed-sandboxes`.
+   If selecting shorter jobs, set `AUTO_CODER_OPENSANDBOX_JOB_SECONDS` to
+   the same value as the broker's `--job-seconds`.
+3. On the isolated worker set the normal OpenSandbox socket, UID, image and
+   exact Issue selectors. Also set
+   `AUTO_CODER_OPENSANDBOX_SESSION_ISSUE="$FIXTURE_REPOSITORY#$FIXTURE_ISSUE"`.
+   Leave `AUTO_CODER_CHANNEL` unset and disable auto-merge. Start only the
+   exact Issue through the usual development Issue entry point with ordinary
+   publication enabled. Use a separate trusted publisher that can access
+   the broker socket. Keep GitHub credentials on that publisher.
+
+   ```sh
+   auto-coder process-issues --repo "$FIXTURE_REPOSITORY" \
+     --only "https://github.com/$FIXTURE_REPOSITORY/issues/$FIXTURE_ISSUE" \
+     --no-auto-merge --disable-webhook
+   ```
+4. Wait for the ordinary Issue finalizer to settle with `pr:<number>`.
+   Compare the actual GitHub repository, PR number, head ref and head SHA
+   with the completed `pr`, `association`, `commit`, `push` and
+   `opensandbox_session` effects for the exact Issue job incarnation.
+   Check the broker's private journal for accepted retention and verify
+   the original sandbox ID and paused state independently.
+   A pending association or binding supplies no repair authority.
+5. After the ordinary CI observation reports the fixture failure on that
+   exact head, set
+   `AUTO_CODER_OPENSANDBOX_SESSION_PR="$FIXTURE_REPOSITORY#$FIXTURE_PR"`
+   on the same development worker. Keep both session selectors active and
+   run the exact PR through normal CI processing with automatic CI repair
+   enabled. The normal CI job verifies the current PR and CI failure,
+   fetches the exact head into its private workspace, and hands the pack
+   to the broker. The existing repair finalizer publishes the accepted
+   delta. Avoid force and manual ledger edits.
+
+   ```sh
+   auto-coder process-issues --repo "$FIXTURE_REPOSITORY" \
+     --only "https://github.com/$FIXTURE_REPOSITORY/pull/$FIXTURE_PR" \
+     --review-without-merge --no-auto-merge --disable-webhook
+   ```
+6. Verify the same GitHub PR has a new head whose parent is the initial
+   published head and whose tree contains the exact repair. Check the
+   normal repair artifact, commit, push and wake records. On the broker
+   verify the private `codex_session` row contains one thread, distinct
+   completed turn IDs, identical sandbox IDs, a consumed repair and a
+   matching publication receipt. Check the accepted repair lease and
+   authenticated pause. Leave the sibling in place until verified merge.
+   Public agent messages remain in the
+   redacted per-lease archive. The worker receives no thread ID, rollout
+   path, transcript or credentials from broker session storage.
+
+Run the offline publication regression from the normal test wrapper:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_opensandbox_session_publication.py
+```
+
+The offline regression uses disposable Git repositories and synthetic
+broker/GitHub boundaries through the Issue finalizer, CI admission and runner,
+and repair finalizer. Live verification requires separate operator
+evidence. The operator reported an initial Outliner #6324 publication and
+a first correction at `8ec07013` on the original thread and physical sibling.
+The product test still failed. That observation establishes neither product
+acceptance nor merge cleanup. Outliner #6297 remains unrecoverable.
 
 ## Verification
 
@@ -170,3 +278,68 @@ required for every live step below.
    completed result, no worker-local model call, and no publication. For a
    started sibling confirm pause, diagnostic retention and availability of
    any public output. Exercise lease expiry and a rejected handoff separately.
+
+### Ordinary review correction on the selected PR
+
+The selected development PR can also enter the ordinary local review
+correction lane. Admission requires the exact local publication role, the
+current adopted specification and scoped canonical findings tied to native
+unresolved discussions. The normal review runner rechecks the PR head and
+discussion digests after checkout and again at provider entry. It passes the
+retained correction prompt to the broker and imports the verified delta into
+its existing detached worktree. The normal review publisher owns the commit,
+push and independent validation. A native turn completion alone cannot close
+a discussion or approve a PR.
+
+After exporting the source pack, the worker rechecks the publication,
+adopted specification, open PR, head, base and selected route before sending
+a repair. CI requires the same failing checks and attempts under a fresh
+read. Review requires the same canonical blockers and unresolved discussion
+content. A failed check leaves the broker continuation unspent.
+
+Removing or changing the PR selector cannot transfer an OpenSandbox Issue
+publication to a merge-conflict editor. Both local and Cloud admission and
+queued local execution check durable ownership. A local publication role
+whose job evidence is missing also blocks fallback pending reconciliation.
+Ownership evidence alone never authorizes resumption.
+
+CI and review share the broker's atomic continuation claim. This version
+supports either lane on the exact initial published head within the session
+window. A further turn requires a durable successor proof linking the
+ordinary repair publication and subsequent exact GitHub head to the prior
+native turn. Until that proof is implemented, a moved head stays deferred.
+
+The first ordinary OpenSandbox review derives a fresh scope from still-open
+canonical blockers and a fresh native discussion read. It binds the exact
+publication role, adopted contract, base and head, and each selected comment
+and blocker revision. The runner recomputes that scope before broker entry.
+A previous settled review is unnecessary. A missing discussion, changed
+head, or stale canonical proof defers the correction.
+
+The broker's single active durable lease reserves the continuation during
+setup. It consumes the continuation immediately before writing
+`thread/resume`, after native executor workspace verification. A definite
+failure before that checkpoint leaves the session eligible for a separately
+admitted repair after containment is reconciled. An active unresolved lease
+blocks admission. After the checkpoint even a lost resume response remains
+consumed. The broker never replays the same job and incarnation. The worker
+currently treats a failed handoff generically; this change does not authorize
+automatic worker retry or replay of an existing repair job.
+
+## Retained sibling identity
+
+An initial Issue publication can bind the accepted retained sibling's native
+session. On an eligible ordinary review or CI repair, the broker claims a new
+exclusive lease for that same lifecycle identity. It verifies paused and
+running readbacks, authenticates Execd with the capability kept only in the
+private broker journal, and checks the root-owned instance marker before
+stopping prior workload writers. It prepares the verified PR head in a fresh
+checkout subdirectory of the original sibling and registers a fresh remote
+executor bearer. Native history verification still precedes the repair turn.
+An uncertain lifecycle resume blocks admission until reconciled. This path
+requires the dedicated Docker backend with in-place unpause semantics.
+Older sibling records without the private capability or instance marker
+cannot continue. There is no replacement fallback and no cross-job return.
+Keep both exact session selectors and the Issue selector configured on
+the development worker for [merge reconciliation](opensandbox-retained-merge-evidence.md).
+Unpublished work and diagnostic siblings remain paused for investigation.

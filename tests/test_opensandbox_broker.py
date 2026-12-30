@@ -101,6 +101,33 @@ def test_journal_reopens_without_allowing_replay_or_changed_authority(tmp_path, 
     assert restored.claim(next_job, 120).sandbox_id == ""
 
 
+def test_native_session_frames_require_broker_opt_in_and_exact_source(settings, frame):
+    durable = replace(settings, retain_codex_session=True, repair_test_case="tests/repair.py")
+    initial = {**frame, "durable_session": True}
+    assert FixtureRequest.parse(initial, durable).repair is None
+    with pytest.raises(BrokerError, match="Unsupported"):
+        FixtureRequest.parse(initial, settings)
+    with pytest.raises(BrokerError, match="Unsupported"):
+        FixtureRequest.parse(frame, durable)
+    head = "e" * 40
+    publication = dict(
+        repository=settings.repository,
+        issue=settings.issue,
+        job=frame["job_id"],
+        incarnation=frame["execution_incarnation"],
+        source=settings.revision,
+        pr=72,
+        ref=frame["work_branch"],
+        head=head,
+    )
+    repair = {**initial, "job_id": "d" * 64, "source_commit": head, "repair": publication}
+    assert FixtureRequest.parse(repair, durable).repair.head == head
+    with pytest.raises(BrokerError, match="permitted fixture publication"):
+        FixtureRequest.parse({**repair, "repair": {**publication, "repository": "synthetic/foreign"}}, durable)
+    with pytest.raises(BrokerError, match="permitted fixture"):
+        FixtureRequest.parse({**repair, "source_commit": "f" * 40}, durable)
+
+
 @pytest.mark.parametrize("address", ["public.example:42080", "localhost:42080/proxy/8080", "127.0.0.1:4900", "127.0.0.1:42080?route=public", "172.27.0.1:43264"])
 def test_endpoint_must_be_a_plain_allocated_local_port(address):
     def answer(request):
@@ -638,8 +665,16 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("status,error", [("completed", None), ("failed", None), ("completed", {"message": "turn failed"})])
-def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status, error):
+@pytest.mark.parametrize(
+    "workspace,status,error",
+    [
+        ("file:///tmp/fixture", "completed", None),
+        ("file:///tmp/fixture", "failed", None),
+        ("file:///tmp/fixture", "completed", {"message": "turn failed"}),
+        ("file:///tmp/previous-sibling", "completed", None),
+    ],
+)
+def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(workspace, status, error):
     class Writer:
         def __init__(self):
             self.messages = []
@@ -655,7 +690,7 @@ def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status
         response = [
             {"id": 1, "result": {}},
             {"id": 2, "result": {}},
-            {"id": 3, "result": {"cwd": "file:///tmp/fixture"}},
+            {"id": 3, "result": {"cwd": workspace}},
             {"id": 4, "result": {"thread": {"id": "thread-1"}, "cwd": "/tmp/fixture", "model": "fixture-model", "approvalPolicy": "never"}},
             {"method": "item/completed", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "agentMessage", "text": "Ordinary model prose."}}},
             {"id": 5, "result": {"turn": {"id": "turn-1"}}},
@@ -666,6 +701,11 @@ def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status
         stream.feed_eof()
         writer = Writer()
         turn = CodexTurn(stream, writer)
+        if workspace != "file:///tmp/fixture":
+            with pytest.raises(BrokerError, match="remote executor did not confirm the job workspace"):
+                await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt")
+            assert [message["method"] for message in writer.messages] == ["initialize", "initialized", "environment/add", "environment/info"]
+            return
         if status == "completed" and error is None:
             assert await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt") is None
         else:
@@ -673,6 +713,8 @@ def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(status
                 await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt")
         assert [message["method"] for message in writer.messages] == ["initialize", "initialized", "environment/add", "environment/info", "thread/start", "turn/start"]
         assert writer.messages[2]["params"]["authBearerToken"] == "job-bearer"
+        assert writer.messages[4]["params"]["ephemeral"] is True
+        assert writer.messages[5]["params"]["threadId"] == "thread-1"
         for message in writer.messages[-2:]:
             assert message["params"]["environments"] == [{"environmentId": "fixture", "cwd": "/tmp/fixture"}]
 
@@ -1138,7 +1180,8 @@ def test_codex_cleanup_and_partial_write_do_not_mask_original_failure(tmp_path, 
     async def communicate():
         raise OSError("close failed")
 
-    async def launch(*_args, **_kwargs):
+    async def launch(*_args, **kwargs):
+        assert kwargs["env"] == {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "CODEX_HOME": str(tmp_path), "CODEX_EXEC_SERVER_URL": "none"}
         return SimpleNamespace(stdin=object(), stdout=object(), pid=42, communicate=communicate)
 
     async def implement(turn, *_args):
@@ -1321,3 +1364,729 @@ def test_broker_startup_requires_usable_official_package_layout(tmp_path, monkey
             assert served == []
     finally:
         os.umask(previous)
+
+
+def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, settings, frame):
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    async def run():
+        durable = replace(settings, retain_codex_session=True)
+        ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture")
+        initial = FixtureRequest.parse(frame, settings)
+        ledger.reserve_session(initial)
+        first = ledger.bind(ledger.claim(initial, 120), "original")
+        ledger.complete_session(initial, first, Evidence("original", "thread-1", "turn-1"))
+        ledger.retain_execd_token(first, "fixture-capability")
+        ledger.authorize_retention(first, "ack")
+        ledger.retire(first, "accepted-retained")
+        publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
+        ledger.bind_session(publication)
+
+        class Lifecycle:
+            calls = 0
+
+            async def require_auth(self):
+                self.calls += 1
+                raise BrokerError("definite lifecycle rejection")
+
+        lifecycle = Lifecycle()
+        broker = Broker(durable, None, lifecycle, ledger)
+        pending = ledger.claim(replace(initial, job_id="9" * 64), 120)
+        with pytest.raises(BrokerError, match="cleanup is pending"):
+            await broker._run(replace(initial, job_id="8" * 64, repair=publication), BytesIO(), BytesIO())
+        assert lifecycle.calls == 0
+        ledger.retire(pending)
+        for job_id in ("d" * 64, "e" * 64):
+            repair = replace(initial, job_id=job_id, repair=publication)
+            assert (await broker._run(repair, BytesIO(), BytesIO()))["status"] == "failed"
+            assert ledger.active() is None
+        assert lifecycle.calls == 2
+        # A distinct, admitted execution can enter exactly once. An uncertain
+        # resume transport failure after this checkpoint cannot reopen it.
+        from auto_coder.opensandbox_native_session import PersistentTurn
+
+        prior = ledger.available_session(publication)
+        lease, _ = ledger.attach_repair(ledger.claim(replace(initial, job_id="7" * 64), 120), publication, prior)
+        ledger.confirm_reactivation(lease)
+
+        class FailingResume(PersistentTurn):
+            async def attach_executor(self, cwd, endpoint, bearer):
+                return [{"environmentId": "fixture", "cwd": cwd}]
+
+            async def call(self, method, params):
+                assert method == "thread/resume" and params["threadId"] == "thread-1"
+                with pytest.raises(BrokerError, match="consumed"):
+                    ledger.available_session(publication)
+                raise OSError("resume send outcome unknown")
+
+        turn = FailingResume(None, None, tmp_path, lambda _: None, Evidence("original"), prior, before_resume=lambda: ledger.consume_session(publication))
+        with pytest.raises(OSError, match="outcome unknown"):
+            await turn.implement("fixture-model", "/fixture", "endpoint", "bearer", "repair")
+        ledger.retire_contained_repair(lease)
+        with pytest.raises(BrokerError, match="consumed"):
+            await broker._run(replace(initial, job_id="6" * 64, repair=publication), BytesIO(), BytesIO())
+        assert lifecycle.calls == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["accepted", "missing-capability", "uncertain-resume", "pre-native-retry", "pre-native-restart", "pre-native-merge", "spent", "pause-failed"])
+def test_retained_session_reattaches_without_allocating(tmp_path, settings, frame, monkeypatch, case):
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    async def run():
+        durable = replace(settings, retain_codex_session=True)
+        ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture")
+        initial = FixtureRequest.parse(frame, settings)
+        ledger.reserve_session(initial)
+        first = ledger.bind(ledger.claim(initial, 120), "original")
+        if case != "missing-capability":
+            ledger.retain_execd_token(first, "private-fixture-token")
+        ledger.complete_session(initial, first, Evidence("original", "thread-1", "turn-1"))
+        ledger.authorize_retention(first, "ack")
+        ledger.retire(first, "accepted-retained")
+        publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
+        ledger.bind_session(publication)
+        resume_calls = []
+        pause_calls = []
+
+        class Lifecycle:
+            async def require_auth(self):
+                pass
+
+            async def resume(self, identifier, image, label):
+                resume_calls.append((identifier, image, label))
+                if case == "uncertain-resume":
+                    raise TimeoutError
+
+            async def endpoint(self, identifier, port):
+                assert identifier == "original"
+                return "127.0.0.1:43111/proxy/44772" if port == 44772 else "127.0.0.1:43112"
+
+            async def pause(self, identifier, image, label):
+                assert (identifier, image, label) == ("original", settings.image, first.label)
+                pause_calls.append(identifier)
+                if case == "pause-failed" or (case == "pre-native-restart" and len(pause_calls) == 1):
+                    raise BrokerError("Pause unconfirmed")
+
+        async def authenticated(execd):
+            if case in {"pre-native-retry", "pre-native-restart", "pre-native-merge", "pause-failed"} and len(resume_calls) == 1:
+                raise BrokerError("Executor authentication refused")
+
+        async def implement(_execd, port, request, lease, spool, pack, progress):
+            assert (lease.sandbox_id, lease.lifecycle_label, port) == ("original", first.label, 43112)
+            assert progress.prior == Evidence("original", "thread-1", "turn-1")
+            assert request.repair.head == "f" * 40
+            ledger.consume_session(request.repair)
+            if case == "spent":
+                raise TimeoutError
+            progress.native = Evidence("original", "thread-1", "turn-2")
+
+        async def acknowledge(result):
+            assert result["source_commit"] == "f" * 40
+            return "repair-ack"
+
+        broker = Broker(durable, None, Lifecycle(), ledger)
+        monkeypatch.setattr(Execd, "require_auth", authenticated)
+        monkeypatch.setattr(broker, "_implement", implement)
+        result = await broker._run(replace(initial, job_id="d" * 64, repair=publication), BytesIO(), BytesIO(), acknowledge)
+        if case == "pre-native-restart":
+            reopened = LeaseJournal(ledger.path, "fixture")
+            pending = reopened.active()
+            assert pending is not None
+            broker.journal = reopened
+            await broker._try_cleanup(pending)
+            assert reopened.active() is None
+            with pytest.raises(BrokerError, match="no longer owns"):
+                reopened.retire_contained_repair(pending)
+        if case in {"pre-native-retry", "pre-native-restart", "pre-native-merge"}:
+            assert result["status"] == "failed" and ledger.active() is None
+            reopened = LeaseJournal(ledger.path, "fixture")
+            if case == "pre-native-merge":
+                reopened.authorize_merge_cleanup(dict(repository=settings.repository, pr=72, publication_attempt=initial.job_id, head=publication.head, merge="e" * 40))
+                assert reopened.merge_cleanup() == ("original", first.label, "pending")
+                return
+            broker.journal = reopened
+            with pytest.raises(BrokerError, match="cleanup is pending"):
+                await broker._run(replace(initial, job_id="d" * 64, repair=publication), BytesIO(), BytesIO(), acknowledge)
+            result = await broker._run(replace(initial, job_id="e" * 64, repair=publication), BytesIO(), BytesIO(), acknowledge)
+            assert result["status"] == "completed"
+            assert resume_calls == [("original", settings.image, first.label)] * 2
+        elif case == "spent":
+            assert result["status"] == "failed"
+            with pytest.raises(BrokerError, match="consumed"):
+                ledger.available_session(publication)
+        elif case == "pause-failed":
+            assert result["status"] == "failed" and ledger.active() is not None
+        elif case == "missing-capability":
+            assert not resume_calls and ledger.active() is None and result["status"] == "failed"
+        elif case == "uncertain-resume":
+            active = ledger.active()
+            assert resume_calls == [("original", settings.image, first.label)]
+            assert active and ledger.reactivation_uncertain(active) and result["status"] == "failed"
+        else:
+            assert result["status"] == "completed" and result["cleanup_confirmed"] is True
+            assert ledger.active() is None and resume_calls == [("original", settings.image, first.label)]
+            with pytest.raises(BrokerError, match="consumed"):
+                ledger.available_session(publication)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_resume_verifies_same_lifecycle_identity(foreign):
+    async def run():
+        calls = []
+
+        def wire(request):
+            calls.append((request.method, request.url.path))
+            if request.method == "POST":
+                return httpx.Response(202)
+            resumed = len(calls) == 3
+            return httpx.Response(
+                200,
+                json={
+                    "id": "other" if resumed and foreign else "original",
+                    "image": {"uri": IMAGE},
+                    "metadata": {"autocoder-lease": "initial"},
+                    "status": {"state": "Running" if resumed else "Paused"},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire)) as client:
+            api = SandboxAPI(client, ORIGIN, "key", 40000, 60000)
+            if foreign:
+                with pytest.raises(BrokerError, match="contradicts"):
+                    await api.resume("original", IMAGE, "initial")
+            else:
+                await api.resume("original", IMAGE, "initial")
+        assert [method for method, _ in calls] == ["GET", "POST", "GET"]
+        assert calls[1][1].endswith("/original/resume")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["deleted", "unknown", "running", "wrong-image", "auth-outage", "read-outage"])
+def test_merge_cleanup_is_exact_durable_and_never_replays_delete(tmp_path, settings, frame, case):
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    async def run():
+        journal = LeaseJournal(tmp_path / "cleanup.sqlite", "fixture")
+        initial = FixtureRequest.parse(frame, settings)
+        journal.reserve_session(initial)
+        lease = journal.bind(journal.claim(initial, 120), "original")
+        journal.retain_execd_token(lease, "capability")
+        journal.complete_session(initial, lease, Evidence("original", "thread-1", "turn-1"))
+        journal.authorize_retention(lease, "ack")
+        journal.retire(lease, "accepted-retained")
+        publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
+        journal.bind_session(publication)
+        proof = dict(repository=settings.repository, pr=72, publication_attempt=initial.job_id, head=publication.head, merge="e" * 40)
+        archive = tmp_path / f"{lease.label}.jsonl"
+        archive.write_text("redacted evidence")
+        with pytest.raises(BrokerError, match="accepted lease"):
+            journal.authorize_merge_cleanup({**proof, "head": SHA})
+        journal.authorize_merge_cleanup(proof)
+        calls = []
+
+        class Lifecycle:
+            absent = False
+            preflight_fault = case in {"auth-outage", "read-outage"}
+
+            async def require_auth(self):
+                if case == "auth-outage" and self.preflight_fault:
+                    raise BrokerError("Lifecycle authentication unavailable")
+
+            async def lease_state(self, identifier, image, label, *, allow_absent):
+                assert (identifier, image, label, allow_absent) == (lease.sandbox_id, settings.image, lease.label, True)
+                if case == "read-outage" and self.preflight_fault:
+                    raise TimeoutError
+                if self.absent:
+                    return None
+                if case == "wrong-image":
+                    raise BrokerError("image changed")
+                return "Running" if case == "running" else "Paused"
+
+            async def remove(self, identifier):
+                calls.append(identifier)
+                if case == "unknown":
+                    raise TimeoutError
+                self.absent = True
+
+        lifecycle = Lifecycle()
+        reopened = LeaseJournal(journal.path, "fixture")
+        broker = Broker(settings, None, lifecycle, reopened)
+        await broker._reconcile_merge_cleanup()
+        if lifecycle.preflight_fault:
+            assert reopened.merge_cleanup() == ("original", lease.label, "pending") and not calls
+            lifecycle.preflight_fault = False
+        reopened = LeaseJournal(journal.path, "fixture")
+        broker = Broker(settings, None, lifecycle, reopened)
+        reopened.authorize_merge_cleanup(proof)
+        await broker._reconcile_merge_cleanup()
+        assert calls == (["original"] if case in {"deleted", "unknown", "auth-outage", "read-outage"} else [])
+        if case in {"unknown", "running", "wrong-image"}:
+            assert reopened.merge_cleanup() == ("original", lease.label, "quarantined" if case == "unknown" else "pending")
+            lifecycle.absent = True
+            await broker._reconcile_merge_cleanup()
+        assert reopened.merge_cleanup() is None
+        assert archive.read_text() == "redacted evidence"
+        with sqlite3.connect(journal.path) as db:
+            assert db.execute("SELECT thread,turn FROM codex_session").fetchone() == ("thread-1", "turn-1")
+            assert db.execute("SELECT execd_token FROM leases").fetchone() == ("",)
+        with pytest.raises(BrokerError, match="conflicts"):
+            reopened.authorize_merge_cleanup({**proof, "merge": "d" * 40})
+
+    asyncio.run(run())
+
+
+def test_closed_bridge_admission_and_pause_intent_survive_restart(tmp_path):
+    from auto_coder.opensandbox_broker import Lease
+    from auto_coder.opensandbox_broker_transport import BrokerError
+
+    path = tmp_path / "bridge.sqlite"
+    lease = Lease("initial", 0, "assigned-sandbox")
+    journal = LeaseJournal(path, "closed-bridge")
+    with pytest.raises(BrokerError, match="admission changed"):
+        journal.bind_closed_bridge(lease, "receipt", fresh=False)
+    journal.bind_closed_bridge(lease, "receipt", fresh=True)
+    journal.reserve_closed_bridge_pause(lease)
+
+    reopened = LeaseJournal(path, "closed-bridge")
+    reopened.bind_closed_bridge(Lease("repair", 0, lease.sandbox_id, lease.label), "receipt", fresh=False)
+    with pytest.raises(BrokerError, match="admission changed"):
+        reopened.bind_closed_bridge(lease, "changed", fresh=False)
+    with pytest.raises(BrokerError, match="admission changed"):
+        reopened.bind_closed_bridge(Lease("foreign", 0, "another"), "receipt", fresh=True)
+    with pytest.raises(BrokerError, match="already requested"):
+        reopened.reserve_closed_bridge_pause(lease)
+
+
+@pytest.mark.parametrize("changed", ["", "creation", "label", "state"])
+def test_closed_bridge_requires_matching_native_readback(changed):
+    from auto_coder.opensandbox_closed_bridge import verify_attachment
+
+    receipt = {"sandbox": "sandbox", "label": "label", "image": IMAGE, "created_at": "created", "ip": "10.4.0.3"}
+
+    async def run():
+        def lifecycle(request):
+            assert request.method == "GET" and request.url.path.endswith("/sandbox")
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox",
+                    "createdAt": "changed" if changed == "creation" else "created",
+                    "metadata": {"autocoder-lease": "foreign" if changed == "label" else "label"},
+                    "image": {"uri": IMAGE},
+                    "status": {"state": "Paused" if changed == "state" else "Running"},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lifecycle)) as client:
+            api = SandboxAPI(client, ORIGIN, "fixture-key", 40000, 60000)
+            if changed:
+                with pytest.raises(BrokerError, match="contradicts"):
+                    await verify_attachment(api, receipt, "sandbox", "label", IMAGE, "Running")
+            else:
+                assert await verify_attachment(api, receipt, "sandbox", "label", IMAGE, "Running") == "10.4.0.3"
+
+    asyncio.run(run())
+
+
+def test_closed_bridge_unknown_pause_is_not_resent(tmp_path, settings):
+    from auto_coder.opensandbox_broker import Lease
+
+    class Lifecycle:
+        state = "Running"
+        sends = 0
+
+        async def lease_state(self, identifier, image, label):
+            return self.state
+
+        async def pause(self, identifier, image, label):
+            self.sends += 1
+            raise BrokerError("unknown response")
+
+    lifecycle = Lifecycle()
+    journal = LeaseJournal(tmp_path / "bridge.sqlite", "closed-bridge")
+    broker = Broker(replace(settings, closed_bridge_receipts=tmp_path), None, lifecycle, journal)
+    lease = Lease("fresh", 0, "sandbox")
+
+    async def execute():
+        with pytest.raises(BrokerError, match="unknown response"):
+            await broker._cleanup(lease)
+        with pytest.raises(BrokerError, match="already requested"):
+            await broker._cleanup(lease)
+        lifecycle.state = "Paused"
+        assert await broker._cleanup(lease) is False
+        assert lifecycle.sends == 1
+
+    asyncio.run(execute())
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_closed_bridge_ordinary_runner_gates_both_data_plane_routes(tmp_path, monkeypatch, settings, frame, changed):
+    from auto_coder import opensandbox_broker as native
+
+    real_client = httpx.AsyncClient
+    settings = replace(settings, retain_codex_session=True, closed_bridge_receipts=tmp_path, closed_bridge_network="a" * 64, closed_bridge_subnet="10.4.0.0/24")
+    frame["durable_session"] = True
+    calls = []
+    label = ""
+    state = "Running"
+
+    def answer(request):
+        nonlocal label, state
+        if request.url.host == "10.4.0.3":
+            if request.url.port == native.EXECD_PORT:
+                calls.append("execd")
+                return httpx.Response(404 if "X-EXECD-ACCESS-TOKEN" in request.headers else 401)
+            assert request.url.port == native.EXEC_SERVER_PORT and "X-EXECD-ACCESS-TOKEN" not in request.headers
+            calls.append("executor")
+            return httpx.Response(401)
+        if "OPEN-SANDBOX-API-KEY" not in request.headers:
+            return httpx.Response(401)
+        if request.method == "POST" and request.url.path.endswith("/pause"):
+            state = "Paused"
+            calls.append("pause")
+        elif request.method == "POST":
+            label = json.loads(request.content)["metadata"]["autocoder-lease"]
+            calls.append("create")
+            return httpx.Response(202, json={"id": "sandbox"})
+        return httpx.Response(200, json={"id": "sandbox", "createdAt": "created", "metadata": {"autocoder-lease": label}, "image": {"uri": IMAGE}, "status": {"state": state}})
+
+    def read_receipt(*args):
+        assert (tmp_path / "closed-bridge-request.jsonl").is_file()
+        return {"sandbox": "sandbox", "label": label, "image": IMAGE, "created_at": "foreign" if changed else "created", "ip": "10.4.0.3"}, "receipt"
+
+    def data_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(answer), **kwargs)
+
+    async def implement(execd, port, request, lease, spool, pack, progress, *, executor_host, authorize_executor):
+        assert executor_host == await authorize_executor()
+        await native.require_executor_auth(client, port, host=executor_host)
+        with pytest.raises(BrokerError, match="escaped"):
+            await execd.client.get(f"http://10.4.0.3:{port}/")
+        raise BrokerError("fixture stops before model")
+
+    monkeypatch.setattr(native, "load_attachment", read_receipt)
+    monkeypatch.setattr(native.httpx, "AsyncClient", data_client)
+
+    async def execute():
+        nonlocal client
+        async with real_client(transport=httpx.MockTransport(answer)) as client:
+            journal = LeaseJournal(tmp_path / "bridge.sqlite", "fixture")
+            broker = Broker(settings, client, SandboxAPI(client, ORIGIN, "fixture-control", 43220, 43320), journal)
+            monkeypatch.setattr(broker, "_implement", implement)
+            result = await broker._run(FixtureRequest.parse(frame, settings), BytesIO(), BytesIO(b"fixture"))
+            assert result["status"] == "failed"
+            assert calls == (["create", "pause"] if changed else ["create", "execd", "execd", "executor", "pause"])
+
+    client = None
+    asyncio.run(execute())
+
+
+def test_closed_bridge_initial_and_repair_pause_have_separate_intents(tmp_path, settings, frame):
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    class Lifecycle:
+        state = "Running"
+        sends = []
+
+        async def lease_state(self, identifier, image, label):
+            assert identifier == "sandbox" and label == initial.label
+            return self.state
+
+        async def pause(self, identifier, image, label):
+            self.sends.append((identifier, label))
+            self.state = "Paused"
+
+    lifecycle = Lifecycle()
+    journal = LeaseJournal(tmp_path / "bridge.sqlite", "fixture")
+    request = FixtureRequest.parse(frame, settings)
+    journal.reserve_session(request)
+    initial = journal.bind(journal.claim(request, 120), "sandbox")
+    journal.retain_execd_token(initial, "fixture-token")
+    journal.complete_session(request, initial, Evidence("sandbox", "thread", "first"))
+    publication = SessionPublication(settings.repository, settings.issue, request.job_id, request.incarnation, SHA, 72, request.branch, "f" * 40)
+    broker = Broker(replace(settings, retain_codex_session=True, closed_bridge_receipts=tmp_path), None, lifecycle, journal)
+
+    async def execute():
+        journal.authorize_retention(initial, "initial-ack")
+        assert await broker._cleanup(initial, success=True)
+        journal.bind_session(publication)
+        waiting = journal.claim(replace(request, job_id="d" * 64, repair=publication), 120)
+        with pytest.raises(BrokerError, match="already bound"):
+            journal.bind(waiting, "sandbox")
+        repair, token = journal.attach_repair(waiting, publication, journal.available_session(publication))
+        assert (repair.sandbox_id, repair.lifecycle_label, token) == ("sandbox", initial.label, "fixture-token")
+        lifecycle.state = "Running"
+        journal.confirm_reactivation(repair)
+        journal.consume_session(publication)
+        journal.complete_repair(publication, Evidence("sandbox", "thread", "second"), repair)
+        journal.authorize_retention(repair, "repair-ack")
+        assert await broker._cleanup(repair, success=True)
+        assert lifecycle.sends == [("sandbox", initial.label), ("sandbox", initial.label)]
+
+    asyncio.run(execute())
+
+
+def test_closed_bridge_relay_reauthorizes_before_each_dial(monkeypatch):
+    from types import SimpleNamespace
+
+    from auto_coder.opensandbox_broker_transport import executor_relay
+
+    dialed = []
+    callbacks = []
+    addresses = iter(("10.4.0.3", "10.4.0.4"))
+
+    async def authorize():
+        return next(addresses)
+
+    async def start_server(callback, host, port, **kwargs):
+        assert (host, port) == ("127.0.0.1", 0)
+        callbacks.append(callback)
+        return SimpleNamespace(sockets=[SimpleNamespace(getsockname=lambda: ("127.0.0.1", 49001))], close=lambda: None, wait_closed=lambda: asyncio.sleep(0))
+
+    async def dial(host, port):
+        dialed.append((host, port))
+        raise OSError("offline connection fixture")
+
+    async def execute():
+        async with executor_relay(8080, host="10.4.0.3", authorize=authorize):
+            for _ in range(2):
+                closed = asyncio.Event()
+                callbacks[0](None, SimpleNamespace(transport=SimpleNamespace(abort=closed.set)))
+                await asyncio.wait_for(closed.wait(), 1)
+        assert dialed == [("10.4.0.3", 8080)]
+
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setattr(asyncio, "open_connection", dial)
+    asyncio.run(execute())
+
+
+@pytest.mark.parametrize("case", ["fresh", "initial-only", "replay", "foreign", "missing-running"])
+def test_closed_bridge_repair_requires_fresh_operator_attachment(tmp_path, settings, frame, monkeypatch, case):
+    from auto_coder import opensandbox_broker as native
+    from auto_coder import opensandbox_closed_bridge as transport
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture")
+    initial = FixtureRequest.parse(frame, settings)
+    ledger.reserve_session(initial)
+    first = ledger.bind(ledger.claim(initial, 120), "original")
+    ledger.retain_execd_token(first, "fixture-token")
+    ledger.complete_session(initial, first, Evidence("original", "thread", "first"))
+    ledger.authorize_retention(first, "ack")
+    ledger.retire(first, "accepted-retained")
+    publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
+    ledger.bind_session(publication)
+    original = {
+        "sandbox": "original",
+        "label": first.label,
+        "image": IMAGE,
+        "created_at": "created",
+        "container": "b" * 64,
+        "network": "a" * 64,
+        "ip": "10.4.0.3",
+        "isolated": True,
+    }
+    ledger.bind_closed_bridge(first, "original-digest", fresh=True)
+    settings = replace(settings, retain_codex_session=True, closed_bridge_receipts=tmp_path, closed_bridge_network="a" * 64, closed_bridge_subnet="10.4.0.0/24", job_seconds=1)
+    events = []
+
+    class Lifecycle:
+        state = "Paused"
+
+        async def require_auth(self):
+            pass
+
+        async def _json(self, method, url, status):
+            assert (method, url, status) == ("GET", "/original", 200)
+            if case == "missing-running" and self.state == "Running":
+                raise BrokerError("Authenticated readback unavailable")
+            return {"id": "original", "createdAt": "created", "metadata": {"autocoder-lease": first.label}, "image": {"uri": IMAGE}, "status": {"state": self.state}}
+
+        async def resume(self, identifier, image, label):
+            assert (identifier, image, label) == ("original", IMAGE, first.label)
+            self.state = "Running"
+            events.append("resume")
+
+        async def lease_state(self, identifier, image, label):
+            assert (identifier, image, label) == ("original", IMAGE, first.label)
+            return self.state
+
+        async def pause(self, identifier, image, label):
+            assert (identifier, image, label) == ("original", IMAGE, first.label)
+            self.state = "Paused"
+            events.append("pause")
+
+    def read_receipt(directory, name):
+        if name == "attachment.json":
+            return original.copy(), "original-digest"
+        assert events[0] == "resume"
+        request = json.loads((tmp_path / "closed-bridge-repair-request.jsonl").read_text())
+        assert name == f"repair-{request['repair_generation']}.json"
+        if case == "initial-only":
+            raise FileNotFoundError
+        record = {**request, "loopback_checks_passed": True}
+        if case == "replay":
+            record["repair_generation"] = "0" * 32
+        elif case == "foreign":
+            record["container"] = "c" * 64
+        return record, "repair-digest"
+
+    async def authenticated(execd):
+        events.append("execd")
+
+    async def implement(_execd, port, request, lease, spool, pack, progress, *, executor_host, authorize_executor):
+        assert (executor_host, port) == ("10.4.0.3", native.EXEC_SERVER_PORT)
+        assert await authorize_executor() == executor_host
+        assert lease.sandbox_id == first.sandbox_id and lease.lifecycle_label == first.label
+        events.append("repair")
+        ledger.consume_session(publication)
+        progress.native = Evidence("original", "thread", "second")
+
+    async def handoff(result):
+        events.append("handoff")
+        return "repair-ack"
+
+    monkeypatch.setattr(transport, "_read_receipt", read_receipt)
+    monkeypatch.setattr(Execd, "require_auth", authenticated)
+    broker = Broker(settings, None, Lifecycle(), ledger)
+    monkeypatch.setattr(broker, "_implement", implement)
+    result = asyncio.run(broker._run(replace(initial, job_id="d" * 64, repair=publication), BytesIO(), BytesIO(), handoff))
+    if case == "fresh":
+        assert result["status"] == "completed"
+        assert events == ["resume", "execd", "repair", "handoff", "pause"]
+    else:
+        assert result["status"] == "failed"
+        assert events == ["resume", "pause"]
+        assert ledger.available_session(publication).turn == "first"
+
+
+@pytest.mark.parametrize("selected", ["fixture", "local"])
+def test_native_resume_requires_explicit_remote_host_before_turn(tmp_path, selected):
+    from auto_coder.opensandbox_native_session import Evidence, PersistentTurn
+
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.touch()
+    cwd = "/tmp/ac-job/checkout"
+    calls = []
+    completed = Evidence("retained-sibling")
+
+    class NativeFixture(PersistentTurn):
+        async def call(self, method, params):
+            calls.append((method, params))
+            if method == "environment/info":
+                return {"cwd": "file://" + cwd}
+            if method == "turn/start":
+                assert params["environments"] == [{"environmentId": "fixture", "cwd": cwd}]
+                self.finished["new-turn"] = True
+                return {"turn": {"id": "new-turn"}}
+            if method in {"thread/resume", "thread/read"}:
+                turns = [{"id": "prior-turn", "status": "completed", "error": None}]
+                if self.finished:
+                    turns.append({"id": "new-turn", "status": "completed", "error": None})
+                return {
+                    "cwd": cwd,
+                    "model": "model",
+                    "approvalPolicy": "never",
+                    "sandbox": {"type": "dangerFullAccess"},
+                    "thread": {"id": "thread", "ephemeral": False, "status": {"type": "idle"}, "path": str(rollout), "turns": turns, "environments": [{"environmentId": selected, "cwd": cwd}]},
+                }
+            return {}
+
+        async def send(self, message):
+            pass
+
+    async def execute():
+        turn = NativeFixture(None, None, tmp_path, lambda _: None, completed, Evidence("retained-sibling", "thread", "prior-turn"))
+        if selected == "fixture":
+            await turn.implement("model", cwd, "ws://127.0.0.1:45000", "fixture-token", "prompt")
+            assert (completed.thread, completed.turn) == ("thread", "new-turn")
+        else:
+            with pytest.raises(BrokerError, match="did not bind"):
+                await turn.implement("model", cwd, "ws://127.0.0.1:45000", "fixture-token", "prompt")
+            assert "turn/start" not in dict(calls)
+        assert dict(calls)["thread/settings/update"]["environments"] == [{"environmentId": "fixture", "cwd": cwd}]
+
+    asyncio.run(execute())
+
+
+def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path, settings, frame):
+    from tempfile import TemporaryDirectory
+
+    from auto_coder.opensandbox_issue import OpenSandboxIssueError, _Broker
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import RepairPublication, SessionPublication
+
+    settings = replace(settings, worker_uid=os.getuid(), retain_codex_session=True)
+    initial = FixtureRequest.parse({**frame, "durable_session": True}, settings)
+    journal = LeaseJournal(tmp_path / "publication.sqlite", "fixture")
+    journal.reserve_session(initial)
+    original = journal.bind(journal.claim(initial, 120), "original")
+    journal.retain_execd_token(original, "fixture-token")
+    journal.complete_session(initial, original, Evidence("original", "thread", "first"))
+    journal.authorize_retention(original, "initial-ack")
+    journal.retire(original, "accepted-retained")
+    publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
+    request = replace(initial, job_id="d" * 64, repair=publication)
+    receipt = RepairPublication(settings.repository, publication.pr, initial.branch, request.job_id, request.incarnation, publication.head, "e" * 40)
+    proof = dict(repository=settings.repository, pr=publication.pr, publication_attempt=initial.job_id, head=receipt.resulting_head, merge="a" * 40)
+
+    async def execute(path):
+        client = _Broker(path, os.getuid(), IMAGE)
+        broker = Broker(settings, None, None, journal)
+        async with await asyncio.start_unix_server(broker.connection, path):
+            await asyncio.to_thread(client.bind_session, publication)
+            repair, _ = journal.attach_repair(journal.claim(request, 120), publication, journal.available_session(publication))
+            journal.confirm_reactivation(repair)
+            journal.consume_session(publication)
+            journal.complete_repair(publication, Evidence("original", "thread", "second"), repair)
+            journal.authorize_retention(repair, "repair-ack")
+            journal.retire(repair, "accepted-retained")
+            with pytest.raises(OpenSandboxIssueError, match="disconnected"):
+                await asyncio.to_thread(client.authorize_merge_cleanup, proof)
+            assert journal.merge_cleanup() is None
+            await asyncio.to_thread(client.record_repair_publication, receipt)
+            with pytest.raises(OpenSandboxIssueError, match="disconnected"):
+                await asyncio.to_thread(client.authorize_merge_cleanup, {**proof, "head": publication.head})
+            assert journal.merge_cleanup() is None
+            await asyncio.to_thread(client.authorize_merge_cleanup, proof)
+            await asyncio.to_thread(client.authorize_merge_cleanup, proof)
+
+    with TemporaryDirectory(prefix="ac-publication-", dir="/tmp") as directory:
+        asyncio.run(execute(directory + "/broker.sock"))
+    assert LeaseJournal(journal.path, "fixture").merge_cleanup() == ("original", original.label, "pending")
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_durable_instance_marker_precedes_any_workload_command(tmp_path, settings, frame, repair):
+    from auto_coder.opensandbox_broker import ExecutionProgress, Lease
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    settings = replace(settings, retain_codex_session=True)
+    request = FixtureRequest.parse({**frame, "durable_session": True}, settings)
+    original = "a" * 32
+    lease = Lease(original, 0, "original")
+    if repair:
+        publication = SessionPublication(settings.repository, settings.issue, request.job_id, request.incarnation, SHA, 72, request.branch, "f" * 40)
+        request = replace(request, job_id="d" * 64, repair=publication)
+        lease = Lease("b" * 32, 0, "original", original)
+    calls = []
+
+    class Executor:
+        async def command(self, argv, *, uid):
+            calls.append((uid, *argv[-4:]))
+            raise BrokerError("Instance marker unavailable")
+
+    broker = Broker(settings, None, None, LeaseJournal(tmp_path / "marker.sqlite", "fixture"))
+    with pytest.raises(BrokerError, match="Instance marker unavailable"):
+        asyncio.run(broker._implement(Executor(), 43000, request, lease, BytesIO(), BytesIO(), ExecutionProgress()))
+    assert calls == [(0, "verify-instance" if repair else "seal-instance", f"/tmp/ac-{lease.label}", "f" * 40 if repair else SHA, original)]

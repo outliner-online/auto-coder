@@ -413,6 +413,19 @@ def main() -> None:
     mode, directory, commit, argument = sys.argv[1:]
     root = Path(directory)
     _verify_mounts()
+    if mode in {"seal-instance", "verify-instance"}:
+        if os.geteuid() != 0 or not re.fullmatch(r"[0-9a-f]{32}", argument):
+            raise RuntimeError("Invalid trusted instance marker")
+        marker = Path("/.autocoder-instance-" + argument)
+        if mode == "seal-instance":
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+            os.close(fd)
+        else:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o400:
+                raise RuntimeError("Retained instance marker changed")
+            _stop_workload(1000)
+        return
     if mode in {"collect", "quiesce", "read-changes"}:
         _stop_workload(1000)
     if os.geteuid() != 1000:

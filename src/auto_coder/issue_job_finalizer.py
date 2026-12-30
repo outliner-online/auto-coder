@@ -28,6 +28,10 @@ from .local_job_handoff import (
     LocalJobStore,
     default_local_job_db_path,
 )
+from .opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER
+from .opensandbox_issue import _Broker as OpenSandboxBroker
+from .opensandbox_issue import opensandbox_session_issue
+from .opensandbox_session_binding import SessionPublication
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
 
@@ -752,6 +756,23 @@ class IssueJobFinalizer:
                 return self._pending(claim, "pr_binding", f"Retaining the product PR's managed role failed: {exc}")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
+        if record.backend_name == OPENSANDBOX_PROVIDER and (manifest.get("output") == OPENSANDBOX_DURABLE_OUTPUT or opensandbox_session_issue(record.repository, record.target_number)):
+            try:
+                if manifest.get("output") != OPENSANDBOX_DURABLE_OUTPUT or not opensandbox_session_issue(record.repository, record.target_number):
+                    raise ValueError("OpenSandbox durable selection and retained result disagree")
+                commit = self._completed_evidence(record, "commit")
+                publication = SessionPublication.parse(dict(repository=record.repository, issue=record.target_number, job=job_id, incarnation=record.execution_incarnation, source=record.source_commit, pr=pr_number, ref=record.work_branch, head=commit))
+                if self._completed_evidence(record, "push") != commit or recovery is not None:
+                    raise ValueError("OpenSandbox requires normal exact-head publication")
+                live = self._github.get_pull_request_metadata_strict(record.repository, pr_number)
+                head = live["head"]
+                if live["number"] != pr_number or live["state"] != "open" or live.get("merged") or live.get("merged_at") or (head["repo"]["full_name"], head["ref"], head["sha"]) != (record.repository, record.work_branch, commit):
+                    raise ValueError("OpenSandbox published PR head could not be verified")
+                OpenSandboxBroker.configured().bind_session(publication)
+                if not self._store.record_effect(claim, "opensandbox_session", "completed", f"{pr_number}:{commit}"):
+                    raise ValueError("OpenSandbox binding checkpoint failed")
+            except Exception:
+                return self._pending(claim, "opensandbox_session", "OpenSandbox session binding could not be confirmed")
         if recovery is not None:
             receipt = self._store.get_effect_strict(job_id, record.execution_incarnation, "operator_recovery")
             if receipt is None or not self._store.record_effect(claim, "operator_recovery", "completed", receipt.evidence):

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import AsyncIterator, BinaryIO, Callable
+from typing import AsyncIterator, Awaitable, BinaryIO, Callable
 
 import httpx
 
@@ -70,8 +70,10 @@ class SandboxAPI:
             except ValueError as exc:
                 raise BrokerError("The advertised data-plane host must be localhost or an IPv4 address") from exc
 
-    async def _json(self, method: str, suffix: str, status: int, *, payload: object = None) -> dict[str, object]:
+    async def _json(self, method: str, suffix: str, status: int, *, payload: object = None, allow_absent: bool = False) -> dict[str, object]:
         async with self.client.stream(method, self.root + suffix, headers=self.headers, json=payload) as response:
+            if allow_absent and response.status_code == 404:
+                return {"_authenticated_absence": True}
             if response.status_code != status:
                 raise BrokerError(f"Unexpected OpenSandbox HTTP status {response.status_code}")
             data = bytearray()
@@ -141,8 +143,10 @@ class SandboxAPI:
             raise BrokerError("Sandbox lookup did not honor the lease filter")
         return sandbox_identity(item.get("id"))
 
-    async def lease_state(self, identifier: str, image: str, label: str) -> str:
-        value = await self._json("GET", "/" + identifier, 200)
+    async def lease_state(self, identifier: str, image: str, label: str, *, allow_absent: bool = False) -> object:
+        value = await self._json("GET", "/" + identifier, 200, allow_absent=allow_absent)
+        if allow_absent and value == {"_authenticated_absence": True}:
+            return None
         if value.get("id") != identifier or object_response(value.get("metadata")).get("autocoder-lease") != label or object_response(value.get("image")).get("uri") != image:
             raise BrokerError("Sandbox contradicts its retained lease identity")
         state = object_response(value.get("status")).get("state")
@@ -150,20 +154,45 @@ class SandboxAPI:
             raise BrokerError("Sandbox state missing from lifecycle readback")
         return state
 
+    async def resume(self, identifier: str, image: str, label: str) -> None:
+        if await self.lease_state(identifier, image, label) != "Paused":
+            raise BrokerError("Retained sandbox is not paused")
+        async with self.client.stream("POST", f"{self.root}/{identifier}/resume", headers=self.headers) as response:
+            if response.status_code != 202:
+                raise BrokerError("OpenSandbox refused retained sandbox resume")
+        while True:
+            state = await self.lease_state(identifier, image, label)
+            if state == "Running":
+                return
+            if state not in {"Paused", "Resuming"}:
+                raise BrokerError("Retained sandbox did not resume")
+            await asyncio.sleep(0.4)
+
     async def pause(self, identifier: str, image: str, label: str) -> None:
         state = await self.lease_state(identifier, image, label)
-        while state == "Pending":
+        while state in {"Pending", "Resuming"}:
             await asyncio.sleep(0.4)
             state = await self.lease_state(identifier, image, label)
         if state == "Running":
             async with self.client.stream("POST", f"{self.root}/{identifier}/pause", headers=self.headers) as response:
                 if response.status_code not in {200, 202, 204}:
-                    raise BrokerError("OpenSandbox refused sandbox pause")
+                    raise BrokerError("OpenSandbox refused diagnostic pause")
         while state in {"Running", "Pausing"}:
             await asyncio.sleep(0.4)
             state = await self.lease_state(identifier, image, label)
         if state != "Paused":
-            raise BrokerError("OpenSandbox did not confirm sandbox pause")
+            raise BrokerError("OpenSandbox did not confirm diagnostic pause")
+
+    async def remove(self, identifier: str) -> bool:
+        url = self.root + "/" + identifier
+        async with self.client.stream("DELETE", url, headers=self.headers) as removed:
+            if removed.status_code not in (204, 404):
+                raise BrokerError("OpenSandbox did not accept deletion")
+            acknowledged = removed.status_code == 204
+        async with self.client.stream("GET", url, headers=self.headers) as observed:
+            if observed.status_code != 404:
+                raise BrokerError("OpenSandbox sandbox is still present after deletion")
+        return acknowledged
 
 
 @dataclass(frozen=True)
@@ -298,14 +327,14 @@ class Execd:
         raise BrokerError("Execd omitted its terminal command receipt")
 
 
-async def require_executor_auth(client: httpx.AsyncClient, port: int) -> None:
+async def require_executor_auth(client: httpx.AsyncClient, port: int, *, host: str = "127.0.0.1") -> None:
     headers = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode()}
     last_probe = "no HTTP response"
     try:
         async with asyncio.timeout(_EXECUTOR_READY_SECONDS):
             while True:
                 try:
-                    async with client.stream("GET", f"http://127.0.0.1:{port}/", headers=headers) as response:
+                    async with client.stream("GET", f"http://{host}:{port}/", headers=headers) as response:
                         if response.status_code not in {401, 403}:
                             raise BrokerError(f"Remote executor did not reject an unauthenticated connection (HTTP {response.status_code})")
                         return
@@ -319,7 +348,7 @@ async def require_executor_auth(client: httpx.AsyncClient, port: int) -> None:
 
 
 @asynccontextmanager
-async def executor_relay(port: int) -> AsyncIterator[str]:
+async def executor_relay(port: int, *, host: str = "127.0.0.1", authorize: Callable[[], Awaitable[str]] | None = None) -> AsyncIterator[str]:
     """Relay a few short-lived connections to exactly one discovered loopback port."""
     sessions: set[asyncio.Task[None]] = set()
     connection_count = 0
@@ -335,7 +364,9 @@ async def executor_relay(port: int) -> AsyncIterator[str]:
 
     async def forward(source: asyncio.StreamReader, client: asyncio.StreamWriter) -> None:
         try:
-            incoming, remote = await asyncio.open_connection("127.0.0.1", port)
+            if authorize is not None and await authorize() != host:
+                raise BrokerError("Executor relay admission changed")
+            incoming, remote = await asyncio.open_connection(host, port)
             try:
                 async with asyncio.TaskGroup() as group:
                     read = group.create_task(copy(incoming, client))
@@ -345,7 +376,7 @@ async def executor_relay(port: int) -> AsyncIterator[str]:
                         task.cancel()
             finally:
                 remote.transport.abort()
-        except (OSError, ExceptionGroup):
+        except (OSError, BrokerError, ExceptionGroup):
             pass
         finally:
             client.transport.abort()
@@ -466,14 +497,17 @@ class CodexTurn:
                 return object_response(message.get("result"))
             self.record(message)
 
-    async def implement(self, model: str, cwd: str, endpoint: str, bearer: str, prompt: str) -> None:
+    async def attach_executor(self, cwd: str, endpoint: str, bearer: str) -> list[dict[str, str]]:
         await self.call("initialize", {"clientInfo": {"name": "autocoder-opensandbox", "version": "1"}, "capabilities": {"experimentalApi": True}})
         await self.send({"method": "initialized"})
         await self.call("environment/add", {"environmentId": "fixture", "execServerUrl": endpoint, "authBearerToken": bearer, "connectTimeoutMs": 15_000})
         info = await self.call("environment/info", {"environmentId": "fixture"})
         if info.get("cwd") != "file://" + cwd:
             raise BrokerError("Codex remote executor did not confirm the job workspace")
-        environments = [{"environmentId": "fixture", "cwd": cwd}]
+        return [{"environmentId": "fixture", "cwd": cwd}]
+
+    async def implement(self, model: str, cwd: str, endpoint: str, bearer: str, prompt: str) -> None:
+        environments = await self.attach_executor(cwd, endpoint, bearer)
         shell_env = {"inherit": "none", "set": {"PATH": "/usr/bin:/bin", "HOME": str(Path(cwd).parent / "home"), "TMPDIR": str(Path(cwd).parent / "tmp")}}
         thread = await self.call(
             "thread/start",
@@ -482,15 +516,21 @@ class CodexTurn:
         if (thread.get("cwd"), thread.get("model"), thread.get("approvalPolicy")) != (cwd, model, "never"):
             raise BrokerError("Codex thread did not confirm the fixture execution policy")
         self.thread_id = sandbox_identity(object_response(thread.get("thread")).get("id"))
+        await self.complete_turn(environments, prompt)
+
+    async def complete_turn(self, environments: list[dict[str, str]], prompt: str, *, previous_turn: str = "") -> str:
         result = await self.call("turn/start", {"threadId": self.thread_id, "environments": environments, "input": [{"type": "text", "text": prompt}]})
         turn_id = sandbox_identity(object_response(result.get("turn")).get("id"))
+        if turn_id == previous_turn:
+            raise BrokerError("Codex reused the prior turn identity")
         while turn_id not in self.finished:
             self.record(await self.receive())
         if not self.finished[turn_id]:
             raise BrokerError("Codex did not complete the admitted implementation turn")
+        return turn_id
 
 
-async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str, endpoint: str, bearer: str, prompt: str, public_output: Callable[[str], None] | None = None) -> None:
+async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str, endpoint: str, bearer: str, prompt: str, public_output: Callable[[str], None] | None = None, *, turn_factory: type[CodexTurn] | Callable[..., CodexTurn] | None = None) -> None:
     # Only the trusted app-server receives CODEX_HOME. Its commands are disabled
     # locally even if the remote environment becomes unavailable mid-turn.
     environment = {"PATH": "/usr/bin:/bin", "HOME": working, "CODEX_HOME": str(home), "CODEX_EXEC_SERVER_URL": "none"}
@@ -528,7 +568,8 @@ async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str
     try:
         if public_output is not None:
             partial = TemporaryFile(dir=working)
-        await CodexTurn(process.stdout, process.stdin, public_output, partial).implement(model, cwd, endpoint, bearer, prompt)
+        factory = turn_factory or CodexTurn
+        await factory(process.stdout, process.stdin, public_output, partial).implement(model, cwd, endpoint, bearer, prompt)
         await stop()
         if partial is not None and public_output is not None:
             partial_attempted = True

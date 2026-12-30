@@ -323,6 +323,7 @@ class IssueLocalJobAdapter:
                         output = invoke_opensandbox_issue(entered_job, workspace, prompt)
                         trace.set_outcome(Outcome.COMPLETED)
                         return output
+                raise RuntimeError("OpenSandbox job has no matching isolated provider authority")
             config = get_llm_config(repo_name=job.repository)
             model = config.get_model_for_backend(job.backend_name) or ""
             manager = build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model})

@@ -2,7 +2,8 @@
 
 The broker accepts worker protocol v5 on a Linux Unix socket for development
 verification. It authorizes one worker UID and one fixture repository, Issue number, source SHA
-and image digest. It exposes one operation, an implementation of that fixture.
+and image digest. With durable sessions enabled it also accepts the bound first
+correction, publication receipts and verified merge cleanup requests.
 OpenSandbox owns container operations. The broker does not require a Docker
 client, daemon endpoint, or host shell proxy.
 
@@ -98,7 +99,9 @@ precede the model turn. There is no automatic downgrade or local fallback.
 
 ### Authenticated execution and handoff
 
-The broker discovers port 44772 and port 8080 by separate authenticated
+The default transport uses loopback. The optional
+[closed bridge](#closed-bridge-development-transport) uses the operator's
+attested private address instead. On loopback the broker discovers port 44772 and port 8080 by separate authenticated
 lifecycle calls. It validates the advertised host, the allocated port range
 and the exact path for each service. Both connections use the allocated port
 on numeric loopback. Execd receives a different job-scoped bearer, whose
@@ -166,9 +169,9 @@ and pause requests and checks the sandbox ID, image digest and lease label.
 Only a matching `Paused` readback releases the active lease.
 
 - A confirmed handoff becomes `accepted-retained`. Keep the sibling until
-  verified merge. The development broker has no merge authority or automatic
-  deletion path. Without separate downstream cleanup it stays paused,
-  including for an unpublished canary.
+  [verified merge](opensandbox-retained-merge-evidence.md). An unpublished
+  canary stays paused. Only the managed delivery controller can supply
+  cleanup evidence for the exact publication.
 - Failure, expiry, disconnection or an unconfirmed handoff becomes
   `retained` for investigation. Preserve the sibling and broker state.
 - On unresolved creation, pause or readback, the active journal entry blocks
@@ -177,11 +180,13 @@ Only a matching `Paused` readback releases the active lease.
   including a previous revision's pending deletion intent, only for retention.
   Never roll back to a deleting broker with unresolved leases.
 
-After pause, another job identity needs a fresh sibling. The journal
-rejects replay and rebinding an existing sandbox ID. No retained sibling
-can be resumed by this broker. A successful handoff does not establish
-publication, merge, or successful containment. Consult the journal and
-authenticated readback separately.
+Fresh allocation and discovery reject previously bound sandbox IDs.
+Only the [first bound correction](opensandbox-issue-implementation.md#retained-sibling-identity)
+can reattach to the accepted sibling. Use a dedicated private state
+directory for that assignment. It holds the Execd capability, native
+session identity and publication receipts. Keep it outside the worker
+and sibling. Consult the journal and authenticated readback separately
+for handoff, pause, publication and cleanup.
 
 Do not use harness traps that delete lifecycle resources or discard the
 private state directory on failure. Per-lease operator-only JSONL evidence
@@ -512,3 +517,71 @@ with a single link. These files stay in the sibling and are omitted from the
 result. Undeclared paths still undergo the ordinary snapshot comparison,
 which logs a bounded list of affected paths on acceptance mismatch. Worker
 ignored-file and publication checks still apply to the returned delta.
+
+### Closed-bridge development transport
+
+The ordinary broker can opt into one isolated job with
+`--closed-bridge-receipts`, `--closed-bridge-network` and
+`--closed-bridge-subnet`, together with the existing durable-session option.
+The receipt directory and its parents must be root-owned and protected
+against group and other writes. Use an independently inspected private
+IPv4 subnet and the exact full network ID. Preserve the ordinary
+authenticated lifecycle client and worker peer checks.
+
+After the broker creates its fresh inert sandbox, the trusted operator
+producer must independently correlate that assigned ID, lease, image and
+creation timestamp with the full Docker object. It must establish that the
+job has only the intended isolated attachment, with no published ports,
+host binds, or job credentials and with the intended egress restrictions.
+Only then may it atomically deliver `attachment.json`, containing
+`sandbox`, `label`, `image`, `created_at`, `container`, `network`,
+`ip` and `isolated`. The last field is the operator's containment
+attestation, not a replacement fence. A real producer is required.
+Ordinary lifecycle readback alone cannot produce this receipt.
+
+The broker admits one exact receipt durably, and rechecks it against
+authenticated state for Execd requests and new executor relay connections.
+Execd uses its native port and per-job credential. The native executor uses
+its own bearer via the broker's loopback relay. The job receives neither
+the lifecycle credential nor access to the operator receipt. A closed-bridge
+pause records its send intent before invocation and uses readback to
+reconcile it. An ambiguous send is never repeated. Canonical merge evidence
+and exact paused attachment are required before sending cleanup. Existing
+execution, handoff and containment logs retain their schemas.
+
+The host-side receipt producer is a separate operator responsibility
+(#3515). Neither worker nor broker needs Docker access. The broker writes
+the initial request to its private `closed-bridge-request.jsonl`.
+
+For retained closed-bridge repair, the broker confirms authenticated Running
+state after lifecycle resume and appends a request to its private
+`closed-bridge-repair-request.jsonl`. The request includes the original
+attachment fields and digest, the active repair lease, and a fresh random
+generation. It grants no operator authority. Before any Execd probe,
+executor connection, or repair payload, the broker waits within the
+existing job deadline for a separate root-owned
+`repair-<repair_generation>.json`. It must match the request fields
+exactly and add `"loopback_checks_passed": true`. Preserve the initial
+receipt bytes. Install the phase receipt atomically without replacing a
+previous receipt. The broker durably pins its digest to that active
+repair lease and checks both receipts and authenticated Running state
+again for guarded data-plane operations. Missing or contradictory evidence
+blocks the repair and leaves ordinary pause reconciliation in charge.
+
+The authorized host operator must independently correlate native Running
+readback to the same unpaused Running Docker object, creation identity,
+image and lease. Recheck the exact isolated bridge ID, membership and IP,
+and the existing mount, privilege and credential conditions. Validate
+the two release-assigned localhost bindings, their labels and explicit
+non-published effective entries using the operator's dormant-binding
+checks. If configured, attempt one bounded TCP connection to each exact
+assigned localhost port from the daemon host while the job is Running.
+Require explicit refusal for both and recheck identity and network before
+issuing the phase receipt. A timeout or ambiguous result cannot supply
+authority. The phase receipt attests observation and is not a replacement
+fence. The operator's live verification remains separate from offline
+fixtures. Product repair checkout selection is unchanged.
+
+The wait uses the existing broker lifecycle timeout and failure outcomes.
+The request stays broker-private, and existing execution and containment
+events retain their schemas. No dashboard consumer reads this receipt.
