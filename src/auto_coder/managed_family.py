@@ -17,7 +17,7 @@ from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict,
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .sibling_dependencies import BlockedByDeclarationStatus, GraphValidity, IssueEvidence, IssueState, IssueType, evaluate_family_graph, parse_blocked_by_declaration
-from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
+from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_read_client
 from .specification_work_state import AdoptedRevision, WorkConflict, WorkState, WorkStateStore, _encoded, _pair
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowPrBinding
@@ -556,20 +556,20 @@ class ManagedFamilyAuthority:
         for identity in (p, s):
             repo = identity.canonical_name
             owner, name = repo.split("/")
-            github = workflow_repository_client(self.github, repo)
-            api = github.api_for(repo, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
-            native = api.repos.get(owner, name)
-            name_on_github = native.get("full_name")
-            if not isinstance(name_on_github, str) or not name_on_github:
-                raise FamilyDeferred("A native repository identity is unavailable")
-            if _number(native.get("id")) != identity.repository_id or name_on_github.casefold() != repo.casefold():
-                raise FamilyBlocked("The current repository differs from the submitted pair")
-            ref = api.git.get_ref(owner, name, "heads/" + identity.target_branch)
-            obj = ref.get("object") or {}
-            if not identity.target_branch or not isinstance(ref.get("ref"), str) or obj.get("type") != "commit" or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(obj.get("sha", ""))):
-                raise FamilyDeferred("The admitted target branch has no current native commit")
-            if ref["ref"] != "refs/heads/" + identity.target_branch:
-                raise FamilyBlocked("The native target branch differs from the admitted repository pair")
+            with workflow_repository_read_client(self.github, repo) as github:
+                api = github.api_for(repo, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+                native = api.repos.get(owner, name)
+                name_on_github = native.get("full_name")
+                if not isinstance(name_on_github, str) or not name_on_github:
+                    raise FamilyDeferred("A native repository identity is unavailable")
+                if _number(native.get("id")) != identity.repository_id or name_on_github.casefold() != repo.casefold():
+                    raise FamilyBlocked("The current repository differs from the submitted pair")
+                ref = api.git.get_ref(owner, name, "heads/" + identity.target_branch)
+                obj = ref.get("object") or {}
+                if not identity.target_branch or not isinstance(ref.get("ref"), str) or obj.get("type") != "commit" or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(obj.get("sha", ""))):
+                    raise FamilyDeferred("The admitted target branch has no current native commit")
+                if ref["ref"] != "refs/heads/" + identity.target_branch:
+                    raise FamilyBlocked("The native target branch differs from the admitted repository pair")
 
     def _read(self, repo: str, root: int, publication: FamilyPlan | None = None, *, declared_members: tuple[int, ...] = ()) -> _FamilyObservation:
         root_snapshot = None

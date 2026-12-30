@@ -208,7 +208,7 @@ from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, Gi
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
-from .workflow_pr_binding import WorkflowPrBindingRepository
+from .workflow_pr_binding import WorkflowPrBinding, WorkflowPrBindingRepository
 
 logger = get_logger(__name__)
 
@@ -3569,7 +3569,7 @@ class AutomationEngine:
         """Refresh registered planning PRs without admitting planning candidates."""
         role_handoffs = PlanningPrRoleHandoffStore(repo_name)
         role_consumer = self._planning_pr_role_consumer(repo_name, role_handoffs)
-        from .specification_repository import workflow_repository_client
+        from .specification_repository import workflow_repository_read_client
 
         observations = PlanningPrObservationStore(repo_name)
         try:
@@ -3584,13 +3584,17 @@ class AutomationEngine:
             logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
             return
         authoritative: list[PlanningPrObservation] = []
+
+        def observe(binding: WorkflowPrBinding) -> PlanningPrObservation:
+            with workflow_repository_read_client(self.github, binding.repository) as planning:
+                observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or role_handoffs.accept)
+                return observer.observe(binding)
+
         for binding in bindings:
             if binding_id is not None and binding.binding_id != binding_id:
                 continue
             try:
-                planning = await asyncio.to_thread(workflow_repository_client, self.github, binding.repository)
-                observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or role_handoffs.accept)
-                authoritative.append(await asyncio.to_thread(observer.observe, binding))
+                authoritative.append(await asyncio.to_thread(observe, binding))
             except Exception as exc:
                 # The last durable snapshot remains pending.  An unavailable
                 # read is never translated into a close/pass observation.
@@ -3768,21 +3772,24 @@ class AutomationEngine:
         The existing observation, ticket, and adoption stores remain the handoff;
         a restart does not need an in-memory notification to recover either lane.
         """
+        from .specification_repository import reuse_workflow_read_auth
+
         while not self.is_draining:
-            for operation in (
-                self._discover_changed_submissions,
-                self._reconcile_registered_planning_prs,
-                self._advance_registered_specification_merges,
-                self._advance_managed_specifications,
-            ):
-                if self.is_draining:
-                    return
-                try:
-                    await operation(repo_name)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.opt(exception=True).warning("Specification progression {} for {} awaits retry: {}", operation.__name__, repo_name, exc)
+            with reuse_workflow_read_auth():
+                for operation in (
+                    self._discover_changed_submissions,
+                    self._reconcile_registered_planning_prs,
+                    self._advance_registered_specification_merges,
+                    self._advance_managed_specifications,
+                ):
+                    if self.is_draining:
+                        return
+                    try:
+                        await operation(repo_name)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.opt(exception=True).warning("Specification progression {} for {} awaits retry: {}", operation.__name__, repo_name, exc)
             if self.is_draining:
                 return
             await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)

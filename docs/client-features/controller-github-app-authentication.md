@@ -32,6 +32,28 @@ snapshots; it never substitutes a superset credential. Expiry and snapshot inval
 apply independently to each scope. Creating another provider still creates a separate
 memory cache; no process-global credential sharing or broader-credential fallback is added.
 
+During one specification progression pass, registered planning PR observation
+and submitted-family repository verification reuse the destination's read
+provider. Each selection rereads the effective global and repository App
+configuration and checks the configured key's file identity and revision.
+Changing either starts a fresh provider. Read failures discard the retained
+selection without replay. A local governor deferral retains the selection and
+its original retry deadline. The next pass starts with fresh selections.
+Personal credential selection, merge sender credential acquisition and App bot
+account proof follow their existing paths.
+
+The counted production-path replay in
+`tests/test_specification_progression_requests.py` reaches the ordinary
+exact-head merge and correlated adoption. Both runs read fresh merge policy
+with Contents write and use that same credential for the merge PUT. Metadata
+read exposes repository identity without merge flags in the fixture. In one
+ready-candidate pass, `GET /app`, the repository installation lookup and the
+installation-token POST each decreased from 27 to 10. The other 72 requests
+matched, including strict PR state, reviews, checks, repository metadata and
+policy. The unknown-policy, disabled-policy and late-head-change cases defer
+before sending a merge. Credential reuse keeps the existing request pacing,
+registered-role trace events and dashboard projection.
+
 Ordinary `resolveReviewThread` alone requests `pull_requests: write` and
 `contents: write` for the bound repository, matching the compatibility evidence in
 [github/gh-aw#35726](https://github.com/github/gh-aw/issues/35726). PR reads,

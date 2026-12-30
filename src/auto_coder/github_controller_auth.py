@@ -355,6 +355,46 @@ class GitHubAppControllerAuth:
                 self._credential = None
 
 
+@dataclass
+class ControllerAppReadSelection:
+    """Reuse a provider while the repository's effective App and key stay current."""
+
+    _provider: GitHubAppControllerAuth | None = field(default=None, init=False, repr=False)
+    _key_revision: tuple[int, int, int, int, int] | None = field(default=None, init=False)
+
+    def select(self, repo_name: str) -> ControllerAuthProvider:
+        # Always resolve operator configuration before taking the warm path.
+        previous, self._provider = self._provider, None
+        config = _load_controller_config(repo_name, None, Path.home())
+        if config is None:
+            return _personal_controller_auth(repo_name, None, _controller_transport(None, "https://api.github.com"), "https://api.github.com")
+        try:
+            key = config.private_key_path.stat()
+            revision = (key.st_dev, key.st_ino, key.st_mode, key.st_mtime_ns, key.st_ctime_ns)
+        except (OSError, ValueError):
+            # The normal provider reports its sanitized key error at checkout.
+            revision = None
+        if revision is not None and revision == self._key_revision and previous is not None and previous.repository == repo_name and previous.config == config:
+            self._provider = previous
+            return previous
+        provider = GitHubAppControllerAuth(repo_name, config, _controller_transport(None, "https://api.github.com"), "https://api.github.com", time.time)
+        self._key_revision = revision
+        if revision is not None:
+            self._provider = provider
+        return provider
+
+
+def _controller_transport(client: httpx.Client | None, api_origin: str) -> httpx.Client:
+    return instrument_github_client(client, subsystem="controller-auth", api_origin=api_origin, resolve_boundary_at_send=True)
+
+
+def _personal_controller_auth(repo_name: str, provided_token: str | None, transport: httpx.Client, api_origin: str) -> PersonalControllerAuth:
+    token = provided_token or get_github_token()
+    if not token:
+        raise ControllerAuthError("personal_token", "unavailable")
+    return PersonalControllerAuth(repo_name, token, transport, api_origin.rstrip("/"))
+
+
 def select_controller_auth(
     repo_name: str, *, require_app: bool = False, provided_token: Optional[str] = None, config_path: Optional[Path] = None, home: Optional[Path] = None, client: Optional[httpx.Client] = None, api_origin: str = "https://api.github.com", clock: Callable[[], float] = time.time
 ) -> ControllerAuthProvider:
@@ -363,10 +403,7 @@ def select_controller_auth(
     config = _load_controller_config(repo_name, config_path, base_home)
     if config is None and require_app:
         raise ControllerAuthError("configuration", "controller_app_missing")
-    transport = instrument_github_client(client, subsystem="controller-auth", api_origin=api_origin, resolve_boundary_at_send=True)
+    transport = _controller_transport(client, api_origin)
     if config is not None:
         return GitHubAppControllerAuth(repo_name, config, transport, api_origin, clock)
-    token = provided_token or get_github_token()
-    if not token:
-        raise ControllerAuthError("personal_token", "unavailable")
-    return PersonalControllerAuth(repo_name, token, transport, api_origin.rstrip("/"))
+    return _personal_controller_auth(repo_name, provided_token, transport, api_origin)

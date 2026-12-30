@@ -2,6 +2,7 @@ import json
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -9,7 +10,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from auto_coder.github_controller_auth import ControllerAuthError, select_controller_auth
-from auto_coder.util.github_request_outcome import configure_github_request_boundary
+from auto_coder.specification_repository import reuse_workflow_read_auth, workflow_repository_read_client
+from auto_coder.util.gh_cache import GitHubClient
+from auto_coder.util.github_request_outcome import configure_github_request_boundary, instrument_github_client
 
 REPO = "owner/project"
 
@@ -197,6 +200,81 @@ def test_scope_cache_expiry_and_snapshot_invalidation_are_independent(scoped_app
     assert renewed.permissions == replacement.permissions == (("actions", "read"),)
     assert renewed.authority_key == replacement.authority_key
     assert scopes == [read, write, {}, read, read]
+
+
+def test_progression_read_selection_rechecks_configuration_and_renews_exact_scopes(scoped_app, tmp_path, monkeypatch):
+    _, now, _, scopes, handler = scoped_app
+    config_dir = Path.home() / ".auto-coder"
+    config_dir.mkdir(exist_ok=True)
+    global_config = config_dir / "config.toml"
+    key_path = tmp_path / "controller.pem"
+    override_key = tmp_path / "override.pem"
+    key(key_path)
+    key(override_key)
+    global_config.write_text(f'[github-app-auto-coder-controller]\napp_id = 123\nprivate_key_path = "{key_path}"\n')
+    override = config_dir / REPO / "config.toml"
+    override.parent.mkdir(parents=True)
+    fallback = []
+
+    def personal_token():
+        fallback.append("personal")
+        return "fixture-personal"
+
+    def recorded_transport(client, **kwargs):
+        assert client is None
+        return instrument_github_client(httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+
+    monkeypatch.setattr("auto_coder.github_controller_auth.time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr("auto_coder.github_controller_auth.get_github_token", personal_token)
+    monkeypatch.setattr("auto_coder.github_controller_auth.instrument_github_client", recorded_transport)
+    product = GitHubClient(repository="owner/product")
+    read = {"contents": "read"}
+    checks = {"checks": "read"}
+
+    with reuse_workflow_read_auth():
+        with workflow_repository_read_client(product, REPO) as reader:
+            first = reader._credential_for(REPO, read)
+            prior_checks = reader._credential_for(REPO, checks)
+            with pytest.raises(RuntimeError, match="binding mismatch"):
+                reader._credential_for("owner/product", read)
+        with workflow_repository_read_client(product, REPO) as reader:
+            assert reader._credential_for(REPO, read) is first
+            now[0] += 3540
+            renewed = reader._credential_for(REPO, read)
+            assert renewed is not first and renewed.authority_key == first.authority_key
+            reader._auth_provider.invalidate(first)
+            assert reader._credential_for(REPO, read) is renewed
+            reader._auth_provider.invalidate(prior_checks)
+
+        override.write_text(f'[github-app-auto-coder-controller]\nprivate_key_path = "{override_key}"\n')
+        with workflow_repository_read_client(product, REPO) as reader:
+            overridden = reader._credential_for(REPO, read)
+            assert overridden is not renewed
+        # Replacing a key at the same configured path starts fresh App verification.
+        key(override_key)
+        with workflow_repository_read_client(product, REPO) as reader:
+            assert reader._credential_for(REPO, read) is not overridden
+
+        override.write_text('[github-app-auto-coder-controller]\nprivate_key_path = "/fixture\\u0000.pem"\n')
+        with pytest.raises(ControllerAuthError, match="private_key/unavailable_or_invalid"):
+            with workflow_repository_read_client(product, REPO) as reader:
+                reader._credential_for(REPO, read)
+
+        override.write_text("[github-app-auto-coder-controller]\napp_id = 0\n")
+        with pytest.raises(ControllerAuthError, match="invalid_app_id"):
+            with workflow_repository_read_client(product, REPO):
+                pytest.fail("Invalid configuration must block selection")
+        assert fallback == []
+        override.unlink()
+        global_config.unlink()
+        with workflow_repository_read_client(product, REPO) as reader:
+            assert reader._credential_for(REPO, read).mode == "personal"
+
+    global_config.write_text(f'[github-app-auto-coder-controller]\napp_id = 123\nprivate_key_path = "{key_path}"\n')
+    with reuse_workflow_read_auth(), workflow_repository_read_client(product, REPO) as reader:
+        assert reader._credential_for(REPO, read) is not first
+    assert fallback == ["personal"]
+    assert scopes == [read, checks, read, read, read, read]
 
 
 @pytest.mark.parametrize("state", ["cold", "warm", "expired"])
