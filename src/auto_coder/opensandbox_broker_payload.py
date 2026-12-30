@@ -96,7 +96,14 @@ def tree_entries(workspace: Path, commit: str) -> dict[str, tuple[str, str]]:
     return entries
 
 
-def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool = False) -> None:
+def verify_successor(workspace: Path, commit: str, parent: str, tree: str) -> None:
+    """Check the actual object, independent of grafts and shallow revision walks."""
+    header = _git_bytes(workspace, "cat-file", "commit", commit).split(b"\n\n", 1)[0].split(b"\n")
+    if [line for line in header if line.startswith(b"parent ")] != [b"parent " + parent.encode("ascii")] or header[0] != b"tree " + tree.encode("ascii"):
+        raise RuntimeError("Pinned repair source contradicts the native successor")
+
+
+def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool = False, parent: str = "", successor_tree: str = "") -> None:
     workspace = root / "checkout"
     pack = root / "source.pack"
     workspace.mkdir()
@@ -108,6 +115,8 @@ def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool 
     if _git(workspace, "cat-file", "-t", commit) != "commit":
         raise RuntimeError("Source pack omitted the pinned Git commit")
     entries = tree_entries(workspace, commit)
+    if parent:
+        verify_successor(workspace, commit, parent, successor_tree)
     expected = {commit, _git(workspace, "rev-parse", f"{commit}^{{tree}}")} | {oid for mode, oid in entries.values() if mode != "160000"}
     present = {record.decode("ascii") for record in _git_records(workspace, b"\n", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)")}
     if present != expected:
@@ -442,6 +451,9 @@ def main() -> None:
             raise RuntimeError("Fixture image has no canonical executor home parent")
         home.mkdir(mode=0o700)
         (home / ".codex").mkdir(mode=0o700)
+    elif mode == "prepare-successor":
+        disposable, parent, successor_tree = json.loads(argument)
+        _prepare(root, commit, frozenset(disposable), wire=True, parent=parent, successor_tree=successor_tree)
     elif mode == "prepare":
         _prepare(root, commit, frozenset(json.loads(argument)), wire=True)
     elif mode == "test":

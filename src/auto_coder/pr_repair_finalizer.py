@@ -77,9 +77,11 @@ class PRRepairJobFinalizer:
         observe_conflict_target: TargetObserver | None = None,
         finish_execution: ExecutionCompletion | None = None,
         new_effect_authorizer: Callable[[str, int], PRGuardDecision] | None = None,
+        session_target: Callable[[LocalJobRecord, PRRepairResultManifest, str], PRRepairTargetObservation] | None = None,
     ) -> None:
         self._store = store
         self._observe_target = observe_target
+        self._session_target = session_target
         self._observe_conflict_target = observe_conflict_target or observe_target
         self._wake = wake
         self._finish_execution = finish_execution
@@ -89,6 +91,24 @@ class PRRepairJobFinalizer:
     def _observe(self, record: LocalJobRecord) -> PRRepairTargetObservation:
         observer = self._observe_conflict_target if record.kind is LocalJobKind.PR_MERGE_CONFLICT else self._observe_target
         return observer(record.repository, record.target_number)
+
+    def _publication_target(self, record: LocalJobRecord, manifest: PRRepairResultManifest, candidate: str) -> PRRepairTargetObservation:
+        if record.backend_name != OPENSANDBOX_PROVIDER:
+            return self._observe(record)
+        if self._session_target is None or record.source_commit != manifest.head_sha:
+            raise PRRepairWorkspaceError("Missing OpenSandbox publication authority")
+        push = self._store.get_effect_strict(record.job_id, record.execution_incarnation, "push")
+        if push is None:
+            return self._session_target(record, manifest, manifest.head_sha)
+        # Only the already verified candidate with its own durable send intent
+        # may be observed through the development revision fence.
+        from .development_pr_admission import development_repair_observation
+
+        evidence = self._decode(push.evidence)
+        if not candidate or (evidence.get("candidate_sha"), evidence.get("artifact_id"), evidence.get("head_ref")) != (candidate, record.result_reference, manifest.head_ref) or (push.state != "completed" and evidence.get("expected_head") != manifest.head_sha):
+            raise PRRepairWorkspaceError("OpenSandbox push evidence changed")
+        with development_repair_observation(record, manifest.head_ref, candidate):
+            return self._session_target(record, manifest, candidate)
 
     def _finalize_current_conflict_head(self, record: LocalJobRecord) -> PRRepairPublicationResult:
         authority = self._store.get_pr_repair_claim(record.job_id)
@@ -291,7 +311,7 @@ class PRRepairJobFinalizer:
                 return self._result(job_id, PRRepairPublicationDisposition.PUBLISHED, candidate)
             return self._result(job_id, PRRepairPublicationDisposition.REFUSED, candidate, "settled job lacks complete publication receipts")
 
-        observed = self._observe(record)
+        observed = self._publication_target(record, manifest, candidate)
         if not self._matches_target(observed, manifest, candidate=candidate):
             return self._finish_terminal(record, PRRepairPublicationDisposition.STALE, "PR target or publication ownership changed", candidate)
 
@@ -317,7 +337,7 @@ class PRRepairJobFinalizer:
             if refusal is not None:
                 return refusal
             # Re-observe immediately before claiming the single send permission.
-            observed = self._observe(record)
+            observed = self._publication_target(record, manifest, candidate)
             if not self._matches_target(observed, manifest) or observed.head_sha != manifest.head_sha:
                 return self._finish_terminal(record, PRRepairPublicationDisposition.STALE, "remote head changed before push", candidate)
             intent = self._store.claim_effect_intent_if_absent(
@@ -332,7 +352,7 @@ class PRRepairJobFinalizer:
 
         # Every retained intent, including the invocation that sent it, is
         # reconciled by observation.  H is intentionally not permission to retry.
-        observed = self._observe(record)
+        observed = self._publication_target(record, manifest, candidate)
         if observed.head_sha != candidate or not self._matches_target(observed, manifest, candidate=candidate):
             return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "push outcome is not the exact candidate")
         if not self._store.record_effect(claim, "push", "completed", self._evidence(candidate_sha=candidate, head_ref=manifest.head_ref, artifact_id=verified.artifact_id)):
@@ -507,7 +527,7 @@ class PRRepairJobFinalizer:
             elif prior.evidence != prepared:
                 raise PRRepairWorkspaceError("CI commit preparation no longer matches")
             else:
-                observed = self._observe(record)
+                observed = self._publication_target(record, manifest, "")
                 if not self._matches_target(observed, manifest):
                     raise PRRepairWorkspaceError("CI recovery target changed")
                 artifact = self._store.get_execution_result_artifact(record.job_id, record.execution_incarnation)

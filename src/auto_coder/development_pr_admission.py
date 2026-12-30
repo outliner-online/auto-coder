@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator, Optional
 
 if TYPE_CHECKING:
+    from .local_job_handoff import LocalJobRecord
     from .merge_operation_state import MergeOperationStore
 
 REPOSITORY = "outliner-online/outliner"
@@ -130,9 +131,48 @@ def development_merge_observation(repository: str, number: int, operations: Merg
         _merge_observation.reset(token)
 
 
+_repair_observation: ContextVar[tuple[DevelopmentPRAdmission, str, str] | None] = ContextVar("repair_observation", default=None)
+
+
+@contextmanager
+def development_repair_observation(job: LocalJobRecord, branch: str, candidate: str) -> Iterator[None]:
+    """Scope post-send readback to a controller-verified candidate, never a new edit."""
+    admission = _admission.get()
+    if admission is None:
+        yield
+        return
+    from .local_job_handoff import LocalJobKind
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
+
+    if (
+        not admitted_pr_read(job.repository, job.target_number)
+        or job.kind not in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION)
+        or job.backend_name != OPENSANDBOX_PROVIDER
+        or not job.provider_entered
+        or not opensandbox_session_pr(job.repository, job.target_number)
+        or admission.head != job.source_commit
+        or not branch
+        or candidate == admission.head
+        or not re.fullmatch("[0-9a-f]{40}", candidate)
+    ):
+        raise DevelopmentAdmissionRefused("Repair readback differs from development admission")
+    token = _repair_observation.set((admission, branch, candidate))
+    try:
+        yield
+    finally:
+        _repair_observation.reset(token)
+
+
 def require_admitted_pr_read(repository: str, number: int, metadata: dict) -> None:
     admission = _admission.get()
     if admission is not None and admitted_pr_read(repository, number):
+        repair = _repair_observation.get()
+        if repair and repair[0] == admission:
+            DevelopmentPRAdmission(number, repair[2]).require(repository, number, metadata)
+            head = metadata["head"]
+            if head.get("ref") != repair[1] or (head.get("repo") or {}).get("full_name") != repository:
+                raise DevelopmentAdmissionRefused("Repair publication branch changed")
+            return
         observation = _merge_observation.get()
         if observation is not None and observation[0] == admission:
             admission._require_merged_observation(repository, number, metadata, observation[1])

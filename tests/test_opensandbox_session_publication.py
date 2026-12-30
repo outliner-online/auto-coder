@@ -1,5 +1,6 @@
 """Exact ordinary Issue publication and CI repair with a synthetic broker boundary."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -21,7 +22,7 @@ from auto_coder.opensandbox_broker import FixtureRequest, LeaseJournal
 from auto_coder.opensandbox_broker_transport import BrokerError
 from auto_coder.opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, _Broker
 from auto_coder.opensandbox_native_session import Evidence
-from auto_coder.opensandbox_session_binding import RepairPublication, SessionPublication
+from auto_coder.opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
 from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
 from auto_coder.pr_repair_finalizer import PRRepairPublicationDisposition
@@ -77,6 +78,168 @@ def test_broker_binding_is_exact_expiring_and_single_use(tmp_path, monkeypatch):
     assert results.count(Evidence("sandbox-1", "thread-1", "turn-1")) == results.count(None) == 1
     with pytest.raises(BrokerError, match="consumed"):
         journal.consume_session(publication)
+
+
+FORMAT_PATH = "client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts"
+FORMATTED = 'if (!(node instanceof Text)) {\n    throw new Error("Expected plain editable text");\n}\n'
+
+
+def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first):
+    """Exercise the broker with only lifecycle, executor transport and model offline."""
+    import asyncio
+    import json
+    import subprocess
+    from contextlib import asynccontextmanager, redirect_stdout
+    from io import BytesIO, StringIO
+
+    from auto_coder import opensandbox_broker as broker
+    from auto_coder import opensandbox_broker_payload as payload
+    from auto_coder.opensandbox_issue import _import_changes
+
+    settings = broker.Settings(
+        tmp_path / "unused",
+        1001,
+        1001,
+        tmp_path,
+        "offline",
+        tmp_path / "unused",
+        request["image"],
+        publication.repository,
+        publication.issue,
+        publication.source,
+        tmp_path / "unused",
+        tmp_path,
+        "fixture",
+        "baseline.txt",
+        40000,
+        60000,
+        7200,
+        retain_codex_session=True,
+        repair_test_case="value.txt",
+        controller_version="codex-cli 0.179.0",
+    )
+    parsed = FixtureRequest.parse(request, settings)
+    assert parsed.repair.publication == publication
+    assert request["successor_paths"] == [FORMAT_PATH]
+    head = parsed.repair.head
+    assert head != publication.head and head == git(workspace, "rev-parse", "HEAD")
+    sibling = tmp_path / "retained"
+    sibling.mkdir()
+    checkout = sibling / "checkout"
+    events = []
+
+    async def offline(*_args, **_kwargs):
+        pass
+
+    class Lifecycle:
+        require_auth = staticmethod(offline)
+
+        async def resume(self, identifier, image, label):
+            assert (identifier, image, label) == (first.sandbox_id, settings.image, first.label)
+            events.append("resume")
+
+        async def endpoint(self, identifier, port):
+            assert identifier == first.sandbox_id
+            return "127.0.0.1:43111/proxy/44772" if port == 44772 else "127.0.0.1:43112"
+
+        async def pause(self, identifier, image, label):
+            assert (identifier, image, label) == (first.sandbox_id, settings.image, first.label)
+            events.append("pause")
+
+    class Executor:
+        def __init__(self, _client, _endpoint, token):
+            assert token == "fixture-capability"
+
+        require_auth = start_background = staticmethod(offline)
+
+        async def upload_source(self, path, stream):
+            (sibling / Path(path).name).write_bytes(stream.read())
+
+        async def snapshot(self, argv, emit, *, uid):
+            mode, _, revision, argument = argv[-4:]
+            assert revision == head
+            with redirect_stdout(StringIO()) as out:
+                if mode == "prepare-successor":
+                    assert uid == 1000
+                    disposable, parent, tree = json.loads(argument)
+                    assert (parent, tree) == (publication.head, git(workspace, "rev-parse", "HEAD^{tree}"))
+                    payload._prepare(sibling, revision, frozenset(disposable), wire=True, parent=parent, successor_tree=tree)
+                    assert git(checkout, "rev-parse", "HEAD") == head
+                    assert git(checkout, "rev-list", "--all") == head
+                    assert git(checkout, "remote") == ""
+                    assert (checkout / FORMAT_PATH).read_text() == FORMATTED
+                    events.append("checkout")
+                else:
+                    assert mode == "collect" and uid == 0
+                    payload._emit_snapshot(payload._snapshot(checkout, head, frozenset(), set(), set()))
+            emit(out.getvalue())
+
+        async def command(self, argv, **_options):
+            if argv[-1] == "--version":
+                return "codex-cli 0.179.0"
+            if argv[-1] == "--help":
+                return "--listen <URL>\n--ws-auth <MODE>\n--ws-token-sha256 <HASH>"
+            mode, _, revision, argument = argv[-4:]
+            assert revision == head
+            if mode == "verify-instance":
+                assert argument == first.label
+            elif mode == "codex-distribution":
+                return json.dumps("/usr/local/bin/codex")
+            elif mode == "test":
+                assert argument == "value.txt"
+                events.append("acceptance")
+                return str(subprocess.run(["bash", "scripts/test.sh", argument], cwd=checkout).returncode)
+            elif mode == "read-changes":
+                return json.dumps(payload._read_slice(checkout, revision, *json.loads(argument)))
+            else:
+                assert mode in ("init", "executor-home")
+
+    @asynccontextmanager
+    async def relay(_port):
+        yield "offline"
+
+    async def model(*_args, turn_factory):
+        turn = turn_factory(None, None, None, None)
+        assert turn.prior == Evidence(first.sandbox_id, "thread-1", "turn-1")
+        assert turn.current.sandbox == first.sandbox_id
+        turn.before_resume()
+        events.append("turn")
+        (checkout / "counter.txt").write_text("2\n")
+        turn.current.thread, turn.current.turn = turn.prior.thread, "turn-2"
+
+    monkeypatch.setattr(broker, "Execd", Executor)
+    monkeypatch.setattr(broker, "executor_relay", relay)
+    monkeypatch.setattr(broker, "require_executor_auth", offline)
+    monkeypatch.setattr(broker, "run_codex", model)
+    spool = BytesIO()
+
+    async def handoff(result):
+        assert result["source_commit"] == head and result["turn_completed"] is True
+        spool.seek(0)
+        _import_changes(workspace, spool.read, lambda: None)
+        return "repair-ack"
+
+    # Reproduce the exact pre-upgrade lease schema, retaining private rows.
+    journal.bind_closed_bridge(first, "attachment-digest", fresh=True)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("ALTER TABLE leases DROP COLUMN repair_head")
+        original = db.execute("SELECT * FROM codex_session").fetchone()
+    reopened = LeaseJournal(journal.path, "scope")
+    reopened.bind_closed_bridge(first, "attachment-digest", fresh=False)
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT * FROM codex_session").fetchone() == original
+        assert db.execute("SELECT disposition,normal_ack,repair_head FROM leases").fetchall() == [("accepted-retained", "fixture-ack", "")]
+    service = broker.Broker(settings, None, Lifecycle(), reopened)
+    result = asyncio.run(service._run(parsed, spool, pack, handoff))
+    assert result["status"] == "completed" and result["source_commit"] == head
+    assert events == ["resume", "checkout", "turn", "acceptance", "pause"]
+    with pytest.raises(BrokerError, match="consumed"):
+        reopened.available_session(publication)
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT publication FROM codex_session").fetchone() == (json.dumps(vars(publication), sort_keys=True),)
+        assert db.execute("SELECT sandbox,thread,turn,repair_sandbox,repair_turn,used FROM codex_session").fetchone() == (first.sandbox_id, "thread-1", "turn-1", first.sandbox_id, "turn-2", 1)
+        assert db.execute("SELECT repair_head FROM leases WHERE job=?", (request["job_id"],)).fetchone() == (head,)
+    return Evidence(first.sandbox_id, "thread-1", "turn-1")
 
 
 def _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch):
@@ -143,30 +306,31 @@ def _assert_conflict_refused_after_selector_drift(case, store, published, github
     assert git(remote, "rev-parse", head["ref"]) == head["sha"]
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "success",
-        "stale_publication",
-        "moved_head",
-        "unknown_execution",
-        "review",
-        "conflict_removed",
-        "conflict_changed",
-        "ci_export_head",
-        "ci_export_base",
-        "ci_export_adoption",
-        "ci_export_healed",
-        "ci_export_generation",
-        "review_export_discussion",
-        "review_export_adoption",
-        "review_export_head",
-        "review_export_base",
-        "ci_export_selector",
-        "review_export_selector",
-    ],
+_EXPORT_DRIFT = (
+    "ci_export_head",
+    "ci_export_base",
+    "ci_export_adoption",
+    "ci_export_healed",
+    "ci_export_generation",
+    "review_export_discussion",
+    "review_export_adoption",
+    "review_export_head",
+    "review_export_base",
+    "ci_export_selector",
+    "review_export_selector",
+    "review_export_draft",
+    "ci_export_closed",
+    "ci_export_owner",
+    "ci_export_draft",
 )
-def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case):
+
+
+@pytest.mark.parametrize(
+    "case,advanced",
+    [(case, False) for case in ("success", "stale_publication", "moved_head", "unknown_execution", "review", "conflict_removed", "conflict_changed", *_EXPORT_DRIFT)]
+    + [(case, True) for case in ("formatter", "review_formatter", "review_hook_rewrite", "stale_result", "foreign", "concurrent", "wrong_tree", "merge", "wrong_parent", "multiple", "unavailable", *_EXPORT_DRIFT)],
+)
+def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case, advanced):
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 
     for key, value in {
@@ -182,9 +346,14 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
 
     def initial(_store, _job, workspace, _prompt):
         (workspace / "counter.txt").write_text("1\n")
+        if advanced:
+            (workspace / FORMAT_PATH).parent.mkdir(parents=True)
+            (workspace / FORMAT_PATH).write_text('if (!(node instanceof Text)) throw new Error("Expected plain editable text");\n')
+            (workspace / "scripts").mkdir()
+            (workspace / "scripts/test.sh").write_text('test "$(cat counter.txt)" = 2 && test "$(cat "$1")" = original\n')
         return OPENSANDBOX_DURABLE_OUTPUT
 
-    branch = "issue-41-attempt-1"
+    branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-1"
     source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial)
     record = store.get(initial_job.job_id)
     assert record is not None
@@ -234,16 +403,63 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     assert result.disposition == "published", result.diagnostic
     assert len(bindings) == 1
 
-    if case == "moved_head":
+    if advanced or case == "moved_head":
         git(source, "fetch", "origin", branch)
         git(source, "switch", "--detach", "FETCH_HEAD")
-        git(source, "commit", "--allow-empty", "-m", "advance published head")
+        if advanced:
+            (source / FORMAT_PATH).write_text(FORMATTED)
+        git(source, "-c", "user.name=actions-user", "commit", "-a", "--allow-empty", "-m", "Auto-fix: Format code with dprint")
         git(source, "push", "origin", f"HEAD:refs/heads/{branch}")
         published["head"]["sha"] = git(remote, "rev-parse", branch)
     head = published["head"]["sha"]
 
     github = MagicMock()
-    github.get_pull_request_metadata_strict.side_effect = lambda *_: {**published, "head": {**published["head"], "sha": git(remote, "rev-parse", branch)}}
+    if advanced or case == "moved_head":
+        import httpx
+
+        from auto_coder.util.gh_cache import GitHubClient
+
+        parent = bindings[0].head
+        tree = git(remote, "rev-parse", f"{head}^{{tree}}")
+        previous = git(remote, "rev-parse", f"{parent}^{{tree}}")
+
+        def compare(method, url, **kwargs):
+            assert method == "GET" and url == f"https://api.github.com/repos/owner/repo/compare/{parent}...{head}"
+            assert kwargs["headers"]["Cache-Control"] == "no-cache" and kwargs["follow_redirects"] is False
+            if case == "unavailable":
+                raise RuntimeError("Offline native compare refused")
+            if case == "concurrent":
+                published["head"]["ref"] = "another-branch"
+            if case == "foreign":
+                published["head"]["repo"] = {"full_name": "foreign/repo"}
+            parents = [{"sha": record.source_commit if case == "wrong_parent" else parent}]
+            if case == "merge":
+                parents.append({"sha": record.source_commit})
+            response = {
+                "ahead_by": 2 if case == "multiple" else 1,
+                "behind_by": 0,
+                "total_commits": 1,
+                "status": "ahead",
+                "base_commit": {"sha": parent, "commit": {"tree": {"sha": previous}}},
+                "merge_base_commit": {"sha": parent},
+                "commits": [{"author": {"login": "actions-user"}, "sha": head, "parents": parents, "commit": {"message": "Auto-fix: Format code with dprint", "tree": {"sha": "f" * 40 if case == "wrong_tree" else tree}}}],
+                "files": [{"filename": FORMAT_PATH, "status": "modified"}],
+            }
+            return httpx.Response(200, request=httpx.Request(method, url), json=response)
+
+        monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", compare)
+        github.get_direct_successor_tree_strict.side_effect = GitHubClient(token="offline-fixture").get_direct_successor_tree_strict
+    from auto_coder import development_pr_admission as fence
+
+    monkeypatch.setattr(fence, "REPOSITORY", "owner/repo")
+    admission = fence.DevelopmentPRAdmission(17, head)
+
+    def current(repository, number):
+        live = {"draft": False, **published, "html_url": admission.url, "head": {**published["head"], "sha": git(remote, "rev-parse", branch)}}
+        fence.require_admitted_pr_read(repository, number, live)
+        return live
+
+    github.get_pull_request_metadata_strict.side_effect = current
     from auto_coder.pr_automation_guard import PRCommitHistory
 
     github.get_pr_automation_history_strict.side_effect = lambda *_: PRCommitHistory(git(remote, "rev-parse", branch), 0, ())
@@ -283,6 +499,12 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
                 raise RuntimeError("adopted contract revoked")
 
             monkeypatch.setattr(ManagedImplementationContracts, "resolve_repair", revoked)
+        elif case == "ci_export_closed":
+            published["state"] = "closed"
+        elif case == "ci_export_owner":
+            monkeypatch.setattr(IssueDispatchGuard, "inspect", lambda *_args, **_kw: None)
+        elif case.endswith("_draft"):
+            published["draft"] = True
         elif case == "review_export_discussion":
             github.get_pr_review_threads_strict.return_value = [replace(discussion, is_resolved=True)]
         return size
@@ -293,6 +515,10 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
 
     def record_receipt(_broker, receipt):
         assert git(remote, "rev-parse", branch) == receipt.resulting_head
+        assert receipt.admitted_head == head
+        if advanced:
+            with pytest.raises(BrokerError, match="contradicts"):
+                journal.record_repair_publication(replace(receipt, admitted_head=bindings[0].head))
         journal.record_repair_publication(receipt)
         LeaseJournal(journal.path, "scope").record_repair_publication(receipt)
         with pytest.raises(BrokerError):
@@ -302,7 +528,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         receipts.append(receipt)
 
     def accept_repair(request, binding):
-        waiting = journal.claim(replace(initial_request, job_id=request["job_id"], incarnation=request["execution_incarnation"]), 180)
+        waiting = journal.claim(replace(initial_request, job_id=request["job_id"], incarnation=request["execution_incarnation"], repair=RepairSource(binding, request["source_commit"], request.get("successor_tree", ""))), 180)
         active, _token = journal.attach_repair(waiting, binding, journal.available_session(binding))
         journal.confirm_reactivation(active)
         prior = journal.consume_session(binding)
@@ -329,12 +555,19 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         github.get_pull_request_routing_metadata_strict.return_value = PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 17, "open", published["body"], "owner/repo", branch, head, "alice")
         monkeypatch.setattr(pr_processor, "controller_author_set_for_client", lambda *_: "controller")
         monkeypatch.chdir(source)
+        if case == "review_hook_rewrite":
+            hook = source / ".git/hooks/pre-commit"
+            hook.write_text("#!/bin/sh\necho rewritten > counter.txt\ngit add counter.txt\n")
+            hook.chmod(0o700)
 
         review_calls = []
 
         def review_execute(_self, request, workspace, identity, pack, _seconds):
             review_calls.append(request)
             assert git(workspace, "rev-parse", "HEAD") == head == identity["source_commit"]
+            if advanced:
+                _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease)
+                return
             assert pack.read(4) == b"PACK"
             assert accept_repair(request, SessionPublication.parse(request["repair"])).thread == "thread-1"
             (workspace / "counter.txt").write_text("2\n")
@@ -354,6 +587,13 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             assert len(exported) == 1 and exported[0] > 0
             assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-1")
             assert git(remote, "rev-parse", branch) == head and not receipts
+            return
+        if case == "review_hook_rewrite":
+            assert git(remote, "rev-parse", branch) == head
+            assert not receipts
+            failed = store.get(jobs[0].job_id)
+            assert failed.invocation_outcome is InvocationOutcome.FAILED
+            assert "differs from the staged tree" in failed.diagnostic
             return
         assert git(remote, "rev-parse", f"{branch}^") == head, store.get(jobs[0].job_id)
         assert git(remote, "show", f"{branch}:counter.txt") == "2"
@@ -378,6 +618,9 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
 
     def execute(_self, request, workspace, identity, pack, _seconds):
         broker_entries.append(tuple(active))
+        if advanced:
+            broker_calls.append(_offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease))
+            return
         assert pack.read(4) == b"PACK"
         assert request["durable_session"] is True and request["source_commit"] == identity["source_commit"] == head
         assert git(workspace, "rev-parse", "HEAD") == head and workspace != source
@@ -423,7 +666,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     completed = store.get(admitted.receipt)
     assert completed is not None and completed.backend_name == OPENSANDBOX_PROVIDER
     assert git(remote, "rev-parse", branch) == head
-    if case != "success":
+    if case not in ("success", "formatter", "stale_result"):
         assert completed.invocation_outcome is not InvocationOutcome.COMPLETED
         if "_export_" in case:
             assert len(exported) == 1 and exported[0] > 0
@@ -432,8 +675,10 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             if case in {"ci_export_healed", "ci_export_generation"}:
                 assert reads == [False, True]
             assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-1")
-        elif case == "moved_head":
-            assert broker_calls == [] and not completed.provider_entered
+        elif case != "unknown_execution":
+            assert broker_calls == []
+            assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-1")
+            assert completed.provider_entered == (case == "wrong_tree")
         else:
             assert broker_calls == [Evidence("sandbox-1", "thread-1", "turn-1")]
             with pytest.raises(BrokerError, match="consumed"):
@@ -445,14 +690,35 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     assert Path(completed.workspace_path, "counter.txt").read_text() == "2\n"
     wakes = []
     repair_finalizer = build_pr_repair_finalizer(github, store, lambda *args: wakes.append(args) or True)
-    repaired = repair_finalizer.finalize(completed.job_id)
-    assert repaired.disposition is PRRepairPublicationDisposition.PUBLISHED, repaired.diagnostic
+    if case == "stale_result":
+        git(source, "commit", "--allow-empty", "-m", "concurrent advancement")
+        git(source, "push", "origin", f"HEAD:refs/heads/{branch}")
+        assert repair_finalizer.finalize(completed.job_id).disposition is PRRepairPublicationDisposition.PENDING
+        assert git(remote, "rev-parse", branch) == git(source, "rev-parse", "HEAD")
+        assert receipts == wakes == []
+        return
+    with fence.development_pr_scope(admission):
+        repaired = repair_finalizer.finalize(completed.job_id)
+        assert repaired.disposition is PRRepairPublicationDisposition.PUBLISHED, repaired.diagnostic
+        with pytest.raises(fence.DevelopmentAdmissionRefused):
+            current("owner/repo", 17)
     assert git(remote, "rev-parse", branch) == repaired.candidate_sha
     assert git(remote, "rev-parse", f"{branch}^") == head
     assert git(remote, "show", f"{branch}:counter.txt") == "2"
     assert wakes == [("owner/repo", 17, repaired.candidate_sha)]
     assert len(receipts) == 1 and receipts[0].resulting_head == repaired.candidate_sha
     assert creates == [17]
+    if advanced:
+        assert git(remote, "show", f"{branch}:{FORMAT_PATH}") == FORMATTED.strip()
+        assert git(remote, "rev-parse", f"{branch}^^") == bindings[0].head
+        assert store.get_effect(record.job_id, record.execution_incarnation, "opensandbox_session").evidence == f"17:{bindings[0].head}"
+        assert github.get_direct_successor_tree_strict.call_count == 1
+        proof = dict(repository="owner/repo", pr=17, publication_attempt=record.job_id, head=repaired.candidate_sha, merge="e" * 40)
+        for stale in (head, bindings[0].head):
+            with pytest.raises(BrokerError, match="accepted lease"):
+                journal.authorize_merge_cleanup({**proof, "head": stale})
+        journal.authorize_merge_cleanup(proof)
+        assert journal.merge_cleanup() == ("sandbox-1", lease.label, "pending")
 
 
 def test_review_executor_uses_retained_publication_without_constructing_local_backend(tmp_path, monkeypatch):
@@ -531,3 +797,12 @@ def test_first_native_review_scope_is_current_without_settled_history(tmp_path, 
     other = replace(route, evidence=replace(route.evidence, number=18), source_role=SimpleNamespace(**{**vars(owner), "pr_number": 18}))
     other_identities = {pr_processor._review_feedback_identity(f"{repo}#18:local:", thread, 0)}
     assert not pr_processor._opensandbox_review_scope(github, other, [thread], other_identities, "adopted").reconciliation_key
+
+
+def test_missing_review_publication_cannot_restart_an_editor(tmp_path, monkeypatch):
+    from auto_coder import local_review_repair as review
+
+    monkeypatch.setattr(review, "_prepare_default_executor", lambda *_: pytest.fail("fallback editor"))
+    request = review.LocalReviewRepairRequest("owner/repo", 17, "owner/repo", "issue-41-attempt-0", "a" * 40, ("finding",), "retained")
+    outcome = review.execute_local_review_repair(request, store=LocalReviewRepairStore(tmp_path / "empty.sqlite"), local_job_id="job", opensandbox_session=True)
+    assert outcome == review.LocalReviewRepairOutcome("publication_pending", "Exact OpenSandbox candidate unavailable")

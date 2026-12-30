@@ -25,6 +25,7 @@ from auto_coder.opensandbox_broker_payload import _emit
 from auto_coder.opensandbox_broker_payload import _read_slice as read_payload
 from auto_coder.opensandbox_broker_payload import _snapshot
 from auto_coder.opensandbox_broker_transport import BrokerError, CodexTurn, Execd, SandboxAPI, require_executor_auth
+from auto_coder.opensandbox_session_binding import RepairSource
 
 IMAGE = "fixture.example/image@sha256:" + "a" * 64
 SHA = "b" * 40
@@ -126,6 +127,15 @@ def test_native_session_frames_require_broker_opt_in_and_exact_source(settings, 
         FixtureRequest.parse({**repair, "repair": {**publication, "repository": "synthetic/foreign"}}, durable)
     with pytest.raises(BrokerError, match="permitted fixture"):
         FixtureRequest.parse({**repair, "source_commit": "f" * 40}, durable)
+    successor = {**repair, "source_commit": "f" * 40, "successor_tree": "d" * 40, "successor_paths": ["client/file.ts"]}
+    parsed = FixtureRequest.parse(successor, durable)
+    assert (parsed.repair.publication.head, parsed.repair.head, parsed.repair.successor_tree) == (head, "f" * 40, "d" * 40)
+    for paths in ([], ["../escape"], ["scripts/test.sh"], [durable.test_case], [durable.repair_test_case]):
+        with pytest.raises(BrokerError, match="protected successor"):
+            FixtureRequest.parse({**successor, "successor_paths": paths}, durable)
+    for invalid in (head, settings.revision, "short"):
+        with pytest.raises(ValueError):
+            FixtureRequest.parse({**successor, "source_commit": invalid}, durable)
 
 
 @pytest.mark.parametrize("address", ["public.example:42080", "localhost:42080/proxy/8080", "127.0.0.1:4900", "127.0.0.1:42080?route=public", "172.27.0.1:43264"])
@@ -1394,11 +1404,11 @@ def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, setti
         broker = Broker(durable, None, lifecycle, ledger)
         pending = ledger.claim(replace(initial, job_id="9" * 64), 120)
         with pytest.raises(BrokerError, match="cleanup is pending"):
-            await broker._run(replace(initial, job_id="8" * 64, repair=publication), BytesIO(), BytesIO())
+            await broker._run(replace(initial, job_id="8" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO())
         assert lifecycle.calls == 0
         ledger.retire(pending)
         for job_id in ("d" * 64, "e" * 64):
-            repair = replace(initial, job_id=job_id, repair=publication)
+            repair = replace(initial, job_id=job_id, repair=RepairSource(publication, publication.head))
             assert (await broker._run(repair, BytesIO(), BytesIO()))["status"] == "failed"
             assert ledger.active() is None
         assert lifecycle.calls == 2
@@ -1425,7 +1435,7 @@ def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, setti
             await turn.implement("fixture-model", "/fixture", "endpoint", "bearer", "repair")
         ledger.retire_contained_repair(lease)
         with pytest.raises(BrokerError, match="consumed"):
-            await broker._run(replace(initial, job_id="6" * 64, repair=publication), BytesIO(), BytesIO())
+            await broker._run(replace(initial, job_id="6" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO())
         assert lifecycle.calls == 2
 
     asyncio.run(run())
@@ -1479,7 +1489,7 @@ def test_retained_session_reattaches_without_allocating(tmp_path, settings, fram
             assert (lease.sandbox_id, lease.lifecycle_label, port) == ("original", first.label, 43112)
             assert progress.prior == Evidence("original", "thread-1", "turn-1")
             assert request.repair.head == "f" * 40
-            ledger.consume_session(request.repair)
+            ledger.consume_session(request.repair.publication)
             if case == "spent":
                 raise TimeoutError
             progress.native = Evidence("original", "thread-1", "turn-2")
@@ -1491,7 +1501,7 @@ def test_retained_session_reattaches_without_allocating(tmp_path, settings, fram
         broker = Broker(durable, None, Lifecycle(), ledger)
         monkeypatch.setattr(Execd, "require_auth", authenticated)
         monkeypatch.setattr(broker, "_implement", implement)
-        result = await broker._run(replace(initial, job_id="d" * 64, repair=publication), BytesIO(), BytesIO(), acknowledge)
+        result = await broker._run(replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
         if case == "pre-native-restart":
             reopened = LeaseJournal(ledger.path, "fixture")
             pending = reopened.active()
@@ -1510,8 +1520,8 @@ def test_retained_session_reattaches_without_allocating(tmp_path, settings, fram
                 return
             broker.journal = reopened
             with pytest.raises(BrokerError, match="cleanup is pending"):
-                await broker._run(replace(initial, job_id="d" * 64, repair=publication), BytesIO(), BytesIO(), acknowledge)
-            result = await broker._run(replace(initial, job_id="e" * 64, repair=publication), BytesIO(), BytesIO(), acknowledge)
+                await broker._run(replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
+            result = await broker._run(replace(initial, job_id="e" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
             assert result["status"] == "completed"
             assert resume_calls == [("original", settings.image, first.label)] * 2
         elif case == "spent":
@@ -1819,7 +1829,7 @@ def test_closed_bridge_initial_and_repair_pause_have_separate_intents(tmp_path, 
         journal.authorize_retention(initial, "initial-ack")
         assert await broker._cleanup(initial, success=True)
         journal.bind_session(publication)
-        waiting = journal.claim(replace(request, job_id="d" * 64, repair=publication), 120)
+        waiting = journal.claim(replace(request, job_id="d" * 64, repair=RepairSource(publication, publication.head)), 120)
         with pytest.raises(BrokerError, match="already bound"):
             journal.bind(waiting, "sandbox")
         repair, token = journal.attach_repair(waiting, publication, journal.available_session(publication))
@@ -1960,7 +1970,7 @@ def test_closed_bridge_repair_requires_fresh_operator_attachment(tmp_path, setti
     monkeypatch.setattr(Execd, "require_auth", authenticated)
     broker = Broker(settings, None, Lifecycle(), ledger)
     monkeypatch.setattr(broker, "_implement", implement)
-    result = asyncio.run(broker._run(replace(initial, job_id="d" * 64, repair=publication), BytesIO(), BytesIO(), handoff))
+    result = asyncio.run(broker._run(replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), handoff))
     if case == "fresh":
         assert result["status"] == "completed"
         assert events == ["resume", "execd", "repair", "handoff", "pause"]
@@ -2036,7 +2046,7 @@ def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path
     journal.authorize_retention(original, "initial-ack")
     journal.retire(original, "accepted-retained")
     publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
-    request = replace(initial, job_id="d" * 64, repair=publication)
+    request = replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head))
     receipt = RepairPublication(settings.repository, publication.pr, initial.branch, request.job_id, request.incarnation, publication.head, "e" * 40)
     proof = dict(repository=settings.repository, pr=publication.pr, publication_attempt=initial.job_id, head=receipt.resulting_head, merge="a" * 40)
 
@@ -2077,7 +2087,7 @@ def test_durable_instance_marker_precedes_any_workload_command(tmp_path, setting
     lease = Lease(original, 0, "original")
     if repair:
         publication = SessionPublication(settings.repository, settings.issue, request.job_id, request.incarnation, SHA, 72, request.branch, "f" * 40)
-        request = replace(request, job_id="d" * 64, repair=publication)
+        request = replace(request, job_id="d" * 64, repair=RepairSource(publication, publication.head))
         lease = Lease("b" * 32, 0, "original", original)
     calls = []
 

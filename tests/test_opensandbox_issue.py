@@ -366,3 +366,29 @@ def test_worker_extended_handoff_is_bounded_and_exact(monkeypatch, duration, sel
             _worker_handoff_seconds("owner/repo", 1)
     else:
         assert _worker_handoff_seconds("owner/repo", 1) == expected
+
+
+@pytest.mark.parametrize("fault", ["parent", "tree", "merge"])
+def test_successor_checkout_checks_raw_commit_before_materialization(tmp_path, fault):
+    from types import SimpleNamespace
+
+    from auto_coder.opensandbox_issue import _source_pack
+    from tests.test_issue_job_workspace import repository
+
+    workspace, original = repository(tmp_path)
+    (workspace / "value.txt").write_text("formatted\n")
+    git(workspace, "add", "value.txt")
+    if fault == "merge":
+        tree = git(workspace, "write-tree")
+        other = git(workspace, "commit-tree", tree, "-m", "different history")
+        merge = git(workspace, "commit-tree", tree, "-p", original, "-p", other, "-m", "ambiguous")
+        git(workspace, "switch", "--detach", merge)
+    else:
+        git(workspace, "commit", "-m", "direct")
+    revision = git(workspace, "rev-parse", "HEAD")
+    tree = git(workspace, "rev-parse", "HEAD^{tree}")
+    with (tmp_path / "source.pack").open("wb") as pack:
+        _source_pack(SimpleNamespace(work_branch="main", source_commit=revision), workspace, pack, detached=True)
+    with pytest.raises(RuntimeError, match="contradicts the native successor"):
+        _prepare(tmp_path, revision, frozenset(), parent="e" * 40 if fault == "parent" else original, successor_tree="f" * 40 if fault == "tree" else tree)
+    assert not (tmp_path / "checkout/value.txt").exists()

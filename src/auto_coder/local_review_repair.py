@@ -880,6 +880,7 @@ def execute_local_review_repair(
     allowance_authority: Optional[LocalRepairAllowanceAuthority] = None,
     accepted_claim: Optional[LocalReviewRepairClaim] = None,
     local_job_id: str = "",
+    opensandbox_session: bool = False,
     provider_entry_authorizer: Optional[Callable[[], bool]] = None,
     provider_entry_checkpoint: Optional[Callable[[], bool]] = None,
     root: Optional[Path] = None,
@@ -893,7 +894,14 @@ def execute_local_review_repair(
     if is_reviewer_output(request):
         return LocalReviewRepairOutcome("not_admitted", "Reviewer workspace changes are disposable")
     if executor is None and accepted_claim is None:
-        retained = store.get_publication_pending(request)
+        if opensandbox_session:
+            # A missing pending candidate must never fall through to a new editor
+            # or select another attempt for this PR.
+            retained = store.get(request)
+            if not local_job_id or retained is None or retained.local_job_id != local_job_id or retained.phase != "publication_pending" or (retained.head_ref, retained.head_sha) != (request.head_ref, request.head_sha):
+                return LocalReviewRepairOutcome("publication_pending", "Exact OpenSandbox candidate unavailable")
+        else:
+            retained = store.get_publication_pending(request)
         if retained is not None:
             outcome = _resume_publication(request, store, retained, repo_root, publication_authorizer=publication_authorizer)
             if outcome.published and allowance_authority is not None:
@@ -996,6 +1004,16 @@ def execute_local_review_repair(
             store.transition(request, claim, "indeterminate", reason=stage.stderr, workspace_path=worktree)
             preserve_worktree = True
             return LocalReviewRepairOutcome("indeterminate", f"corrective output could not be staged: {stage.stderr}", executed=True)
+        if opensandbox_session:
+            from .opensandbox_broker_payload import _git, verify_successor
+
+            try:
+                expected_tree = _git(Path(worktree), "write-tree")
+            except (OSError, subprocess.SubprocessError):
+                preserve_worktree = True
+                reason = "Cannot verify staged OpenSandbox correction"
+                store.transition(request, claim, "indeterminate", reason=reason, workspace_path=worktree)
+                return LocalReviewRepairOutcome("indeterminate", reason, executed=True)
         failure = commit_review_edits(request, Path(worktree), durable=bool(local_job_id))
         if failure:
             store.transition(request, claim, "indeterminate", reason=failure, workspace_path=worktree)
@@ -1003,6 +1021,14 @@ def execute_local_review_repair(
             return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after execution: {failure}", executed=True)
         sha_result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True)
         result_sha = sha_result.stdout.strip()
+        if opensandbox_session:
+            try:
+                verify_successor(Path(worktree), result_sha, request.head_sha, expected_tree)
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                preserve_worktree = True
+                reason = "OpenSandbox corrective commit differs from the staged tree or admitted parent"
+                store.transition(request, claim, "indeterminate", reason=reason, workspace_path=worktree)
+                return LocalReviewRepairOutcome("indeterminate", reason, executed=True)
         if not store.transition(request, claim, "publication_pending", result_sha=result_sha):
             preserve_worktree = True
             return LocalReviewRepairOutcome("indeterminate", "publication checkpoint ownership changed; committed output was not pushed", executed=True)

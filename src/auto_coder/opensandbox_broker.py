@@ -34,7 +34,7 @@ from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID,
 from .opensandbox_closed_bridge import load_attachment, load_repair_attachment, verify_attachment
 from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, _unique_object, opensandbox_development_worker
 from .opensandbox_native_session import Evidence, PersistentTurn
-from .opensandbox_session_binding import RepairPublication, SessionPublication
+from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from .prompt_loader import render_prompt
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
@@ -113,24 +113,34 @@ class FixtureRequest:
     incarnation: str
     prompt: str
     source_size: int
-    repair: SessionPublication | None = None
+    repair: RepairSource | None = None
     branch: str = ""
 
     @classmethod
     def parse(cls, value: dict[str, object], settings: Settings) -> FixtureRequest:
         expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "issue_number", "work_branch", "lease_seconds", "prompt", "source_size"}
         durable = value.get("durable_session") is True
-        repair = SessionPublication.parse(value["repair"]) if "repair" in value else None
+        publication = SessionPublication.parse(value["repair"]) if "repair" in value else None
         if durable:
             expected.add("durable_session")
-        if repair:
+        repair = None
+        if publication:
             expected.add("repair")
+            if "successor_tree" in value:
+                expected.update(("successor_tree", "successor_paths"))
+                repair = RepairSource(publication, cast(str, value.get("source_commit")), cast(str, value["successor_tree"]))
+                paths = value.get("successor_paths")
+                protected = {settings.test_script or "scripts/test.sh", settings.test_case, settings.repair_test_case, *settings.test_args, *settings.test_protect}
+                if not repair.successor_tree or not isinstance(paths, list) or not paths or any(not isinstance(path, str) or not valid_path(path) or path in protected for path in paths):
+                    raise BrokerError("Missing or protected successor changes")
+            else:
+                repair = RepairSource(publication, publication.head)
         if durable != settings.retain_codex_session or (repair and not durable) or set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
             raise BrokerError("Unsupported fixture request protocol")
         revision = repair.head if repair else settings.revision
         if (value["image"], value["repository"], value["issue_number"], value["source_commit"]) != (settings.image, settings.repository, settings.issue, revision) or type(value["issue_number"]) is not int:
             raise BrokerError("Request does not match the permitted fixture")
-        if repair and (repair.repository, repair.issue, repair.source, repair.ref) != (settings.repository, settings.issue, settings.revision, value["work_branch"]):
+        if publication and (publication.repository, publication.issue, publication.source, publication.ref) != (settings.repository, settings.issue, settings.revision, value["work_branch"]):
             raise BrokerError("Repair does not match the permitted fixture publication")
         job_id, incarnation, branch = (value[key] for key in ("job_id", "execution_incarnation", "work_branch"))
         if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{64}", job_id):
@@ -171,7 +181,7 @@ class LeaseJournal:
                 db.execute("ALTER TABLE leases ADD COLUMN disposition TEXT NOT NULL DEFAULT 'legacy'")
             if "normal_ack" not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
                 db.execute("ALTER TABLE leases ADD COLUMN normal_ack TEXT NOT NULL DEFAULT ''")
-            for name in ("lifecycle_label", "execd_token"):
+            for name in ("lifecycle_label", "execd_token", "repair_head"):
                 if name not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
                     db.execute(f"ALTER TABLE leases ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_active ON leases(active) WHERE active = 1")
@@ -326,7 +336,8 @@ class LeaseJournal:
         lease = Lease(secrets.token_hex(16), time.time() + ttl + 60)
         try:
             with sqlite3.connect(self.path) as db:
-                db.execute("INSERT INTO leases(job, incarnation, label, recover_until, disposition) VALUES (?, ?, ?, ?, 'pending')", (job.job_id, job.incarnation, lease.label, lease.recover_until))
+                head = job.repair.head if job.repair else ""
+                db.execute("INSERT INTO leases(job, incarnation, label, recover_until, disposition, repair_head) VALUES (?, ?, ?, ?, 'pending', ?)", (job.job_id, job.incarnation, lease.label, lease.recover_until, head))
         except sqlite3.IntegrityError as exc:
             raise BrokerError("Fixture lease is already recorded or cleanup is pending") from exc
         return lease
@@ -336,8 +347,8 @@ class LeaseJournal:
         with sqlite3.connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT publication FROM codex_session JOIN leases ON leases.label=codex_session.repair_lease "
-                "WHERE repair_turn<>'' AND repair_turn<>turn AND repair_sandbox=codex_session.sandbox AND repair_sandbox=leases.sandbox_id "
+                "SELECT publication,leases.repair_head FROM codex_session JOIN leases ON leases.label=codex_session.repair_lease "
+                "WHERE used=1 AND repair_turn<>'' AND repair_turn<>turn AND repair_sandbox=codex_session.sandbox AND repair_sandbox=leases.sandbox_id "
                 "AND leases.lifecycle_label=codex_session.lease_label AND leases.job=? AND leases.incarnation=? "
                 "AND leases.active=0 AND leases.disposition='accepted-retained' AND leases.normal_ack<>'' AND repair_publication IN ('',?)",
                 (receipt.job, receipt.incarnation, payload),
@@ -345,7 +356,7 @@ class LeaseJournal:
             if row is None:
                 raise BrokerError("Exact accepted repair lease or receipt is unavailable")
             original = SessionPublication.parse(json.loads(row[0]))
-            if (original.repository, original.pr, original.ref, original.head) != (receipt.repository, receipt.pr, receipt.ref, receipt.admitted_head):
+            if (original.repository, original.pr, original.ref, row[1]) != (receipt.repository, receipt.pr, receipt.ref, receipt.admitted_head) or receipt.resulting_head in {original.head, original.source}:
                 raise BrokerError("Repair publication contradicts the original session binding")
             db.execute("UPDATE codex_session SET repair_publication=? WHERE slot=1", (payload,))
 
@@ -653,7 +664,7 @@ class Broker:
                 if request.repair:
                     # Read-only preflight. The single active lease reserves
                     # setup and containment; only native resume spends it.
-                    progress.prior = self.journal.available_session(request.repair)
+                    progress.prior = self.journal.available_session(request.repair.publication)
                 else:
                     self.journal.reserve_session(request)
             revision = request.repair.head if request.repair else settings.revision
@@ -670,7 +681,7 @@ class Broker:
                 async with asyncio.timeout(settings.job_seconds):
                     await self.lifecycle.require_auth()
                     if request.repair is not None and progress.prior is not None:
-                        lease, token = self.journal.attach_repair(lease, request.repair, progress.prior)
+                        lease, token = self.journal.attach_repair(lease, request.repair.publication, progress.prior)
                         identifier = lease.sandbox_id
                         create_entered = True
                         if settings.closed_bridge_receipts is not None:
@@ -756,7 +767,7 @@ class Broker:
                     raise BrokerError("Native session did not supply completed history")
                 if progress.native is not None:
                     if request.repair:
-                        self.journal.complete_repair(request.repair, progress.native, lease)
+                        self.journal.complete_repair(request.repair.publication, progress.native, lease)
                     else:
                         self.journal.complete_session(request, lease, progress.native)
                 _append_evidence(evidence, {"type": "terminal", "outcome": "verified", "stage": progress.stage, "deleted": False})
@@ -813,7 +824,11 @@ class Broker:
             await execd.command([*clean, *python, marker_mode, root, revision, lease.lifecycle_label or lease.label], uid=0)
         await execd.command([*fixed, "init", root, revision, ""])
         await execd.upload_source(root + "/source.pack", pack)
-        before = await _snapshot_records(execd, [*fixed, "prepare", root, revision, disposable], uid=JOB_UID)
+        mode, argument = "prepare", disposable
+        if request.repair and request.repair.successor_tree:
+            mode = "prepare-successor"
+            argument = json.dumps([json.loads(disposable), request.repair.publication.head, request.repair.successor_tree])
+        before = await _snapshot_records(execd, [*fixed, mode, root, revision, argument], uid=JOB_UID)
         settings = self.settings
         if request.repair:
             settings = replace(settings, test_case=settings.repair_test_case, test_protect=(*settings.test_protect, settings.test_case))
@@ -951,7 +966,7 @@ class Broker:
                     def enter_resume() -> None:
                         if request.repair is None or self.journal.active() != lease:
                             raise BrokerError("Continuation lost its active sandbox lease")
-                        self.journal.consume_session(request.repair)
+                        self.journal.consume_session(request.repair.publication)
 
                     await run_codex(
                         settings.codex,

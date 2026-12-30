@@ -40,6 +40,22 @@ class SessionPublication:
 
 
 @dataclass(frozen=True)
+class RepairSource:
+    publication: SessionPublication
+    head: str
+    successor_tree: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.head, str) or not re.fullmatch("[0-9a-f]{40}", self.head) or self.head == self.publication.source:
+            raise ValueError("Invalid OpenSandbox repair revision")
+        if self.head == self.publication.head:
+            if self.successor_tree != "":
+                raise ValueError("Unexpected successor on the original publication")
+        elif not isinstance(self.successor_tree, str) or not re.fullmatch("[0-9a-f]{40}", self.successor_tree):
+            raise ValueError("Missing OpenSandbox successor tree")
+
+
+@dataclass(frozen=True)
 class RepairPublication:
     repository: str
     pr: int

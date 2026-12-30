@@ -20,8 +20,9 @@ from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefu
 from .local_llm_observability import observe_local_llm_call
 from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
-from .opensandbox_ci_repair import resolve_session_publication
+from .opensandbox_ci_repair import original_publication, require_session_target, resolve_session_publication
 from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
+from .opensandbox_session_binding import SessionPublication
 from .pr_processing_evidence import begin_invocation_observation, observed_invocations
 from .pr_repair_workspace import PreparedPRRepairWorkspace, PRRepairSource, PRRepairWorkspaceProducer
 from .prompt_loader import render_prompt
@@ -128,10 +129,13 @@ class LocalCIRepairJobAdapter:
         else:
             authority_context = self._ports.authority(github, job.repository, job.target_number, retained.head_sha)
 
-        def current_target() -> dict[str, object]:
+        def current_target(publication: SessionPublication | None = None) -> dict[str, object]:
             try:
                 ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
-                metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
+                if publication is not None:
+                    metadata = require_session_target(github, job, publication, retained.head_sha, retained.base_identity)
+                else:
+                    metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
                 base = metadata.get("base") or {}
                 head = metadata.get("head") or {}
                 base_repo = (base.get("repo") or {}).get("full_name")
@@ -162,7 +166,9 @@ class LocalCIRepairJobAdapter:
                 metadata = current_target()
             if session:
                 try:
-                    publication = resolve_session_publication(self._store, job, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha)
+                    if authority is None or authority.head_sha != retained.head_sha:
+                        raise LocalJobProviderEntryRefused("Missing exact CI authority")
+                    source = resolve_session_publication(self._store, job, github=github, base_sha=retained.base_identity, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha)
                     prompt = render_prompt("opensandbox.session_ci_repair", include_header=False, pr=job.target_number, head=retained.head_sha, checks="\n".join(retained.failed_check_identities))
                 except Exception as exc:
                     raise LocalJobProviderEntryRefused("OpenSandbox publication or CI repair inputs are unavailable") from exc
@@ -178,14 +184,14 @@ class LocalCIRepairJobAdapter:
                 def authorize_repair() -> bool:
                     if self._store.get(job.job_id) != execution or self._store.get_pr_repair_claim(job.job_id) != retained:
                         return False
-                    if resolve_session_publication(self._store, job, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha) != publication:
+                    if original_publication(self._store, job, retained.head_repository, retained.head_ref) != source.publication:
                         return False
-                    current_target()
+                    current_target(source.publication)
                     fresh = admission.enter_context(self._ports.authority(github, job.repository, job.target_number, retained.head_sha))
                     return fresh.allowed and fresh.head_sha == retained.head_sha and fresh.failure_identities == retained.failed_check_identities
 
                 with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
-                    output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=publication, authorize_repair=authorize_repair)
+                    output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair)
                 manifest = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=observed_invocations())
                 if not manifest.changed_files:
                     return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "", "OpenSandbox repair produced no changed files")

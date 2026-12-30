@@ -6609,8 +6609,13 @@ invocation mode and outcome without schema changes.
 `tests/test_opensandbox_session_publication.py` drives the production Issue
 finalizer, CI job admission, CI runner and PR repair finalizer with real
 disposable Git repositories and synthetic GitHub and broker boundaries. It
-checks stale publication, moved head, ambiguous execution and exact repair
-publication. See the
+checks the initial head, verified direct formatter advance in CI and review,
+ambiguous or stale inputs, interrupted execution and exact repair publication.
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_session_publication.py`.
+The direct advance changes the Git source of the existing continuation.
+The admission and invocation events still describe the same PR repair job.
+A refused source cannot report successful publication. The original head,
+native comparison and private lease association require no new dashboard fields. See the
 [operator trial](client-features/opensandbox-issue-implementation.md#integrated-development-ci-continuation)
 for independent live verification.
 

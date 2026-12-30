@@ -17,8 +17,8 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING, BinaryIO, Callable
 
-from .opensandbox_broker_payload import GIT_ENV, _git, tree_entries, valid_path
-from .opensandbox_session_binding import RepairPublication, SessionPublication
+from .opensandbox_broker_payload import GIT_ENV, _git, _git_records, tree_entries, valid_path, verify_successor
+from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
 if TYPE_CHECKING:
@@ -188,6 +188,8 @@ class _Broker:
                 def finish() -> None:
                     nonlocal receipt_token
                     receipt_token = bytes(_receive(client, 32, deadline))
+                    if "repair" in request:
+                        _require_clean_source(workspace, str(identity["source_commit"]))
 
                 _import_changes(workspace, lambda size: _receive(client, size, deadline), finish)
                 client.settimeout(max(deadline - time.monotonic(), 0))
@@ -234,6 +236,22 @@ def _receive(client: socket.socket, length: int, deadline: float) -> bytearray:
             raise OpenSandboxIssueError("OpenSandbox broker disconnected before returning a result")
         data.extend(chunk)
     return data
+
+
+def _require_clean_source(workspace: Path, head: str) -> None:
+    if _git(workspace, "rev-parse", "HEAD") != head or _git(workspace, "status", "--porcelain"):
+        raise OpenSandboxIssueError("OpenSandbox repair workspace changed")
+
+
+def _successor_paths(workspace: Path, repair: RepairSource) -> list[str]:
+    parent = repair.publication.head
+    verify_successor(workspace, repair.head, parent, repair.successor_tree)
+    if _git(workspace, "cat-file", "-t", parent) != "commit":
+        raise OpenSandboxIssueError("Missing original publication commit")
+    paths = [path.decode() for path in _git_records(workspace, b"\0", "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", parent, repair.head)]
+    if not paths or any(not valid_path(path) for path in paths):
+        raise OpenSandboxIssueError("Missing or invalid published-tree changes")
+    return paths
 
 
 def _source_pack(job: LocalJobRecord, workspace: Path, pack: BinaryIO, *, detached: bool = False) -> int:
@@ -360,7 +378,7 @@ def _validate_result(result: object, identity: dict[str, object]) -> None:
         raise OpenSandboxIssueError("OpenSandbox returned no verified turn completion")
 
 
-def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: SessionPublication | None = None, authorize_repair: Callable[[], bool] | None = None) -> str:
+def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: RepairSource | None = None, authorize_repair: Callable[[], bool] | None = None) -> str:
     """Submit one isolated turn and import a cleaned-up, exact-source result."""
     broker = _Broker.configured()
     if len(prompt.encode()) > _PROMPT_LIMIT or not re.fullmatch("[0-9a-f]{40}", job.source_commit):
@@ -372,7 +390,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         "source_commit": job.source_commit,
         "image": broker.image,
     }
-    issue = repair.issue if repair else job.target_number
+    issue = repair.publication.issue if repair else job.target_number
     handoff_seconds = _worker_handoff_seconds(job.repository, issue)
     session: dict[str, object] = {}
     if opensandbox_session_issue(job.repository, issue):
@@ -380,7 +398,12 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
     if repair:
         if not session or not opensandbox_session_pr(job.repository, job.target_number):
             raise OpenSandboxIssueError("OpenSandbox repair selectors are unavailable")
-        session["repair"] = asdict(repair)
+        if (job.repository, job.target_number, job.source_commit) != (repair.publication.repository, repair.publication.pr, repair.head):
+            raise OpenSandboxIssueError("OpenSandbox repair assignment changed")
+        session["repair"] = asdict(repair.publication)
+        if repair.successor_tree:
+            session["successor_tree"] = repair.successor_tree
+            session["successor_paths"] = _successor_paths(workspace, repair)
     with TemporaryFile(dir=workspace.parent) as pack:
         size = _source_pack(job, workspace, pack, detached=True) if repair and job.kind.value == "pr_review_correction" else _source_pack(job, workspace, pack)
         if repair:
@@ -392,13 +415,14 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
                 raise OpenSandboxIssueError("OpenSandbox repair authority unavailable after export") from exc
             if not authorized or not opensandbox_session_issue(job.repository, issue) or not opensandbox_session_pr(job.repository, job.target_number):
                 raise OpenSandboxIssueError("OpenSandbox repair authority changed during export")
+            _require_clean_source(workspace, repair.head)
         broker.execute(
             {
                 **identity,
                 **session,
                 "repository": job.repository,
                 "issue_number": issue,
-                "work_branch": repair.ref if repair else job.work_branch,
+                "work_branch": repair.publication.ref if repair else job.work_branch,
                 "lease_seconds": handoff_seconds,
                 "prompt": prompt,
                 "source_size": size,
