@@ -45,7 +45,7 @@ from auto_coder.pr_review_effects import AcceptedReviewPayload, EffectAttempt, R
 from auto_coder.runtime_locks import ensure_lock_directory, lock_path
 from auto_coder.worker_network_protocol import MAX_RESPONSE_BYTES
 from tests.management_event_receiver import event_receiver
-from tests.test_management_mcp import _authorize_code, _issue, _mcp, real_boundary
+from tests.test_management_mcp import _authorize_code, _issue, _mcp, _running_mcp_server, real_boundary
 from tests.test_worker_supervisor_bridge import _bridge, _supervisor
 
 
@@ -1112,13 +1112,7 @@ def test_event_expiry_and_reactivation_over_streamable_http(runtime_boundary, re
         token = _issue(browser, settings, signed, "alice", "alice-client")["access_token"]
     app = _event_app(runtime_boundary)
     server = uvicorn.Server(uvicorn.Config(app, host=settings.bind_host, port=settings.port, log_level="error"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 10
-        while not server.started and thread.is_alive() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert server.started
+    with _running_mcp_server(server):
         origin = f"http://{settings.bind_host}:{settings.port}"
         with httpx.Client(base_url=origin, headers={"Host": "management.example.com"}, trust_env=False) as client:
             assert _mcp(client, token, "initialize", 1, _INIT).json()["result"]["capabilities"]["events"] == {}
@@ -1141,7 +1135,3 @@ def test_event_expiry_and_reactivation_over_streamable_http(runtime_boundary, re
             assert _mcp(client, token, "events/unsubscribe", 5, remove).json() == {"jsonrpc": "2.0", "id": 5, "result": {}}
             assert service.authorize(second.subscription_id, second.revision) is None
             assert event_receiver.verifications and not event_receiver.events
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-        assert not thread.is_alive()

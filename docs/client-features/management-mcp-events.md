@@ -139,6 +139,13 @@ worker and management, reload and rediscover the target. With delivery
 disabled the production service omits event methods. Tests can provide a
 subscription service through `event_factory` without starting delivery.
 This adds no public route, operation tool or GitHub polling schedule.
+
+The expiry/reactivation and live SDK tests wait up to ten seconds for
+Uvicorn to report readiness. Short timed thread joins let the server run
+even when the test suite mocks `time.sleep`. An early exit or a readiness
+timeout fails the test. Subscription expiry still uses the controlled
+grant clock, independent of server startup time.
+
 To exercise the HTTP lifecycle against a local TLS
 receiver, run the focused tests below. A verified callback demonstrates
 endpoint control. Confirming a conversation wake requires a subscribed
