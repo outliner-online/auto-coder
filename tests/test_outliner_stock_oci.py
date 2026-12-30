@@ -90,17 +90,22 @@ class StockTransportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected image index"):
             verify_image(self.base, digest(b"other index"))
 
-    def test_platform_and_diff_ids(self):
-        for options, error in [
-            ({"platforms": ("amd64", "amd64")}, "exactly one"),
-            ({"platforms": ("arm64",)}, "exactly one"),
-            ({"arch": "arm64"}, "image platform"),
-            ({"wrong_diff": True}, "diff ID mismatch"),
-        ]:
-            with self.subTest(options=options):
-                index, _ = layout(self.base, ["one", "two"], **options)
-                with self.assertRaisesRegex(ValueError, error):
-                    verify_image(self.base, index["digest"])
+    def check_invalid_image(self, error, **options):
+        index, _ = layout(self.base, ["one", "two"], **options)
+        with self.assertRaisesRegex(ValueError, error):
+            verify_image(self.base, index["digest"])
+
+    def test_duplicate_amd64_manifests(self):
+        self.check_invalid_image("exactly one", platforms=("amd64", "amd64"))
+
+    def test_missing_amd64_manifest(self):
+        self.check_invalid_image("exactly one", platforms=("arm64",))
+
+    def test_wrong_config_architecture(self):
+        self.check_invalid_image("image platform", arch="arm64")
+
+    def test_reversed_diff_ids(self):
+        self.check_invalid_image("diff ID mismatch", wrong_diff=True)
 
     def test_corrupted_blob(self):
         path = self.base / "blobs" / "sha256" / self.child[7:]
@@ -108,32 +113,43 @@ class StockTransportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Blob digest mismatch"):
             verify(self.runtime, self.base, self.context)
 
-    def test_either_from_changed(self):
-        for line in (0, 1):
-            lines = self.recipe.splitlines()
-            lines[line] = lines[line].replace(self.runtime, "local-runtime@" + self.child)
-            self.context.write_bytes(archive("Dockerfile", "\n".join(lines).encode()))
-            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "Both stages"):
-                self.check_build()
+    def check_changed_from(self, line):
+        lines = self.recipe.splitlines()
+        lines[line] = lines[line].replace(self.runtime, "local-runtime@" + self.child)
+        self.context.write_bytes(archive("Dockerfile", "\n".join(lines).encode()))
+        with self.assertRaisesRegex(ValueError, "Both stages"):
+            self.check_build()
+
+    def test_builder_from_changed(self):
+        self.check_changed_from(0)
+
+    def test_final_from_changed(self):
+        self.check_changed_from(1)
 
     def test_other_context_bytes(self):
         self.context.write_bytes(archive("Dockerfile", (self.recipe + "RUN true\n").encode()))
         with self.assertRaisesRegex(ValueError, "recipe or context"):
             self.check_build()
 
-    def test_extra_or_substituted_input(self):
-        for key, value, error in [
-            ("context:builder", "docker-image://other:latest", "build arguments"),
-            ("build-arg:OTHER", "yes", "build arguments"),
-            (self.key, "docker-image://local-runtime:latest", "OCI binding"),
-            (self.key, "oci-layout://abc@" + digest(b"other"), "OCI binding"),
-        ]:
-            original = self.args.copy()
-            self.args[key] = value
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, error):
-                self.check_build()
-            self.args.clear()
-            self.args.update(original)
+    def test_extra_builder_context(self):
+        self.args["context:builder"] = "docker-image://other:latest"
+        with self.assertRaisesRegex(ValueError, "build arguments"):
+            self.check_build()
+
+    def test_extra_build_argument(self):
+        self.args["build-arg:OTHER"] = "yes"
+        with self.assertRaisesRegex(ValueError, "build arguments"):
+            self.check_build()
+
+    def test_tag_substitution(self):
+        self.args[self.key] = "docker-image://local-runtime:latest"
+        with self.assertRaisesRegex(ValueError, "OCI binding"):
+            self.check_build()
+
+    def test_child_digest_substitution(self):
+        self.args[self.key] = "oci-layout://abc@" + digest(b"other")
+        with self.assertRaisesRegex(ValueError, "OCI binding"):
+            self.check_build()
 
     def test_conflicting_root_request(self):
         self.provenance["invocation"]["parameters"]["root"]["request"]["args"] = {}
@@ -145,7 +161,14 @@ class StockTransportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "build materials"):
             self.check_build()
 
-    def test_unrelated_truncated_or_recompressed_parent(self):
-        for names, mtime in [(("one", "other", "stock"), 0), (("one", "two"), 0), (("one", "two", "stock"), 1)]:
-            with self.subTest(names=names, mtime=mtime), self.assertRaisesRegex(ValueError, "parent prefix"):
-                self.check_build(names, mtime)
+    def test_unrelated_parent(self):
+        with self.assertRaisesRegex(ValueError, "parent prefix"):
+            self.check_build(("one", "other", "stock"), mtime=0)
+
+    def test_truncated_stock(self):
+        with self.assertRaisesRegex(ValueError, "parent prefix"):
+            self.check_build(("one", "two"), mtime=0)
+
+    def test_recompressed_parent(self):
+        with self.assertRaisesRegex(ValueError, "parent prefix"):
+            self.check_build(("one", "two", "stock"), mtime=1)
