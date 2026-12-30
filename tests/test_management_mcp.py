@@ -8,7 +8,9 @@ import json
 import socket
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -685,19 +687,52 @@ def test_unprovisioned_events_are_neither_advertised_nor_accepted(real_boundary)
         assert _mcp(client, token, "tools/list", 3).json()["result"]["tools"]
 
 
+@contextmanager
+def _running_mcp_server(server, *, startup_timeout: float = 10) -> Iterator[None]:
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + startup_timeout
+        while not server.started:
+            assert thread.is_alive(), "Uvicorn exited before readiness"
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "Timed out waiting for Uvicorn readiness"
+            # The global sleep mock would spin during cold imports. A timed
+            # join yields to Uvicorn and wakes immediately on thread exit.
+            thread.join(timeout=min(0.01, remaining))
+        yield
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(("stall", "failure"), [(False, "Uvicorn exited before readiness"), (True, "Timed out waiting for Uvicorn readiness")])
+def test_mcp_server_rejects_unready_startup(stall, failure, mock_sleep_globally) -> None:
+    class UnreadyServer:
+        started = False
+        should_exit = False
+
+        def run(self) -> None:
+            pause = threading.Event()
+            while stall and not self.should_exit:
+                pause.wait(0.01)
+
+    server = UnreadyServer()
+    with pytest.raises(AssertionError, match=failure):
+        with _running_mcp_server(server, startup_timeout=0.05 if stall else 10):
+            pytest.fail("An unready server must not admit a client")
+    assert server.should_exit
+    assert mock_sleep_globally.call_count == 0
+
+
 @pytest.mark.asyncio
 async def test_live_sdk_http_client_calls_real_resource(real_boundary) -> None:
     settings, grants, _identity, signed, _policy, _state = real_boundary
     with TestClient(create_management_app(settings, grants), base_url=settings.oauth.canonical_issuer) as browser:
         token = _issue(browser, settings, signed, "alice", "alice-client")["access_token"]
     server = uvicorn.Server(uvicorn.Config(create_management_app(settings, grants), host=settings.bind_host, port=settings.port, log_level="error"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10
-    while not server.started and thread.is_alive() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert server.started
-    try:
+    with _running_mcp_server(server):
         internal_origin = f"http://{settings.bind_host}:{settings.port}"
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}", "Host": "management.example.com"}, trust_env=False) as authorized:
             async with streamable_http_client(f"{internal_origin}/mcp", http_client=authorized) as (read, write, _):
@@ -706,7 +741,3 @@ async def test_live_sdk_http_client_calls_real_resource(real_boundary) -> None:
                     assert initialized.protocolVersion == "2025-11-25"
                     result = await session.call_tool("auto_coder_whoami", {})
                     assert result.structuredContent["uid"] == "alice"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-        assert not thread.is_alive()
