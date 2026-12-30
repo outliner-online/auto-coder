@@ -16,17 +16,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 import yaml
 from scripts import check_source_test_shards, combine_source_coverage, source_ci_runtime
 from scripts.plan_ci_shards import _collect
 
-from auto_coder import source_ci_contract, tested_source_refs
+from auto_coder import source_ci_contract, source_ci_history, tested_source_refs
 from auto_coder.ci_shard_plan import ShardContext, _canonical, read_plan
 from auto_coder.source_ci_contract import CONTRACT_FILES, SELECTORS, digest
 from auto_coder.source_ci_evidence import PLAN_JOB_NAME, WORKFLOW_NAME, WORKFLOW_PATH
 from auto_coder.source_ci_metrics import build_report
-from auto_coder.util.gh_cache import GitDataResponse
+from auto_coder.util.gh_cache import GitDataResponse, GitHubGitDataClient
 from tests.test_ci_shard_plan import _history, _project, _run
 from tests.test_tested_source_refs import FakeGitData
 
@@ -828,6 +829,136 @@ def test_latest_check_blocks_retirement_and_changed_coverage_after_adjudication(
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
     assert retry.gate(tmp_path, "final") == 1
     assert not (tmp_path / "output").exists()
+
+
+ARTIFACTS = "actions/runs/7/artifacts?per_page=100"
+NEXT_PAGE = ARTIFACTS + "&page=2"
+
+
+def _final_reads(run, monkeypatch, tmp_path, pages):
+    """Replay only the wire responses over the real final command and Git-data client."""
+    run.activate(monkeypatch, AGGREGATE)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.setattr(check_source_test_shards, "GitHubGitDataClient", GitHubGitDataClient)
+    requests = []
+    waits = []
+    monkeypatch.setattr(source_ci_history, "sleep", waits.append)
+
+    def send(transport, request):
+        assert request.method == "GET"
+        base = f"https://api.github.com/repos/{REPOSITORY}/"
+        assert str(request.url).startswith(base)
+        path = str(request.url).removeprefix(base)
+        requests.append(path)
+        if path in (ARTIFACTS, NEXT_PAGE):
+            return pages.pop(0)
+        response = run.request("GET", path)
+        return httpx.Response(response.status, json=response.data)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    return requests, waits
+
+
+def _page(total, items):
+    return httpx.Response(200, json={"total_count": total, "artifacts": items})
+
+
+@pytest.mark.parametrize(("index", "publication"), [(2, "2"), (1, "mixed")])
+def test_final_restarts_inconsistent_run_artifacts(attempts, tmp_path, monkeypatch, index, publication):
+    run = deepcopy(attempts[index])
+    # Match the incident's later count with unrelated uploads alongside the real sealed evidence.
+    items = list(run.artifacts.values())
+    items.extend({"id": 2000 + n, "name": f"diagnostic-{n}"} for n in range(31 - len(items)))
+    pages = [_page(31, items[:30]), _page(31, []), _page(31, items)]
+    requests, waits = _final_reads(run, monkeypatch, tmp_path, pages)
+    assert run.gate(run.destination, "final") == 0
+    native = ["actions/runs/7"]
+    for attempt in range(index, 3):
+        native += [f"actions/runs/7/attempts/{attempt}", f"actions/runs/7/attempts/{attempt}/jobs?per_page=100"]
+    assert requests == [*native, ARTIFACTS, NEXT_PAGE, *native, ARTIFACTS, "actions/runs/7"]
+    assert waits == [1]
+    assert (tmp_path / "output").read_text() == f"publication={publication}\n"
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_final_artifact_recovery_has_one_budget_across_pages(retry, tmp_path, monkeypatch, recover, capsys):
+    items = list(retry.artifacts.values())
+    items = [{"id": 2000 + n, "name": f"diagnostic-{n}"} for n in range(101 - len(items))] + items
+    pages = [_page(101, items[:100]), _page(102, items[100:]), _page(101, items[:100]), _page(101, []), _page(101, items[:100]), _page(101, items[100:] if recover else [])]
+    requests, waits = _final_reads(retry, monkeypatch, tmp_path, pages)
+    assert retry.gate(retry.destination, "final") == (0 if recover else 1)
+    assert [path for path in requests if "/artifacts" in path] == [ARTIFACTS, NEXT_PAGE] * 3
+    assert waits == [1, 2]
+    if recover:
+        assert (tmp_path / "output").read_text() == "publication=mixed\n"
+    else:
+        assert "Source evidence refused: Actions artifacts result page is missing or truncated (page 2, received 100 of 101)" in capsys.readouterr().err
+        assert not (tmp_path / "output").exists()
+        assert not (tmp_path / "summary").exists()
+
+
+@pytest.mark.parametrize(
+    ("defect", "reason"),
+    [
+        (401, "Actions API readback unavailable"),
+        (403, "Actions API readback unavailable"),
+        (404, "Actions API readback unavailable"),
+        (429, "Actions API readback unavailable"),
+        (503, "Actions API readback unavailable"),
+        ("invalid-page", "result page is missing or truncated"),
+        ("invalid-count", "total_count unavailable"),
+        ("over-limit", "total_count unavailable"),
+        ("duplicate-id", "result ID is missing or duplicated"),
+        ("duplicate-name", "Duplicate native source artifact"),
+        ("missing", "Native evidence changed"),
+        ("foreign", "Native evidence changed"),
+        ("wrong-attempt", "Native evidence changed"),
+        ("expired", "Native evidence changed"),
+        ("job-changed", "Native evidence changed"),
+    ],
+)
+def test_final_artifact_retry_never_substitutes_partial_or_invalid_evidence(retry, tmp_path, monkeypatch, capsys, defect, reason):
+    items = list(retry.artifacts.values())
+    # Even a partial listing containing every required upload has no authority.
+    pages = [_page(len(items) + 1, items), _page(len(items) + 1, [])]
+    shard = retry.artifacts[1202]
+    if isinstance(defect, int):
+        pages.append(httpx.Response(defect, json={"total_count": len(items), "artifacts": items}))
+    elif defect == "invalid-page":
+        pages.append(_page(len(items), None))
+    elif defect == "invalid-count":
+        pages.append(_page(True, items))
+    elif defect == "over-limit":
+        pages.append(_page(2001, items))
+    else:
+        if defect == "duplicate-id":
+            items.append(shard)
+        elif defect == "duplicate-name":
+            items.append(dict(shard, id=9999))
+        elif defect == "missing":
+            items.remove(shard)
+        elif defect == "foreign":
+            shard["workflow_run"]["id"] = 8
+        elif defect == "wrong-attempt":
+            shard["name"] = "source-test-shard-7-3-2"
+        elif defect == "expired":
+            shard["expired"] = True
+        pages.append(_page(len(items), items))
+    requests, waits = _final_reads(retry, monkeypatch, tmp_path, pages)
+    if defect == "job-changed":
+
+        def change_job(delay):
+            waits.append(delay)
+            retry.jobs[2][2]["runner_name"] = "replaced"
+
+        monkeypatch.setattr(source_ci_history, "sleep", change_job)
+    assert retry.gate(retry.destination, "final") == 1
+    assert reason in capsys.readouterr().err
+    assert [path for path in requests if "/artifacts" in path] == [ARTIFACTS, NEXT_PAGE, ARTIFACTS]
+    assert waits == [1]
+    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "summary").exists()
 
 
 def _publish(run, patch):

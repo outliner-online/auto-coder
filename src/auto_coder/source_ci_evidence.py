@@ -24,6 +24,10 @@ class SourceEvidenceError(ValueError):
     """A complete native source-test qualification cannot be established."""
 
 
+class ActionsPageMismatch(SourceEvidenceError):
+    """Well-formed Actions pages disagree about how many results remain."""
+
+
 def _time(value: object, label: str) -> datetime:
     if not isinstance(value, str):
         raise SourceEvidenceError(f"{label} has no timestamp")
@@ -136,11 +140,10 @@ def _all_pages(client: GitHubGitDataClient, path: str, key: str, *, limit: int =
         suffix = "?per_page=100" if page == 1 else f"?per_page=100&page={page}"
         payload = _object_response(client, path + suffix, key)
         total = payload.get("total_count")
-        if type(total) is not int or total < 0 or total > limit or (expected is not None and total != expected):
+        if type(total) is not int or total < 0 or total > limit:
             raise SourceEvidenceError(f"Actions {key} total_count unavailable or inconsistent")
-        expected = total
         value = payload.get(key)
-        if not isinstance(value, list) or len(value) > 100 or (not value and len(collected) < total):
+        if not isinstance(value, list) or len(value) > 100:
             raise SourceEvidenceError(f"Actions {key} result page is missing or truncated")
         for item in value:
             entry = _object(item, key)
@@ -149,6 +152,11 @@ def _all_pages(client: GitHubGitDataClient, path: str, key: str, *, limit: int =
                 raise SourceEvidenceError(f"Actions {key} result ID is missing or duplicated")
             seen_ids.add(identifier)
             collected.append(entry)
+        if expected is not None and total != expected:
+            raise ActionsPageMismatch(f"Actions {key} total_count changed from {expected} to {total} on page {page}")
+        expected = total
+        if not value and len(collected) < total:
+            raise ActionsPageMismatch(f"Actions {key} result page is missing or truncated (page {page}, received {len(collected)} of {total})")
         if len(collected) > total:
             raise SourceEvidenceError(f"Actions {key} over-reported the complete result set")
         if len(collected) == total:
