@@ -109,3 +109,19 @@ def test_relay_reserves_nonce_capacity_for_operations_and_bounds_bursts(monkeypa
         with lane.acquire():
             pass
     assert elapsed[0] == 1.0
+
+
+def test_specification_confirmation_is_closed_and_binds_every_field():
+    from auto_coder.ci_ready import SpecificationEvent
+
+    event = SpecificationEvent(**asdict(_FIRST), kind="spec_pr.created", specification_repository="example/project-spec", issues=(4, 9))
+    query = ReadyQuery("current", _SOURCE, event=event)
+    assert ReadyQuery.parse(query.path(_REPO).split("?")[1], _REPO) == query
+    reply = dict(_IDENTITY, operation="current", current=True, event=asdict(event))
+    assert decode_reply(reply, query, **_FENCE).result is True
+    for change in ({"issues": [9]}, {"issues": [True]}, {"issues": []}, {"issues": [9, 9]}, {"kind": "spec_pr.updated"}, {"specification_repository": "other/spec"}, {"kind": "cleanup"}, {"private": 1}, {"specification_repository": _REPO}):
+        with pytest.raises(ValueError):
+            decode_reply(dict(reply, event=dict(asdict(event), **change)), query, **_FENCE)
+    largest = replace(event, sequence=2**63 - 1, pr_number=2**63 - 1, specification_repository="a" * 39 + "/" + "b" * 100, issues=tuple(range(100, 240)))
+    longest = ReadyQuery("current", _SOURCE, event=largest)
+    assert ReadyQuery.parse(longest.path(_REPO).split("?")[1], _REPO) == longest

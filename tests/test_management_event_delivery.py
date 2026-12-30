@@ -367,3 +367,53 @@ def test_revoked_grant_skips_private_read(joined, monkeypatch):
     monkeypatch.setattr(pump, "relay", lambda target: pytest.fail("private read for revoked grant"))
     pump.step(sub)
     assert not receiver.events
+
+
+def test_specification_grant_is_exact_and_cannot_override_product_filter(joined, monkeypatch):
+    import json
+
+    from auto_coder.ci_ready import SpecificationEvent
+
+    stream, pump, filtered, receiver, restart, state, grant = joined
+    wide = pump.service.subscribe(grant, "pr.ci_ready", {"target_id": TARGET}, receiver.url, receiver.secret)
+    spec = "fixture/beta-spec"
+
+    def allow(item):
+        return [item.subscription_id, item.activation_id, item.target_id, item.repository, spec]
+
+    def occurrence():
+        stream.add()
+        event = SpecificationEvent(**vars(stream.events[-1]), kind="spec_pr.updated", specification_repository=spec, issues=(17,))
+        stream.events[-1] = event
+        return event
+
+    denied = [[], [allow(filtered)], [allow(wide), allow(wide)]]
+    for index in range(len(allow(wide))):
+        mismatched = allow(wide)
+        mismatched[index] = "wrong"
+        denied.append([mismatched])
+    for incorrect in denied:
+        monkeypatch.setenv("AUTO_CODER_SPEC_PR_EVENTS", json.dumps(incorrect))
+        occurrence()
+        pump.step(wide)
+        pump.step(filtered)
+    assert not receiver.events and not stream.checks
+
+    monkeypatch.setenv("AUTO_CODER_SPEC_PR_EVENTS", json.dumps([allow(wide)]))
+    event = occurrence()
+    receiver.status = 503
+    pump.step(wide)
+    assert len(receiver.events) == 1 and receiver.events[0].payload == envelope(event)
+    state["now"] += 6
+    monkeypatch.delenv("AUTO_CODER_SPEC_PR_EVENTS")
+    restart().step(wide)
+    assert len(receiver.events) == 1
+    monkeypatch.setenv("AUTO_CODER_SPEC_PR_EVENTS", json.dumps([allow(wide)]))
+    receiver.status = 204
+    state["now"] += 16
+    restart().step(wide)
+    assert [post.payload for post in receiver.events] == [envelope(event)] * 2
+    stream.add()
+    restart().step(filtered)
+    assert receiver.events[-1].payload == envelope(stream.events[-1])
+    assert len(receiver.events) == 3

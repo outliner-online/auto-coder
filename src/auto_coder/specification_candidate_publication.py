@@ -18,6 +18,7 @@ from .git_info import parse_github_repo_from_url
 from .github_app_reviewer import GitHubAppReviewer, load_reviewer_app_config
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
+from .specification_events import begin_specification, confirm_specification, fence_specification_mutation
 from .specification_repository import ResolvedSpecificationPair
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrMemberIdentity, WorkflowPrPurpose
@@ -65,7 +66,10 @@ def _git(checkout: Path, *args: str) -> bytes:
 
 
 def _native_pr(github: GitHubClient, binding: WorkflowPrBinding, number: int, repository_id: int | None = None) -> tuple[str, str]:
-    pr = github.get_pull_request_metadata_strict(binding.repository, number)
+    return _validate_native_pr(binding, number, github.get_pull_request_metadata_strict(binding.repository, number), repository_id)
+
+
+def _validate_native_pr(binding: WorkflowPrBinding, number: int, pr: dict, repository_id: int | None = None) -> tuple[str, str]:
     head, base = pr["head"], pr["base"]
     if repository_id is not None and (head["repo"].get("id"), base["repo"].get("id")) != (repository_id, repository_id):
         raise CandidateIdentityError("The native specification PR does not belong to the submitted S repository identity")
@@ -417,6 +421,7 @@ class SpecificationCandidatePublisher:
             }
             if authorize:
                 authorize()
+            fence_specification_mutation(binding, expected_head)
             result = self.github.graphql_query(_COMMIT, {"input": commit_input}, repo_name=repository, required_permissions={"contents": "write"})
             current = _sha(result["data"]["createCommitOnBranch"]["commit"]["oid"])
         if pin_initial:
@@ -437,12 +442,15 @@ class SpecificationCandidatePublisher:
                 authorize()
             created = api.pulls.create(owner, repo, title=f"Change specification for {issues}", body=f"{marker}\n\nSpecification for {issues}.", head=branch, base=binding.target_branch)
             number = created["number"]
-        observed, _ = _native_pr(self.github, binding, number)
+        observation = begin_specification(binding, number, publication_readback=True)
+        native = self.github.get_pull_request_metadata_strict(repository, number)
+        observed, _ = _validate_native_pr(binding, number, native)
         if observed != current:
             raise RuntimeError("Specification PR changed before publication could be confirmed")
         confirmed = ledger.confirm(binding.binding_id, number, repository=repository, target_branch=binding.target_branch, head_repository=binding.head_repository, head_ref=branch)
         if confirmed.disposition is not WorkflowBindingDisposition.CONFIRMED or confirmed.binding is None:
             raise RuntimeError(confirmed.diagnostic or "Could not confirm the specification PR")
+        confirm_specification(observation, confirmed.binding, native)
         return confirmed.binding
 
     def reconcile(

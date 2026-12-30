@@ -13,7 +13,9 @@ live worker. Refreshing it retains the original starting position.
 
 ## What a receiver can rely on
 
-A subscription covers one repository on one target, optionally one PR.
+CI delivery covers one product repository on one target, optionally one PR.
+For the explicit extension of an existing target-wide activation, see
+[registered specification occurrences](specification-pr-events.md).
 Management reads decisions after activation from that worker's private
 ledger. Before transmission it checks the worker's current verdict, the
 original reader's authority, the subscription revision and its local lease.

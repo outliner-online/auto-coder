@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, cast
 
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
+from .specification_events import begin_specification, confirm_specification
 from .workflow_pr_binding import WorkflowPrBinding
 
 
@@ -351,6 +352,7 @@ class PlanningPrObserver:
     def read(self, binding: WorkflowPrBinding) -> PlanningPrObservation:
         if binding.pr_number is None:
             raise ValueError("confirmed planning binding has no PR number")
+        observation = begin_specification(binding, binding.pr_number)
         payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
         reviews = self.github.get_pr_reviews_strict(binding.repository, binding.pr_number, require_complete=True)
         head = payload.get("head") if isinstance(payload, dict) else None
@@ -362,7 +364,10 @@ class PlanningPrObserver:
         confirmed_payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
         if self._authoritative_identity(payload) != self._authoritative_identity(confirmed_payload):
             raise RuntimeError("planning PR changed while its observation was being assembled")
-        return self._snapshot(binding, payload, reviews, checks, conversation)
+        snapshot = self._snapshot(binding, payload, reviews, checks, conversation)
+        if payload.get("number") == binding.pr_number and payload.get("merged") is False:
+            confirm_specification(observation, binding, confirmed_payload)
+        return snapshot
 
     def deliver(self, observation: PlanningPrObservation) -> PlanningPrObservation:
         pending = self.store.put(observation)

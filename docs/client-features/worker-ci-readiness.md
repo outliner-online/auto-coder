@@ -87,7 +87,9 @@ The installation connection requires WAL and waits up to 100 ms for
 `BEGIN IMMEDIATE`. It checks the native columns and readiness objects again
 under the writer lock. Only first creation gets a 1.5 second SQLite progress
 budget, checked every 5,000 VM instructions and again before commit.
-The index, five tables and source seed commit together. WAL readers can
+The index, five CI tables, two [specification event](specification-pr-events.md)
+tables and source seed commit together. The writer adds the two tables to
+an intact original CI schema in one transaction without replacing the seed. WAL readers can
 continue, but other writers can wait for this entire transaction. SQLite
 cannot preempt a stalled filesystem operation, commit or checkpoint with
 a progress callback. Allow space for the index, sort and WAL. Live reads

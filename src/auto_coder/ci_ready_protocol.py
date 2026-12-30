@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from urllib.parse import parse_qsl, urlencode
 
-from .ci_ready import ReadyEvent, ReadyPage
+from .ci_ready import ReadyEvent, ReadyPage, SpecificationEvent
 from .worker_network_protocol import valid_token
 
 READY_PATH = "/v1/ci-ready"
@@ -16,6 +16,7 @@ MAX_WAIT_MS = 1000
 MAX_PAGE = 50
 _MAX_INT = 2**63 - 1
 _EVENT_KEYS = {"sequence", "event_id", "occurred_at", "repository", "pr_number", "head_sha"}
+_SPEC_KEYS = {"kind", "specification_repository", "issues"}
 _IDENTITY_KEYS = {"schema_version", "request_id", "operation", "repository", "channel", "process_run_id", "deployment_generation", "source_id"}
 
 
@@ -26,9 +27,15 @@ def _number(value: object, low: int = 0, high: int = _MAX_INT) -> int:
 
 
 def _event(value: object, repository: str) -> ReadyEvent:
-    if not isinstance(value, dict) or set(value) != _EVENT_KEYS or value["repository"] != repository:
+    if not isinstance(value, dict) or set(value) not in (_EVENT_KEYS, _EVENT_KEYS | _SPEC_KEYS) or value["repository"] != repository:
         raise ValueError("invalid readiness event")
-    event = ReadyEvent(**value)
+    event: ReadyEvent
+    if "kind" in value:
+        if not isinstance(value["issues"], (list, tuple)):
+            raise ValueError("Invalid specification members")
+        event = SpecificationEvent(**dict(value, issues=tuple(value["issues"])))
+    else:
+        event = ReadyEvent(**value)
     _number(event.sequence, 1)
     _number(event.pr_number, 1)
     if not isinstance(event.event_id, str) or not re.fullmatch(r"evt_[0-9a-f]{32}", event.event_id):
@@ -64,6 +71,8 @@ class ReadyQuery:
                 raise ValueError("missing readiness event")
             event = _event(asdict(self.event), repository)
             fields.update(sequence=event.sequence, event_id=event.event_id, occurred_at=event.occurred_at, pr_number=event.pr_number, head_sha=event.head_sha)
+            if isinstance(event, SpecificationEvent):
+                fields.update(kind=event.kind, specification_repository=event.specification_repository, issues=".".join(map(str, event.issues)))
         elif self.operation not in {"watermark", "bind"}:
             raise ValueError("invalid readiness operation")
         return READY_PATH + "?" + urlencode(fields)
@@ -72,7 +81,7 @@ class ReadyQuery:
     def parse(cls, query: str, repository: str) -> ReadyQuery:
         if not query or len(query) > 1024:
             raise ValueError("invalid readiness query")
-        values = dict(parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=7))
+        values = dict(parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=10))
         try:
             operation = values["operation"]
             source = values.get("source_id", "")
@@ -80,6 +89,8 @@ class ReadyQuery:
                 request = cls(operation, source, int(values["after"]), int(values["limit"]), int(values["wait_ms"]))
             elif operation == "current":
                 event = ReadyEvent(int(values["sequence"]), values["event_id"], values["occurred_at"], repository, int(values["pr_number"]), values["head_sha"])
+                if "kind" in values:
+                    event = SpecificationEvent(**asdict(event), kind=values["kind"], specification_repository=values["specification_repository"], issues=tuple(int(n) for n in values["issues"].split(".")))
                 request = cls(operation, source, event=event)
             else:
                 request = cls(operation, source)
@@ -141,6 +152,7 @@ def decode_reply(
     if not isinstance(data["events"], list) or len(data["events"]) != expected:
         raise ValueError("incomplete readiness page")
     events = tuple(_event(item, repository) for item in data["events"])
-    if any(event.sequence != sequence for sequence, event in enumerate(events, query.after + 1)) or len({event.event_id for event in events}) != expected or len({(event.pr_number, event.head_sha) for event in events}) != expected:
+    ci = [event for event in events if not isinstance(event, SpecificationEvent)]
+    if any(event.sequence != sequence for sequence, event in enumerate(events, query.after + 1)) or len({event.event_id for event in events}) != expected or len({(event.pr_number, event.head_sha) for event in ci}) != len(ci):
         raise ValueError("discontinuous readiness page")
     return ReadyReply(run, generation, source, ReadyPage(source, watermark, events))
