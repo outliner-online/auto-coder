@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import re
-import select
+import selectors
 import signal
 import stat
 import subprocess
@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 REGULAR_MODES = {"100644", "100755"}
 TREE_LEAF_MODES = REGULAR_MODES | {"120000", "160000"}
+_GIT_RECORD_TIMEOUT = 30
 GIT_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
@@ -55,14 +56,16 @@ def _git(workspace: Path, *arguments: str) -> str:
 
 
 def _git_records(workspace: Path, separator: bytes, *arguments: str):
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + _GIT_RECORD_TIMEOUT
     output = bytearray()
-    with subprocess.Popen(["/usr/bin/git", *arguments], cwd=workspace, stdout=subprocess.PIPE, env=GIT_ENV) as git:
+    # poll handles high pipe numbers without needing another descriptor.
+    with selectors.PollSelector() as selector, subprocess.Popen(["/usr/bin/git", *arguments], cwd=workspace, stdout=subprocess.PIPE, env=GIT_ENV) as git:
         assert git.stdout is not None
         try:
+            selector.register(git.stdout, selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not select.select([git.stdout], [], [], remaining)[0]:
+                if remaining <= 0 or not selector.select(remaining):
                     raise RuntimeError("Pinned Git object enumeration timed out")
                 chunk = os.read(git.stdout.fileno(), 64 * 1024)
                 if not chunk:
