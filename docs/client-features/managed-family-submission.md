@@ -51,6 +51,11 @@ For a standalone Issue, this opens or resumes one specification PR containing
 the default group includes every direct child. The parent coordinates the work.
 To request separate PRs or smaller groups, include every child exactly once.
 
+An untouched [successor of an explicitly withdrawn initial specification](managed-work-settlement.md#cancelling-a-published-initial-specification)
+can serve as the tracking parent. Its registration pins the new Issue and
+repository pair. The children still need the complete graph, their own
+specification review and adoption. The predecessor keeps its terminal decision.
+
 ```sh
 auto-coder management submit-work --repo org/product --issue 12 --request-id release-12 \
   --group 17,19 --group 23

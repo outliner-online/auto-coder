@@ -38,6 +38,9 @@ delivery and specification cleanup have independent records.
 An explicit cancellation waits for any formal change affecting the Issue to
 settle. An authorized owner can withdraw an unwanted pending change, then
 retry the cancellation. A possible product merge must be reconciled first.
+For [explicit cancellation of a published standalone initial proposal](managed-work-settlement.md#cancelling-a-published-initial-specification),
+the operator can order withdrawal and cancellation together. The original PR
+and approval reference remain attributable after the role is released.
 
 ## Merging an implementation PR
 
