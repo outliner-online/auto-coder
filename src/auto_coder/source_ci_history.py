@@ -7,12 +7,16 @@ import re
 import zipfile
 from dataclasses import dataclass
 from datetime import timedelta
+from time import sleep
 from typing import cast
 
 from .ci_shard_plan import SOURCE_SHARD_CAP, VerifiedPlan, _digest, _object
+from .logger_config import get_logger
 from .source_ci_contract import PlanSeal, digest, positive
-from .source_ci_evidence import PLAN_JOB_NAME, WORKFLOW_NAME, WORKFLOW_PATH, SourceEvidenceError, _all_pages, _artifact_name, _object_response, _time
+from .source_ci_evidence import PLAN_JOB_NAME, WORKFLOW_NAME, WORKFLOW_PATH, ActionsPageMismatch, SourceEvidenceError, _all_pages, _artifact_name, _object_response, _time
 from .util.gh_cache import GitHubGitDataClient
+
+logger = get_logger(__name__)
 
 QUALITY = "Source identity and quality"
 AGGREGATE = "Complete source tests with Chromium"
@@ -310,11 +314,22 @@ def verify_planner(client: GitHubGitDataClient, plan: VerifiedPlan, seal: PlanSe
 
 
 def history(client: GitHubGitDataClient, plan: VerifiedPlan, seal: PlanSeal, run_id: int, attempt: int, aggregate_check: int) -> History:
-    current, executions, records = _executions(client, plan, seal, run_id, attempt, aggregate_check)
+    # An upload can coincide with pagination. Discard the entire observation,
+    # including its job history, before reading the same run again from page one.
+    for delay in (1, 2, None):
+        current, executions, records = _executions(client, plan, seal, run_id, attempt, aggregate_check)
+        try:
+            inventory = _all_pages(client, f"actions/runs/{run_id}/artifacts", "artifacts", limit=2000)
+            break
+        except ActionsPageMismatch as error:
+            if delay is None:
+                raise
+            logger.warning(f"{error}. Rechecking source run {run_id} attempt {attempt} in {delay}s")
+            sleep(delay)
     planner = executions[PLAN_JOB_NAME][-1]
     quality = executions[QUALITY][-1]
     artifacts: dict[str, Job] = {}
-    for artifact in _all_pages(client, f"actions/runs/{run_id}/artifacts", "artifacts", limit=2000):
+    for artifact in inventory:
         artifact_name = str(artifact.get("name"))
         if not artifact_name.startswith(("source-test-plan-", "source-test-shard-")):
             continue

@@ -225,6 +225,18 @@ steps and result must match the preceding actual execution. A later actual
 failure, cancellation, skip, unfinished job or incomplete upload blocks
 qualification even when a prior PASS exists.
 
+During aggregate verification and the final check after coverage upload, an
+empty artifact page before the advertised total or a change in the total
+between pages can trigger a fresh read. For each history check the aggregate
+waits one second before the first retry and two seconds before the last.
+It logs the count discrepancy, discards the partial inventory and rereads the
+same run, attempts and jobs before listing artifacts again from page one.
+These uncached reads never rerun a job or combine results from different
+listings. Persistent inconsistency, unavailable reads, malformed pages,
+duplicate IDs and missing required uploads still block qualification.
+The final check must match the previously verified history and qualification
+digest. Job pagination and tested-source publication have no such retry.
+
 For each shard the aggregate requires the latest successful actual job and
 its complete receipt. It authenticates the producer through native check
 identity, mandatory steps and upload outputs. It verifies the actual ZIP
