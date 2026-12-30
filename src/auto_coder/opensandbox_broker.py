@@ -32,6 +32,7 @@ from . import opensandbox_broker_payload
 from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, check_codex_distribution, valid_path
 from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
 from .opensandbox_closed_bridge import load_attachment, load_repair_attachment, verify_attachment
+from .opensandbox_dependency_stock import OUTLINER, OUTLINER_EXECUTOR_ENV, DependencyStockKey, dependency_stock_policy, prepared_stock_image
 from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, _unique_object, opensandbox_development_worker
 from .opensandbox_native_session import Evidence, PersistentTurn
 from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
@@ -70,6 +71,8 @@ class Settings:
     image_test_env: tuple[str, ...] = ()
     retain_codex_session: bool = False
     repair_test_case: str = ""
+    stock_runtime_image: str = ""
+    stock_context_digest: str = ""
     closed_bridge_receipts: Path | None = None
     closed_bridge_network: str = ""
     closed_bridge_subnet: str = ""
@@ -104,6 +107,8 @@ def _test_profile_prompt(prompt: str, settings: Settings, harness: set[str]) -> 
         test_command=shlex.join(command) + " " + cases,
         image_env_names=", ".join(settings.image_test_env) or "none",
     )
+    if settings.stock_runtime_image and settings.repository == OUTLINER:
+        rendered += "\n\n" + render_prompt("opensandbox.outliner_stock", include_header=False)
     return prompt + "\n\n" + rendered
 
 
@@ -809,6 +814,37 @@ class Broker:
                 return {**identity, "status": "completed", "cleanup_confirmed": cleaned, "ack": ack}
             return {**identity, "status": "failed", "cleanup_confirmed": False, "uid": None, "turn_completed": False}
 
+    async def _verify_dependency_stock(self, execd: Execd, command: list[str]) -> tuple[str, dict[str, str]] | None:
+        settings = self.settings
+        if not settings.stock_runtime_image:
+            return None
+        try:
+            pattern = dependency_stock_policy(settings.repository)
+        except ValueError as exc:
+            raise BrokerError(str(exc)) from exc
+        observed = object_response(json.loads(await execd.command(command, uid=0, limit=32768)))
+        metadata = object_response(observed.get("attestation"))
+        manifests = object_response(metadata.get("manifests"))
+        if not manifests or any(not valid_path(path) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) for path, digest in manifests.items()):
+            raise BrokerError("Prepared stock lacks exact admitted dependency inputs")
+        actual = DependencyStockKey(
+            settings.repository,
+            settings.stock_runtime_image,
+            settings.stock_context_digest,
+            str(observed.get("architecture")),
+            tuple(sorted((path, str(digest)) for path, digest in manifests.items())),
+        )
+        expected = DependencyStockKey(
+            str(metadata.get("repository")),
+            str(metadata.get("runtime_image")),
+            str(metadata.get("context_digest")),
+            str(metadata.get("architecture")),
+            tuple(sorted((path, str(digest)) for path, digest in manifests.items())),
+        )
+        if prepared_stock_image(actual, {expected: settings.image}) != settings.image:
+            raise BrokerError("Prepared stock dependency or runtime identity changed")
+        return pattern, {path: str(digest) for path, digest in manifests.items()}
+
     async def _implement(self, execd: Execd, port: int, request: FixtureRequest, lease: Lease, spool: BinaryIO, pack: BinaryIO, progress: ExecutionProgress, *, executor_host: str | None = None, authorize_executor: Callable[[], Awaitable[str]] | None = None) -> None:
         progress.stage = "prepare"
         root = f"/tmp/ac-{lease.label}"
@@ -824,10 +860,15 @@ class Broker:
             await execd.command([*clean, *python, marker_mode, root, revision, lease.lifecycle_label or lease.label], uid=0)
         await execd.command([*fixed, "init", root, revision, ""])
         await execd.upload_source(root + "/source.pack", pack)
+        stock = await self._verify_dependency_stock(execd, [*clean, *python, "dependency-stock", root, revision, ""])
         mode, argument = "prepare", disposable
-        if request.repair and request.repair.successor_tree:
+        successor = request.repair if request.repair and request.repair.successor_tree else None
+        if stock is not None:
+            mode = "prepare-stock"
+            argument = json.dumps([json.loads(disposable), *stock, successor.publication.head if successor else "", successor.successor_tree if successor else ""])
+        elif successor:
             mode = "prepare-successor"
-            argument = json.dumps([json.loads(disposable), request.repair.publication.head, request.repair.successor_tree])
+            argument = json.dumps([json.loads(disposable), successor.publication.head, successor.successor_tree])
         before = await _snapshot_records(execd, [*fixed, mode, root, revision, argument], uid=JOB_UID)
         settings = self.settings
         if request.repair:
@@ -839,6 +880,10 @@ class Broker:
         if test_logs:
             logger.info("OpenSandbox lease {} excludes declared untracked test logs {}", lease.label, json.dumps(test_logs))
         harness = {settings.test_script or "scripts/test.sh", settings.test_case, *settings.test_args, *settings.test_protect}
+        if stock is not None:
+            if any(path not in before or before[path].digest != digest for path, digest in stock[1].items()):
+                raise BrokerError("Materialized dependency inputs differ from prepared stock")
+            harness.update(stock[1])
         if any(name not in before or before[name].mode not in REGULAR_MODES for name in harness):
             raise BrokerError("Pinned checkout has no regular configured test harness")
         try:
@@ -904,7 +949,7 @@ class Broker:
                 [
                     "/usr/bin/env",
                     "-i",
-                    "PATH=/usr/bin:/bin",
+                    *(OUTLINER_EXECUTOR_ENV if stock is not None and settings.repository == OUTLINER else ("PATH=/usr/bin:/bin",)),
                     f"HOME={executor_home}",
                     f"CODEX_HOME={executor_home}/.codex",
                     f"TMPDIR={root}/tmp",
@@ -992,7 +1037,10 @@ class Broker:
         # its own privileges before opening any model-writable path.
         progress.stage = "collection"
         changed = await _snapshot_records(execd, collect, uid=0)
-        affected = sorted(path for path in harness if changed.get(path) != before[path])
+        if stock is not None:
+            # New install inputs were absent from the original protected set.
+            harness.update(path for path in changed.keys() - before.keys() if re.fullmatch(stock[0], PurePosixPath(path).name))
+        affected = sorted(path for path in harness if changed.get(path) != before.get(path))
         if affected:
             raise ProtectedHarnessChanged(affected)
         delta = _changes(before, changed)
@@ -1203,6 +1251,8 @@ def _settings() -> Settings:
     parser.add_argument("--closed-bridge-receipts", type=Path)
     parser.add_argument("--closed-bridge-network", default="")
     parser.add_argument("--closed-bridge-subnet", default="")
+    parser.add_argument("--stock-runtime-image", default="")
+    parser.add_argument("--stock-context-digest", default="")
     parser.add_argument("--repair-test-case", default="", help="Independent pinned acceptance case for the CI continuation.")
     parser.add_argument("--port-min", type=int, default=40000)
     parser.add_argument("--port-max", type=int, default=60000)
@@ -1228,6 +1278,9 @@ def _settings() -> Settings:
     if settings.closed_bridge_receipts is not None or settings.closed_bridge_network or settings.closed_bridge_subnet:
         if not (settings.closed_bridge_receipts is not None and settings.closed_bridge_receipts.is_absolute() and re.fullmatch(r"[0-9a-f]{64}", settings.closed_bridge_network) and settings.closed_bridge_subnet and settings.retain_codex_session):
             parser.error("Closed bridge requires an operator receipt directory, exact network, subnet and retention")
+    if settings.stock_runtime_image or settings.stock_context_digest:
+        if not settings.image_test_setup or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}", settings.stock_runtime_image) or not re.fullmatch(r"sha256:[0-9a-f]{64}", settings.stock_context_digest):
+            parser.error("Prepared stock requires a pinned runtime, preparation digest and image test setup")
     try:
         _validate_test_profile(settings)
         if settings.retain_codex_session:
@@ -1281,6 +1334,8 @@ def main() -> None:
             identity = [settings.api, settings.image, settings.repository, settings.issue, settings.revision, settings.worker_uid]
             if settings.retain_codex_session:
                 identity.extend(["durable-session", str(settings.codex_home), settings.model, settings.test_case, settings.repair_test_case])
+            if settings.stock_runtime_image:
+                identity.extend(["dependency-stock", settings.stock_runtime_image, settings.stock_context_digest])
             if settings.closed_bridge_receipts is not None:
                 identity.extend(["closed-bridge", str(settings.closed_bridge_receipts), settings.closed_bridge_network, settings.closed_bridge_subnet])
             scope = json.dumps(identity)

@@ -6593,6 +6593,13 @@ peer. Broker readiness failures reach the existing failed execution stage.
 The live verification procedure is in the
 [development OpenSandbox feature](client-features/opensandbox-issue-implementation.md).
 
+An opted-in [prepared dependency image](client-features/opensandbox-dependency-stock.md)
+uses the existing broker preparation stage. An inventory or runtime mismatch
+stops before model entry and follows the existing failed execution path.
+The image manifest stays private and no stage or event schema changes.
+Run `bash scripts/test.sh --ci-tests-only tests/test_outliner_stock.py tests/test_opensandbox_issue.py::test_broker_failure_cannot_publish_or_fall_back`
+for the admission and failure boundaries.
+
 ### OpenSandbox exact development CI continuation (#3502)
 
 The ordinary CI repair admission emits `pr.repair-delegation` with the existing

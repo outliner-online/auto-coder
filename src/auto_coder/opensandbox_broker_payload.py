@@ -96,6 +96,23 @@ def tree_entries(workspace: Path, commit: str) -> dict[str, tuple[str, str]]:
     return entries
 
 
+def dependency_inputs(workspace: Path, entries: dict[str, tuple[str, str]], pattern: str, expected: dict[str, str] | None = None):
+    """Stream regular Git blobs for both clean preparation and independent admission."""
+    selected = {name: (mode, oid) for name, (mode, oid) in entries.items() if re.fullmatch(pattern, Path(name).name)}
+    if any(mode == "160000" for mode, _ in entries.values()) or len({name.casefold() for name in selected}) != len(selected) or (expected is not None and set(selected) != set(expected)):
+        raise RuntimeError("Pinned dependency inventory does not match prepared stock")
+    for name, (mode, oid) in selected.items():
+        if mode not in REGULAR_MODES or int(_git(workspace, "cat-file", "-s", oid)) > 32 * 1024 * 1024:
+            raise RuntimeError("Unsupported pinned dependency input")
+        yield name, _git_bytes(workspace, "cat-file", "blob", oid)
+
+
+def verify_dependency_inventory(workspace: Path, entries: dict[str, tuple[str, str]], pattern: str, expected: dict[str, str]) -> None:
+    for name, data in dependency_inputs(workspace, entries, pattern, expected):
+        if hashlib.sha256(data).hexdigest() != expected[name]:
+            raise RuntimeError("Pinned dependency bytes do not match prepared stock")
+
+
 def verify_successor(workspace: Path, commit: str, parent: str, tree: str) -> None:
     """Check the actual object, independent of grafts and shallow revision walks."""
     header = _git_bytes(workspace, "cat-file", "commit", commit).split(b"\n\n", 1)[0].split(b"\n")
@@ -103,7 +120,7 @@ def verify_successor(workspace: Path, commit: str, parent: str, tree: str) -> No
         raise RuntimeError("Pinned repair source contradicts the native successor")
 
 
-def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool = False, parent: str = "", successor_tree: str = "") -> None:
+def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool = False, parent: str = "", successor_tree: str = "", stock: tuple[str, dict[str, str]] | None = None) -> None:
     workspace = root / "checkout"
     pack = root / "source.pack"
     workspace.mkdir()
@@ -122,6 +139,8 @@ def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool 
     if present != expected:
         raise RuntimeError("Source pack object inventory differs from the pinned commit and tree")
     _git(workspace, "fsck", "--strict", "--no-reflogs", commit)
+    if stock is not None:
+        verify_dependency_inventory(workspace, entries, *stock)
     tracked = {name: mode for name, (mode, _) in entries.items() if mode != "040000"}
     _git(workspace, "checkout", "--quiet", "--detach", commit)
     if _git(workspace, "rev-parse", "HEAD") != commit or _git(workspace, "remote") or _git(workspace, "status", "--porcelain"):
@@ -422,6 +441,18 @@ def main() -> None:
     mode, directory, commit, argument = sys.argv[1:]
     root = Path(directory)
     _verify_mounts()
+    if mode == "dependency-stock":
+        if os.geteuid() != 0:
+            raise RuntimeError("Stock attestation requires the control UID")
+        path = Path("/opt/auto-coder/dependency-stock.json")
+        _require_image_owned(path)
+        stream, _ = _regular_file(path)
+        with stream:
+            raw = stream.read(16385)
+        if len(raw) > 16384:
+            raise RuntimeError("Stock attestation exceeds its budget")
+        print(json.dumps({"architecture": os.uname().machine, "attestation": json.loads(raw)}))
+        return
     if mode in {"seal-instance", "verify-instance"}:
         if os.geteuid() != 0 or not re.fullmatch(r"[0-9a-f]{32}", argument):
             raise RuntimeError("Invalid trusted instance marker")
@@ -451,6 +482,9 @@ def main() -> None:
             raise RuntimeError("Fixture image has no canonical executor home parent")
         home.mkdir(mode=0o700)
         (home / ".codex").mkdir(mode=0o700)
+    elif mode == "prepare-stock":
+        disposable, pattern, expected, parent, successor_tree = json.loads(argument)
+        _prepare(root, commit, frozenset(disposable), wire=True, parent=parent, successor_tree=successor_tree, stock=(pattern, expected))
     elif mode == "prepare-successor":
         disposable, parent, successor_tree = json.loads(argument)
         _prepare(root, commit, frozenset(disposable), wire=True, parent=parent, successor_tree=successor_tree)
