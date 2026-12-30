@@ -8,10 +8,16 @@ from dataclasses import dataclass
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_destination import implementation_branch
+from .managed_family import ManagedFamilyStore
+from .merge_operation_state import MergeOperationIdentity, get_merge_operation_store
+from .runtime_locks import ensure_lock_directory, file_lock, lock_path
+from .specification_adoption import SpecificationAdoptionService
+from .specification_candidate_publication import specification_candidate_branch
+from .specification_candidate_state import CandidateStore
 from .specification_product_evidence import full_sha
 from .specification_product_merge import ProductMergePolicy, product_merge_policy
-from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
-from .specification_work_state import TerminalDecision, WorkConflict, WorkStateStore, WorkSuccessor
+from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity, workflow_repository_client
+from .specification_work_state import InitialWithdrawal, TerminalDecision, WorkConflict, WorkState, WorkStateStore, WorkSuccessor
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrPurpose
 
@@ -136,7 +142,101 @@ class ManagedWorkDisposition:
     def _decision(terminal: TerminalDecision, repository: str, request_id: str) -> DispositionResult:
         return DispositionResult(terminal.kind, request_id, terminal.request_id, repository, terminal.issue_number, None, f"https://github.com/{repository}/issues/{terminal.issue_number}", terminal.reason)
 
-    def cancel(self, repository: str, issue: int, request_id: str, reason: str) -> DispositionResult:
+    def _finish_withdrawal(self, terminal: TerminalDecision, withdrawal: InitialWithdrawal | None, *, check_only: bool = False) -> None:
+        recorded = self.work.initial_withdrawal(terminal.request_id)
+        if not recorded and not withdrawal:
+            return
+        if not recorded or (not check_only and recorded[1] != withdrawal):
+            raise WorkConflict("Retry with the original specification PR, head and owner evidence")
+        binding_id, evidence = recorded
+        operation = self.work.specification(binding_id)
+        if not operation or operation.state != "withdrawn" or operation.binding.pr_number != evidence.pr_number or operation.binding.members != (terminal.issue_number,) or operation.binding.implementation_repository.casefold() != terminal.repository:
+            raise WorkConflict("The recorded withdrawal does not identify this cancelled work")
+        binding = operation.binding
+        ledger = self.ledger_for(binding.repository)
+        if ledger.published_withdrawal_complete(binding):
+            return
+        if not check_only:
+            result = ledger.retire(binding_id, prepared_binding=binding)
+            if result.disposition == WorkflowBindingDisposition.CONFIRMED and ledger.published_withdrawal_complete(binding):
+                return
+        raise WorkConflict("Cancellation recorded, specification role retirement pending. Retry the identical cancellation request")
+
+    def _initial_merged(self, pair: ResolvedSpecificationPair, binding: WorkflowPrBinding, withdrawal: InitialWithdrawal) -> bool:
+        spec, number = binding.repository, withdrawal.pr_number
+        planning = workflow_repository_client(self.github, spec)
+        routes = planning.get_pr_merge_routes_strict(spec, number)
+        if (routes.repository, routes.pr_number, routes.head_sha) != (spec, number, withdrawal.head_sha) or routes.queued is not False or routes.auto_merge is not False:
+            raise WorkConflict("Changed or armed specification merge route")
+        pr = planning.get_pull_request_metadata_strict(spec, number)
+        base, head = pr["base"], pr["head"]
+        if (
+            type(pr.get("number")) is not int
+            or pr["number"] != number
+            or head["sha"] != withdrawal.head_sha
+            or (base["ref"], head["ref"]) != (binding.target_branch, binding.head_ref)
+            or any(side["repo"]["full_name"] != spec or type(side["repo"]["id"]) is not int or side["repo"]["id"] != pair.specification.repository_id for side in (base, head))
+        ):
+            raise WorkConflict("The native specification PR, repository, branches or exact head changed")
+        if pr.get("merged") is True:
+            return True
+        if pr.get("merged") is not False or pr.get("merged_at") is not None or pr.get("state") not in {"open", "closed"} or pr.get("auto_merge") is not None:
+            raise WorkConflict("Native specification non-delivery cannot be confirmed")
+        return False
+
+    def _cancel_initial(self, pair: ResolvedSpecificationPair, state: WorkState, native_id: int, request_id: str, reason: str, withdrawal: InitialWithdrawal) -> TerminalDecision:
+        owner, spec = pair.implementation.canonical_name, pair.specification.canonical_name
+        issue = state.issue_number
+        op = self.work.specification(state.hold) if state.hold else None
+        plan = ManagedFamilyStore(self.work, existing=True).by_root(owner, issue)
+        if not op or op.pair != pair or not plan or plan.tracking or plan.pair != pair or plan.root.native_id != native_id or self.work.native_issue_id(owner, issue) != native_id:
+            raise WorkConflict("No matching held standalone specification submission")
+        binding = op.binding
+        attempt = plan.group_attempt((issue,))
+        if (
+            binding.binding_id != state.hold
+            or binding.members != (issue,)
+            or binding.publication_attempt != attempt
+            or binding.pr_number != withdrawal.pr_number
+            or binding.head_repository != spec
+            or binding.head_ref != specification_candidate_branch(attempt)
+            or binding.successor_of is not None
+            or binding.family_issue is not None
+            or binding.member_family_issues
+            or self.pairs.read(owner, issue, attempt, pair.implementation.repository_id) != pair
+            or self.work.ordered_pair(owner, issue) != pair
+            or self.work.history(owner, issue)
+        ):
+            raise WorkConflict("The published PR is not this standalone Issue's initial specification")
+        self.work._check_binding(binding, pair)
+        ledger = self.ledger_for(spec)
+        lock = lock_path(spec, ledger.path, "specification-publication", binding.binding_id)
+        ensure_lock_directory(lock)
+        with file_lock(lock):
+            winner = self.work.work(owner, issue).terminal
+            if winner and winner.kind == "cancelled" and (winner.request_id, winner.reason) == (request_id, reason):
+                self._finish_withdrawal(winner, withdrawal)
+                return winner
+            ledger.require_published_claim(binding)
+            self._target(pair.specification)
+            merged = self._initial_merged(pair, binding, withdrawal)
+            operations = get_merge_operation_store()
+            identity = MergeOperationIdentity("https://api.github.com", spec, withdrawal.pr_number)
+            # A review or an authorization can arrive without advancing the work generation.
+            with CandidateStore.inspect_initial_review(specification_pair_identity(pair), attempt, issue, binding.binding_id) as approved:
+                if not (merged or approved or op.ticket or op.state == "authorized" or self.work.possible_spec_merge(binding.binding_id)):
+                    with operations.inspect_external(identity, fence=True, attempt_scope="specification:" + binding.binding_id, require_inactive=True):
+                        decision = self.work.cancel(owner, issue, request_id, reason, pair=pair, native_id=native_id, expected_generation=state.generation, initial=(op, withdrawal, ledger))
+                    self._finish_withdrawal(decision, withdrawal)
+                    return decision
+            # Release the candidate transaction before reconciliation. Only the existing
+            # adoption authority can confirm integration or retire an outstanding send.
+            from .specification_merge_runtime import specification_candidates_for_pair
+
+            outcome = SpecificationAdoptionService(specification_candidates_for_pair(self.github, pair), self.work, merge_operations=operations).reconcile(binding.binding_id)
+            raise WorkConflict(f"Specification reconciliation {outcome.status}: {outcome.reason}. No initial cancellation recorded")
+
+    def cancel(self, repository: str, issue: int, request_id: str, reason: str, *, withdrawal: InitialWithdrawal | None = None) -> DispositionResult:
         _subject(repository, issue, request_id)
         if not reason.strip():
             raise WorkConflict("Cancellation requires an attributable reason")
@@ -146,7 +246,11 @@ class ManagedWorkDisposition:
         if state.terminal:
             if state.terminal.kind == "cancelled" and (state.terminal.request_id != request_id or state.terminal.reason != reason):
                 raise WorkConflict("A different cancellation already owns this Issue")
+            if state.terminal.kind == "cancelled":
+                self._finish_withdrawal(state.terminal, withdrawal)
             return self._decision(state.terminal, owner, request_id)
+        if withdrawal and (not state.hold or state.adopted or state.reservation):
+            raise WorkConflict("Initial withdrawal requires held unadopted work without product finalization")
         self._target(pair.implementation)
         native_id = self._issue(owner, issue)
         if state.reservation:
@@ -160,6 +264,10 @@ class ManagedWorkDisposition:
                 if recovered.state != "released":
                     raise WorkConflict("A product disposition still awaits reconciliation")
         role = self._role(pair, issue, WorkflowPrPurpose.IMPLEMENTATION)
+        if withdrawal:
+            if role.disposition != WorkflowBindingDisposition.NOT_FOUND or self.work.retained_product_prs(owner, issue) or self.ledger_for(owner).implementation_history(issue):
+                raise WorkConflict("Resolve the conflicting product publication before initial withdrawal")
+            return self._decision(self._cancel_initial(pair, state, native_id, request_id, reason, withdrawal), owner, request_id)
         if role.disposition is WorkflowBindingDisposition.CONFIRMED and role.binding and role.binding.pr_number:
             binding = role.binding
             if (
@@ -188,6 +296,8 @@ class ManagedWorkDisposition:
         if current.terminal:
             if current.terminal.kind != "delivered" and (current.terminal.request_id != request_id or current.terminal.reason != reason):
                 raise WorkConflict("Another disposition won the cancellation race")
+            if current.terminal.kind == "cancelled":
+                self._finish_withdrawal(current.terminal, withdrawal)
             return self._decision(current.terminal, owner, request_id)
         expected = state.generation + int(bool(state.reservation and current.reservation is None))
         if current.adopted != state.adopted or current.hold != state.hold or current.generation != expected:
@@ -222,6 +332,8 @@ class ManagedWorkDisposition:
         terminal = self.work.work(owner, prior).terminal
         if not terminal:
             raise WorkConflict("The explicit successor requires a terminal predecessor")
+        if terminal.kind == "cancelled":
+            self._finish_withdrawal(terminal, None, check_only=True)
         self._target(pair.implementation)
         self._target(pair.specification)
         prior_id = self._issue(owner, prior)

@@ -12,10 +12,11 @@ import json
 import os
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from .runtime_locks import ensure_lock_directory, lock_path
 
@@ -180,12 +181,17 @@ class WorkflowPrBindingRepository:
             separators=(",", ":"),
         )
 
-    def _with_member_claim_lock(self, operation):
+    @contextmanager
+    def _member_claim_lock(self) -> Iterator[None]:
         """Serialize work ownership across every PR-repository ledger."""
         self.member_claims_path.parent.mkdir(parents=True, exist_ok=True)
         ensure_lock_directory(self.member_claims_lock_path)
         with open(self.member_claims_lock_path, "a+", encoding="utf-8") as locked:
             fcntl.flock(locked.fileno(), fcntl.LOCK_EX)
+            yield
+
+    def _with_member_claim_lock(self, operation):
+        with self._member_claim_lock():
             return operation(self._read_member_claims())
 
     def reserve_grouped_specification(
@@ -562,6 +568,44 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding lookup failed: {type(exc).__name__}")
 
+    def require_published_claim(self, binding: WorkflowPrBinding) -> None:
+        """Verify the PR role and its repository-qualified member claim before terminal withdrawal."""
+        if binding.repository != self.repository or binding.state != "confirmed" or not binding.pr_number or len(binding.members) != 1:
+            raise ValueError("Expected one confirmed publication")
+        purpose = WorkflowPrPurpose(binding.purpose)
+        member = binding.members[0]
+        active = self.get_active(member, purpose, implementation_repository=binding.implementation_repository)
+        published = self.get_by_pr(binding.pr_number)
+        if any(result.disposition != WorkflowBindingDisposition.CONFIRMED or result.binding != binding for result in (active, published)):
+            raise ValueError("Specification publication ownership changed")
+        claims = self._read_member_claims()["claims"]
+        key = self._member_claim_key(binding.implementation_repository, purpose, member)
+        if not isinstance(claims, dict):
+            raise ValueError("Unreadable specification claims")
+        claim = claims.get(key)
+        if not isinstance(claim, dict) or (claim.get("repository"), claim.get("binding_id"), claim.get("publication_attempt")) != (self.repository, binding.binding_id, binding.publication_attempt):
+            raise ValueError("Specification member claim is missing or conflicting")
+        if any(self._member_claim_key(binding.implementation_repository, other, member) in claims for other in WorkflowPrPurpose if other != purpose):
+            raise ValueError("A different workflow role also claims the Issue")
+
+    @contextmanager
+    def guard_published_claim(self, binding: WorkflowPrBinding) -> Iterator[None]:
+        """Exclude competing reservation and retirement until the work transaction commits."""
+        with self._member_claim_lock():
+            self.require_published_claim(binding)
+            yield
+
+    def published_withdrawal_complete(self, binding: WorkflowPrBinding) -> bool:
+        """Retirement persists the role before releasing the cross-repository claim."""
+        if not binding.pr_number or binding.repository != self.repository or len(binding.members) != 1:
+            return False
+        role = self.get_by_pr(binding.pr_number).binding
+        if not role or role.state != "withdrawn" or replace(role, revision=binding.revision, state=binding.state) != binding:
+            return False
+        claims = self._read_member_claims()["claims"]
+        key = self._member_claim_key(binding.implementation_repository, WorkflowPrPurpose(binding.purpose), binding.members[0])
+        return isinstance(claims, dict) and key not in claims
+
     def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None, require_unpublished: bool = False, resume_withdrawal: bool = False, current_reservation: Optional[WorkflowPrBinding] = None) -> WorkflowBindingResult:
         """Authoritatively withdraw a binding while retaining its immutable identity."""
 
@@ -583,6 +627,8 @@ class WorkflowPrBindingRepository:
                 current = prepared_binding
             else:
                 current = self._binding(raw)
+                if prepared_binding and prepared_binding.pr_number is not None and current.pr_number != prepared_binding.pr_number:
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="Published PR identity changed before retirement"), False
                 if prepared_binding and replace(current, revision=prepared_binding.revision, state=prepared_binding.state, pr_number=prepared_binding.pr_number) != prepared_binding:
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="role does not match the ordered specification registration"), False
             if require_unpublished and current.pr_number is not None:

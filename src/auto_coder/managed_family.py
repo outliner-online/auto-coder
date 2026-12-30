@@ -300,9 +300,23 @@ class ManagedFamilyStore:
             raise FamilyBlocked("This submitted family generation is no longer current")
 
     @staticmethod
-    def _require_available(state: WorkState, *, tracking_root: bool) -> None:
-        if state.hold or state.reservation or state.adopted or state.terminal or (tracking_root and state.generation):
+    def _require_available(db: sqlite3.Connection, state: WorkState, pair: ResolvedSpecificationPair, *, tracking_root: bool) -> None:
+        if state.hold or state.reservation or state.adopted or state.terminal:
             raise FamilyBlocked(f"Issue #{state.issue_number} already has independent ordered work")
+        if tracking_root and state.generation:
+            # register-successor reserves generation one before the family is submitted.
+            # Only that untouched identity can coordinate children without a root contract.
+            edge = db.execute(
+                """SELECT 1 FROM work_successors s JOIN work w USING(repo,issue)
+                   JOIN work_issue_identities i USING(repo,issue)
+                   JOIN terminal t ON t.repo=s.repo AND t.issue=s.prior AND t.request=s.prior_request
+                   JOIN initial_specification_withdrawals a ON a.request=t.request
+                   WHERE s.repo=? AND s.issue=? AND s.native_id=i.native_id AND s.pair_json=w.pair_json
+                   AND s.pair_json=? AND t.kind='cancelled'""",
+                (state.repository, state.issue_number, _encoded(asdict(pair))),
+            ).fetchone()
+            if state.generation != 1 or not edge:
+                raise FamilyBlocked(f"Issue #{state.issue_number} already has independent ordered work")
 
     def _change_allowed(self, db: sqlite3.Connection, plan: FamilyPlan, previous: FamilyPlan | None, *, recover_tracking_parent: bool = False) -> None:
         repo, root = plan.pair.implementation.canonical_name.casefold(), plan.root.issue
@@ -327,7 +341,7 @@ class ManagedFamilyStore:
             if op and not op["active"] and replace(self._get(db, op["plan"]).member(member.issue), submission=None) != replace(member, submission=None):
                 raise FamilyBlocked("A revised family cannot silently repurpose a removed work identity")
             if not op:
-                self._require_available(state, tracking_root=plan.tracking and member.issue == root)
+                self._require_available(db, state, plan.pair, tracking_root=plan.tracking and member.issue == root)
 
     def accept(self, plan: FamilyPlan, pairs: SpecificationPairStore, previous: str | None, *, recover_tracking_parent: bool = False) -> FamilyPlan:
         repo = plan.pair.implementation.canonical_name.casefold()
@@ -743,7 +757,8 @@ class ManagedFamilyAuthority:
             raise FamilyDeferred("An accepted family already owns this Issue")
         if self.store.work.known_issue_id(repo, member.number) not in (None, member.native_id):
             raise FamilyBlocked(f"Conflicting native Issue identity for #{member.number}")
-        self.store._require_available(self.store.work.work(repo, member.number), tracking_root=member.number == root)
+        with self.store.work._transaction() as db:
+            self.store._require_available(db, self.store.work._work(db, repo, member.number), pair, tracking_root=member.number == root)
         if self.store.work.ordered_pair(repo, member.number) not in (None, pair):
             raise FamilyBlocked(f"Conflicting ordered repository pair for #{member.number}")
 

@@ -517,7 +517,7 @@ class MergeOperationStore:
         return True
 
     @contextmanager
-    def inspect_external(self, identity: MergeOperationIdentity, *, fence: bool = False, external_head: str = "", attempt_scope: str = ""):
+    def inspect_external(self, identity: MergeOperationIdentity, *, fence: bool = False, external_head: str = "", attempt_scope: str = "", require_inactive: bool = False):
         """Fence local settlement and supersede an inactive older head on successful apply."""
         # Two first-time WAL upgrades can collide before SQLite's busy
         # timeout applies. Share the store's initialization lock, releasing
@@ -536,7 +536,7 @@ class MergeOperationStore:
             connection.execute("BEGIN IMMEDIATE" if fence else "BEGIN")
             operation = self._load_operation(connection, identity)
             stale = operation is not None and bool(external_head) and operation.expected_head_sha != external_head
-            if operation and stale and not self._definitely_inactive(connection, operation, attempt_scope):
+            if operation and (stale or require_inactive) and not self._definitely_inactive(connection, operation, attempt_scope):
                 raise MergeOperationPersistenceError("Previous native effects lack definitive non-delivery evidence")
             yield operation
             if fence and stale:

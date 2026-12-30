@@ -30,6 +30,12 @@ protects the matched files with the configured acceptance harness. Adding a
 new dependency input during the turn also invalidates the stock before
 acceptance.
 
+Stock export and preflight stream Git records even when the stdout pipe
+has a descriptor of 1024 or higher. Each enumeration has one 30-second
+deadline, reads at most 64 KiB at a time and accepts at most 8192 bytes
+per record before its delimiter. A timeout, incomplete or oversized record,
+or unsuccessful Git exit fails the operation.
+
 For an already authorized [direct successor](opensandbox-issue-implementation.md#first-repair-after-a-direct-branch-advance),
 the same pack must pass both the original parent and tree checks and
 the dependency inventory check against the admitted head. A mismatch

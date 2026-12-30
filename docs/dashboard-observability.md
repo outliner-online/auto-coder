@@ -2577,6 +2577,13 @@ A tracking plan requires fresh GitHub agreement before drafting. The
 `test_review_` cases in `tests/test_managed_issue_intake.py` cover validation,
 readback, retry and specification publication through this intake.
 
+Explicit local cancellation and successor registration return management
+receipts outside worker execution. A later submission of the untouched
+successor as a tracking parent uses the same intake and child gates.
+`tests/test_initial_specification_cancellation.py::test_management_cancels_exact_initial_and_registers_a_fresh_tracking_family`
+checks this handoff through independent store reads. The mounted intake
+regression below covers subsequent worker observations.
+
 For a managed family, the same sibling gate checks the child’s adopted specification
 and the current GitHub closure of each declared prerequisite. An open
 prerequisite yields a waiting admission with the Issue number. A closed

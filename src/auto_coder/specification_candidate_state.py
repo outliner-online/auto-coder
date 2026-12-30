@@ -177,6 +177,23 @@ class CandidateStore:
             row = db.execute("SELECT members, product_sha FROM source_pins WHERE pair = ? AND attempt = ?", (pair_identity, attempt)).fetchone()
             return (tuple(json.loads(row["members"])), row["product_sha"]) if row else None
 
+    @classmethod
+    @contextmanager
+    def inspect_initial_review(cls, pair_identity: str, attempt: str, issue: int, binding_id: str) -> Iterator[bool]:
+        """Keep the publication evidence and latest review stable through an ordered withdrawal."""
+        # A missing database cannot prove the absence of a passing review.
+        with closing(sqlite3.connect(cls.default_path().as_uri() + "?mode=rw", uri=True)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            pins = db.execute("SELECT pair,members,product_sha FROM source_pins WHERE attempt=?", (attempt,)).fetchall()
+            if len(pins) != 1 or pins[0][0] != pair_identity or json.loads(pins[0][1]) != [issue] or not _COMMIT.fullmatch(pins[0][2]):
+                raise ValueError("Initial publication source evidence is missing or conflicting")
+            if db.execute("SELECT 1 FROM amendment_publications WHERE binding=?", (binding_id,)).fetchone():
+                raise ValueError("An amendment cannot be withdrawn by initial cancellation")
+            review = db.execute("SELECT status FROM occurrences WHERE binding=? AND status IS NOT NULL ORDER BY generation DESC LIMIT 1", (binding_id,)).fetchone()
+            if review and review[0] not in {"ready", "blocked", "repair", "choice", "chosen"}:
+                raise ValueError("Unrecognized candidate review disposition")
+            yield bool(review and review[0] == "ready")
+
     @staticmethod
     def _current(db: sqlite3.Connection, binding_id: str) -> Optional[sqlite3.Row]:
         return db.execute("SELECT * FROM occurrences WHERE binding = ? ORDER BY generation DESC LIMIT 1", (binding_id,)).fetchone()

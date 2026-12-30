@@ -1,0 +1,83 @@
+{
+  "conclusion": "failure",
+  "headSha": "8539da3b5e117738b1e206f84a023a75c41cdbfe",
+  "jobs": [
+    {
+      "conclusion": "failure",
+      "databaseId": 163117455858,
+      "name": "e2e-test / e2e-test (core-2)",
+      "excerpt": [
+        "2026-12-30T07:52:15.5279099Z Complete job name: e2e-test / e2e-test (core-2)",
+        "2026-12-30T07:55:46.2319110Z   ✘   6 [core-2] › e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:102:1 › Empty Text caret matches the first editable line before and after typing (2.0m)",
+        "2026-12-30T07:57:46.9753233Z   ✘  59 [core-2] › e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:102:1 › Empty Text caret matches the first editable line before and after typing (retry #1) (2.0m)",
+        "2026-12-30T07:59:47.7491179Z   ✘  60 [core-2] › e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:102:1 › Empty Text caret matches the first editable line before and after typing (retry #2) (2.0m)",
+        "2026-12-30T07:59:53.5052809Z   1) [core-2] › e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:102:1 › Empty Text caret matches the first editable line before and after typing",
+        "2026-12-30T07:59:53.5053612Z",
+        "2026-12-30T07:59:53.5053764Z     Test timeout of 120000ms exceeded.",
+        "2026-12-30T07:59:53.5053950Z",
+        "2026-12-30T07:59:53.5054164Z     Error: locator.click: Test timeout of 120000ms exceeded.",
+        "2026-12-30T07:59:53.5054509Z     Call log:",
+        "2026-12-30T07:59:53.5054983Z       - waiting for locator('.outliner-item[data-item-id=\"374765754030874891\"] .item-text')",
+        "2026-12-30T07:59:53.5055756Z         - locator resolved to <span class=\"item-text svelte-1a1hbod\" id=\"item-text-374765754030874891\"></span>",
+        "2026-12-30T07:59:53.5056306Z       - attempting click action",
+        "2026-12-30T07:59:53.5056784Z         2 × waiting for element to be visible, enabled and stable",
+        "2026-12-30T07:59:53.5057166Z           - element is not visible",
+        "2026-12-30T07:59:53.5057462Z         - retrying click action",
+        "2026-12-30T07:59:53.5060747Z       22 |     await expect(text).toHaveText(value);",
+        "2026-12-30T07:59:53.5061095Z       23 |     // Start inside the first line even when the text block spans several lines.",
+        "2026-12-30T07:59:53.5061451Z     > 24 |     await text.click({ position: { x: 1, y: 5 } });",
+        "2026-12-30T07:59:53.5061690Z          |                ^",
+        "2026-12-30T07:59:53.5061960Z       25 |     await expect(page.locator(\".global-textarea\")).toBeFocused();",
+        "2026-12-30T07:59:53.5062590Z       26 |     await expect(page.locator(caretSelector)).toBeVisible();",
+        "2026-12-30T07:59:53.5063089Z       27 |     return { id, text };",
+        "2026-12-30T07:59:53.5063593Z         at openText (/__w/outliner/outliner/client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:24:16)",
+        "2026-12-30T07:59:53.5064305Z         at /__w/outliner/outliner/client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:103:22",
+        "2026-12-30T07:59:53.5065869Z     Retry #1 ───────────────────────────────────────────────────────────────────────────────────────",
+        "2026-12-30T07:59:53.5066112Z",
+        "2026-12-30T07:59:53.5066248Z     Test timeout of 120000ms exceeded.",
+        "2026-12-30T07:59:53.5066431Z",
+        "2026-12-30T07:59:53.5066598Z     Error: locator.click: Test timeout of 120000ms exceeded.",
+        "2026-12-30T07:59:53.5066882Z     Call log:",
+        "2026-12-30T07:59:53.5067336Z       - waiting for locator('.outliner-item[data-item-id=\"282609318734021362\"] .item-text')",
+        "2026-12-30T07:59:53.5068200Z         - locator resolved to <span class=\"item-text svelte-1a1hbod\" id=\"item-text-282609318734021362\"></span>",
+        "2026-12-30T07:59:53.5068807Z       - attempting click action",
+        "2026-12-30T07:59:53.5069255Z         2 × waiting for element to be visible, enabled and stable",
+        "2026-12-30T07:59:53.5069593Z           - element is not visible",
+        "2026-12-30T07:59:53.5075812Z       27 |     return { id, text };",
+        "2026-12-30T07:59:53.5076274Z         at openText (/__w/outliner/outliner/client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:24:16)",
+        "2026-12-30T07:59:53.5076849Z         at /__w/outliner/outliner/client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:103:22",
+        "2026-12-30T07:59:53.5077121Z",
+        "2026-12-30T07:59:53.5077484Z     Error Context: test-results/clm-caret-line-alignment-e-60c9e-ine-before-and-after-typing-core-2-retry1/error-context.md",
+        "2026-12-30T07:59:53.5077854Z",
+        "2026-12-30T07:59:53.5078497Z     Retry #2 ───────────────────────────────────────────────────────────────────────────────────────",
+        "2026-12-30T07:59:53.5078868Z",
+        "2026-12-30T07:59:53.5079029Z     Test timeout of 120000ms exceeded.",
+        "2026-12-30T07:59:53.5079205Z",
+        "2026-12-30T07:59:53.5079702Z     Error Context: test-results/clm-caret-line-alignment-e-60c9e-ine-before-and-after-typing-core-2-retry2/error-context.md",
+        "2026-12-30T07:59:53.5443725Z ##[error]Process completed with exit code 1."
+      ]
+    },
+    {
+      "conclusion": "failure",
+      "databaseId": 163126070261,
+      "name": "e2e-test / e2e-test (new-3)",
+      "excerpt": [
+        "2026-12-30T08:08:26.4801532Z Complete job name: e2e-test / e2e-test (new-3)",
+        "2026-12-30T08:08:26.6587617Z   E2E_RESULT: failure",
+        "2026-12-30T08:08:26.6800683Z ##[error]Process completed with exit code 1."
+      ]
+    },
+    {
+      "conclusion": "failure",
+      "databaseId": 163126070263,
+      "name": "e2e-test / e2e-test (new-2)",
+      "excerpt": [
+        "2026-12-30T08:08:34.2869784Z Complete job name: e2e-test / e2e-test (new-2)",
+        "2026-12-30T08:08:35.8954037Z   E2E_RESULT: failure",
+        "2026-12-30T08:08:35.8954829Z   COLLECTION_RESULT: success",
+        "2026-12-30T08:08:35.9122571Z ##[error]Process completed with exit code 1."
+      ]
+    }
+  ],
+  "status": "completed"
+}

@@ -129,21 +129,29 @@ def management_fresh_status(config_path: Path) -> None:
         raise click.ClickException(f"fresh status unavailable: {exc}") from exc
 
 
-def _operator_disposition(repo: str, issue: int, request_id: str, *, reason: str = "", prior: int | None = None) -> None:
+def _operator_disposition(repo: str, issue: int, request_id: str, *, reason: str = "", prior: int | None = None, withdraw_spec_pr: int | None = None, expected_head: str | None = None, owner_evidence: str | None = None) -> None:
     import json
     from dataclasses import asdict
 
     from .managed_work_disposition import ManagedWorkDisposition
     from .security_utils import redact_string
+    from .specification_work_state import InitialWithdrawal
     from .util.gh_cache import create_controller_client
 
     try:
+        withdrawal = None
+        if any(value is not None for value in (withdraw_spec_pr, expected_head, owner_evidence)):
+            if withdraw_spec_pr is None or expected_head is None or owner_evidence is None:
+                raise ValueError("Supply --withdraw-spec-pr, --expected-head and --owner-evidence together")
+            withdrawal = InitialWithdrawal(withdraw_spec_pr, expected_head, owner_evidence)
         github = create_controller_client(repo)
         service = ManagedWorkDisposition(github)
-        result = service.cancel(repo, issue, request_id, reason) if prior is None else service.register_successor(repo, prior, issue, request_id)
+        result = service.cancel(repo, issue, request_id, reason, withdrawal=withdrawal) if prior is None else service.register_successor(repo, prior, issue, request_id)
     except Exception as exc:
         raise click.ClickException(redact_string(str(exc))) from exc
     report = asdict(result)
+    if withdrawal and result.status == "cancelled":
+        report.update(withdrawn_spec_pr=withdrawal.pr_number, withdrawn_head=withdrawal.head_sha)
     try:
         from .managed_work_settlement import ManagedWorkSettlementService
 
@@ -159,9 +167,12 @@ def _operator_disposition(repo: str, issue: int, request_id: str, *, reason: str
 @click.option("--issue", type=click.IntRange(min=1), required=True)
 @click.option("--request-id", required=True)
 @click.option("--reason", required=True)
-def management_cancel_work(repo: str, issue: int, request_id: str, reason: str) -> None:
+@click.option("--withdraw-spec-pr", type=click.IntRange(min=1), help="Also withdraw this registered initial specification PR for standalone work.")
+@click.option("--expected-head", help="Full specification PR head SHA approved for withdrawal.")
+@click.option("--owner-evidence", help="Stable reference to independent owner approval of this cancellation.")
+def management_cancel_work(repo: str, issue: int, request_id: str, reason: str, withdraw_spec_pr: int | None, expected_head: str | None, owner_evidence: str | None) -> None:
     """Cancel one qualified managed Issue, preserving any prior delivery winner."""
-    _operator_disposition(repo, issue, request_id, reason=reason)
+    _operator_disposition(repo, issue, request_id, reason=reason, withdraw_spec_pr=withdraw_spec_pr, expected_head=expected_head, owner_evidence=owner_evidence)
 
 
 @management_group.command("register-successor")
