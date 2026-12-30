@@ -6565,14 +6565,17 @@ routing cases are exercised in `tests/test_high_score_cloud_backend.py`.
 
 The operator broker logs the lease, verified revision, workload UID, passing
 acceptance test, whether a failing baseline was required, and authenticated
-deletion evidence. The log correlates via the
-lease and sandbox it created. The worker's existing trace stages carry the
+pause of the exact sibling. The pause log includes the lease, sandbox ID
+and whether the broker received final confirmation. A pending containment
+warning requires reconciliation. The private archive and journal stay on
+the broker. The worker's existing trace stages carry the
 job ID and execution outcome. An executor startup failure records the auth
 probe outcome and a bounded launcher status when available. These fields
 exclude raw subprocess output. Broker output cannot report PR publication.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_broker.py tests/test_opensandbox_issue.py`
-for the broker's authenticated startup and cleanup receipts, plus the
+for the broker's package checks, authenticated pause, restart reconciliation
+and accepted versus diagnostic retention, plus the
 production dispatch, runner, and mounted Issue detail with a synthetic socket
 peer. Broker readiness failures reach the existing failed execution stage.
 The live verification procedure is in the

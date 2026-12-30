@@ -38,13 +38,14 @@ client, daemon endpoint, or host shell proxy.
 - Supply a reviewed Linux workload image by digest. It needs trusted
   root-owned `/bin/sleep`, `/bin/bash`, `/usr/bin/env`, `/usr/bin/git`,
   `/usr/bin/python3` with Linux pidfd support, `/usr/bin/setpriv`, and native
-  Codex 0.179.0 at `/usr/local/bin/codex`. Include the fixture's test tools
-  in the image, with no external dependency download during the test.
+  Codex from the official stable package at `/usr/local/bin/codex`. Include
+  the fixture's test tools in the image, with no external dependency download
+  during the test.
   Reserve UID and GID 1000 for workload code and provide a canonical
   `/home/node` writable by that UID. The broker creates a fresh private
   executor home and an empty `CODEX_HOME` beneath it. Checkout and test
-  temporary directories stay in the sibling's private `/tmp`. Codex 0.179.0
-  requires its helper aliases to live outside the system temporary directory.
+  temporary directories stay in the sibling's private `/tmp`. Keep the
+  executor's helper aliases outside the system temporary directory.
   [Codex helper home validation](https://raw.githubusercontent.com/openai/codex/rust-v0.179.0/codex-rs/arg0/src/lib.rs#L338-L357)
 - Execd and the inert image
   entrypoint run as the container's control UID. The pinned image and server
@@ -68,10 +69,34 @@ client, daemon endpoint, or host shell proxy.
 - Put the lifecycle API key in a regular restricted file owned by root or the
   broker. Use the broker's private authenticated Codex home, with no enabled
   MCP servers, external tool connectors, project trust, hooks, plugins or
-  custom executors. Use the official native Codex 0.179.0 controller binary.
+  custom executors. Use the matching official stable native Codex controller.
   Its clean working directory and minimal process environment are separate
   from the job. The broker disables apps, plugins, hooks and the default
   local executor. Model authentication stays with this controller.
+
+### Codex runtime compatibility
+
+Verify the current official stable release and both full platform package
+checksums before deployment. Record the selected release and the digest of
+the resulting workload image. The offline broker checks matching stable
+`codex-cli X.Y.Z` diagnostics. It cannot establish freshness or package
+origin from version output.
+
+Preserve the native binary and matching `codex-code-mode-host` in the same
+executable directory. An entry symlink may point to the native executable.
+The broker resolves it, probes the companion with `--help` in a clean
+environment without input or credentials, and uses the resolved native
+path for diagnostics and launch. The standalone binary alone fails this
+check. On the sibling, authenticated Execd performs the check as UID 1000.
+That UID must lack write access to both executables and their parent
+directories.
+
+The controller must advertise `app-server --listen`. The sibling must
+advertise `exec-server` options `--listen`, `--ws-auth` and
+`--ws-token-sha256`. Authentication and remote workspace checks still
+precede the model turn. There is no automatic downgrade or local fallback.
+
+### Authenticated execution and handoff
 
 The broker discovers port 44772 and port 8080 by separate authenticated
 lifecycle calls. It validates the advertised host, the allocated port range
@@ -125,28 +150,38 @@ Protocol v5 sends a provisional result after broker verification. The worker
 must fully validate and import it, including ignored-file checks, before
 echoing the first challenge. The broker flushes essential evidence before
 handoff and issues an authenticated, identity-bound completion receipt only
-after validating that ACK. The completion receipt establishes handoff success
-independently of sibling removal. After accepting it, the worker echoes a
-second one-time challenge and closes its send half. Only that confirmation
-authorizes durable normal-deletion intent and authenticated removal.
+after validating that ACK. The receipt confirms the worker handoff.
+The worker echoes a second one-time challenge and closes its send half.
+Only this confirmation permits the broker to journal `retain-authorized`
+with the original ACK. A lost confirmation can leave a completed worker
+handoff on the diagnostic retention path.
 
-Lost or invalid completion receipt leaves the sandbox on the pause-and-retain
-path. A lost confirmation may leave a successfully handed-off sandbox retained.
-Restart before durable deletion intent also retains the sandbox. After intent,
-restart may finish deletion or reconcile authenticated absence. Cleanup logs
-after deletion do not determine handoff success. Creation uses `timeout: null`
-and the broker never resumes retained sandboxes.
+### Sibling retention
 
 Use `--retain-failed-sandboxes` only with a dedicated pause-capable Docker
-service verified by the operator. Check that `timeout: null` is honored and
-that pause retains the filesystem. Model access is closed before containment.
-If pause, exact discovery, or readback fails, the journal blocks further
-admissions and the broker retries containment without deleting the sandbox.
-An unresolved create with no matching visible sandbox requires operator
-reconciliation. Keep the state database and lifecycle service available.
-A paused lease releases capacity for other identities and keeps its
-deduplication record. Diagnostic storage remains until an operator verifies
-and explicitly removes the exact sandbox through the trusted lifecycle API.
+service verified by the operator. Creation uses `timeout: null`. Check that
+the service honors it and that pause retains the filesystem. The broker
+closes model access before containment. It authenticates lifecycle reads
+and pause requests and checks the sandbox ID, image digest and lease label.
+Only a matching `Paused` readback releases the active lease.
+
+- A confirmed handoff becomes `accepted-retained`. Keep the sibling until
+  verified merge. The development broker has no merge authority or automatic
+  deletion path. Without separate downstream cleanup it stays paused,
+  including for an unpublished canary.
+- Failure, expiry, disconnection or an unconfirmed handoff becomes
+  `retained` for investigation. Preserve the sibling and broker state.
+- On unresolved creation, pause or readback, the active journal entry blocks
+  admission while the broker retries containment. Reconcile a missing or
+  ambiguous sibling through the operator. Restart honors a durable ACK,
+  including a previous revision's pending deletion intent, only for retention.
+  Never roll back to a deleting broker with unresolved leases.
+
+After pause, another job identity needs a fresh sibling. The journal
+rejects replay and rebinding an existing sandbox ID. No retained sibling
+can be resumed by this broker. A successful handoff does not establish
+publication, merge, or successful containment. Consult the journal and
+authenticated readback separately.
 
 Do not use harness traps that delete lifecycle resources or discard the
 private state directory on failure. Per-lease operator-only JSONL evidence
@@ -162,11 +197,10 @@ secret formats.
 
 Public evidence is flushed before the broker offers a provisional artifact.
 Any write, flush, or close error on that path fails the job before ACK or
-deletion authorization. There is no aggregate assistant-text cutoff. The
-existing per-RPC framing, event count and lease remain finite. Final evidence
-and paused siblings accumulate until operator action, so size the dedicated
-state volume for the expected jobs and monitor its free space. Disk
-exhaustion fails closed rather than truncating successful evidence.
+accepted retention. There is no aggregate assistant-text cutoff. The
+existing per-RPC framing, event count and lease remain finite. Size the
+broker state volume and sibling storage for accumulated evidence and
+paused jobs. Monitor free space. A full evidence volume prevents handoff.
 
 ## Start the candidate and verify the unpublished handoff
 
@@ -201,8 +235,9 @@ Use the four worker variables in the
 target-scoped runner procedure. Do not run the daemon or invoke the explicit
 CLI finalization path for the canary. Check the broker's logged verified
 revision, UID 1000, pre/post test exits, and sandbox ID with authenticated
-deletion and absence. Independently check the final job manifest against the
-admitted SHA and expected one-file edit. Confirm the fixture reference and
+pause, accepted retention and archived output. Independently check the
+final job manifest against the admitted SHA and expected one-file edit.
+Confirm the fixture reference and
 PR set remain unchanged. Use separately authorized synthetic fixture Issues
 for missing endpoint, invalid result, and disconnect/lease cleanup checks.
 
@@ -230,9 +265,10 @@ handoff, with finalization disabled and no new remote refs or PRs. The operator
 also recorded 168 passing relevant regression tests. The evidence covers
 the unpublished synthetic fixture in the isolated development environment.
 
-The recorded live result predates protocol v3 streaming. Re-run the unpublished
-fixture with worker and broker from the same v3 revision to verify the scoped
-multipart upload, sparse result stream, ordinary manifest, and cleanup.
+This historical result predates streaming and the current retention policy.
+Repeat the unpublished fixture with worker and broker from the same v5
+revision to verify the scoped multipart upload, sparse result stream,
+ordinary manifest, redacted archive and authenticated pause.
 
 ### Unpublished large-result variant
 
@@ -271,7 +307,7 @@ the following contract.
   to equal the expected tree. Also compare the handoff manifest digests
   against the returned files. Never run the returned generator on the host.
 - Record the baseline and post-turn test exits, manifest count and byte count,
-  both tree IDs, and authenticated deletion and absence. Keep the fixture
+  both tree IDs, archived output and confirmed pause. Keep the fixture
   unpublished and remove the verifier scratch. Allow enough lease time for
   per-file Execd reads on the isolated host.
 
@@ -279,7 +315,7 @@ The operator ran this variant with real GPT-6.2 Sol on synthetic source
 `c9685edb231f117f2d07692cdfae4fb97583f144`. The result contained exactly 521
 changes and 10,649,600 generated bytes. The independently expected and
 imported Git trees both had ID `c252a6b04967f4d86b79c2948e055ef8503be95e`.
-Authenticated deletion and absence were confirmed. The run stayed
+That earlier candidate confirmed deletion and absence. The run stayed
 unpublished. The same prepared-profile candidate passed 206 regressions
 before the image test environment change below.
 
@@ -304,8 +340,9 @@ socket. Use no production service credentials, database, or workspace mounts.
    for the attempt. Use the existing attempt ID and retain its job ID and
    execution incarnation. Use no force, Retry, or Cloud continuation.
 2. Pin the broker revision and image digest to the admitted source and
-   verified workload. Build and check the image separately using the pinned
-   Execd/Codex requirements and Outliner's Node 22 workflow and lockfiles.
+   verified workload. Build and check the image separately using pinned
+   Execd, matching stable Codex packages, Outliner's Node 22 workflow and
+   its lockfiles.
    Prestage locked root, client and server dependencies and native runtime
    prerequisites for job-private materialization. A dependency layer alone
    is insufficient if the checkout cannot resolve it. Check installation and
@@ -319,7 +356,7 @@ socket. Use no production service credentials, database, or workspace mounts.
    unpublished harness. The normal one-shot CLI can finalize while waiting
    for the job, so do not use it for a workflow requiring this pause. Confirm
    a validated result, test evidence, exact source, and authenticated
-   sibling deletion and absence.
+   pause with accepted retention of the exact sibling.
 4. Immediately before publication, repeat the adopted-spec, destination,
    active-job, branch and duplicate PR checks. Confirm the retained attempt,
    job and incarnation still own the result. Call the same runtime's
@@ -408,10 +445,10 @@ The broker lists every immutable profile path and the offline test invocation
 before the model turn. Add new contract tests in new files. The independent
 acceptance run still compares all protected paths against the pinned snapshot.
 For a harness mutation, the broker logs `reason=protected_harness_changed`
-with the lease, cleanup confirmation, affected count and a bounded sample
+with the lease, affected count and a bounded sample
 of tracked paths. This log is local to the trusted broker. The job still
 returns a failed result header without an artifact. Use the rejection and
-confirmed cleanup evidence when reconciling the attempt before considering
+confirmed pause evidence when reconciling the attempt before considering
 fresh admission.
 
 ### Two-hour development Issue profile
@@ -428,9 +465,9 @@ creating the sibling.
 
 The default handoff is 7,260 seconds plus a separate 30-second worker socket
 allowance. The broker independently enforces 7,200 seconds for execution,
-uses explicit lifecycle removal and transmits a 7,250,000-millisecond
-background command timeout. Authenticated cleanup has its independent
-25-second deadline and retained sweep. The targeted local-job runner has
+requests authenticated pause and transmits a 7,250,000-millisecond
+background command timeout. Containment has its own
+25-second deadline and recovery sweep. The targeted local-job runner has
 no separate shorter wait. Configure the outer supervisor or Docker wrapper
 for at least 130 minutes from dispatch, with time for startup and orderly
 cleanup. A mismatch, timeout, or ambiguous result authorizes no automatic

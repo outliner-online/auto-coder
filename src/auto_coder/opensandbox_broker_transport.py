@@ -1,4 +1,4 @@
-"""Bounded OpenSandbox 1.3.1 and Codex 0.179.0 transports for the fixture broker."""
+"""Bounded OpenSandbox 1.3.1 and Codex app-server transports for the fixture broker."""
 
 from __future__ import annotations
 
@@ -23,13 +23,24 @@ import httpx
 EXECD_PORT = 44772
 EXEC_SERVER_PORT = 8080
 JOB_UID = 1000
-CODEX_VERSION = "codex-cli 0.179.0"
 _EXECD_READY_SECONDS = 15
 _EXECUTOR_READY_SECONDS = 10
 
 
 class BrokerError(RuntimeError):
     """A broker failure whose message contains no remote response or credentials."""
+
+
+def codex_version(version: str) -> str:
+    value = version.strip()
+    if not re.fullmatch(r"codex-cli (?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value):
+        raise BrokerError("Expected an official stable Codex CLI version diagnostic")
+    return value
+
+
+def require_codex_options(help_text: str, *options: str) -> None:
+    if not all(re.search(r"(?m)^\s*(?:-[A-Za-z],\s*)?" + re.escape(option) + r"(?:[ =]|$)", help_text) for option in options):
+        raise BrokerError("Codex binary lacks required remote execution options")
 
 
 def object_response(value: object) -> dict[str, object]:
@@ -59,10 +70,8 @@ class SandboxAPI:
             except ValueError as exc:
                 raise BrokerError("The advertised data-plane host must be localhost or an IPv4 address") from exc
 
-    async def _json(self, method: str, suffix: str, status: int, *, payload: object = None, allow_absent: bool = False) -> dict[str, object]:
+    async def _json(self, method: str, suffix: str, status: int, *, payload: object = None) -> dict[str, object]:
         async with self.client.stream(method, self.root + suffix, headers=self.headers, json=payload) as response:
-            if allow_absent and response.status_code == 404:
-                return {"_authenticated_absence": True}
             if response.status_code != status:
                 raise BrokerError(f"Unexpected OpenSandbox HTTP status {response.status_code}")
             data = bytearray()
@@ -132,10 +141,8 @@ class SandboxAPI:
             raise BrokerError("Sandbox lookup did not honor the lease filter")
         return sandbox_identity(item.get("id"))
 
-    async def lease_state(self, identifier: str, image: str, label: str, *, allow_absent: bool = False) -> object:
-        value = await self._json("GET", "/" + identifier, 200, allow_absent=allow_absent)
-        if allow_absent and value == {"_authenticated_absence": True}:
-            return None
+    async def lease_state(self, identifier: str, image: str, label: str) -> str:
+        value = await self._json("GET", "/" + identifier, 200)
         if value.get("id") != identifier or object_response(value.get("metadata")).get("autocoder-lease") != label or object_response(value.get("image")).get("uri") != image:
             raise BrokerError("Sandbox contradicts its retained lease identity")
         state = object_response(value.get("status")).get("state")
@@ -151,23 +158,12 @@ class SandboxAPI:
         if state == "Running":
             async with self.client.stream("POST", f"{self.root}/{identifier}/pause", headers=self.headers) as response:
                 if response.status_code not in {200, 202, 204}:
-                    raise BrokerError("OpenSandbox refused diagnostic pause")
+                    raise BrokerError("OpenSandbox refused sandbox pause")
         while state in {"Running", "Pausing"}:
             await asyncio.sleep(0.4)
             state = await self.lease_state(identifier, image, label)
         if state != "Paused":
-            raise BrokerError("OpenSandbox did not confirm diagnostic pause")
-
-    async def remove(self, identifier: str) -> bool:
-        url = self.root + "/" + identifier
-        async with self.client.stream("DELETE", url, headers=self.headers) as removed:
-            if removed.status_code not in (204, 404):
-                raise BrokerError("OpenSandbox did not accept deletion")
-            acknowledged = removed.status_code == 204
-        async with self.client.stream("GET", url, headers=self.headers) as observed:
-            if observed.status_code != 404:
-                raise BrokerError("OpenSandbox sandbox is still present after deletion")
-        return acknowledged
+            raise BrokerError("OpenSandbox did not confirm sandbox pause")
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ import struct
 import subprocess
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Awaitable, BinaryIO, Callable, cast
@@ -29,8 +29,8 @@ import httpx
 from loguru import logger
 
 from . import opensandbox_broker_payload
-from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, valid_path
-from .opensandbox_broker_transport import CODEX_VERSION, EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, executor_relay, object_response, redact_public_output, require_executor_auth, run_codex
+from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, check_codex_distribution, valid_path
+from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
 from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, opensandbox_development_worker
 from .prompt_loader import render_prompt
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
@@ -65,6 +65,7 @@ class Settings:
     image_test_setup: bool = False
     server_test_files_only: bool = False
     image_test_env: tuple[str, ...] = ()
+    controller_version: str = ""
 
 
 @dataclass
@@ -166,18 +167,24 @@ class LeaseJournal:
 
     def bind(self, lease: Lease, sandbox_id: str) -> Lease:
         with sqlite3.connect(self.path) as db:
-            if db.execute("UPDATE leases SET sandbox_id=? WHERE label=? AND active=1 AND sandbox_id=''", (sandbox_id, lease.label)).rowcount != 1:
-                raise BrokerError("Fixture lease changed before sandbox binding")
+            # Fresh allocation and lost-create discovery must never adopt a retained sibling.
+            bound = db.execute(
+                "UPDATE leases SET sandbox_id=? WHERE label=? AND active=1 AND sandbox_id='' " "AND NOT EXISTS (SELECT 1 FROM leases WHERE sandbox_id=?)",
+                (sandbox_id, lease.label, sandbox_id),
+            )
+            if bound.rowcount != 1:
+                raise BrokerError("Fixture lease changed or sandbox was already bound")
         return Lease(lease.label, lease.recover_until, sandbox_id)
 
-    def authorize_delete(self, lease: Lease, ack: str) -> None:
+    def authorize_retention(self, lease: Lease, ack: str) -> None:
         with sqlite3.connect(self.path) as db:
-            if db.execute("UPDATE leases SET disposition='delete-authorized', normal_ack=? WHERE label=? AND sandbox_id=? AND active=1 AND disposition='pending'", (ack, lease.label, lease.sandbox_id)).rowcount != 1:
-                raise BrokerError("Cannot record normal deletion intent")
+            if db.execute("UPDATE leases SET disposition='retain-authorized', normal_ack=? WHERE label=? AND sandbox_id=? AND active=1 AND disposition='pending'", (ack, lease.label, lease.sandbox_id)).rowcount != 1:
+                raise BrokerError("Cannot record accepted retention intent")
 
-    def deletion_authorized(self, lease: Lease) -> bool:
+    def retention_authorized(self, lease: Lease) -> bool:
         with sqlite3.connect(self.path) as db:
-            return db.execute("SELECT disposition FROM leases WHERE label=?", (lease.label,)).fetchone() == ("delete-authorized",)
+            # A pre-upgrade confirmed handoff can only authorize retention on restart.
+            return db.execute("SELECT disposition FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND normal_ack<>''", (lease.label, lease.sandbox_id)).fetchone() in {("retain-authorized",), ("delete-authorized",)}
 
     def retire(self, lease: Lease, disposition: str = "no-sandbox") -> None:
         with sqlite3.connect(self.path) as db:
@@ -265,7 +272,7 @@ def _changes(before: dict[str, FileIdentity], after: dict[str, FileIdentity]) ->
 
 
 async def _read_changes(execd: Execd, command: list[str], changes: dict[str, FileIdentity | None], spool: BinaryIO) -> None:
-    """Stage verified file records privately before confirmed cleanup authorizes delivery."""
+    """Stage verified file records privately for the provisional handoff."""
     for name, entry in changes.items():
         header = json.dumps({"path": name, "size": entry.size, "digest": entry.digest, "executable": entry.mode == "100755"} if entry else {"path": name, "delete": True}).encode()
         spool.write(struct.pack("!I", len(header)))
@@ -324,28 +331,19 @@ class Broker:
             if not identifier:
                 raise BrokerError("Creation outcome unresolved; verify lease discovery before operator reconciliation")
             lease = self.journal.bind(lease, identifier)
-        if success:
-            if not self.journal.deletion_authorized(lease):
-                raise BrokerError("Normal deletion lacks durable acknowledgment")
-            state = await self.lifecycle.lease_state(lease.sandbox_id, self.settings.image, lease.label, allow_absent=True)
-            if state is None:
-                self.journal.retire(lease, "absent")
-                return False
-            acknowledged = await self.lifecycle.remove(lease.sandbox_id)
-            self.journal.retire(lease, "deleted" if acknowledged else "absent")
-            logger.info("OpenSandbox fixture lease {} sandbox {} absent (delete receipt: {})", lease.label, lease.sandbox_id, acknowledged)
-            return acknowledged
+        if success and not self.journal.retention_authorized(lease):
+            raise BrokerError("Accepted retention lacks durable acknowledgment")
         await self.lifecycle.pause(lease.sandbox_id, self.settings.image, lease.label)
-        self.journal.retire(lease, "retained")
-        logger.warning("OpenSandbox retained paused sandbox {} for lease {}", lease.sandbox_id, lease.label)
-        return False
+        self.journal.retire(lease, "accepted-retained" if success else "retained")
+        logger.info("OpenSandbox retained paused sandbox {} for lease {} (accepted={})", lease.sandbox_id, lease.label, success)
+        return success
 
     async def sweep(self) -> None:
         while True:
             async with self.operation:
                 lease = self.journal.active()
                 if lease:
-                    await self._try_cleanup(lease, success=self.journal.deletion_authorized(lease))
+                    await self._try_cleanup(lease, success=self.journal.retention_authorized(lease))
             await asyncio.sleep(5)
 
     async def _try_cleanup(self, lease: Lease, *, success: bool = False) -> bool:
@@ -389,7 +387,7 @@ class Broker:
                     raise BrokerError("No authenticated artifact handoff")
                 _append_evidence(evidence, {"type": "terminal", "outcome": "verified", "stage": progress.stage, "deleted": False})
                 ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True})
-                self.journal.authorize_delete(lease, ack)
+                self.journal.authorize_retention(lease, ack)
                 complete = True
                 outcome = "verified"
             except TimeoutError:
@@ -410,7 +408,7 @@ class Broker:
                 else:
                     self.journal.retire(lease)
                 try:
-                    _append_evidence(evidence, {"type": "cleanup" if complete else "terminal", "outcome": outcome, "stage": progress.stage, "deleted": cleaned})
+                    _append_evidence(evidence, {"type": "cleanup" if complete else "terminal", "outcome": outcome, "stage": progress.stage, "deleted": False, **({"retained": cleaned} if complete else {})})
                 except OSError:
                     logger.warning("OpenSandbox terminal evidence write failed for lease {}", lease.label)
             if rejection is not None:
@@ -447,9 +445,18 @@ class Broker:
         harness = {settings.test_script or "scripts/test.sh", settings.test_case, *settings.test_args, *settings.test_protect}
         if any(name not in before or before[name].mode not in REGULAR_MODES for name in harness):
             raise BrokerError("Pinned checkout has no regular configured test harness")
-        version = await execd.command([*non_root, "/usr/local/bin/codex", "--version"])
-        if version.strip() != CODEX_VERSION:
-            raise BrokerError("Sandbox image requires Codex CLI 0.179.0")
+        try:
+            native = json.loads(await execd.command([*fixed, "codex-distribution", root, revision, ""], seconds=8, limit=4096))
+        except (BrokerError, ValueError) as exc:
+            raise BrokerError("Remote Codex distribution readiness failed") from exc
+        if not isinstance(native, str) or not native.startswith("/") or not valid_path(native[1:]):
+            raise BrokerError("Remote Codex distribution did not identify its native executable")
+        binary = [*non_root, native]
+        version = codex_version(await execd.command([*binary, "--version"], seconds=5))
+        logger.info("OpenSandbox executor reports {}", version)
+        if version != settings.controller_version:
+            raise BrokerError("OpenSandbox executor release differs from the selected controller release")
+        require_codex_options(await execd.command([*binary, "exec-server", "--help"], seconds=5), "--listen", "--ws-auth", "--ws-token-sha256")
         test = [*fixed, "test", root, revision, settings.test_case]
         if settings.test_script:
             profile = json.dumps([settings.test_script, [settings.test_case, *settings.test_args], settings.test_seconds, settings.server_test_files_only, settings.image_test_env])
@@ -507,7 +514,7 @@ class Broker:
                     f"TMPDIR={root}/tmp",
                     "/usr/bin/setpriv",
                     "--no-new-privs",
-                    "/usr/local/bin/codex",
+                    native,
                     "exec-server",
                     "--listen",
                     "ws://0.0.0.0:8080",
@@ -788,9 +795,18 @@ def main() -> None:
             if os.path.lexists(settings.socket_path):
                 raise BrokerError("Broker socket path became occupied")
             with TemporaryDirectory(dir=settings.state) as trusted:
-                version = subprocess.check_output([str(settings.codex), "--version"], cwd=trusted, env={"PATH": "/usr/bin:/bin", "HOME": trusted}, stderr=subprocess.DEVNULL, timeout=5, text=True).strip()
-            if version != CODEX_VERSION:
-                raise BrokerError("Broker requires Codex CLI 0.179.0")
+                try:
+                    settings = replace(settings, codex=check_codex_distribution(settings.codex, Path(trusted), Path(trusted)))
+                except RuntimeError as exc:
+                    raise BrokerError(str(exc)) from exc
+
+                def diagnostic(*arguments: str) -> str:
+                    return subprocess.check_output([str(settings.codex), *arguments], cwd=trusted, env={"PATH": "/usr/bin:/bin", "HOME": trusted}, stderr=subprocess.DEVNULL, timeout=5, text=True)
+
+                version = codex_version(diagnostic("--version"))
+                logger.info("OpenSandbox controller reports {}", version)
+                require_codex_options(diagnostic("app-server", "--help"), "--listen")
+                settings = replace(settings, controller_version=version)
             scope = json.dumps([settings.api, settings.image, settings.repository, settings.issue, settings.revision, settings.worker_uid])
             asyncio.run(_serve(settings, key, LeaseJournal(settings.state / "leases.sqlite", scope)))
     except (BrokerError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:

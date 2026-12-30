@@ -382,6 +382,33 @@ def _test_environment(path: Path, names: list[str]) -> dict[str, str]:
     return result
 
 
+def check_codex_distribution(binary: Path, cwd: Path, home: Path, *, immutable_to_caller: bool = False) -> Path:
+    """Probe the companion associated with the exact native executable."""
+    try:
+        native = binary.resolve(strict=True)
+        companion = native.with_name("codex-code-mode-host").resolve(strict=True)
+        if native.samefile(companion) or companion.parent != native.parent:
+            raise ValueError("Companion is outside the executable directory")
+        for executable in (native, companion):
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                raise ValueError("Package executable is unavailable")
+        if immutable_to_caller and any(os.access(path, os.W_OK) for path in {native, companion, *native.parents}):
+            raise ValueError("Workload can replace a package executable")
+        subprocess.run(
+            [str(companion), "--help"],
+            cwd=cwd,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Codex requires a runnable code-mode host beside the resolved native executable") from exc
+    return native
+
+
 def main() -> None:
     mode, directory, commit, argument = sys.argv[1:]
     root = Path(directory)
@@ -390,7 +417,9 @@ def main() -> None:
         _stop_workload(1000)
     if os.geteuid() != 1000:
         raise RuntimeError("Fixture operations require the non-root workload UID")
-    if mode == "init":
+    if mode == "codex-distribution":
+        _emit(str(check_codex_distribution(Path("/usr/local/bin/codex"), root, root / "home", immutable_to_caller=True)))
+    elif mode == "init":
         root.mkdir(mode=0o700)
         (root / "home").mkdir(mode=0o700)
         (root / "tmp").mkdir(mode=0o700)

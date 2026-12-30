@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import struct
 import subprocess
 from contextlib import asynccontextmanager
@@ -343,14 +344,64 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("intent", ["pending", "retain-authorized", "delete-authorized"])
+def test_restart_requires_exact_paused_readback_and_never_reuses_sibling(tmp_path, settings, frame, intent):
+    path = tmp_path / "leases.sqlite"
+    journal = LeaseJournal(path, "fixture")
+    job = FixtureRequest.parse(frame, settings)
+    lease = journal.bind(journal.claim(job, 120), "sandbox-1")
+    accepted = intent != "pending"
+    if intent == "retain-authorized":
+        journal.authorize_retention(lease, "a" * 64)
+    elif intent == "delete-authorized":
+        # A broker upgrade may interrupt the previous revision after the final ACK.
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE leases SET disposition=?, normal_ack=?", (intent, "a" * 64))
+    calls = []
+
+    def answer(request):
+        assert request.headers["OPEN-SANDBOX-API-KEY"] == "fixture-control"
+        calls.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx.Response(202)
+        label = "wrong-lease" if len(calls) == 3 else lease.label
+        state = "Running" if len(calls) == 1 else "Paused"
+        return httpx.Response(200, json={"id": lease.sandbox_id, "image": {"uri": IMAGE}, "metadata": {"autocoder-lease": label}, "status": {"state": state}})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+            api = SandboxAPI(http, ORIGIN, "fixture-control", 40000, 60000)
+            assert await Broker(settings, http, api, journal)._try_cleanup(lease, success=accepted) is False
+            restored = LeaseJournal(path, "fixture")
+            assert restored.active() == lease
+            assert restored.retention_authorized(lease) is accepted
+            fresh = replace(job, job_id="d" * 64)
+            with pytest.raises(BrokerError, match="cleanup is pending"):
+                restored.claim(fresh, 120)
+            assert await Broker(settings, http, api, restored)._try_cleanup(lease, success=restored.retention_authorized(lease)) is accepted
+            assert restored.active() is None
+            with sqlite3.connect(path) as db:
+                assert db.execute("SELECT disposition, normal_ack FROM leases").fetchone() == (("accepted-retained", "a" * 64) if accepted else ("retained", ""))
+            with pytest.raises(BrokerError, match="already recorded"):
+                restored.claim(job, 120)
+            next_lease = restored.claim(fresh, 120)
+            with pytest.raises(BrokerError, match="already bound"):
+                restored.bind(next_lease, lease.sandbox_id)
+            assert restored.bind(next_lease, "sandbox-2").sandbox_id == "sandbox-2"
+
+    asyncio.run(run())
+    endpoint = "/v1/sandboxes/sandbox-1"
+    assert calls == [("GET", endpoint), ("POST", endpoint + "/pause"), ("GET", endpoint), ("GET", endpoint)]
+
+
 @pytest.mark.parametrize(
     "executor_exits,mutate_harness,model_timeout,test_fails,output_fails",
     [(False, False, False, False, False), (True, False, False, False, False), (False, True, False, False, False), (False, False, True, False, False), (False, False, False, True, False), (False, False, False, False, "public"), (False, False, False, False, "terminal")],
 )
 @pytest.mark.parametrize("require_failing_baseline", [False, True])
 @pytest.mark.parametrize("job_seconds", [120, 7200])
-def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, settings, frame, executor_exits, mutate_harness, model_timeout, test_fails, output_fails, require_failing_baseline, job_seconds):
-    settings = replace(settings, require_failing_baseline=require_failing_baseline, job_seconds=job_seconds)
+def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monkeypatch, settings, frame, executor_exits, mutate_harness, model_timeout, test_fails, output_fails, require_failing_baseline, job_seconds):
+    settings = replace(settings, controller_version="codex-cli 0.180.0", require_failing_baseline=require_failing_baseline, job_seconds=job_seconds)
     if job_seconds == 7200:
         with pytest.raises(BrokerError):
             FixtureRequest.parse(frame, settings)
@@ -381,9 +432,7 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
         path = request.url.path
         if request.url.port == 4900:
             assert "X-EXECD-ACCESS-TOKEN" not in request.headers
-            if request.method == "DELETE":
-                operations.append("delete")
-                return httpx.Response(204)
+            assert request.method != "DELETE"
             if "OPEN-SANDBOX-API-KEY" not in request.headers:
                 return httpx.Response(401)
             if request.method == "POST" and path.endswith("/pause"):
@@ -400,9 +449,6 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
                 return httpx.Response(200, json={"endpoint": "172.27.0.1:43264"})
             if path.endswith("/44772"):
                 return httpx.Response(200, json={"endpoint": "172.27.0.1:43220/proxy/44772"})
-            if operations and operations[-1] == "delete":
-                operations.append("readback")
-                return httpx.Response(404)
             return httpx.Response(200, json={"id": "sandbox-1", "status": {"state": "Paused" if "pause" in operations else "Running"}, "image": {"uri": IMAGE}, "metadata": {"autocoder-lease": label}})
         assert request.url.host == "127.0.0.1"
         if request.url.port == 43264:
@@ -452,14 +498,19 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
             assert f"HOME=/home/node/.autocoder-{label}" in argv
             assert f"CODEX_HOME=/home/node/.autocoder-{label}/.codex" in argv
             assert f"TMPDIR=/tmp/ac-{label}/tmp" in argv
+            assert argv[argv.index("exec-server") - 1] == "/opt/package/bin/codex"
             assert "--ws-token-sha256" in argv
             operations.append("executor")
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content='{"type":"init","id":"cmd-fixture"}\n\n{"type":"execution_complete"}\n\n')
         if argv[-1] == "--version":
-            return sse("codex-cli 0.179.0")
+            return sse("codex-cli 0.180.0")
+        if argv[-2:] == ["exec-server", "--help"]:
+            return sse("--listen <URL>\n--ws-auth <MODE>\n--ws-token-sha256 <HASH>")
         mode = argv[-4]
         operations.append(mode)
         assert payload["uid"] == (0 if mode in {"collect", "read-changes"} else 1000)
+        if mode == "codex-distribution":
+            return sse(json.dumps("/opt/package/bin/codex"))
         if mode == "prepare":
             return sse(snapshot_wire(source))
         if mode == "collect":
@@ -532,12 +583,19 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
 
             async def acknowledge(provisional):
                 assert provisional["status"] == "provisional"
+                assert not output_fails
+                records = [json.loads(line) for line in (tmp_path / f"{label}.jsonl").read_text().splitlines()]
+                assert records == [
+                    {"type": "agent_message", "text": "Visible status [redacted]"},
+                    {"type": "agent_message", "text": "large public output " + "x" * 12000},
+                    {"type": "terminal", "outcome": "verified", "stage": "handoff", "deleted": False},
+                ]
                 return "a" * 64
 
             result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"), acknowledge)
             assert operations[:4] == ["execd-warming", "execd-starting", "execd-authenticated", "execd-denied"]
             baseline = [test_mode, "collect"] if require_failing_baseline else []
-            startup = ["init", "pack", "prepare", "policy", *baseline, "executor-home", "executor", "executor-close"]
+            startup = ["init", "pack", "prepare", "codex-distribution", "policy", *baseline, "executor-home", "executor", "executor-close"]
             assert operations[4 : 4 + len(startup)] == startup
             downstream = operations[4 + len(startup) :]
             assert (result["cleanup_confirmed"], result["source_commit"]) == (not (executor_exits or mutate_harness or model_timeout or test_fails or output_fails or unexpected_log), SHA)
@@ -569,9 +627,12 @@ def test_broker_returns_only_cleaned_fixture_changes(tmp_path, monkeypatch, sett
                 assert (result["status"], result["ack"]) == ("completed", "a" * 64)
                 assert read_record(spool) == ("source.py", b"after")
                 assert spool.read() == bytes(4)
-                assert downstream == ["executor-auth", "model", "revocation", "collect", test_mode, "collect", "read-changes", "delete", "readback"]
+                assert downstream == ["executor-auth", "model", "revocation", "collect", test_mode, "collect", "read-changes", "pause"]
                 assert result["cleanup_confirmed"] is True
-                assert "large public output " + "x" * 12000 in next(tmp_path.glob("*.jsonl")).read_text()
+                archive = (tmp_path / f"{label}.jsonl").read_text().splitlines()
+                assert json.loads(archive[-1]) == {"type": "cleanup", "outcome": "verified", "stage": "handoff", "deleted": False, "retained": True}
+            with sqlite3.connect(journal.path) as db:
+                assert db.execute("SELECT disposition FROM leases").fetchone() == (("accepted-retained" if result["status"] == "completed" else "retained"),)
             assert journal.active() is None
 
     asyncio.run(run())
@@ -918,8 +979,8 @@ def test_codex_evidence_admits_only_public_messages():
 
 
 @pytest.mark.usefixtures("_use_real_commands")
-@pytest.mark.parametrize("fault", ["success", "ignored", "early", "invalid", "no-final", "terminal-fsync"])
-def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["success", "ignored", "early", "invalid", "no-final", "lost-confirmation", "terminal-fsync"])
+def test_unix_provisional_handoff_controls_accepted_retention(tmp_path, settings, frame, monkeypatch, fault):
     import socket
     from tempfile import TemporaryDirectory
 
@@ -944,17 +1005,12 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
         async def endpoint(self, _identifier, port):
             return "127.0.0.1:43000/proxy/44772" if port == 44772 else "127.0.0.1:43001"
 
-        async def lease_state(self, *_args, **_kwargs):
-            return "Running"
-
-        async def remove(self, *_args):
-            events.append("delete")
-            evidence = next(tmp_path.glob("*.jsonl")).read_text()
-            assert "visible fixture output" in evidence and '"outcome": "verified"' in evidence
-            return True
-
-        async def pause(self, *_args):
+        async def pause(self, identifier, image, label):
+            assert (identifier, image) == ("sandbox-1", IMAGE)
             events.append("pause")
+            if fault == "success":
+                evidence = (tmp_path / f"{label}.jsonl").read_text()
+                assert "visible fixture output" in evidence and '"outcome": "verified"' in evidence
 
     async def require_auth(_execd):
         pass
@@ -1012,18 +1068,25 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
             async with await asyncio.start_unix_server(handle, path):
 
                 def worker():
-                    if fault in {"early", "invalid"}:
+                    if fault in {"early", "invalid", "lost-confirmation"}:
                         with socket.socket(socket.AF_UNIX) as peer:
                             peer.settimeout(5)
                             peer.connect(path)
                             data = json.dumps(frame).encode()
                             peer.sendall(struct.pack("!I", len(data)) + data + b"fixture")
-                            if fault == "invalid":
+                            if fault != "early":
                                 with peer.makefile("rb") as stream:
                                     size = struct.unpack("!I", stream.read(4))[0]
                                     assert json.loads(stream.read(size))["status"] == "provisional"
                                     size = struct.unpack("!I", stream.read(4))[0]
-                                    stream.read(size + len(b"valid edit") + 4 + 32)
+                                    stream.read(size + len(b"valid edit") + 4)
+                                    challenge = stream.read(32)
+                                    if fault == "lost-confirmation":
+                                        peer.sendall(challenge)
+                                        size = struct.unpack("!I", stream.read(4))[0]
+                                        receipt = json.loads(stream.read(size))
+                                        assert (receipt["status"], receipt["ack"]) == ("completed", challenge.hex())
+                                        return
                             peer.sendall(b"x" * 32)
                         return
                     caller = _Broker(path, os.getuid(), IMAGE)
@@ -1041,7 +1104,9 @@ def test_unix_provisional_handoff_controls_deletion(tmp_path, settings, frame, m
             if fault == "early":
                 assert events in ([], ["pause"])
             else:
-                assert events == (["delete"] if fault == "success" else ["pause"])
+                assert events == ["pause"]
+                with sqlite3.connect(journal.path) as db:
+                    assert db.execute("SELECT disposition FROM leases").fetchone() == (("accepted-retained" if fault == "success" else "retained"),)
             assert journal.active() is None
 
     with TemporaryDirectory(prefix="ac-ack-", dir="/tmp") as directory:
@@ -1122,3 +1187,137 @@ def test_disposable_log_constraints(tmp_path, kind):
         log.chmod(0o650)
     with pytest.raises((RuntimeError, OSError)):
         _snapshot(tmp_path, SHA, frozenset(), set(), set(), {name})
+
+
+@pytest.mark.parametrize("version", ["codex-cli 0.179.0", "codex-cli 0.180.0", "codex-cli 0.181.0"])
+def test_stable_codex_version_is_diagnostic(version):
+    from auto_coder.opensandbox_broker_transport import codex_version, require_codex_options
+
+    assert codex_version(version) == version
+    require_codex_options("  --listen <URL>\n  --ws-auth <MODE>\n  --ws-token-sha256 <HASH>", "--listen", "--ws-auth", "--ws-token-sha256")
+    with pytest.raises(BrokerError, match="lacks required"):
+        require_codex_options("  --listen <URL>\n  --ws-auth <MODE>", "--listen", "--ws-auth", "--ws-token-sha256")
+
+
+@pytest.mark.parametrize("version", ["", "other 0.180.0", "codex-cli 0.180.0-beta.1"])
+def test_mislabeled_codex_version_refuses(version):
+    from auto_coder.opensandbox_broker_transport import codex_version
+
+    with pytest.raises(BrokerError, match="stable Codex"):
+        codex_version(version)
+
+
+@pytest.mark.parametrize("fault,reason", [("companion", "distribution readiness"), ("path", "native executable"), ("mismatch", "release differs"), ("capability", "lacks required")])
+def test_executor_readiness_refuses_before_model_entry(tmp_path, settings, frame, fault, reason):
+    from auto_coder.opensandbox_broker import ExecutionProgress
+
+    class FixtureExecd:
+        async def upload_source(self, path, pack):
+            pass
+
+        async def snapshot(self, argv, consume, *, uid):
+            assert (argv[-4], uid) == ("prepare", 1000)
+            consume(snapshot_wire({"scripts/test.sh": identity(b"runner"), "tests/case.py": identity(b"case")}))
+
+        async def command(self, argv, **kwargs):
+            if argv[-4] == "init":
+                return ""
+            if argv[-4] == "codex-distribution":
+                if fault == "companion":
+                    raise BrokerError("Unavailable companion")
+                return json.dumps("relative/codex" if fault == "path" else "/opt/native/codex")
+            if argv[-1] == "--version":
+                assert argv[-2] == "/opt/native/codex"
+                return "codex-cli 0.181.0" if fault == "mismatch" else "codex-cli 0.180.0"
+            assert argv[-3:] == ["/opt/native/codex", "exec-server", "--help"]
+            return "--listen <URL>\n--ws-auth <MODE>\n--ws-token-sha256-other <HASH>"
+
+    settings = replace(settings, controller_version="codex-cli 0.180.0")
+    job = FixtureRequest.parse(frame, settings)
+    journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+    lease = journal.bind(journal.claim(job, 120), "sandbox-1")
+    broker = Broker(settings, None, None, journal)
+    with pytest.raises(BrokerError, match=reason):
+        asyncio.run(broker._implement(FixtureExecd(), 43000, job, lease, BytesIO(), BytesIO(), ExecutionProgress()))
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.parametrize("package", ["full", "standalone", "not-executable", "broken", "outside", "missing-listener"])
+def test_broker_startup_requires_usable_official_package_layout(tmp_path, monkeypatch, settings, package):
+    from auto_coder import opensandbox_broker as broker
+
+    native = tmp_path / "platform" / "bin" / "codex"
+    native.parent.mkdir(parents=True)
+    options = "--other" if package == "missing-listener" else "--listen <URL>"
+    native.write_text(f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.180.0"; else echo "  {options}"; fi\n')
+    native.chmod(0o755)
+    entry = tmp_path / "codex"
+    entry.symlink_to(native)
+    if package != "standalone":
+        companion = native.with_name("codex-code-mode-host")
+        if package == "outside":
+            companion.symlink_to(tmp_path / "elsewhere")
+        companion.write_text("#!/bin/sh\nexit " + ("1" if package == "broken" else "0") + "\n")
+        companion.chmod(0o644 if package == "not-executable" else 0o755)
+
+    tmp_path.chmod(0o700)
+    settings.key_file.write_text("fixture-key")
+    settings.key_file.chmod(0o600)
+    import sys
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "opensandbox-broker",
+            "--socket",
+            str(settings.socket_path),
+            "--socket-gid",
+            str(os.getgid()),
+            "--worker-uid",
+            str(os.geteuid() + 1),
+            "--state-dir",
+            str(settings.state),
+            "--opensandbox-origin",
+            settings.api,
+            "--api-key-file",
+            str(settings.key_file),
+            "--image",
+            settings.image,
+            "--repository",
+            settings.repository,
+            "--issue",
+            str(settings.issue),
+            "--revision",
+            settings.revision,
+            "--codex",
+            str(entry),
+            "--codex-home",
+            str(settings.codex_home),
+            "--model",
+            settings.model,
+            "--test-case",
+            settings.test_case,
+            "--retain-failed-sandboxes",
+        ],
+    )
+    monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
+    served = []
+
+    async def serve(ready, key, journal):
+        served.append((ready.codex, ready.controller_version))
+
+    monkeypatch.setattr(broker, "_serve", serve)
+    previous = os.umask(0o077)
+    try:
+        if package == "full":
+            broker.main()
+            assert served == [(native, "codex-cli 0.180.0")]
+            with pytest.raises(RuntimeError, match="runnable code-mode host"):
+                broker.check_codex_distribution(entry, tmp_path, tmp_path, immutable_to_caller=True)
+        else:
+            with pytest.raises(SystemExit, match="lacks required" if package == "missing-listener" else "runnable code-mode host"):
+                broker.main()
+            assert served == []
+    finally:
+        os.umask(previous)

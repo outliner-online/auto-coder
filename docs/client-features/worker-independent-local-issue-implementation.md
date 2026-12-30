@@ -91,5 +91,6 @@ retained in the failure diagnostic for investigation.
 The dedicated [development OpenSandbox route](opensandbox-issue-implementation.md)
 uses the same durable workspace and finalizer. A trusted broker receives the
 verified Git source and adopted prompt, and returns a bounded regular-file
-delta after cleaning up the disposable sibling. The Issue job imports only
-the verified result and retains the same publication authority.
+delta after closing model access. The broker pauses and retains the sibling
+after handoff or failure. The Issue job imports only the verified result
+and retains the same publication authority.
