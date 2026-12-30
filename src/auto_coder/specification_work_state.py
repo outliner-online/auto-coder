@@ -7,7 +7,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
@@ -17,7 +17,7 @@ from .objective_evidence import submitted_native_issue_id
 from .specification_artifact import canonical_specification_path
 from .specification_candidate_state import CandidateIdentity, CandidateTicket
 from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
-from .workflow_pr_binding import WorkflowPrBinding, WorkflowPrPurpose
+from .workflow_pr_binding import WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 if TYPE_CHECKING:
     from .managed_family import OperatorAmendment
@@ -89,6 +89,17 @@ class SpecOperation:
     member_digests: dict[int, str]
     reason: str
     result_sha: str
+
+
+@dataclass(frozen=True)
+class InitialWithdrawal:
+    pr_number: int
+    head_sha: str
+    owner_evidence: str
+
+    def __post_init__(self) -> None:
+        if type(self.pr_number) is not int or self.pr_number < 1 or not _commit(self.head_sha) or not self.owner_evidence.strip():
+            raise WorkConflict("Withdrawal requires the exact specification PR, full head SHA and owner approval reference")
 
 
 @dataclass(frozen=True)
@@ -253,6 +264,10 @@ class WorkStateStore:
                 );
                 CREATE TABLE IF NOT EXISTS work_issue_identities (
                     repo TEXT NOT NULL, issue INTEGER NOT NULL, native_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(repo,issue)
+                );
+                CREATE TABLE IF NOT EXISTS initial_specification_withdrawals (
+                    request TEXT PRIMARY KEY, binding TEXT NOT NULL UNIQUE, pr_number INTEGER NOT NULL,
+                    head_sha TEXT NOT NULL, owner_evidence TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS work_successors (
                     request TEXT PRIMARY KEY, repo TEXT NOT NULL, prior INTEGER NOT NULL, issue INTEGER NOT NULL,
@@ -876,26 +891,87 @@ class WorkStateStore:
             db.execute("UPDATE finalizations SET state='completed',reason='' WHERE request=?", (request_id,))
             return _terminal(db.execute("SELECT * FROM terminal WHERE repo=? AND issue=?", key).fetchone())
 
-    def cancel(self, repository: str, issue_number: int, request_id: str, reason: str, *, pair: ResolvedSpecificationPair | None = None, native_id: int | None = None, expected_generation: int | None = None) -> TerminalDecision:
+    @staticmethod
+    def _withdrawal(db: sqlite3.Connection, request_id: str) -> tuple[str, InitialWithdrawal] | None:
+        row = db.execute("SELECT * FROM initial_specification_withdrawals WHERE request=?", (request_id,)).fetchone()
+        return (row["binding"], InitialWithdrawal(row["pr_number"], row["head_sha"], row["owner_evidence"])) if row else None
+
+    def initial_withdrawal(self, request_id: str) -> tuple[str, InitialWithdrawal] | None:
+        with self._transaction() as db:
+            return self._withdrawal(db, request_id)
+
+    def _withdraw_initial(self, db: sqlite3.Connection, work: WorkState, pair: ResolvedSpecificationPair, expected: SpecOperation, withdrawal: InitialWithdrawal, request_id: str, reason: str) -> None:
+        from .managed_family import ManagedFamilyStore
+
+        key = (work.repository, work.issue_number)
+        binding = expected.binding
+        self._check_binding(binding, pair)
+        if (
+            work.hold != binding.binding_id
+            or work.adopted
+            or expected.pair != pair
+            or binding.members != (work.issue_number,)
+            or binding.pr_number != withdrawal.pr_number
+            or binding.successor_of is not None
+            or expected.state != "registered"
+            or expected.ticket
+            or expected.member_digests
+            or expected.result_sha
+            or self._get_spec(db, binding.binding_id) != expected
+            or self._spec_merge(db, binding.binding_id)
+        ):
+            raise WorkConflict("Only the exact registered initial specification without a pending approval or merge can be withdrawn")
+        self._owned(db, expected)
+        role = ManagedFamilyStore._role(db, *key)
+        plan = ManagedFamilyStore._get(db, role["plan"]) if role and role["active"] else None
+        if not plan or plan.tracking or plan.root.issue != work.issue_number or plan.root.native_id != self._native_issue_id(db, key) or plan.group_attempt(binding.members) != binding.publication_attempt:
+            raise WorkConflict("Cancellation requires the current standalone submission")
+        if db.execute("SELECT 1 FROM adoptions WHERE repo=? AND issue=? UNION ALL SELECT 1 FROM implementation_contract_prs WHERE repo=? AND issue=?", (*key, *key)).fetchone():
+            raise WorkConflict("Prior adoption or implementation history prevents initial withdrawal")
+        if db.execute("SELECT count(*) FROM work WHERE hold=?", (work.hold,)).fetchone()[0] != 1:
+            raise WorkConflict("Another Issue shares this specification hold")
+        db.execute("INSERT INTO initial_specification_withdrawals VALUES(?,?,?,?,?)", (request_id, work.hold, withdrawal.pr_number, withdrawal.head_sha, withdrawal.owner_evidence))
+        self._release_specification(db, binding.binding_id, "withdrawn", reason)
+
+    def cancel(
+        self,
+        repository: str,
+        issue_number: int,
+        request_id: str,
+        reason: str,
+        *,
+        pair: ResolvedSpecificationPair | None = None,
+        native_id: int | None = None,
+        expected_generation: int | None = None,
+        initial: tuple[SpecOperation, InitialWithdrawal, WorkflowPrBindingRepository] | None = None,
+    ) -> TerminalDecision:
         key = _key(repository, issue_number)
         if not request_id.strip() or not reason.strip():
             raise WorkConflict("Cancellation requires an explicit attributable request and reason")
-        with self._transaction(write=True) as db:
+        with ExitStack() as claims, self._transaction(write=True) as db:
             existing = db.execute("SELECT * FROM terminal WHERE request=?", (request_id,)).fetchone()
             if existing:
                 decision = _terminal(existing)
-                if (decision.repository, decision.issue_number, decision.kind, decision.reason) != (*key, "cancelled", reason):
+                receipt = (initial[0].binding.binding_id, initial[1]) if initial else None
+                if (decision.repository, decision.issue_number, decision.kind, decision.reason) != (*key, "cancelled", reason) or self._withdrawal(db, request_id) != receipt:
                     raise WorkConflict("Prior decision has a different disposition or subject")
                 return decision
             if db.execute("SELECT 1 FROM finalizations WHERE request=? UNION SELECT 1 FROM work_successors WHERE request=?", (request_id, request_id)).fetchone():
                 raise WorkConflict("Request already identifies a finalization or successor")
             work = self._work(db, *key)
-            if work.hold:
+            if work.hold and not initial:
                 raise WorkConflict("Reconcile or explicitly withdraw the outstanding specification registration before cancellation")
             if work.terminal or work.reservation:
                 raise WorkConflict("A terminal disposition or outstanding finalization prevents cancellation")
             if expected_generation is not None and work.generation != expected_generation:
                 raise WorkConflict("The work changed during cancellation; reconcile again")
+            if initial:
+                if pair is None or native_id is None or expected_generation is None or self._native_issue_id(db, key) != native_id:
+                    raise WorkConflict("Initial withdrawal requires the ordered pair, generation and submitted native Issue")
+                operation, withdrawal, ledger = initial
+                # Use the same work -> member claim lock order as registration.
+                claims.enter_context(ledger.guard_published_claim(operation.binding))
+                self._withdraw_initial(db, work, pair, operation, withdrawal, request_id, reason)
             db.execute("INSERT OR IGNORE INTO work(repo,issue) VALUES(?,?)", key)
             if pair is not None:
                 if pair.implementation.canonical_name.casefold() != key[0] or native_id is None:

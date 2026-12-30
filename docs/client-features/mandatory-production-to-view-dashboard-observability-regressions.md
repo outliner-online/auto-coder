@@ -433,6 +433,10 @@ in `tests/test_managed_family_routing_observation.py` checks the exact waiting
 facts and mounted detail for five children with zero native reads. The final
 worker's sibling dependency and tracking-parent stages remain separate.
 An eligible intake event alone grants no provider dispatch or publication.
+Local [cancellation and successor registration](managed-work-settlement.md)
+produce operator receipts without starting worker execution. A successor
+submitted as a tracking family uses the same intake, dependency and parent
+stages. The original cancellation grants no child delivery or adoption.
 The same suite counts requests at the HTTP transport, verifies target-only
 projection, and checks that cancellation and unrelated read failures remain
 scoped to the affected lane. See [registered work](managed-family-submission.md#routing-registered-work-after-submission)
