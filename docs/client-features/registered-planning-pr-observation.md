@@ -39,3 +39,34 @@ This observer is not a second controller. It never lists planning-repository
 work, creates candidates, dispatches implementation, or consumes an
 implementation slot. Retained repository-pair bindings, rather than current
 operator configuration, select the ledgers to observe.
+
+## Ordinary specification progression
+
+Each maintenance pass enumerates the confirmed bindings once for scheduling.
+Two workers share that list, processing each distinct binding once. When a
+strict observation reaches the durable specification inbox, its worker can
+start review and merge evaluation immediately. A slow read, review or final
+check for another PR can occupy one worker while the other continues. Cleanup
+observations still go only to the cleanup consumer. The next pass retains the
+normal maintenance interval. No webhook or operator setting is required.
+
+Review, repair, owner choices and final merge authorization refresh only the
+selected planning binding. These reads cannot start another merge evaluation.
+A later refresh of the same binding takes precedence over a late result from
+an earlier pass. Unavailable evidence withdraws the current offer while
+retaining durable work for retry. A restart requires fresh observation before
+that work can advance.
+
+A worker still verifies the selected family's current members, dependencies
+and relevant sibling documents. Reviews of the same managed plan run in
+sequence. Independent candidates can check the same destination branch
+concurrently. If a competing worker starts a send or completes one during
+final authorization, the other attempt defers before claiming the group.
+The next pass rechecks it against the current branch. The existing native
+receipt, readback and whole-group adoption rules still apply.
+
+Both workers can be busy, and the shared GitHub request governor still
+controls in-flight requests and pacing. This scheduling change makes no
+latency guarantee. Run
+`bash scripts/test.sh tests/test_specification_progression_isolation.py tests/test_planning_pr_observer.py tests/test_specification_progression_requests.py`
+for held-peer ordering, durable delivery and counted HTTP regressions.

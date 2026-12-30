@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -98,14 +99,14 @@ def workflow_repository_client(client: Any, repository: str, *, read_selection: 
     return client
 
 
-_workflow_read_selections: ContextVar[dict[str, ControllerAppReadSelection] | None] = ContextVar("workflow_read_selections", default=None)
+_workflow_read_selections: ContextVar[tuple[threading.Lock, dict[str, ControllerAppReadSelection]] | None] = ContextVar("workflow_read_selections", default=None)
 
 
 @contextmanager
 def reuse_workflow_read_auth() -> Iterator[None]:
     """Retain read providers for one registered specification progression pass."""
     selections: dict[str, ControllerAppReadSelection] = {}
-    token = _workflow_read_selections.set(selections)
+    token = _workflow_read_selections.set((threading.Lock(), selections))
     try:
         yield
     finally:
@@ -116,21 +117,32 @@ def reuse_workflow_read_auth() -> Iterator[None]:
 @contextmanager
 def workflow_repository_read_client(client: Any, repository: str) -> Iterator[Any]:
     """Select a client for fresh reads and discard failed selections without replaying reads."""
-    selections = _workflow_read_selections.get()
-    if selections is None:
+    scope = _workflow_read_selections.get()
+    if scope is None:
         yield workflow_repository_client(client, repository)
         return
     from .github_controller_auth import ControllerAppReadSelection
 
-    selection = selections.get(repository)
-    if selection is None:
-        selection = selections[repository] = ControllerAppReadSelection()
+    lock, selections = scope
+    # Concurrent progression workers share mutable provider selection. Keep
+    # selection atomic, then release the lock before any observation requests.
+    with lock:
+        selection = selections.setdefault(repository, ControllerAppReadSelection())
+        try:
+            reader = workflow_repository_client(client, repository, read_selection=selection)
+        except GitHubRequestDeferred:
+            raise
+        except Exception:
+            selections.pop(repository, None)
+            raise
     try:
-        yield workflow_repository_client(client, repository, read_selection=selection)
+        yield reader
     except GitHubRequestDeferred:
         raise
     except Exception:
-        selections.pop(repository, None)
+        with lock:
+            if selections.get(repository) is selection:
+                selections.pop(repository)
         raise
 
 
