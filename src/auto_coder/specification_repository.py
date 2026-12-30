@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional
+
+from .github_request_governor import GitHubRequestDeferred
+
+if TYPE_CHECKING:
+    from .github_controller_auth import ControllerAppReadSelection
 
 
 @dataclass(frozen=True)
@@ -79,14 +87,63 @@ def format_specification_repository_binding(pair: Optional[ResolvedSpecification
     )
 
 
-def workflow_repository_client(client: Any, repository: str) -> Any:
+def workflow_repository_client(client: Any, repository: str, *, read_selection: ControllerAppReadSelection | None = None) -> Any:
     """Resolve a controller scoped to the recorded remote through its own operator configuration."""
     from .util.gh_cache import GitHubClient, create_controller_client
 
     bound = getattr(client, "_auth_repository", None)
     if isinstance(client, GitHubClient) and isinstance(bound, str) and bound.casefold() != repository.casefold():
+        if read_selection is not None:
+            return create_controller_client(repository, disable_labels=client.disable_labels, auth_provider=read_selection.select(repository))
         return create_controller_client(repository, disable_labels=client.disable_labels)
     return client
+
+
+_workflow_read_selections: ContextVar[tuple[threading.Lock, dict[str, ControllerAppReadSelection]] | None] = ContextVar("workflow_read_selections", default=None)
+
+
+@contextmanager
+def reuse_workflow_read_auth() -> Iterator[None]:
+    """Retain read providers for one registered specification progression pass."""
+    selections: dict[str, ControllerAppReadSelection] = {}
+    token = _workflow_read_selections.set((threading.Lock(), selections))
+    try:
+        yield
+    finally:
+        selections.clear()
+        _workflow_read_selections.reset(token)
+
+
+@contextmanager
+def workflow_repository_read_client(client: Any, repository: str) -> Iterator[Any]:
+    """Select a client for fresh reads and discard failed selections without replaying reads."""
+    scope = _workflow_read_selections.get()
+    if scope is None:
+        yield workflow_repository_client(client, repository)
+        return
+    from .github_controller_auth import ControllerAppReadSelection
+
+    lock, selections = scope
+    # Concurrent progression workers share mutable provider selection. Keep
+    # selection atomic, then release the lock before any observation requests.
+    with lock:
+        selection = selections.setdefault(repository, ControllerAppReadSelection())
+        try:
+            reader = workflow_repository_client(client, repository, read_selection=selection)
+        except GitHubRequestDeferred:
+            raise
+        except Exception:
+            selections.pop(repository, None)
+            raise
+    try:
+        yield reader
+    except GitHubRequestDeferred:
+        raise
+    except Exception:
+        with lock:
+            if selections.get(repository) is selection:
+                selections.pop(repository)
+        raise
 
 
 def _field(value: Any, name: str) -> Any:

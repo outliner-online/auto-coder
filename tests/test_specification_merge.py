@@ -315,6 +315,12 @@ async def test_definitive_rejection_can_use_a_newly_required_method_after_fresh_
     env.reject = False
     assert (await env.sender().advance(env.engine, seen)).status == "pending"
     assert len(env.sends) == 1
+    rejected = env.store.get(env.identity).effect(EffectName.MERGE)
+    env.planning.api.repos.get = lambda *_: {"full_name": SPEC, "id": PAIR.specification.repository_id, "allow_merge_commit": True}
+    pending = await env.sender().advance(env.engine, seen)
+    assert pending.status == "pending" and pending.reason == "Native rejection requires a corrected repository policy or an explicit retry"
+    assert env.store.get(env.identity).effect(EffectName.MERGE) == rejected
+    assert len(env.sends) == 1
     env.method = "merge"
     env.planning.api.repos.get = lambda *_: {"full_name": SPEC, "id": PAIR.specification.repository_id, "allow_squash_merge": False, "allow_merge_commit": True}
     finished = await env.sender().advance(env.engine, seen)

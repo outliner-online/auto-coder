@@ -87,8 +87,7 @@ def test_registered_specification_observation_drives_just_its_planning_role(tmp_
     scenario = ProductScenario(tmp_path)
     role = scenario.work.specification(scenario.adoption.adoption_id)
     observation = SimpleNamespace(binding_id=role.binding.binding_id, repository=SPEC, pr_number=role.binding.pr_number)
-    engine = object.__new__(AutomationEngine)
-    engine.github = scenario.github
+    engine = AutomationEngine(scenario.github)
     monkeypatch.setattr(engine, "current_planning_pr_observations", lambda name, kind: [observation] if (name, kind) == (PRODUCT, "specification") else pytest.fail("Incorrect role selected"))
     calls, acks = [], []
     monkeypatch.setattr(engine, "acknowledge_planning_pr_observation", acks.append)
