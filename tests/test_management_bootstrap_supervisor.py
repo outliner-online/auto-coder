@@ -71,7 +71,11 @@ probe.request('GET', '/ready')
 response = probe.getresponse()
 assert response.status == 200 and response.read() == b'ready'
 probe.close()
-open(port_file, 'w').write(str(server.server_port))
+with open(port_file, 'w') as stream:
+    # The regression case keeps the file empty until the reader has seen it.
+    if os.getenv('HOLD_PORT_WRITE'):
+        while not os.path.exists(port_file + '.seen'): time.sleep(.01)
+    stream.write(str(server.server_port) + '\\n')
 while True: time.sleep(.02)
 """
 
@@ -811,34 +815,89 @@ def test_stale_drain_receipt_cannot_stop_later_generation(tmp_path: Path) -> Non
         _stop_process(supervisor.store.load().pid)
 
 
+@pytest.mark.usefixtures("_use_real_sleep")
 def test_real_http_request_drains_without_force_or_competing_listener(tmp_path: Path) -> None:
+    _check_http_drain(tmp_path, hold_port_write=False)
+
+
+@pytest.mark.usefixtures("_use_real_sleep")
+def test_real_http_drain_with_incomplete_port_file(tmp_path: Path) -> None:
+    _check_http_drain(tmp_path, hold_port_write=True)
+
+
+def _check_http_drain(tmp_path: Path, *, hold_port_write: bool) -> None:
     runtime, port_file, release, held = _http_runtime(tmp_path)
+    if hold_port_write:
+        runtime = replace(runtime, environment=(("HOLD_PORT_WRITE", "1"),))
     supervisor = _supervisor(tmp_path, runtime, timeout=0.08)
-    started = supervisor.start_selected("http-start", "a", "http")
-    deadline = time.monotonic() + 2
-    while not port_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert port_file.exists()
+    request = None
     response: list[bytes] = []
-    request = threading.Thread(target=lambda: response.append(urllib.request.urlopen(f"http://127.0.0.1:{port_file.read_text()}/held", timeout=2).read()))
-    request.start()
-    deadline = time.monotonic() + 2
-    while not held.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert held.exists()
-    draining = supervisor.request_graceful_stop("http-stop", "b", ManagementBootstrapSupervisor._identity(started.record))
-    assert draining.status is ResultStatus.DRAINING
-    assert ManagementBootstrapSupervisor._start_token(started.record.pid) == started.record.start_token
-    release.touch()
-    request.join(2)
-    deadline = time.monotonic() + 2
-    result = supervisor.reconcile()
-    while result.status is not ResultStatus.STOPPED and time.monotonic() < deadline:
-        time.sleep(0.02)
+    errors: list[Exception] = []
+    port = None
+
+    def fetch(url: str) -> None:
+        try:
+            with urllib.request.urlopen(url, timeout=2) as reply:
+                response.append(reply.read())
+        except Exception as exc:
+            errors.append(exc)
+
+    try:
+        started = supervisor.start_selected("http-start", "a", "http")
+        assert started.status is ResultStatus.OBSERVED_RUNNING, started.detail
+        child = supervisor._children[started.record.pid]
+        deadline = time.monotonic() + 2
+        seen = tmp_path / "http.port.seen"
+        while time.monotonic() < deadline:
+            assert child.poll() is None, f"child exited before port publication: {child.returncode}"
+            if port_file.exists():
+                port = port_file.read_text()
+                if port.endswith("\n"):
+                    break
+                if hold_port_write and not seen.exists():
+                    assert port == ""
+                    seen.touch()
+            time.sleep(0.01)
+        assert port_file.exists()
+        assert port and port.endswith("\n"), f"incomplete http.port: {port!r}"
+        assert seen.exists() == hold_port_write
+        digits = port.removesuffix("\n")
+        assert digits.isdecimal() and 0 < int(digits) <= 65535
+        request = threading.Thread(target=fetch, args=(f"http://127.0.0.1:{digits}/held",))
+        request.start()
+        deadline = time.monotonic() + 2
+        while not held.exists() and request.is_alive() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert held.exists(), "handler did not publish http.held"
+        assert request.is_alive(), "request finished before drain"
+        draining = supervisor.request_graceful_stop("http-stop", "b", ManagementBootstrapSupervisor._identity(started.record))
+        assert draining.status is ResultStatus.DRAINING, draining.detail
+        assert ManagementBootstrapSupervisor._start_token(started.record.pid) == started.record.start_token
+        assert supervisor.start_selected("competing-start", "c", "http").status is ResultStatus.CONFLICT
+        assert request.is_alive(), "request finished before release"
+        release.touch()
+        request.join(2)
+        assert not request.is_alive()
+        if errors:
+            raise errors[0]
+        deadline = time.monotonic() + 2
         result = supervisor.reconcile()
-    assert response == [b"done"]
-    assert result.status is ResultStatus.STOPPED
-    _stop_process(started.record.pid)
+        while result.status is not ResultStatus.STOPPED and time.monotonic() < deadline:
+            time.sleep(0.02)
+            result = supervisor.reconcile()
+        assert response == [b"done"]
+        assert result.status is ResultStatus.STOPPED, result.detail
+    except Exception as exc:
+        children = {pid: process.poll() for pid, process in supervisor._children.items()}
+        exc.add_note(f"port={port!r}, child exit codes={children}, held={held.exists()}, released={release.exists()}, request alive={request is not None and request.is_alive()}, errors={errors!r}, response={response!r}")
+        raise
+    finally:
+        for process in supervisor._children.values():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        if request is not None and request.is_alive():
+            request.join(2)
 
 
 def test_executed_candidate_nonzero_exit_restores_previous_runtime(tmp_path: Path) -> None:
