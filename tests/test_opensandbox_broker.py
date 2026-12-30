@@ -1015,6 +1015,14 @@ def test_profile_prompt_names_exact_harness_and_offline_test_command(settings):
     assert 'env NODE_ENV=test npm_config_offline=true SERVER_TEST_FILES_ONLY=1 /bin/bash scripts/run-server.sh "$PWD/server/tests/main.ts" "$PWD/server/tests/other.ts"' in text
     assert "add them in new files" in text and "Do not run npm ci" in text
     assert "OAUTH_ISSUER" in text
+    outliner = replace(profile, repository="outliner-online/outliner", image_test_setup=True)
+    assert _test_profile_prompt("Adopted contract", outliner, harness) == text
+    assert _test_profile_prompt("Adopted contract", replace(profile, stock_runtime_image=IMAGE), harness) == text
+    prepared = _test_profile_prompt("Adopted contract", replace(outliner, stock_runtime_image=IMAGE), harness)
+    assert prepared.startswith(text + "\n\n")
+    assert "/opt/auto-coder/prepare-tests" in prepared
+    assert "bash scripts/ci-e2e-start.sh" in prepared
+    assert "SKIP_AUTO_SETUP=1 bash scripts/test.sh" in prepared
 
 
 def test_codex_evidence_admits_only_public_messages():

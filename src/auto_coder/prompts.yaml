@@ -3062,3 +3062,13 @@ opensandbox:
     selected names from the image-owned /opt/auto-coder/test-env.json:
     $image_env_names. Apply any such values only to the test process.
     The broker will independently run acceptance checks after your turn.
+  outliner_stock: |-
+    For additional Outliner checks required by the contract, use a disposable
+    copy of the current source outside the collected checkout. Include your
+    edits. From the copy's root, run /opt/auto-coder/prepare-tests to populate
+    private dependencies. Keep generated files, formatting and logs there.
+    For an explicitly selected browser test, put the copy's node_modules/.bin
+    on PATH, run npm run --prefix server build and bash scripts/ci-e2e-start.sh.
+    Only after readiness succeeds, use SKIP_AUTO_SETUP=1 bash scripts/test.sh
+    with the selected file and project. Stop PM2 with pm2 kill on exit.
+    Chromium and Firebase emulator caches are provided offline.
