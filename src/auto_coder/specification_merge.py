@@ -26,14 +26,18 @@ from .workflow_pr_binding import WorkflowPrBinding
 if TYPE_CHECKING:
     from .automation_engine import AutomationEngine
 
+_MERGE_POLICY_FIELDS = (("squash", "allow_squash_merge"), ("merge", "allow_merge_commit"), ("rebase", "allow_rebase_merge"))
+
 
 def _merge_methods(planning: GitHubClient, target: ResolvedRepositoryIdentity) -> dict[str, bool]:
-    api = planning.api_for(target.canonical_name, required_permissions={"metadata": "read"}, extra_headers={"Cache-Control": "no-cache"})
+    # Repository metadata is visible at Metadata read, but GitHub exposes merge
+    # settings at Contents write, the scope already required for the merge PUT.
+    api = planning.api_for(target.canonical_name, required_permissions={"contents": "write"}, extra_headers={"Cache-Control": "no-cache"})
     repo = api.repos.get(*target.canonical_name.split("/"))
-    if repo.get("full_name") != target.canonical_name or (target.repository_id is not None and repo.get("id") != target.repository_id):
+    repository_id = repo.get("id")
+    if repo.get("full_name") != target.canonical_name or (target.repository_id is not None and (type(repository_id) is not int or repository_id != target.repository_id)):
         raise ValueError("Native specification repository differs from the recorded target")
-    keys = (("squash", "allow_squash_merge"), ("merge", "allow_merge_commit"), ("rebase", "allow_rebase_merge"))
-    return {method: repo[key] for method, key in keys if type(repo.get(key)) is bool}
+    return {method: repo[key] for method, key in _MERGE_POLICY_FIELDS if type(repo.get(key)) is bool}
 
 
 def check_planning_merge(planning: GitHubClient, checkout: Path, binding: WorkflowPrBinding, target: ResolvedRepositoryIdentity, number: int, sha: str) -> None:
@@ -77,6 +81,8 @@ def send_planning_merge(operations: MergeOperationStore, planning: GitHubClient,
     methods = _merge_methods(planning, target)
     method = next((name for name, allowed in methods.items() if allowed), None)
     if method is None:
+        if len(methods) < len(_MERGE_POLICY_FIELDS):
+            raise ValueError("Synchronous merge policy is unavailable for the specification repository")
         raise ValueError("No supported synchronous merge method is enabled in the specification repository")
     if existing:
         effect = existing.effect(EffectName.MERGE)

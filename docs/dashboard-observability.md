@@ -6536,7 +6536,9 @@ bash scripts/test.sh --ci-tests-only tests/test_managed_specification_workflow.p
 
 The registered specification scheduler logs the native commit and adoption
 source on its existing adoption transition. Pending diagnostics identify
-credential, delivery or independent evidence failures. A pending merge response
+credential, delivery or independent evidence failures. The merge-policy
+diagnostic distinguishes unavailable evidence from a repository with all
+synchronous methods explicitly disabled. A pending merge response
 or a timeout has no Controller completion outcome. A verified manual adoption
 can release implementation eligibility while its Controller attempt remains
 unresolved. The scheduler keeps the existing merge notification and structured
@@ -6546,3 +6548,13 @@ Run `tests/test_specification_merge_attribution.py` for the scheduler and
 transport regression using isolated Git and durable state. The fixture checks
 the adopted revision, attribution, merge effect state and implementation gate
 after restart. It uses controlled GitHub responses.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_specification_merge_attribution.py::test_scheduler_reads_live_repository_merge_policy_with_existing_contents_grant
+```
+
+The policy regression exercises the ordinary scheduler and repository-bound App
+provider with the response shape observed in #3505. It checks the pending
+diagnostic and absence of a merge attempt when the policy read fails or provides
+no enabled method, and the exact-head send and native adoption when an explicit
+method is available.
