@@ -4,14 +4,41 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
 from .git_info import get_current_repo_name
-from .runtime_locks import ensure_lock_directory, file_lock, lock_path, runtime_root
+from .runtime_locks import LockAcquisitionTimeout, ensure_lock_directory, file_lock, lock_path, runtime_root
 from .specification_candidate_publication import _git
 from .specification_candidates import SpecificationCandidateService
 from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, workflow_repository_client
 from .util.gh_cache import GitHubClient
+from .workflow_pr_binding import WorkflowPrBinding
+
+
+@contextmanager
+def _claim_progression(repository: str, kind: str, number: int | None) -> Iterator[bool]:
+    # The workflow authority lives under the controller state directory, even
+    # when its callers use different checkouts or runtime cache roots.
+    key = hashlib.sha256(f"{kind}:{repository.casefold()}:{number}".encode()).hexdigest()
+    guard = Path.home() / ".auto-coder" / "specification-progression-locks" / (key + ".lock")
+    ensure_lock_directory(guard)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock(guard, timeout=0, reentrant=False))
+        except LockAcquisitionTimeout:
+            yield False
+        else:
+            yield True
+
+
+def claim_specification_progression(binding: WorkflowPrBinding) -> AbstractContextManager[bool]:
+    return _claim_progression(binding.repository, "pr", binding.pr_number)
+
+
+def claim_specification_family(repository: str, root_issue: int) -> AbstractContextManager[bool]:
+    return _claim_progression(repository, "family", root_issue)
 
 
 def _object_checkout(repository: ResolvedRepositoryIdentity) -> Path:

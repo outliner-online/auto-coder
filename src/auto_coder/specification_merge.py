@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,7 +15,7 @@ from .planning_pr_observer import PlanningPrObservation
 from .pr_automation_guard import assess_pr_automation
 from .specification_adoption import AdoptionOutcome, SpecificationAdoptionService
 from .specification_candidate_checks import require_passing_head_checks
-from .specification_candidate_publication import _git
+from .specification_candidate_publication import _git, _native_pr, _sha
 from .specification_candidate_state import CandidateTicket
 from .specification_candidates import PublishedPass
 from .specification_repository import ResolvedRepositoryIdentity
@@ -42,7 +40,7 @@ def _merge_methods(planning: GitHubClient, target: ResolvedRepositoryIdentity) -
     return {method: repo[key] for method, key in _MERGE_POLICY_FIELDS if type(repo.get(key)) is bool}
 
 
-def check_planning_merge(planning: GitHubClient, checkout: Path, binding: WorkflowPrBinding, target: ResolvedRepositoryIdentity, number: int, sha: str) -> None:
+def check_planning_merge(planning: GitHubClient, checkout: Path, binding: WorkflowPrBinding, target: ResolvedRepositoryIdentity, number: int, sha: str) -> str:
     repo = target.canonical_name
     guard = assess_pr_automation(planning, repo, number)
     if not guard.allowed or guard.head_sha != sha:
@@ -67,15 +65,20 @@ def check_planning_merge(planning: GitHubClient, checkout: Path, binding: Workfl
     routes = planning.get_pr_merge_routes_strict(repo, number)
     if (routes.repository, routes.pr_number, routes.head_sha) != (repo, number, sha) or routes.auto_merge or routes.queued or routes.closing_issues:
         raise ValueError("The registered specification PR has a deferred merge route, Issue-closing link or changed head")
+    return _sha(base["sha"])
+
+
+def confirm_claimed_planning_base(planning: GitHubClient, target: ResolvedRepositoryIdentity, binding: WorkflowPrBinding, number: int, head: str, base: str) -> None:
+    """Refresh both refs while this attempt owns the durable destination claim."""
+    if _native_pr(planning, binding, number, target.repository_id) != (head, base):
+        raise ValueError("The specification head or destination branch changed before the native send")
 
 
 class PlanningMergeRejected(ValueError):
     """A definitive refusal is still current for the same native head and policy."""
 
 
-def send_planning_merge(
-    operations: MergeOperationStore, planning: GitHubClient, target: ResolvedRepositoryIdentity, observation: PlanningPrObservation, scope: str, retire_unclaimed: Callable[[MergeOperation], None], authorize: Callable[[MergeOperationIdentity, int, str], None], *, resources: ExitStack | None = None
-) -> None:
+def send_planning_merge(operations: MergeOperationStore, planning: GitHubClient, target: ResolvedRepositoryIdentity, observation: PlanningPrObservation, scope: str, retire_unclaimed: Callable[[MergeOperation], None], authorize: Callable[[MergeOperationIdentity, int, str], None]) -> None:
     identity = MergeOperationIdentity("https://api.github.com", observation.repository, observation.pr_number)
     if observation.repository != target.canonical_name:
         raise ValueError("Observed specification merge destination differs from the registered repository")
@@ -101,37 +104,11 @@ def send_planning_merge(
             operations.manual_reset_effect(identity, EffectName.MERGE)
     token, sender = controller_merge_sender(planning, target.canonical_name, require_app=scope.startswith("specification:"))
     operation = operations.get_or_create(identity, expected_head_sha=observation.head_sha, merge_method=method, approval_credential_role="", reviewer_identity="", needs_approval=False)
-    # Release resources acquired by the authorizer on the actual sender
-    # thread, even when the awaiting scheduler has been cancelled.
-    with resources or ExitStack():
-        attempt_merge(operations, token, identity, sender_binding=sender, expected_generation=operation.generation, expected_head_sha=observation.head_sha, attempt_scope=scope, attempt_authorizer=authorize)
-
-
-class SpecificationMergeTarget:
-    """One destination ref in a progression pass. Reads may overlap, sends cannot."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.revision = 0
-
-    @contextmanager
-    def claim(self, revision: int) -> Iterator[None]:
-        if not self._lock.acquire(blocking=False):
-            raise ValueError("Another registered merge is updating the specification branch")
-        try:
-            if revision != self.revision:
-                raise ValueError("Recheck the specification branch after a concurrent merge attempt")
-            try:
-                yield
-            finally:
-                self.revision += 1
-        finally:
-            self._lock.release()
+    attempt_merge(operations, token, identity, sender_binding=sender, expected_generation=operation.generation, expected_head_sha=observation.head_sha, attempt_scope=scope, attempt_authorizer=authorize)
 
 
 class SpecificationMergeService:
-    def __init__(self, adoption: SpecificationAdoptionService, operations: MergeOperationStore | None = None, *, target: SpecificationMergeTarget | None = None) -> None:
-        self.target = target or SpecificationMergeTarget()
+    def __init__(self, adoption: SpecificationAdoptionService, operations: MergeOperationStore | None = None) -> None:
         self.operations = operations or adoption.merge_operations or get_merge_operation_store()
         self.adoption = SpecificationAdoptionService(adoption.candidates, adoption.store, merge_operations=self.operations)
         self.candidates = adoption.candidates
@@ -176,13 +153,12 @@ class SpecificationMergeService:
                     return outcome
             loop = asyncio.get_running_loop()
             publication_checked = False
-            resources = ExitStack()
+            destination = op.pair.specification
 
             def authorize(identity: MergeOperationIdentity, generation: int, attempt_id: str) -> None:
                 nonlocal publication_checked
                 if engine.is_draining:
                     raise ValueError("Specification merge interrupted by shutdown")
-                revision = self.target.revision
                 # The adapter runs in a worker thread. Refresh the candidate on the owning
                 # event loop before claiming the entire group in the ordering authority.
                 if (identity.api_origin, identity.repository, identity.pr_number) != ("https://api.github.com", observation.repository, observation.pr_number):
@@ -191,28 +167,30 @@ class SpecificationMergeService:
                     current = asyncio.run_coroutine_threadsafe(self.adoption.authorize(engine, ticket), loop).result()
                     if current.status != "authorized":
                         raise ValueError(current.reason or "The passing candidate was superseded")
-                check_planning_merge(self.candidates.planning, self.candidates.specification_checkout, op.binding, op.pair.specification, observation.pr_number, observation.head_sha)
+                base = check_planning_merge(self.candidates.planning, self.candidates.specification_checkout, op.binding, destination, observation.pr_number, observation.head_sha)
                 # A newly posted review has no merge authority by itself. Complete its
                 # observation only here, after the native guards and inside the reservation.
                 if published is not None:
+                    if published.review.base_sha != base:
+                        raise ValueError("The specification branch differs from the reviewed base")
                     publication_checked = True
                     approved = asyncio.run_coroutine_threadsafe(self.adoption.authorize_published(engine, published), loop).result()
                 else:
-                    if not asyncio.run_coroutine_threadsafe(self.candidates.ready_for_adoption(engine, ticket), loop).result():
+                    if not asyncio.run_coroutine_threadsafe(self.candidates.ready_for_adoption(engine, ticket, expected_base=base), loop).result():
                         raise ValueError("The candidate decision changed before the specification merge")
                     approved = ticket
-                # A concurrent sender can move the base during final authorization.
-                # Defer before claiming work, never queue an already checked send.
-                resources.enter_context(self.target.claim(revision))
                 record = self.operations.get_attempt(identity, EffectName.MERGE, generation, attempt_id)
                 if not record or record.expected_head_sha != observation.head_sha or record.outcome != "reserved" or record.attempt_scope != "specification:" + binding_id:
                     raise ValueError("The adapter no longer owns the exact specification merge attempt")
                 if engine.is_draining or not self.candidates.state.ready(approved) or engine.current_specification_occurrence(self.candidates.repository, approved) is None:
                     raise ValueError("The candidate decision was superseded before the work claim")
                 self.adoption.store.claim_spec_merge(binding_id, approved, SpecificationMergeAttempt(identity.repository, identity.pr_number, observation.head_sha, generation, attempt_id))
+                confirm_claimed_planning_base(self.candidates.planning, destination, op.binding, identity.pr_number, observation.head_sha, base)
+                if engine.is_draining:
+                    raise ValueError("Specification merge interrupted by shutdown")
 
             try:
-                await asyncio.to_thread(send_planning_merge, self.operations, self.candidates.planning, op.pair.specification, observation, "specification:" + binding_id, lambda native: self._retire_unclaimed(binding_id, native), authorize, resources=resources)
+                await asyncio.to_thread(send_planning_merge, self.operations, self.candidates.planning, destination, observation, "specification:" + binding_id, lambda native: self._retire_unclaimed(binding_id, native), authorize)
             except Exception:
                 # A native policy or retry gate can defer the send before the final read.
                 # Preserve a verified open-PR decision for recovery without sending or

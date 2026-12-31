@@ -59,11 +59,13 @@ that work can advance.
 
 A worker still verifies the selected family's current members, dependencies
 and relevant sibling documents. Reviews of the same managed plan run in
-sequence. Independent candidates can check the same destination branch
-concurrently. If a competing worker starts a send or completes one during
-final authorization, the other attempt defers before claiming the group.
-The next pass rechecks it against the current branch. The existing native
-receipt, readback and whole-group adoption rules still apply.
+sequence, including when periodic progression and an operator use different
+processes. Independent candidates can check the same destination branch
+concurrently. The durable work claim for a send excludes any other unsettled
+specification or cleanup send on that branch. Once claimed, a fresh native PR
+read must still identify the reviewed head and base. The next pass reconciles
+an unsettled claim or rechecks a changed branch. The existing native receipt,
+readback and whole-group adoption rules still apply.
 
 Both workers can be busy, and the shared GitHub request governor still
 controls in-flight requests and pacing. This scheduling change makes no

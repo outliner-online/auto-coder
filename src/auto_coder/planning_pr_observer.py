@@ -348,15 +348,17 @@ class PlanningPrObserver:
     def observe(self, binding: WorkflowPrBinding) -> PlanningPrObservation:
         return self.deliver(self.read(binding))
 
-    def read(self, binding: WorkflowPrBinding) -> PlanningPrObservation:
+    def read(self, binding: WorkflowPrBinding, *, expected_head: str | None = None) -> PlanningPrObservation:
         if binding.pr_number is None:
             raise ValueError("confirmed planning binding has no PR number")
         payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
-        reviews = self.github.get_pr_reviews_strict(binding.repository, binding.pr_number, require_complete=True)
         head = payload.get("head") if isinstance(payload, dict) else None
         head_sha = head.get("sha") if isinstance(head, dict) else None
         if not isinstance(head_sha, str) or not head_sha:
             raise RuntimeError("GitHub returned incomplete planning PR head")
+        if expected_head is not None and head_sha != expected_head:
+            raise ValueError(f"The selected specification PR head changed (expected {expected_head}, observed {head_sha})")
+        reviews = self.github.get_pr_reviews_strict(binding.repository, binding.pr_number, require_complete=True)
         checks = self.github.get_check_runs_for_ref_strict(binding.repository, head_sha)
         conversation = tuple(self.github.get_pr_comments_strict(binding.repository, binding.pr_number)) if binding.purpose == "specification" else ()
         confirmed_payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
