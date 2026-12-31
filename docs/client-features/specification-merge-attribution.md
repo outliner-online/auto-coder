@@ -26,6 +26,10 @@ account. A timeout without a correlated response remains unresolved even if
 the same head later appears merged by the expected App. The same actor may
 have merged it independently. Any later confirmation must establish
 correlation to the bound attempt. An unresolved attempt blocks another send.
+The same durable claim excludes other specification and cleanup PR sends to
+the exact destination branch until the owning work establishes a settled
+outcome. A claim includes a fresh native read of the reviewed head and base
+before the synchronous request. See [ordinary specification progression](registered-planning-pr-observation.md#ordinary-specification-progression).
 
 The scheduler can independently adopt a native human merge with or without a
 previous Controller attempt. It verifies the registered role, exact passing

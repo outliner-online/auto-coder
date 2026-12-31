@@ -678,6 +678,52 @@ class WorkStateStore:
         with self._transaction() as db:
             return self._spec_merge(db, binding_id)
 
+    @staticmethod
+    def _require_idle_specification_target(db: sqlite3.Connection, target: ResolvedRepositoryIdentity) -> None:
+        """Call within the writer transaction that claims the native send."""
+        destination = {"repository": target.canonical_name.casefold(), "repository_id": target.repository_id, "branch": target.target_branch}
+        peer = db.execute(
+            """SELECT a.pr_number FROM specification_merge_attempts a JOIN specifications s ON s.id=a.binding
+               WHERE a.state='possible' AND json_extract(s.pair_json, '$.specification.target_branch')=:branch
+                 AND COALESCE(json_extract(s.pair_json, '$.specification.repository_id')=:repository_id,
+                              a.repository=:repository COLLATE NOCASE) LIMIT 1""",
+            destination,
+        ).fetchone()
+        if peer is None and db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cleanup_progress'").fetchone():
+            # A merged cleanup keeps its attempt for provenance. Only the matching
+            # native disposition can clear that attempt, and a native possible row
+            # must still protect the destination if its progress handoff is missing.
+            peer = db.execute(
+                """WITH destination_cleanup AS (
+                       SELECT id, data FROM cleanup_progress
+                       WHERE json_extract(data, '$.pair.specification.target_branch')=:branch
+                         AND COALESCE(json_extract(data, '$.pair.specification.repository_id')=:repository_id,
+                                      json_extract(data, '$.pair.specification.canonical_name')=:repository COLLATE NOCASE)
+                   )
+                   SELECT json_extract(c.data, '$.attempt.pr_number') FROM destination_cleanup c
+                   WHERE json_extract(c.data, '$.attempt') IS NOT NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM cleanup_native_attempts n
+                         WHERE n.cleanup=c.id AND n.disposition='merged'
+                           AND n.identity=json_array(lower(json_extract(c.data, '$.attempt.repository')),
+                               json_extract(c.data, '$.attempt.pr_number'), json_extract(c.data, '$.attempt.generation'),
+                               json_extract(c.data, '$.attempt.attempt_id'))
+                           AND n.attempt=json_extract(c.data, '$.attempt')
+                           AND json_extract(c.data, '$.status')='merged' AND json_extract(c.data, '$.result_sha')<>''
+                     )
+                   UNION ALL
+                   SELECT json_extract(n.attempt, '$.pr_number') FROM cleanup_native_attempts n
+                   WHERE n.disposition='possible'
+                     AND (n.cleanup IN (SELECT id FROM destination_cleanup)
+                          OR (NOT EXISTS (SELECT 1 FROM cleanup_progress c WHERE c.id=n.cleanup)
+                              AND (json_extract(n.attempt, '$.repository')=:repository COLLATE NOCASE
+                                   OR json_extract(n.identity, '$[0]')=:repository COLLATE NOCASE)))
+                   LIMIT 1""",
+                destination,
+            ).fetchone()
+        if peer is not None:
+            raise WorkConflict(f"Specification PR #{peer[0]} has an unsettled merge on the destination branch")
+
     def fence_unclaimed_spec_merge(self, binding_id: str, attempt: SpecificationMergeAttempt) -> bool:
         """Serialize pre-send retirement against the late sender's claim in the same transaction."""
         with self._transaction(write=True) as db:
@@ -700,6 +746,7 @@ class WorkStateStore:
                 raise WorkConflict("The group no longer owns an unsent authorized specification merge")
             if (attempt.repository, attempt.pr_number, attempt.head_sha) != (op.binding.repository, op.binding.pr_number, ticket.identity.head_sha) or attempt.generation < 1 or not attempt.attempt_id:
                 raise WorkConflict("The adapter attempt does not identify this approved specification PR")
+            self._require_idle_specification_target(db, op.pair.specification)
             db.execute("INSERT INTO specification_merge_attempts(binding,repository,pr_number,head_sha,generation,attempt_id,state) VALUES(?,?,?,?,?,?,'possible')", (binding_id, attempt.repository, attempt.pr_number, attempt.head_sha, attempt.generation, attempt.attempt_id))
 
     def release_spec_merge(self, binding_id: str, attempt: SpecificationMergeAttempt) -> None:

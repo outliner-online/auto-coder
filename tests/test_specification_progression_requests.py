@@ -1,5 +1,6 @@
 """Count real registered specification progression requests against an isolated transport."""
 
+import asyncio
 import json
 from collections import Counter
 from pathlib import Path
@@ -7,8 +8,10 @@ from typing import Literal
 
 import httpx
 import pytest
+from click.testing import CliRunner
 
 from auto_coder.automation_engine import AutomationEngine
+from auto_coder.cli import main
 from auto_coder.github_controller_auth import GitHubAppControllerAuth
 from auto_coder.merge_operation_state import MergeOperationIdentity, get_merge_operation_store
 from auto_coder.specification_candidates import SpecificationCandidateService
@@ -140,11 +143,11 @@ class ProgressionTransport:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_use_real_commands")
 @pytest.mark.parametrize(
-    ("change_head", "merge_policy"),
-    [(False, "enabled"), (True, "enabled"), (False, "unknown"), (False, "disabled")],
-    ids=["adopt", "changed-head", "unknown-policy", "disabled-policy"],
+    ("change_head", "merge_policy", "operator"),
+    [(False, "enabled", False), (True, "enabled", False), (False, "unknown", False), (False, "disabled", False), (False, "enabled", True), (True, "enabled", True)],
+    ids=["adopt", "changed-head", "unknown-policy", "disabled-policy", "operator-adopt", "operator-changed-head"],
 )
-async def test_ready_specification_reaches_merge_with_counted_repository_controller_requests(tmp_path, monkeypatch, change_head, merge_policy):
+async def test_ready_specification_reaches_merge_with_counted_repository_controller_requests(tmp_path, monkeypatch, change_head, merge_policy, operator):
     env = FamilyScenario(tmp_path, monkeypatch, (), {})
     native_reviews = env.planning.get_pr_reviews_strict
 
@@ -197,7 +200,21 @@ async def test_ready_specification_reaches_merge_with_counted_repository_control
 
     monkeypatch.setattr(engine, "_discover_changed_submissions", no_new_submissions)
     monkeypatch.setattr(engine, "_advance_managed_specifications", finish_iteration)
-    await engine._specification_progression_loop(PRODUCT)
+    if operator:
+
+        def client(repository, **kwargs):
+            return product if repository == PRODUCT else create_controller_client(repository, **kwargs)
+
+        monkeypatch.setattr("auto_coder.util.gh_cache.create_controller_client", client)
+        generation = WorkStateStore().work(PRODUCT, 7).generation
+        args = ["management", "advance-specification", "--repo", PRODUCT, "--spec-repo", SPEC, "--pr", "61", "--expected-head", ready.head_sha, "--expected-generation", f"7={generation}"]
+        outcome = await asyncio.to_thread(CliRunner().invoke, main, args)
+        assert outcome.exit_code == (3 if change_head else 0), (outcome.output, outcome.exception)
+        report = json.loads(outcome.output)
+        assert report["status"] == ("pending" if change_head else "adopted")
+        assert report["adopted_commit"] == ("" if change_head else git(env.s, "rev-parse", "planned"))
+    else:
+        await engine._specification_progression_loop(PRODUCT)
 
     adopted = WorkStateStore().work(PRODUCT, 7).adopted
     repo = f"/repos/{SPEC}"
@@ -226,7 +243,7 @@ async def test_ready_specification_reaches_merge_with_counted_repository_control
             ("GET", "/app"): 10,
             ("GET", repo + "/installation"): 10,
             ("POST", "/app/installations/93/access_tokens"): 10,
-            ("GET", pull): 29,
+            ("GET", pull): 30,
             ("GET", pull + "/reviews"): 5,
             ("GET", pull + "/commits"): 1,
             ("GET", repo + "/issues/61/comments"): 5,

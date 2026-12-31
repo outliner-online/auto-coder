@@ -252,6 +252,48 @@ def management_amend_specification(repo: str, issue: int, request_id: str, expec
     click.echo(json.dumps(asdict(result), sort_keys=True))
 
 
+@management_group.command("advance-specification")
+@click.option("--repo", required=True, metavar="OWNER/REPO", help="Canonical product repository.")
+@click.option("--spec-repo", required=True, metavar="OWNER/REPO", help="Canonical registered specification repository.")
+@click.option("--pr", required=True, type=click.IntRange(min=1))
+@click.option("--expected-head", required=True, help="Full specification PR head SHA.")
+@click.option("--expected-generation", required=True, multiple=True, metavar="ISSUE=GENERATION", help="Exact work generation of each registered product Issue. Repeat for grouped work.")
+def management_advance_specification(repo: str, spec_repo: str, pr: int, expected_head: str, expected_generation: tuple[str, ...]) -> None:
+    """Run one review and adoption pass for an already registered specification PR."""
+    import json
+    import re
+    from dataclasses import asdict, replace
+
+    from .security_utils import redact_string
+    from .specification_operator_progression import advance_registered_specification
+
+    if click.get_current_context().find_root().params.get("force"):
+        raise click.UsageError("advance-specification cannot be combined with --force")
+    pattern = r"[A-Za-z0-9_-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*"
+    for option, repository in (("--repo", repo), ("--spec-repo", spec_repo)):
+        if not re.fullmatch(pattern, repository):
+            raise click.BadParameter("expected a canonical OWNER/REPO", param_hint=option)
+    if repo.casefold() == spec_repo.casefold():
+        raise click.BadParameter("expected a distinct specification repository", param_hint="--spec-repo")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", expected_head):
+        raise click.BadParameter("expected a full 40-character Git commit SHA", param_hint="--expected-head")
+    generations: dict[int, int] = {}
+    for value in expected_generation:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}=[1-9][0-9]{0,18}", value):
+            raise click.BadParameter("expected positive ISSUE=GENERATION", param_hint="--expected-generation")
+        issue, generation = map(int, value.split("="))
+        if issue in generations:
+            raise click.BadParameter("each Issue must be supplied once", param_hint="--expected-generation")
+        generations[issue] = generation
+    try:
+        report = advance_registered_specification(repo, spec_repo, pr, expected_head.lower(), tuple(sorted(generations.items())))
+    except Exception as exc:
+        raise click.ClickException("Specification progression unavailable: " + redact_string(str(exc))) from exc
+    click.echo(json.dumps(asdict(replace(report, reason=redact_string(report.reason))), sort_keys=True))
+    if report.status not in {"adopted", "already-adopted"}:
+        raise click.exceptions.Exit(3)
+
+
 @management_group.command("recover-external-delivery")
 @click.option("--repo", required=True, metavar="OWNER/REPO")
 @click.option("--issue", required=True, type=click.IntRange(min=1))

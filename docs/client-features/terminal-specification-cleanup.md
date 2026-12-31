@@ -11,4 +11,11 @@ shared policy check. See [Registered specification merge attribution](specificat
 
 The cleanup record preserves the terminal decision, adopted commit and path, cleanup PR, reviewed head and integration commit. An unavailable read or failed cleanup leaves product delivery or cancellation intact. A subsequent restoration of the historical file is reported as a discrepancy and retains the original receipt. The accepted specification remains readable at its commit after removal from the target branch.
 
+A later send can claim the same destination after the retained cleanup attempt
+matches its native record and that record confirms the merge. Missing or
+conflicting attempt evidence keeps the destination pending. The controller
+matches destinations by native repository ID when both records have one and
+uses the canonical name for older records without IDs. Existing correctly
+settled rows require no migration.
+
 [Managed work settlement](managed-work-settlement.md) describes how the work Issue reports delivery, cancellation, cleanup and its final closure.
