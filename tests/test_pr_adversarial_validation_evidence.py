@@ -29,7 +29,7 @@ from auto_coder.review_capture import validation_evidence
 from auto_coder.review_capture.pr_adversarial_audit import PrAdversarialReviewTarget, record_reused
 from tests.probe_admission_support import answer as probe_answer  # noqa: F401
 from tests.probe_admission_support import assessment, probe_runtime, supported_probe
-from tests.probe_profile import delegation  # noqa: F401
+from tests.probe_profile import delegation, observe_probe  # noqa: F401
 from tests.test_pr_adversarial_review_audit import (  # noqa: F401  (audit_store is a fixture)
     NON_JSON_PAYLOAD,
     PASS_PAYLOAD,
@@ -916,17 +916,42 @@ def _probe_status(receipt):
     return " ".join(f"{key}={value}" for key, value in fields.items())
 
 
-@pytest.mark.parametrize("kind", ["test", "probe"])
 @pytest.mark.parametrize("failure", ["transport", "malformed"])
-def test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard(tmp_path, monkeypatch, audit_store, kind, failure, request):
+def test_ownership_refusal_precedes_failed_adjudication(tmp_path, monkeypatch, audit_store, assessment, failure):
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="probe", failure=failure == "transport", final="not valid JSON" if failure == "malformed" else None)
+    scenario.config.VERIFICATION_PROBE_CONFIGURATION = assessment.settings
+    diagnostics = observe_probe(monkeypatch)
+    _actions, _events, rows = _verification_trace(scenario)
+    record, payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    assert receipt["started"] is False and receipt["completed"] is False and receipt["returncode"] is None
+    assert receipt["error_stage"] == "ownership_unavailable" and receipt["execution_outcome"] == "not_started"
+    candidate = receipt["probe"]
+    assert candidate["classification"] == "ALLOW" and candidate["preparation_started"] is True
+    assert candidate["release_attempted"] is False and candidate["generated_started"] is False
+    assert payload["verification_execution"]["started"] is False
+    assert any("probe_non_execution_reason: ownership_unavailable" in row["facts"] and "probe_release_attempted: false" in row["facts"] for row in rows)
+    assert len(diagnostics) == 1
+    assert re.fullmatch(r"site=auto_coder\.probe_process_owner:\d+ cause=OwnershipUnavailable errno=absent", diagnostics[0])
+
+
+@pytest.mark.parametrize("kind,high_pipes", [("test", False), ("probe", False), ("probe", True)], ids=["test", "probe", "high-fd-probe"])
+@pytest.mark.parametrize("failure", ["transport", "malformed"])
+def test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard(tmp_path, monkeypatch, audit_store, kind, high_pipes, failure, request):
     scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind=kind, failure=failure == "transport", final="not valid JSON" if failure == "malformed" else None)
     if kind == "probe":
         scenario.config.VERIFICATION_PROBE_CONFIGURATION = request.getfixturevalue("supported_probe").settings
+        probe_diagnostics = observe_probe(monkeypatch, high_pipes=high_pipes)
     actions, events, rows = _verification_trace(scenario)
     record, payload = scenario.evidence()
     receipt = record.native_report["verification_execution"]
     assert record.native_verdict in {"ERROR", "BLOCKED"}
-    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0, _probe_status(receipt) if kind == "probe" and failure == "malformed" else ""
+    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0, f"{_probe_status(receipt)} {' '.join(probe_diagnostics)}" if kind == "probe" else ""
+    if high_pipes:
+        assert probe_diagnostics == ["high_stdout=True high_stderr=True high_status=True"]
+        candidate = receipt["probe"]
+        assert candidate["classification"] == "ALLOW" and candidate["preparation_started"] is True
+        assert candidate["release_attempted"] is True and candidate["generated_started"] is True and candidate["settled"] is True
     assert receipt["execution_outcome"] == "completed"
     assert receipt["verification_phase"] == "adjudication" and receipt["adjudication_status"] == "failed"
     assert payload["verification_execution"]["completed"] is True and payload["verification_execution"]["returncode"] == 0

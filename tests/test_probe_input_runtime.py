@@ -5,13 +5,15 @@ import os
 import select
 import socket
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from scripts.prepare_probe_runtime import build_runtime
 
-from auto_coder.probe_input_runtime import InputsUnavailable, NetworkUnavailable, ProbeInputs, prepare_inputs, snapshot_digest, tree_digest
+from auto_coder.probe_input_runtime import InputReceipt, InputsUnavailable, NetworkUnavailable, ProbeInputs, _readable_pipes, _ready, prepare_inputs, snapshot_digest, tree_digest
+from tests.probe_profile import raise_pipe_numbers
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
@@ -37,6 +39,31 @@ def admitted(tmp_path, runtime):
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture")
     (repo / "subject.py").write_text("raise AssertionError('dirty checkout')\n")
     return repo, ProbeInputs("probe-1", "fixture/repository", git("rev-parse", "HEAD"), b"print('started')", runtime[1], b"fixture")
+
+
+def test_high_pipes_distinguish_idle_data_and_eof():
+    with subprocess.Popen([sys.executable, "-ISB", "-c", "import sys; print('ready', flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        raise_pipe_numbers(child)
+        out, err = child.stdout.fileno(), child.stderr.fileno()
+        assert min(out, err) >= 1024
+        assert _readable_pipes([out, err], 5) == [out]
+        assert os.read(out, 32) == b"ready\n"
+        assert _readable_pipes([out, err], 0.01) == []
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+        assert set(_readable_pipes([out, err], 0)) == {out, err}
+        assert os.read(out, 32) == os.read(err, 32) == b""
+
+
+def test_high_pipe_setup_failure_preserves_readiness_refusal(admitted):
+    repo, inputs = admitted
+    receipt = InputReceipt(inputs.invocation, inputs.repository, inputs.commit, hashlib.sha256(inputs.source).hexdigest(), inputs.runtime_digest, snapshot_digest(repo, inputs.commit), hashlib.sha256(inputs.synthetic).hexdigest())
+    with subprocess.Popen([sys.executable, "-ISB", "-c", "import sys; sys.exit('setup failed')"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        raise_pipe_numbers(child)
+        assert min(child.stdout.fileno(), child.stderr.fileno()) >= 1024
+        with pytest.raises(NetworkUnavailable, match="^private namespace launch unavailable: setup failed$"):
+            _ready(child, receipt)
+        assert child.wait(timeout=5) == 1
 
 
 def test_private_import_and_release(admitted, runtime, tmp_path, monkeypatch):
