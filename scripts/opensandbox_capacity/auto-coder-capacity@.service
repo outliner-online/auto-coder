@@ -1,0 +1,28 @@
+[Unit]
+Description=Read one OpenSandbox development network count
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -S -B /opt/auto-coder-capacity/host.py serve /var/lib/ac-allocator /run/auto-coder-capacity/pin
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+User=root
+UMask=0077
+RuntimeMaxSec=4
+TimeoutStopSec=1
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+TemporaryFileSystem=/var:ro,mode=0755 /run:ro,mode=0755 /tmp:ro
+# Keep live SQLite names visible. host.py limits pool reads to the plan and ledger with Landlock.
+BindReadOnlyPaths=/var/lib/ac-allocator /run/auto-coder-capacity
+InaccessiblePaths=-/var/lib/ac-allocator/lifecycle.key
+SystemCallFilter=~@mount @network-io
+SystemCallErrorNumber=EPERM
