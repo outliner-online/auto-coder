@@ -26,10 +26,16 @@ pytestmark = pytest.mark.usefixtures("_use_real_commands")
 IMAGE = "registry.example.test/fixture@sha256:" + "a" * 64
 
 
+def broker_socket_path(tmp_path, request):
+    # A short Linux path keeps the real Unix socket inside this test's private directory.
+    directory = os.open(tmp_path, os.O_DIRECTORY)
+    request.addfinalizer(lambda: os.close(directory))
+    return Path(f"/proc/self/fd/{directory}/broker.sock")
+
+
 @pytest.fixture
-def configured_route(tmp_path, monkeypatch):
-    # Long pytest directory names can exceed Linux's Unix socket path limit.
-    socket_path = f"/tmp/ac-3499-{os.urandom(8).hex()}.sock"
+def configured_route(tmp_path, monkeypatch, request):
+    socket_path = str(broker_socket_path(tmp_path, request))
     monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_ISSUE", f"{REPO}#1")
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", socket_path)

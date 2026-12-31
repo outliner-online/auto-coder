@@ -1,5 +1,9 @@
 # OpenSandbox operator broker for a development fixture
 
+The [continuous development mode](opensandbox-continuous.md) uses a separate
+journal and a dedicated host-authorized network and receipt directory per original lifecycle label.
+The following exact-target procedure describes fixture mode.
+
 The broker accepts worker protocol v5 on a Linux Unix socket for development
 verification. It authorizes one worker UID and one fixture repository, Issue number, source SHA
 and image digest. With durable sessions enabled it also accepts the bound first
@@ -166,7 +170,8 @@ service verified by the operator. Creation uses `timeout: null`. Check that
 the service honors it and that pause retains the filesystem. The broker
 closes model access before containment. It authenticates lifecycle reads
 and pause requests and checks the sandbox ID, image digest and lease label.
-Only a matching `Paused` readback releases the active lease.
+Only a matching `Paused` readback releases the active lease and CPU.
+Memory remains booked while the sibling exists.
 
 - A confirmed handoff becomes `accepted-retained`. Keep the sibling until
   [verified merge](opensandbox-retained-merge-evidence.md). An unpublished
@@ -181,7 +186,7 @@ Only a matching `Paused` readback releases the active lease.
   Never roll back to a deleting broker with unresolved leases.
 
 Fresh allocation and discovery reject previously bound sandbox IDs.
-Only the [first bound correction](opensandbox-issue-implementation.md#retained-sibling-identity)
+Only a [currently authorized correction](opensandbox-issue-implementation.md#subsequent-ci-and-review-corrections)
 can reattach to the accepted sibling. Use a dedicated private state
 directory for that assignment. It holds the Execd capability, native
 session identity and publication receipts. Keep it outside the worker
@@ -207,6 +212,138 @@ existing per-RPC framing, event count and lease remain finite. Size the
 broker state volume and sibling storage for accumulated evidence and
 paused jobs. Monitor free space. A full evidence volume prevents handoff.
 
+## Workload resources and host capacity
+
+Each broker needs explicit positive whole CPUs and GiB for its trusted
+repository and image. Fixture mode pins an Issue and revision. Continuous
+mode uses the same profile for every admitted assignment in that journal.
+Choose the profile from measured
+peak demand with headroom for overlapping builds, emulators and browsers.
+For example, two independent prepared workloads each reached the old
+2 GiB ceiling with three OOM kills each. In historical 6 GiB runs, A and
+C each passed three basic cases without new OOM events or kills. B passed
+two caret cases and failed Empty Text separately. Those runs establish
+neither a minimum allocation nor live qualification of this broker.
+
+Provision **one persistent budget per physical host** for all participating
+brokers under the same trusted service UID. While the host is quiescent,
+use a new private directory (0700) on local storage with reliable SQLite
+locking. As the broker user, for example, on a host with sufficient capacity:
+
+```sh
+"$CHECKOUT_VENV_PYTHON" -m auto_coder.opensandbox_resources \
+  /var/lib/ac-resources/host.sqlite --cpu 4 --memory-gib 12 --reserve-gib 4
+```
+
+This creates a new database once. Preserve it alongside the separate broker
+journals. Use the same canonical absolute path for every assignment.
+`--cpu` and `--memory-gib` are the combined sandbox budgets. Set them
+within the CPU and memory actually dedicated to the service after allowing
+for the host, controllers, existing workloads and any stricter parent
+cgroup or VM limits. `--reserve-gib` is additional minimum host headroom.
+The broker must run on the Linux Docker host with accurate host
+`/proc/meminfo` and CPU affinity. The operator or independent host scheduler
+must guarantee this allocation, including accounting for legacy siblings,
+unrelated services, swap policy and other consumers outside this pool.
+An instantaneous available-memory reading cannot guarantee future capacity.
+Separate databases on the same host do not coordinate.
+
+For assignment, pass the selected CPU and memory limits and shared database
+to the broker as in the example below. The trusted interface is
+`ResourceProfile.load(cpu, memory_gib, pool)`. The job protocol,
+repository files, prompt and model have no resource overrides. The journal
+pins both limits and the pool path, identity and budget in
+`broker_scope.resources`. Startup and booking transactions check this
+field alongside the exact service identity. The independently qualified #3515 host watcher
+continues to hash only `broker_scope.identity` as registered. The resource
+pool and the root-only network allocator have distinct owners and paths.
+A missing, changed or incompatible configuration blocks use. Pre-profile journals cannot be
+relabelled with new limits. Finish or reconcile those exact sessions under
+their original isolated deployment before a new admission. Never reset a
+journal or replace a pool to free capacity.
+
+A fixture journal allows one active lease. A continuous journal allows
+one per Issue, with separate assignment and bridge authority. All journals
+sharing the pool serialize the short booking transactions. The workloads
+can run concurrently. Active CPU must fit the CPU budget. All sibling memory limits,
+including paused siblings, must fit the memory budget. Active memory limits
+must also fit current Linux MemAvailable minus the reserve, rounded down to
+GiB. This last check conservatively counts active limits even if some pages
+are already resident. With the example budget and sufficient headroom, two
+2 CPU, 6 GiB jobs fit. A third is refused even if both are paused.
+Worker slots, host network allocations and resource admission must each
+be available. The budget does not increase dispatch concurrency.
+
+### Recovery of resource reservations
+
+Keep both databases and their SQLite recovery files on durable local storage
+accessible to the broker UID. The broker uses [SQLite attached database
+transactions](https://www.sqlite.org/lang_attach.html) with DELETE rollback
+journals and FULL synchronization. WAL on either database blocks these
+transactions. Preserve both stores together through restart.
+
+- A `claimed` lease owns no capacity. A fresh booking commits with
+  `create-ready` in fixture mode or `reserved` in continuous mode.
+  Continuous mode reserves the native session with the original claim
+  and requests a bridge only after booking. The broker rechecks the
+  booking and commits `pending` with the initial network phase for the
+  assigned bridge or with the fixture's requested session slot. Recovery
+  retires unsent claims and releases only the exact unsent booking.
+  Empty discovery after send intent cannot release capacity.
+- A repair changes the original paused booking to active in the same
+  transaction that records the original sandbox, its lifecycle label
+  and `resume-ready` (fixture) or `resume-check` (continuous). Before
+  resuming, the broker rechecks the booking and commits `resume-pending`.
+  Recovery before that checkpoint requires exact
+  authenticated Paused readback. It returns CPU, retains memory and restores
+  the most recent accepted lease for the same assignment. An ambiguous resume stays charged even if
+  the sibling currently reads Paused.
+- After ordinary authenticated pause, CPU release and retirement commit
+  together. Verified merge cleanup releases memory with the deleted
+  checkpoint after authenticated absence. A failed write leaves the
+  previous checkpoint intact. The next sweep retries without resending
+  a quarantined deletion. No timeout frees a reservation.
+
+For diagnostic siblings or older records without evidence of an unsent
+operation, quiesce the pool and reconcile the exact original lifecycle
+label, journal and service. Preserve evidence and confirm final absence
+with no outstanding create before operator removal of that booking. Never
+delete a booking for a paused sibling.
+
+The pinned [OpenSandbox 1.3.1 server](https://pypi.org/project/opensandbox-server/1.3.1/)
+maps `resourceLimits.cpu` and `resourceLimits.memory` to Docker NanoCPUs
+and a byte limit. Docker ignores `resourceRequests`. Require a private
+cgroup v2 namespace with readable `cpu.max`, `memory.max` and
+`memory.events`. Through authenticated Execd the broker checks exact
+limits before checkout and again before handoff. Per-lease JSONL contains
+`resource_request`, numeric `cgroup` samples and a safe reason for
+`resource_unavailable`. New OOM counts invalidate success. Historical
+counters on a resumed sibling are compared by change. After workload
+failure the second sample is best effort.
+
+A cancelled workload records a local `cgroup_unavailable` entry for the
+`after` phase before containment. Cancellation during a read records the
+interrupted phase. The broker issues no further sampling command on
+cancellation. Both direct cancellation and lease expiry use reason
+`cancelled`. The terminal outcome distinguishes `interrupted` from
+`timeout`. Failed or invalid reads use `readback_failed` or
+`invalid_readback`. These entries contain no counters. A failed archive
+write logs a warning and leaves cancellation and cleanup in effect.
+
+Without both numeric readings the OOM change is unknown. Inspect the
+retained sibling and host counters directly. A browser crash alone does
+not establish OOM. No interruption authorizes a smaller profile or a
+replacement.
+
+Before dispatch, qualify the exact immutable stock and revision on two
+independent isolated siblings under the intended concurrent load. Retain
+host and per-sibling peak memory, limits and before/after OOM counters.
+Run the normal builds, type checks, protected tests, emulators and real
+headless browser cases, including basic and caret. Require passing test
+results and no new OOM events or kills. Verify admission refusal beyond
+the budget and inspect containment. Offline tests do not establish this
+live result or authorize rollout.
+
 ## Start the candidate and verify the unpublished handoff
 
 After reviewing the source, start the broker as its service account under the
@@ -227,6 +364,7 @@ systemd-run --unit=ac-3499-broker --uid="$BROKER_USER" \
   --api-key-file "$LIFECYCLE_KEY_FILE" \
   --port-min 40000 --port-max 60000 \
   --advertised-endpoint-host "${EXECD_ADVERTISED_HOST:-localhost}" \
+  --resource-pool /var/lib/ac-resources/host.sqlite --sandbox-cpu 2 --sandbox-memory-gib 6 \
   --image "$FIXTURE_IMAGE_DIGEST" --repository "$FIXTURE_REPOSITORY" \
   --issue "$FIXTURE_ISSUE" --revision "$FIXTURE_SHA" \
   --codex "$NATIVE_CODEX_BIN" --codex-home "$BROKER_CODEX_HOME" \
@@ -588,6 +726,9 @@ events retain their schemas. No dashboard consumer reads this receipt.
 
 ## Upgrade before the first repair
 
+This procedure requires an existing journal with the same pinned resource
+profile. See [host capacity](#workload-resources-and-host-capacity) for older deployments.
+
 Quiesce the selected worker and verify there is no active lease, unresolved
 lifecycle operation or merge cleanup. The original session must be unspent,
 unexpired and bound to its accepted paused sibling. Stop the idle broker
@@ -595,7 +736,8 @@ gracefully. Preserve its private state directory, journal and archives,
 Codex home with the original rollout, lifecycle service, physical sibling,
 executor capability, instance marker and original attachment bytes. Keep
 the same service identity, protected paths, image, model, test profile,
-bridge configuration and original Issue `--revision`. Use the updated
+stock, resource profile, shared budget database, bridge configuration and
+original Issue `--revision`. Use the updated
 broker and worker together. Changing the broker revision to the PR head
 would conflict with the journal scope.
 
@@ -607,3 +749,14 @@ before enabling a normal authorized correction. Closed-bridge reactivation
 still needs a fresh operator attestation for the new generation. A missing
 rollout, missing capability, changed physical identity, ambiguous state or
 expired session requires operator inspection. Do not reset or replay it.
+
+
+## Upgrade after a published repair
+
+Quiesce the worker and broker as above. Preserve the exact resource
+profile, pool and original assignment. A completed repair must have
+its own accepted lease, native turn and matching publication receipt.
+The matching broker migrates those fields in one transaction. Reopen the
+same journal with the matching worker and host validator. Check the
+original binding and all receipts before ordinary processing resumes.
+Never populate missing resource or publication evidence by hand.

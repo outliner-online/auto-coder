@@ -21,7 +21,7 @@ from .local_llm_observability import observe_local_llm_call
 from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
 from .opensandbox_ci_diagnostics import session_diagnostics
-from .opensandbox_ci_repair import original_publication, require_session_target, resolve_session_publication
+from .opensandbox_ci_repair import original_publication, repair_history, require_session_target, resolve_session_publication
 from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
 from .opensandbox_session_binding import SessionPublication
 from .pr_processing_evidence import begin_invocation_observation, observed_invocations
@@ -189,7 +189,7 @@ class LocalCIRepairJobAdapter:
                 def authorize_repair() -> bool:
                     if self._store.get(job.job_id) != execution or self._store.get_pr_repair_claim(job.job_id) != retained:
                         return False
-                    if original_publication(self._store, job, retained.head_repository, retained.head_ref) != source.publication:
+                    if original_publication(self._store, job, retained.head_repository, retained.head_ref) != source.publication or repair_history(self._store, job, source.publication) != source.history:
                         return False
                     if diagnostics.current is not None and not diagnostics.current():
                         return False

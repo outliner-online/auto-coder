@@ -28,9 +28,9 @@ from .local_job_handoff import (
     LocalJobStore,
     default_local_job_db_path,
 )
-from .opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER
+from .opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, OpenSandboxIssueError
 from .opensandbox_issue import _Broker as OpenSandboxBroker
-from .opensandbox_issue import opensandbox_session_issue
+from .opensandbox_issue import opensandbox_session_issue, require_job_route
 from .opensandbox_session_binding import SessionPublication
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -350,6 +350,13 @@ class IssueJobFinalizer:
             manifest = json.loads(artifact.output)
         except (TypeError, json.JSONDecodeError):
             return IssuePublicationResult(job_id, "pending", diagnostic="result manifest is unreadable")
+        if record.backend_name == OPENSANDBOX_PROVIDER:
+            try:
+                require_job_route(record)
+                if record.opensandbox_route and (manifest.get("output") != OPENSANDBOX_DURABLE_OUTPUT or recovery is not None):
+                    raise OpenSandboxIssueError("Continuous OpenSandbox requires normal durable publication")
+            except OpenSandboxIssueError as exc:
+                return IssuePublicationResult(job_id, "pending", diagnostic=str(exc))
         workspace = Path(record.workspace_path)
         if record.explicit_destination and manifest.get("source_ref") != record.source_ref:
             return IssuePublicationResult(job_id, "pending", diagnostic="Result source provenance contradicts the retained workspace ref")

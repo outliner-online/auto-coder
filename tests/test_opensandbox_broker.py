@@ -16,6 +16,7 @@ from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -25,6 +26,7 @@ from auto_coder.opensandbox_broker_payload import _emit
 from auto_coder.opensandbox_broker_payload import _read_slice as read_payload
 from auto_coder.opensandbox_broker_payload import _snapshot
 from auto_coder.opensandbox_broker_transport import BrokerError, CodexTurn, Execd, SandboxAPI, require_executor_auth
+from auto_coder.opensandbox_resources import ResourceError, ResourceProfile, initialize_pool
 from auto_coder.opensandbox_session_binding import RepairSource
 
 IMAGE = "fixture.example/image@sha256:" + "a" * 64
@@ -52,9 +54,17 @@ def read_record(spool):
     return header["path"], spool.read(header["size"])
 
 
+def resource_profile(tmp_path, monkeypatch, *, memory_gib=12):
+    monkeypatch.setattr("auto_coder.opensandbox_resources._host_capacity", lambda: (8, 32, 24))
+    pool = tmp_path / "pool.sqlite"
+    initialize_pool(pool, 4, memory_gib, 4)
+    return ResourceProfile.load(2, 6, pool)
+
+
 @pytest.fixture
-def settings(tmp_path):
-    return Settings(tmp_path / "broker.sock", 1001, 1001, tmp_path, ORIGIN, tmp_path / "key", IMAGE, "synthetic/fixture", 51, SHA, tmp_path / "codex", tmp_path, "fixture-model", "tests/case.py", 40000, 60000, 120)
+def settings(tmp_path, monkeypatch):
+    resources = resource_profile(tmp_path, monkeypatch)
+    return Settings(tmp_path / "broker.sock", 1001, 1001, tmp_path, ORIGIN, tmp_path / "key", IMAGE, "synthetic/fixture", 51, SHA, tmp_path / "codex", tmp_path, "fixture-model", "tests/case.py", 40000, 60000, 120, resources)
 
 
 @pytest.fixture
@@ -84,22 +94,67 @@ def test_request_must_match_operator_pins(settings, frame, field, value):
 def test_journal_reopens_without_allowing_replay_or_changed_authority(tmp_path, settings, frame):
     path = tmp_path / "leases.sqlite"
     job = FixtureRequest.parse(frame, settings)
-    first = LeaseJournal(path, "fixture")
+    first = LeaseJournal(path, "fixture", settings.resources)
     lease = first.claim(job, 120)
-    restored = LeaseJournal(path, "fixture")
+    restored = LeaseJournal(path, "fixture", settings.resources)
     assert restored.active() == lease
     next_job = replace(job, job_id="d" * 64)
     with pytest.raises(BrokerError, match="cleanup is pending"):
         restored.claim(next_job, 120)
+    restored.prepare_create(lease, settings.resources)
+    restored.begin_create(lease, job, settings.resources, durable=False)
     bound = restored.bind(lease, "sandbox-1")
     assert first.active() == bound
-    restored.retire(bound)
+    restored.retire_paused(bound, settings.resources, expected="pending")
     assert first.active() is None
     with pytest.raises(BrokerError, match="already recorded"):
         first.claim(job, 120)
     with pytest.raises(BrokerError, match="another fixture"):
-        LeaseJournal(path, "other fixture")
+        LeaseJournal(path, "other fixture", settings.resources)
     assert restored.claim(next_job, 120).sandbox_id == ""
+
+
+def test_resource_pin_is_distinct_from_registered_bridge_scope(settings, frame):
+    from auto_coder.opensandbox_broker import _open_journal
+
+    settings = replace(settings, retain_codex_session=True, repair_test_case="tests/repair.py", closed_bridge_receipts=settings.state / "receipts", closed_bridge_network="a" * 64, closed_bridge_subnet="10.4.0.0/24")
+    expected = [ORIGIN, IMAGE, "synthetic/fixture", 51, SHA, 1001, "durable-session", str(settings.codex_home), "fixture-model", "tests/case.py", "tests/repair.py"]
+    expected += ["closed-bridge", str(settings.closed_bridge_receipts), "a" * 64, "10.4.0.0/24"]
+    journal = _open_journal(settings)
+    resources = settings.resources
+    assert journal.scope == json.dumps(expected)
+    request = FixtureRequest.parse({**frame, "durable_session": True}, settings)
+    lease = journal.claim(request, 120)
+    journal.prepare_create(lease, resources)
+    with sqlite3.connect(journal.path) as db:
+        scope, pin = db.execute("SELECT identity,resources FROM broker_scope").fetchone()
+        assert scope == journal.scope
+        assert json.loads(pin) == ["resources-v1", str(resources.pool), 2, 6, {"identity": resources.budget.identity, "cpu": 4, "memory_gib": 12, "reserve_gib": 4}]
+        db.execute("UPDATE broker_scope SET resources='invalid'")
+    with pytest.raises(BrokerError, match="exact resource profile"):
+        _open_journal(settings)
+    with pytest.raises(ResourceError, match="scope changed"):
+        journal.begin_create(lease, request, resources, durable=True)
+    assert journal.active_disposition(lease) == "create-ready"
+    with sqlite3.connect(resources.pool) as db:
+        assert db.execute("SELECT * FROM bookings").fetchall() == [(lease.label, 2, 6, 1)]
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE broker_scope SET resources=?", (pin,))
+    assert _open_journal(settings).retire_unsent(lease, resources)
+    with sqlite3.connect(resources.pool) as db:
+        assert db.execute("SELECT * FROM bookings").fetchall() == []
+
+
+def test_pre_profile_journal_cannot_acquire_resource_authority(settings):
+    path = settings.state / "leases.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE broker_scope (slot INTEGER PRIMARY KEY CHECK(slot=1), identity TEXT NOT NULL)")
+        db.execute("INSERT INTO broker_scope VALUES (1, 'fixture')")
+    with pytest.raises(BrokerError, match="exact resource profile"):
+        LeaseJournal(path, "fixture", settings.resources)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM broker_scope").fetchall() == [(1, "fixture")]
+        assert db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall() == [("broker_scope",)]
 
 
 def test_native_session_frames_require_broker_opt_in_and_exact_source(settings, frame):
@@ -362,7 +417,7 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
-            journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+            journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture", settings.resources)
             broker = Broker(settings, http, SandboxAPI(http, ORIGIN, "fixture-control", 40000, 60000), journal)
             spool = BytesIO()
             result = await broker._run(FixtureRequest.parse(frame, settings), spool, BytesIO(b"fixture"))
@@ -371,7 +426,7 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
             if pause_status == 503:
                 assert journal.active().sandbox_id == "sandbox-1"
                 # Restart reconciliation observes the same lease already paused.
-                restarted = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+                restarted = LeaseJournal(tmp_path / "leases.sqlite", "fixture", settings.resources)
                 assert await Broker(settings, http, broker.lifecycle, restarted)._try_cleanup(restarted.active()) is False
                 assert restarted.active() is None
             else:
@@ -384,9 +439,9 @@ def test_lost_create_uses_exact_metadata_and_cleanup_never_fabricates_a_receipt(
 @pytest.mark.parametrize("intent", ["pending", "retain-authorized", "delete-authorized"])
 def test_restart_requires_exact_paused_readback_and_never_reuses_sibling(tmp_path, settings, frame, intent):
     path = tmp_path / "leases.sqlite"
-    journal = LeaseJournal(path, "fixture")
+    journal = LeaseJournal(path, "fixture", settings.resources)
     job = FixtureRequest.parse(frame, settings)
-    lease = journal.bind(journal.claim(job, 120), "sandbox-1")
+    lease = _created(journal, job, settings.resources, "sandbox-1", durable=False)
     accepted = intent != "pending"
     if intent == "retain-authorized":
         journal.authorize_retention(lease, "a" * 64)
@@ -409,7 +464,7 @@ def test_restart_requires_exact_paused_readback_and_never_reuses_sibling(tmp_pat
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
             api = SandboxAPI(http, ORIGIN, "fixture-control", 40000, 60000)
             assert await Broker(settings, http, api, journal)._try_cleanup(lease, success=accepted) is False
-            restored = LeaseJournal(path, "fixture")
+            restored = LeaseJournal(path, "fixture", settings.resources)
             assert restored.active() == lease
             assert restored.retention_authorized(lease) is accepted
             fresh = replace(job, job_id="d" * 64)
@@ -422,6 +477,8 @@ def test_restart_requires_exact_paused_readback_and_never_reuses_sibling(tmp_pat
             with pytest.raises(BrokerError, match="already recorded"):
                 restored.claim(job, 120)
             next_lease = restored.claim(fresh, 120)
+            restored.prepare_create(next_lease, settings.resources)
+            restored.begin_create(next_lease, fresh, settings.resources, durable=False)
             with pytest.raises(BrokerError, match="already bound"):
                 restored.bind(next_lease, lease.sandbox_id)
             assert restored.bind(next_lease, "sandbox-2").sandbox_id == "sandbox-2"
@@ -478,6 +535,7 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
             if request.method == "POST":
                 creation = json.loads(request.content)
                 assert creation["timeout"] is None
+                assert creation["resourceLimits"] == {"cpu": "2", "memory": "6Gi"}
                 label = creation["metadata"]["autocoder-lease"]
                 assert set(creation["env"]) == {"EXECD_ACCESS_TOKEN"}
                 verifier = creation["env"]["EXECD_ACCESS_TOKEN"]
@@ -544,6 +602,9 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
         if argv[-2:] == ["exec-server", "--help"]:
             return sse("--listen <URL>\n--ws-auth <MODE>\n--ws-token-sha256 <HASH>")
         mode = argv[-4]
+        if mode == "resources":
+            assert payload["uid"] == 0 and argv[-3:] == ["/", SHA, ""]
+            return sse("[200000,100000,6442450944,0,0]")
         operations.append(mode)
         assert payload["uid"] == (0 if mode in {"collect", "read-changes"} else 1000)
         if mode == "codex-distribution":
@@ -614,7 +675,7 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
-            journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+            journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture", settings.resources)
             broker = Broker(settings, http, SandboxAPI(http, ORIGIN, "fixture-control", 43220, 43320, advertised_host=GATEWAY), journal)
             spool = BytesIO()
 
@@ -623,8 +684,11 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
                 assert not output_fails
                 records = [json.loads(line) for line in (tmp_path / f"{label}.jsonl").read_text().splitlines()]
                 assert records == [
+                    {"type": "resource_request", "cpu": "2", "memory": "6Gi"},
+                    {"type": "cgroup", "phase": "before", "quota": 200000, "period": 100000, "memory_bytes": 6442450944, "oom": 0, "oom_kill": 0},
                     {"type": "agent_message", "text": "Visible status [redacted]"},
                     {"type": "agent_message", "text": "large public output " + "x" * 12000},
+                    {"type": "cgroup", "phase": "after", "quota": 200000, "period": 100000, "memory_bytes": 6442450944, "oom": 0, "oom_kill": 0},
                     {"type": "terminal", "outcome": "verified", "stage": "handoff", "deleted": False},
                 ]
                 return "a" * 64
@@ -648,7 +712,10 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
                 assert downstream == ["executor-auth", "model", "revocation", "pause"]
                 evidence = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text().splitlines()]
                 assert evidence == [
+                    {"type": "resource_request", "cpu": "2", "memory": "6Gi"},
+                    {"type": "cgroup", "phase": "before", "quota": 200000, "period": 100000, "memory_bytes": 6442450944, "oom": 0, "oom_kill": 0},
                     {"type": "agent_message", "text": "Visible status [redacted]"},
+                    {"type": "cgroup", "phase": "after", "quota": 200000, "period": 100000, "memory_bytes": 6442450944, "oom": 0, "oom_kill": 0},
                     {"type": "terminal", "outcome": "timeout", "stage": "model", "deleted": False},
                 ]
             elif test_fails:
@@ -1105,7 +1172,7 @@ def test_unix_provisional_handoff_controls_accepted_retention(tmp_path, settings
 
     async def run(path):
         async with httpx.AsyncClient() as client:
-            journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+            journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture", settings.resources)
             service_broker = Broker(settings, client, Lifecycle(), journal)
             done = asyncio.Event()
 
@@ -1281,6 +1348,8 @@ def test_executor_readiness_refuses_before_model_entry(tmp_path, settings, frame
             consume(snapshot_wire({"scripts/test.sh": identity(b"runner"), "tests/case.py": identity(b"case")}))
 
         async def command(self, argv, **kwargs):
+            if argv[-4] == "resources":
+                return "[200000,100000,6442450944,0,0]"
             if argv[-4] == "init":
                 return ""
             if argv[-4] == "codex-distribution":
@@ -1295,8 +1364,8 @@ def test_executor_readiness_refuses_before_model_entry(tmp_path, settings, frame
 
     settings = replace(settings, controller_version="codex-cli 0.180.0")
     job = FixtureRequest.parse(frame, settings)
-    journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture")
-    lease = journal.bind(journal.claim(job, 120), "sandbox-1")
+    journal = LeaseJournal(tmp_path / "leases.sqlite", "fixture", settings.resources)
+    lease = _created(journal, job, settings.resources, "sandbox-1", durable=False)
     broker = Broker(settings, None, None, journal)
     with pytest.raises(BrokerError, match=reason):
         asyncio.run(broker._implement(FixtureExecd(), 43000, job, lease, BytesIO(), BytesIO(), ExecutionProgress()))
@@ -1304,7 +1373,7 @@ def test_executor_readiness_refuses_before_model_entry(tmp_path, settings, frame
 
 @pytest.mark.usefixtures("_use_real_commands")
 @pytest.mark.parametrize("package", ["full", "standalone", "not-executable", "broken", "outside", "missing-listener"])
-def test_broker_startup_requires_usable_official_package_layout(tmp_path, monkeypatch, settings, package):
+def test_broker_startup_requires_usable_official_package_layout(tmp_path, monkeypatch, settings, package, broker_argv):
     from auto_coder import opensandbox_broker as broker
 
     native = tmp_path / "platform" / "bin" / "codex"
@@ -1326,46 +1395,13 @@ def test_broker_startup_requires_usable_official_package_layout(tmp_path, monkey
     settings.key_file.chmod(0o600)
     import sys
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "opensandbox-broker",
-            "--socket",
-            str(settings.socket_path),
-            "--socket-gid",
-            str(os.getgid()),
-            "--worker-uid",
-            str(os.geteuid() + 1),
-            "--state-dir",
-            str(settings.state),
-            "--opensandbox-origin",
-            settings.api,
-            "--api-key-file",
-            str(settings.key_file),
-            "--image",
-            settings.image,
-            "--repository",
-            settings.repository,
-            "--issue",
-            str(settings.issue),
-            "--revision",
-            settings.revision,
-            "--codex",
-            str(entry),
-            "--codex-home",
-            str(settings.codex_home),
-            "--model",
-            settings.model,
-            "--test-case",
-            settings.test_case,
-            "--retain-failed-sandboxes",
-        ],
-    )
+    broker_argv[broker_argv.index("--codex") + 1] = str(entry)
+    monkeypatch.setattr(sys, "argv", broker_argv)
     monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
     served = []
 
     async def serve(ready, key, journal):
+        assert ready.resources == settings.resources
         served.append((ready.codex, ready.controller_version))
 
     monkeypatch.setattr(broker, "_serve", serve)
@@ -1373,7 +1409,19 @@ def test_broker_startup_requires_usable_official_package_layout(tmp_path, monkey
     try:
         if package == "full":
             broker.main()
-            assert served == [(native, "codex-cli 0.180.0")]
+            broker.main()
+            for option, changed in [("--sandbox-cpu", "3"), ("--sandbox-memory-gib", "8")]:
+                index = sys.argv.index(option) + 1
+                original = sys.argv[index]
+                sys.argv[index] = changed
+                with pytest.raises(SystemExit, match="another fixture"):
+                    broker.main()
+                sys.argv[index] = original
+            with sqlite3.connect(settings.resources.pool) as db:
+                db.execute("UPDATE budget SET reserve_gib=5")
+            with pytest.raises(SystemExit, match="another fixture"):
+                broker.main()
+            assert served == [(native, "codex-cli 0.180.0")] * 2
             with pytest.raises(RuntimeError, match="runnable code-mode host"):
                 broker.check_codex_distribution(entry, tmp_path, tmp_path, immutable_to_caller=True)
         else:
@@ -1390,14 +1438,13 @@ def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, setti
 
     async def run():
         durable = replace(settings, retain_codex_session=True)
-        ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture")
+        ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture", settings.resources)
         initial = FixtureRequest.parse(frame, settings)
-        ledger.reserve_session(initial)
-        first = ledger.bind(ledger.claim(initial, 120), "original")
+        first = _created(ledger, initial, settings.resources, "original")
         ledger.complete_session(initial, first, Evidence("original", "thread-1", "turn-1"))
         ledger.retain_execd_token(first, "fixture-capability")
         ledger.authorize_retention(first, "ack")
-        ledger.retire(first, "accepted-retained")
+        ledger.retire_paused(first, settings.resources, expected="retain-authorized")
         publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
         ledger.bind_session(publication)
 
@@ -1412,11 +1459,11 @@ def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, setti
         broker = Broker(durable, None, lifecycle, ledger)
         pending = ledger.claim(replace(initial, job_id="9" * 64), 120)
         with pytest.raises(BrokerError, match="cleanup is pending"):
-            await broker._run(replace(initial, job_id="8" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO())
+            await broker._run(replace(initial, job_id="8" * 64, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO())
         assert lifecycle.calls == 0
-        ledger.retire(pending)
+        assert ledger.retire_unsent(pending, settings.resources)
         for job_id in ("d" * 64, "e" * 64):
-            repair = replace(initial, job_id=job_id, repair=RepairSource(publication, publication.head))
+            repair = replace(initial, job_id=job_id, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head))
             assert (await broker._run(repair, BytesIO(), BytesIO()))["status"] == "failed"
             assert ledger.active() is None
         assert lifecycle.calls == 2
@@ -1425,7 +1472,8 @@ def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, setti
         from auto_coder.opensandbox_native_session import PersistentTurn
 
         prior = ledger.available_session(publication)
-        lease, _ = ledger.attach_repair(ledger.claim(replace(initial, job_id="7" * 64), 120), publication, prior)
+        lease, _ = ledger.attach_repair(ledger.claim(replace(initial, job_id="7" * 64, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head)), 120), publication, prior, settings.resources)
+        ledger.begin_resume(lease, settings.resources)
         ledger.confirm_reactivation(lease)
 
         class FailingResume(PersistentTurn):
@@ -1438,33 +1486,43 @@ def test_definite_lifecycle_failure_preserves_first_continuation(tmp_path, setti
                     ledger.available_session(publication)
                 raise OSError("resume send outcome unknown")
 
-        turn = FailingResume(None, None, tmp_path, lambda _: None, Evidence("original"), prior, before_resume=lambda: ledger.consume_session(publication))
+        turn = FailingResume(None, None, tmp_path, lambda _: None, Evidence("original"), prior, before_resume=lambda: ledger.consume_session(publication, lease))
         with pytest.raises(OSError, match="outcome unknown"):
             await turn.implement("fixture-model", "/fixture", "endpoint", "bearer", "repair")
-        ledger.retire_contained_repair(lease)
+        ledger.retire_paused(lease, settings.resources, expected="pending")
         with pytest.raises(BrokerError, match="consumed"):
-            await broker._run(replace(initial, job_id="6" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO())
+            await broker._run(replace(initial, job_id="6" * 64, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO())
         assert lifecycle.calls == 2
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["accepted", "missing-capability", "uncertain-resume", "pre-native-retry", "pre-native-restart", "pre-native-merge", "spent", "pause-failed"])
+def _created(journal, request, profile, sandbox, *, durable=True):
+    lease = journal.claim(request, 120)
+    journal.prepare_create(lease, profile)
+    journal.begin_create(lease, request, profile, durable=durable)
+    return journal.bind(lease, sandbox)
+
+
+@pytest.mark.parametrize("case", ["accepted", "missing-capability", "capacity", "uncertain-resume", "pre-native-retry", "pre-native-restart", "pre-native-merge", "spent", "pause-failed"])
 def test_retained_session_reattaches_without_allocating(tmp_path, settings, frame, monkeypatch, case):
     from auto_coder.opensandbox_native_session import Evidence
     from auto_coder.opensandbox_session_binding import SessionPublication
 
     async def run():
         durable = replace(settings, retain_codex_session=True)
-        ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture")
+        ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture", settings.resources)
         initial = FixtureRequest.parse(frame, settings)
-        ledger.reserve_session(initial)
-        first = ledger.bind(ledger.claim(initial, 120), "original")
+        first = _created(ledger, initial, settings.resources, "original")
         if case != "missing-capability":
             ledger.retain_execd_token(first, "private-fixture-token")
         ledger.complete_session(initial, first, Evidence("original", "thread-1", "turn-1"))
         ledger.authorize_retention(first, "ack")
-        ledger.retire(first, "accepted-retained")
+        ledger.retire_paused(first, settings.resources, expected="retain-authorized")
+        if case == "capacity":
+            other = ResourceProfile.load(4, 6, settings.resources.pool)
+            competing = LeaseJournal(tmp_path / "other.sqlite", "other", other)
+            competing.prepare_create(competing.claim(initial, 120), other)
         publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
         ledger.bind_session(publication)
         resume_calls = []
@@ -1497,7 +1555,7 @@ def test_retained_session_reattaches_without_allocating(tmp_path, settings, fram
             assert (lease.sandbox_id, lease.lifecycle_label, port) == ("original", first.label, 43112)
             assert progress.prior == Evidence("original", "thread-1", "turn-1")
             assert request.repair.head == "f" * 40
-            ledger.consume_session(request.repair.publication)
+            ledger.consume_session(request.repair.publication, lease)
             if case == "spent":
                 raise TimeoutError
             progress.native = Evidence("original", "thread-1", "turn-2")
@@ -1509,27 +1567,27 @@ def test_retained_session_reattaches_without_allocating(tmp_path, settings, fram
         broker = Broker(durable, None, Lifecycle(), ledger)
         monkeypatch.setattr(Execd, "require_auth", authenticated)
         monkeypatch.setattr(broker, "_implement", implement)
-        result = await broker._run(replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
+        result = await broker._run(replace(initial, job_id="d" * 64, incarnation="22222222-2222-4222-8222-222222222222", repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
         if case == "pre-native-restart":
-            reopened = LeaseJournal(ledger.path, "fixture")
+            reopened = LeaseJournal(ledger.path, "fixture", settings.resources)
             pending = reopened.active()
             assert pending is not None
             broker.journal = reopened
             await broker._try_cleanup(pending)
             assert reopened.active() is None
             with pytest.raises(BrokerError, match="no longer owns"):
-                reopened.retire_contained_repair(pending)
+                reopened.retire_paused(pending, settings.resources, expected="pending")
         if case in {"pre-native-retry", "pre-native-restart", "pre-native-merge"}:
             assert result["status"] == "failed" and ledger.active() is None
-            reopened = LeaseJournal(ledger.path, "fixture")
+            reopened = LeaseJournal(ledger.path, "fixture", settings.resources)
             if case == "pre-native-merge":
                 reopened.authorize_merge_cleanup(dict(repository=settings.repository, pr=72, publication_attempt=initial.job_id, head=publication.head, merge="e" * 40))
                 assert reopened.merge_cleanup() == ("original", first.label, "pending")
                 return
             broker.journal = reopened
             with pytest.raises(BrokerError, match="cleanup is pending"):
-                await broker._run(replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
-            result = await broker._run(replace(initial, job_id="e" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
+                await broker._run(replace(initial, job_id="d" * 64, incarnation="22222222-2222-4222-8222-222222222222", repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
+            result = await broker._run(replace(initial, job_id="e" * 64, incarnation="33333333-3333-4333-8333-333333333333", repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), acknowledge)
             assert result["status"] == "completed"
             assert resume_calls == [("original", settings.image, first.label)] * 2
         elif case == "spent":
@@ -1538,12 +1596,19 @@ def test_retained_session_reattaches_without_allocating(tmp_path, settings, fram
                 ledger.available_session(publication)
         elif case == "pause-failed":
             assert result["status"] == "failed" and ledger.active() is not None
+        elif case == "capacity":
+            assert not resume_calls and not pause_calls and result["status"] == "failed"
+            assert ledger.active() is None and ledger.available_session(publication) == Evidence("original", "thread-1", "turn-1")
+            with sqlite3.connect(ledger.path) as db:
+                assert db.execute("SELECT disposition FROM leases WHERE label=?", (first.label,)).fetchone() == ("accepted-retained",)
+            with sqlite3.connect(settings.resources.pool) as db:
+                assert db.execute("SELECT active FROM bookings WHERE label=?", (first.label,)).fetchone() == (0,)
         elif case == "missing-capability":
             assert not resume_calls and ledger.active() is None and result["status"] == "failed"
         elif case == "uncertain-resume":
             active = ledger.active()
             assert resume_calls == [("original", settings.image, first.label)]
-            assert active and ledger.reactivation_uncertain(active) and result["status"] == "failed"
+            assert active and ledger.active_disposition(active) == "resume-pending" and result["status"] == "failed"
         else:
             assert result["status"] == "completed" and result["cleanup_confirmed"] is True
             assert ledger.active() is None and resume_calls == [("original", settings.image, first.label)]
@@ -1586,20 +1651,19 @@ def test_resume_verifies_same_lifecycle_identity(foreign):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["deleted", "unknown", "running", "wrong-image", "auth-outage", "read-outage"])
+@pytest.mark.parametrize("case", ["deleted", "unknown", "running", "wrong-image", "auth-outage", "read-outage", "release-outage"])
 def test_merge_cleanup_is_exact_durable_and_never_replays_delete(tmp_path, settings, frame, case):
     from auto_coder.opensandbox_native_session import Evidence
     from auto_coder.opensandbox_session_binding import SessionPublication
 
     async def run():
-        journal = LeaseJournal(tmp_path / "cleanup.sqlite", "fixture")
+        journal = LeaseJournal(tmp_path / "cleanup.sqlite", "fixture", settings.resources)
         initial = FixtureRequest.parse(frame, settings)
-        journal.reserve_session(initial)
-        lease = journal.bind(journal.claim(initial, 120), "original")
+        lease = _created(journal, initial, settings.resources, "original")
         journal.retain_execd_token(lease, "capability")
         journal.complete_session(initial, lease, Evidence("original", "thread-1", "turn-1"))
         journal.authorize_retention(lease, "ack")
-        journal.retire(lease, "accepted-retained")
+        journal.retire_paused(lease, settings.resources, expected="retain-authorized")
         publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
         journal.bind_session(publication)
         proof = dict(repository=settings.repository, pr=72, publication_attempt=initial.job_id, head=publication.head, merge="e" * 40)
@@ -1635,23 +1699,34 @@ def test_merge_cleanup_is_exact_durable_and_never_replays_delete(tmp_path, setti
                 self.absent = True
 
         lifecycle = Lifecycle()
-        reopened = LeaseJournal(journal.path, "fixture")
+        reopened = LeaseJournal(journal.path, "fixture", settings.resources)
         broker = Broker(settings, None, lifecycle, reopened)
+        if case == "release-outage":
+            with sqlite3.connect(settings.resources.pool) as db:
+                db.execute("CREATE TRIGGER fail_release AFTER DELETE ON bookings BEGIN SELECT RAISE(ABORT,'fixture'); END")
         await broker._reconcile_merge_cleanup()
+        if case == "release-outage":
+            assert calls == ["original"] and lifecycle.absent
+            assert reopened.merge_cleanup() == ("original", lease.label, "quarantined")
+            with sqlite3.connect(settings.resources.pool) as db:
+                assert db.execute("SELECT * FROM bookings").fetchall() == [(lease.label, 2, 6, 0)]
+                db.execute("DROP TRIGGER fail_release")
         if lifecycle.preflight_fault:
             assert reopened.merge_cleanup() == ("original", lease.label, "pending") and not calls
             lifecycle.preflight_fault = False
-        reopened = LeaseJournal(journal.path, "fixture")
+        reopened = LeaseJournal(journal.path, "fixture", settings.resources)
         broker = Broker(settings, None, lifecycle, reopened)
         reopened.authorize_merge_cleanup(proof)
         await broker._reconcile_merge_cleanup()
-        assert calls == (["original"] if case in {"deleted", "unknown", "auth-outage", "read-outage"} else [])
+        assert calls == (["original"] if case in {"deleted", "unknown", "auth-outage", "read-outage", "release-outage"} else [])
         if case in {"unknown", "running", "wrong-image"}:
             assert reopened.merge_cleanup() == ("original", lease.label, "quarantined" if case == "unknown" else "pending")
             lifecycle.absent = True
             await broker._reconcile_merge_cleanup()
         assert reopened.merge_cleanup() is None
         assert archive.read_text() == "redacted evidence"
+        with sqlite3.connect(settings.resources.pool) as db:
+            assert db.execute("SELECT * FROM bookings").fetchall() == []
         with sqlite3.connect(journal.path) as db:
             assert db.execute("SELECT thread,turn FROM codex_session").fetchone() == ("thread-1", "turn-1")
             assert db.execute("SELECT execd_token FROM leases").fetchone() == ("",)
@@ -1661,19 +1736,19 @@ def test_merge_cleanup_is_exact_durable_and_never_replays_delete(tmp_path, setti
     asyncio.run(run())
 
 
-def test_closed_bridge_admission_and_pause_intent_survive_restart(tmp_path):
+def test_closed_bridge_admission_and_pause_intent_survive_restart(tmp_path, settings):
     from auto_coder.opensandbox_broker import Lease
     from auto_coder.opensandbox_broker_transport import BrokerError
 
     path = tmp_path / "bridge.sqlite"
     lease = Lease("initial", 0, "assigned-sandbox")
-    journal = LeaseJournal(path, "closed-bridge")
+    journal = LeaseJournal(path, "closed-bridge", settings.resources)
     with pytest.raises(BrokerError, match="admission changed"):
         journal.bind_closed_bridge(lease, "receipt", fresh=False)
     journal.bind_closed_bridge(lease, "receipt", fresh=True)
     journal.reserve_closed_bridge_pause(lease)
 
-    reopened = LeaseJournal(path, "closed-bridge")
+    reopened = LeaseJournal(path, "closed-bridge", settings.resources)
     reopened.bind_closed_bridge(Lease("repair", 0, lease.sandbox_id, lease.label), "receipt", fresh=False)
     with pytest.raises(BrokerError, match="admission changed"):
         reopened.bind_closed_bridge(lease, "changed", fresh=False)
@@ -1714,7 +1789,7 @@ def test_closed_bridge_requires_matching_native_readback(changed):
     asyncio.run(run())
 
 
-def test_closed_bridge_unknown_pause_is_not_resent(tmp_path, settings):
+def test_closed_bridge_unknown_pause_is_not_resent(tmp_path, settings, frame):
     from auto_coder.opensandbox_broker import Lease
 
     class Lifecycle:
@@ -1729,9 +1804,9 @@ def test_closed_bridge_unknown_pause_is_not_resent(tmp_path, settings):
             raise BrokerError("unknown response")
 
     lifecycle = Lifecycle()
-    journal = LeaseJournal(tmp_path / "bridge.sqlite", "closed-bridge")
+    journal = LeaseJournal(tmp_path / "bridge.sqlite", "closed-bridge", settings.resources)
     broker = Broker(replace(settings, closed_bridge_receipts=tmp_path), None, lifecycle, journal)
-    lease = Lease("fresh", 0, "sandbox")
+    lease = _created(journal, FixtureRequest.parse(frame, settings), settings.resources, "sandbox")
 
     async def execute():
         with pytest.raises(BrokerError, match="unknown response"):
@@ -1796,7 +1871,7 @@ def test_closed_bridge_ordinary_runner_gates_both_data_plane_routes(tmp_path, mo
     async def execute():
         nonlocal client
         async with real_client(transport=httpx.MockTransport(answer)) as client:
-            journal = LeaseJournal(tmp_path / "bridge.sqlite", "fixture")
+            journal = LeaseJournal(tmp_path / "bridge.sqlite", "fixture", settings.resources)
             broker = Broker(settings, client, SandboxAPI(client, ORIGIN, "fixture-control", 43220, 43320), journal)
             monkeypatch.setattr(broker, "_implement", implement)
             result = await broker._run(FixtureRequest.parse(frame, settings), BytesIO(), BytesIO(b"fixture"))
@@ -1824,10 +1899,9 @@ def test_closed_bridge_initial_and_repair_pause_have_separate_intents(tmp_path, 
             self.state = "Paused"
 
     lifecycle = Lifecycle()
-    journal = LeaseJournal(tmp_path / "bridge.sqlite", "fixture")
+    journal = LeaseJournal(tmp_path / "bridge.sqlite", "fixture", settings.resources)
     request = FixtureRequest.parse(frame, settings)
-    journal.reserve_session(request)
-    initial = journal.bind(journal.claim(request, 120), "sandbox")
+    initial = _created(journal, request, settings.resources, "sandbox")
     journal.retain_execd_token(initial, "fixture-token")
     journal.complete_session(request, initial, Evidence("sandbox", "thread", "first"))
     publication = SessionPublication(settings.repository, settings.issue, request.job_id, request.incarnation, SHA, 72, request.branch, "f" * 40)
@@ -1837,14 +1911,15 @@ def test_closed_bridge_initial_and_repair_pause_have_separate_intents(tmp_path, 
         journal.authorize_retention(initial, "initial-ack")
         assert await broker._cleanup(initial, success=True)
         journal.bind_session(publication)
-        waiting = journal.claim(replace(request, job_id="d" * 64, repair=RepairSource(publication, publication.head)), 120)
+        waiting = journal.claim(replace(request, job_id="d" * 64, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head)), 120)
         with pytest.raises(BrokerError, match="already bound"):
             journal.bind(waiting, "sandbox")
-        repair, token = journal.attach_repair(waiting, publication, journal.available_session(publication))
+        repair, token = journal.attach_repair(waiting, publication, journal.available_session(publication), settings.resources)
+        journal.begin_resume(repair, settings.resources)
         assert (repair.sandbox_id, repair.lifecycle_label, token) == ("sandbox", initial.label, "fixture-token")
         lifecycle.state = "Running"
         journal.confirm_reactivation(repair)
-        journal.consume_session(publication)
+        journal.consume_session(publication, repair)
         journal.complete_repair(publication, Evidence("sandbox", "thread", "second"), repair)
         journal.authorize_retention(repair, "repair-ack")
         assert await broker._cleanup(repair, success=True)
@@ -1894,14 +1969,13 @@ def test_closed_bridge_repair_requires_fresh_operator_attachment(tmp_path, setti
     from auto_coder.opensandbox_native_session import Evidence
     from auto_coder.opensandbox_session_binding import SessionPublication
 
-    ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture")
+    ledger = LeaseJournal(tmp_path / "repair.sqlite", "fixture", settings.resources)
     initial = FixtureRequest.parse(frame, settings)
-    ledger.reserve_session(initial)
-    first = ledger.bind(ledger.claim(initial, 120), "original")
+    first = _created(ledger, initial, settings.resources, "original")
     ledger.retain_execd_token(first, "fixture-token")
     ledger.complete_session(initial, first, Evidence("original", "thread", "first"))
     ledger.authorize_retention(first, "ack")
-    ledger.retire(first, "accepted-retained")
+    ledger.retire_paused(first, settings.resources, expected="retain-authorized")
     publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
     ledger.bind_session(publication)
     original = {
@@ -1967,7 +2041,7 @@ def test_closed_bridge_repair_requires_fresh_operator_attachment(tmp_path, setti
         assert await authorize_executor() == executor_host
         assert lease.sandbox_id == first.sandbox_id and lease.lifecycle_label == first.label
         events.append("repair")
-        ledger.consume_session(publication)
+        ledger.consume_session(publication, lease)
         progress.native = Evidence("original", "thread", "second")
 
     async def handoff(result):
@@ -1978,7 +2052,7 @@ def test_closed_bridge_repair_requires_fresh_operator_attachment(tmp_path, setti
     monkeypatch.setattr(Execd, "require_auth", authenticated)
     broker = Broker(settings, None, Lifecycle(), ledger)
     monkeypatch.setattr(broker, "_implement", implement)
-    result = asyncio.run(broker._run(replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), handoff))
+    result = asyncio.run(broker._run(replace(initial, job_id="d" * 64, incarnation="22222222-2222-4222-8222-222222222222", repair=RepairSource(publication, publication.head)), BytesIO(), BytesIO(), handoff))
     if case == "fresh":
         assert result["status"] == "completed"
         assert events == ["resume", "execd", "repair", "handoff", "pause"]
@@ -1988,8 +2062,8 @@ def test_closed_bridge_repair_requires_fresh_operator_attachment(tmp_path, setti
         assert ledger.available_session(publication).turn == "first"
 
 
-@pytest.mark.parametrize("selected", ["fixture", "local"])
-def test_native_resume_requires_explicit_remote_host_before_turn(tmp_path, selected):
+@pytest.mark.parametrize("selected,fault", [("fixture", ""), ("local", ""), ("fixture", "missing"), ("fixture", "reordered"), ("fixture", "unknown"), ("fixture", "reused"), ("fixture", "post")])
+def test_native_resume_requires_explicit_remote_host_before_turn(tmp_path, selected, fault):
     from auto_coder.opensandbox_native_session import Evidence, PersistentTurn
 
     rollout = tmp_path / "rollout.jsonl"
@@ -2005,12 +2079,19 @@ def test_native_resume_requires_explicit_remote_host_before_turn(tmp_path, selec
                 return {"cwd": "file://" + cwd}
             if method == "turn/start":
                 assert params["environments"] == [{"environmentId": "fixture", "cwd": cwd}]
-                self.finished["new-turn"] = True
-                return {"turn": {"id": "new-turn"}}
+                new = "initial" if fault == "reused" else "new-turn"
+                self.finished[new] = True
+                return {"turn": {"id": new}}
             if method in {"thread/resume", "thread/read"}:
-                turns = [{"id": "prior-turn", "status": "completed", "error": None}]
+                turns = [{"id": name, "status": "completed", "error": None} for name in ("initial", "prior-turn")]
+                if fault == "missing":
+                    turns.pop(0)
+                if fault == "reordered":
+                    turns.reverse()
+                if fault == "unknown":
+                    turns[1]["status"] = "inProgress"
                 if self.finished:
-                    turns.append({"id": "new-turn", "status": "completed", "error": None})
+                    turns.append({"id": "different" if fault == "post" else "new-turn", "status": "completed", "error": None})
                 return {
                     "cwd": cwd,
                     "model": "model",
@@ -2024,7 +2105,15 @@ def test_native_resume_requires_explicit_remote_host_before_turn(tmp_path, selec
             pass
 
     async def execute():
-        turn = NativeFixture(None, None, tmp_path, lambda _: None, completed, Evidence("retained-sibling", "thread", "prior-turn"))
+        turn = NativeFixture(None, None, tmp_path, lambda _: None, completed, Evidence("retained-sibling", "thread", "prior-turn", ("initial",)))
+        if fault:
+            with pytest.raises(BrokerError, match="reused" if fault == "reused" else "completed turn history"):
+                await turn.implement("model", cwd, "ws://127.0.0.1:45000", "fixture-token", "prompt")
+            assert completed == Evidence("retained-sibling")
+            assert ("turn/start" in dict(calls)) == (fault in ("post", "reused"))
+            assert "thread/start" not in dict(calls)
+            assert dict(calls)["thread/resume"]["threadId"] == "thread"
+            return
         if selected == "fixture":
             await turn.implement("model", cwd, "ws://127.0.0.1:45000", "fixture-token", "prompt")
             assert (completed.thread, completed.turn) == ("thread", "new-turn")
@@ -2037,6 +2126,123 @@ def test_native_resume_requires_explicit_remote_host_before_turn(tmp_path, selec
     asyncio.run(execute())
 
 
+@pytest.fixture
+def broker_argv(settings):
+    return [
+        "opensandbox-broker",
+        "--socket",
+        str(settings.socket_path),
+        "--socket-gid",
+        str(os.getgid()),
+        "--worker-uid",
+        str(os.geteuid() + 1),
+        "--state-dir",
+        str(settings.state),
+        "--opensandbox-origin",
+        settings.api,
+        "--api-key-file",
+        str(settings.key_file),
+        "--image",
+        settings.image,
+        "--repository",
+        settings.repository,
+        "--issue",
+        str(settings.issue),
+        "--revision",
+        settings.revision,
+        "--codex",
+        str(settings.codex),
+        "--codex-home",
+        str(settings.codex_home),
+        "--model",
+        settings.model,
+        "--test-case",
+        settings.test_case,
+        "--retain-failed-sandboxes",
+        "--resource-pool",
+        str(settings.resources.pool),
+        "--sandbox-cpu",
+        "2",
+        "--sandbox-memory-gib",
+        "6",
+    ]
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--sandbox-memory-gib", None),
+        ("--sandbox-memory-gib", "duplicate"),
+        ("--sandbox-memory-gib", "0"),
+        ("--sandbox-memory-gib", "13"),
+        ("--sandbox-memory-gib", "6Gi"),
+        ("--sandbox-cpu", "-1"),
+        ("--sandbox-cpu", "5"),
+        ("--resource-pool", "relative.sqlite"),
+        ("--resource-pool", "missing"),
+        ("--resource-pool", "unsafe"),
+        ("--resource-pool", "corrupt"),
+    ],
+)
+def test_resource_profile_must_be_explicit_valid_and_available(settings, broker_argv, monkeypatch, flag, value):
+    from auto_coder import opensandbox_broker as broker
+
+    index = broker_argv.index(flag)
+    if value is None:
+        del broker_argv[index : index + 2]
+    elif value == "duplicate":
+        broker_argv.extend([flag, "2"])
+    elif value == "unsafe":
+        settings.resources.pool.chmod(0o666)
+    elif value == "corrupt":
+        settings.resources.pool.write_bytes(b"invalid")
+    else:
+        broker_argv[index + 1] = str(settings.state / "missing") if value == "missing" else value
+    monkeypatch.setattr("sys.argv", broker_argv)
+    with pytest.raises(SystemExit) as refused:
+        broker._settings()
+    assert refused.value.code == 2
+    assert not (settings.state / "missing").exists()
+
+
+@pytest.mark.parametrize("fault", ["cpu", "physical", "unavailable", "changed", "missing"])
+def test_resource_preflight_denial_does_not_create_or_spend_native_session(settings, frame, monkeypatch, fault):
+    settings = replace(settings, retain_codex_session=True)
+    if fault == "missing":
+        settings.resources.pool.unlink()
+    elif fault == "changed":
+        with sqlite3.connect(settings.resources.pool) as db:
+            db.execute("UPDATE budget SET memory_gib=16")
+    elif fault == "unavailable":
+
+        def unavailable():
+            raise ResourceError("Host resource measurements unavailable")
+
+        monkeypatch.setattr("auto_coder.opensandbox_resources._host_capacity", unavailable)
+    else:
+        monkeypatch.setattr("auto_coder.opensandbox_resources._host_capacity", lambda: (3, 32, 24) if fault == "cpu" else (4, 15, 15))
+
+    def answer(request):
+        assert request.method == "GET" and "OPEN-SANDBOX-API-KEY" not in request.headers
+        return httpx.Response(401)
+
+    journal = LeaseJournal(settings.state / "leases.sqlite", "fixture", settings.resources)
+
+    async def execute():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+            broker = Broker(settings, client, SandboxAPI(client, ORIGIN, "fixture", 40000, 60000), journal)
+            return await broker._run(FixtureRequest.parse({**frame, "durable_session": True}, settings), BytesIO(), BytesIO())
+
+    assert asyncio.run(execute())["status"] == "failed"
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT * FROM codex_session").fetchall() == []
+        assert db.execute("SELECT active,disposition FROM leases").fetchall() == [(0, "no-sandbox")]
+    terminal = json.loads(next(settings.state.glob("*.jsonl")).read_text().splitlines()[-1])
+    assert terminal["outcome"] == "resource_unavailable" and terminal["stage"] == "lifecycle"
+    if fault == "missing":
+        assert not settings.resources.pool.exists()
+
+
 def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path, settings, frame):
     from tempfile import TemporaryDirectory
 
@@ -2046,15 +2252,14 @@ def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path
 
     settings = replace(settings, worker_uid=os.getuid(), retain_codex_session=True)
     initial = FixtureRequest.parse({**frame, "durable_session": True}, settings)
-    journal = LeaseJournal(tmp_path / "publication.sqlite", "fixture")
-    journal.reserve_session(initial)
-    original = journal.bind(journal.claim(initial, 120), "original")
+    journal = LeaseJournal(tmp_path / "publication.sqlite", "fixture", settings.resources)
+    original = _created(journal, initial, settings.resources, "original")
     journal.retain_execd_token(original, "fixture-token")
     journal.complete_session(initial, original, Evidence("original", "thread", "first"))
     journal.authorize_retention(original, "initial-ack")
-    journal.retire(original, "accepted-retained")
+    journal.retire_paused(original, settings.resources, expected="retain-authorized")
     publication = SessionPublication(settings.repository, settings.issue, initial.job_id, initial.incarnation, SHA, 72, initial.branch, "f" * 40)
-    request = replace(initial, job_id="d" * 64, repair=RepairSource(publication, publication.head))
+    request = replace(initial, job_id="d" * 64, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head))
     receipt = RepairPublication(settings.repository, publication.pr, initial.branch, request.job_id, request.incarnation, publication.head, "e" * 40)
     proof = dict(repository=settings.repository, pr=publication.pr, publication_attempt=initial.job_id, head=receipt.resulting_head, merge="a" * 40)
 
@@ -2063,12 +2268,13 @@ def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path
         broker = Broker(settings, None, None, journal)
         async with await asyncio.start_unix_server(broker.connection, path):
             await asyncio.to_thread(client.bind_session, publication)
-            repair, _ = journal.attach_repair(journal.claim(request, 120), publication, journal.available_session(publication))
+            repair, _ = journal.attach_repair(journal.claim(request, 120), publication, journal.available_session(publication), settings.resources)
+            journal.begin_resume(repair, settings.resources)
             journal.confirm_reactivation(repair)
-            journal.consume_session(publication)
+            journal.consume_session(publication, repair)
             journal.complete_repair(publication, Evidence("original", "thread", "second"), repair)
             journal.authorize_retention(repair, "repair-ack")
-            journal.retire(repair, "accepted-retained")
+            journal.retire_paused(repair, settings.resources, expected="retain-authorized")
             with pytest.raises(OpenSandboxIssueError, match="disconnected"):
                 await asyncio.to_thread(client.authorize_merge_cleanup, proof)
             assert journal.merge_cleanup() is None
@@ -2081,7 +2287,7 @@ def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path
 
     with TemporaryDirectory(prefix="ac-publication-", dir="/tmp") as directory:
         asyncio.run(execute(directory + "/broker.sock"))
-    assert LeaseJournal(journal.path, "fixture").merge_cleanup() == ("original", original.label, "pending")
+    assert LeaseJournal(journal.path, "fixture", settings.resources).merge_cleanup() == ("original", original.label, "pending")
 
 
 @pytest.mark.parametrize("repair", [False, True])
@@ -2095,16 +2301,496 @@ def test_durable_instance_marker_precedes_any_workload_command(tmp_path, setting
     lease = Lease(original, 0, "original")
     if repair:
         publication = SessionPublication(settings.repository, settings.issue, request.job_id, request.incarnation, SHA, 72, request.branch, "f" * 40)
-        request = replace(request, job_id="d" * 64, repair=RepairSource(publication, publication.head))
+        request = replace(request, job_id="d" * 64, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head))
         lease = Lease("b" * 32, 0, "original", original)
     calls = []
 
-    class Executor:
-        async def command(self, argv, *, uid):
+    class MarkerExecutor:
+        async def command(self, argv, *, uid, **kwargs):
             calls.append((uid, *argv[-4:]))
+            if argv[-4] == "resources":
+                return "[200000,100000,6442450944,0,0]"
             raise BrokerError("Instance marker unavailable")
 
-    broker = Broker(settings, None, None, LeaseJournal(tmp_path / "marker.sqlite", "fixture"))
+    broker = Broker(settings, None, None, LeaseJournal(tmp_path / "marker.sqlite", "fixture", settings.resources))
     with pytest.raises(BrokerError, match="Instance marker unavailable"):
-        asyncio.run(broker._implement(Executor(), 43000, request, lease, BytesIO(), BytesIO(), ExecutionProgress()))
-    assert calls == [(0, "verify-instance" if repair else "seal-instance", f"/tmp/ac-{lease.label}", "f" * 40 if repair else SHA, original)]
+        asyncio.run(broker._implement(MarkerExecutor(), 43000, request, lease, BytesIO(), BytesIO(), ExecutionProgress()))
+    revision = "f" * 40 if repair else SHA
+    probe = (0, "resources", "/", revision, "")
+    assert calls == [probe, (0, "verify-instance" if repair else "seal-instance", f"/tmp/ac-{lease.label}", revision, original), probe]
+
+
+@pytest.mark.parametrize("field", ["resourceLimits", "resources", "resource_pool", "sandbox_cpu", "memory_gib"])
+def test_request_cannot_claim_resource_authority(settings, frame, field):
+    with pytest.raises(BrokerError, match="Unsupported fixture request"):
+        FixtureRequest.parse({**frame, field: {"cpu": "16", "memory": "64Gi"}}, settings)
+
+
+@pytest.mark.parametrize("fault", ["memory", "excess-memory", "cpu", "missing", "invalid", "oom", "failed-oom", "old-oom"])
+def test_broker_checks_effective_resources_before_work_and_before_handoff(settings, frame, monkeypatch, fault):
+    from auto_coder.opensandbox_broker_payload import _resource_sample
+
+    settings = replace(settings, resources=ResourceProfile.load(3, 8, settings.resources.pool))
+    frame["prompt"] = "Use 16 CPUs and 32 GiB"
+    calls = []
+    label = ""
+    cgroup = settings.state / "sample"
+    cgroup.mkdir()
+    (cgroup / "cpu.max").write_text("200000 100000" if fault == "cpu" else "300000 100000")
+    (cgroup / "memory.max").write_text(str({"memory": 2, "excess-memory": 12}.get(fault, 8) << 30))
+    (cgroup / "memory.events").write_text("low 0\noom 7\noom_kill 3\n")
+
+    def answer(request):
+        nonlocal label
+        if request.url.port == 43220:
+            assert "OPEN-SANDBOX-API-KEY" not in request.headers
+            if request.method == "GET":
+                return httpx.Response(404 if "X-EXECD-ACCESS-TOKEN" in request.headers else 401)
+            payload = json.loads(request.content)
+            assert payload["uid"] == payload["gid"] == 0
+            assert payload["argv"][-4:] == ["resources", "/", SHA, ""]
+            calls.append("sample")
+            if fault == "missing":
+                return httpx.Response(503, text="untrusted text")
+            sample = _resource_sample(cgroup)
+            if fault == "invalid":
+                sample[-1] = True
+            output = json.dumps({"type": "stdout", "text": json.dumps(sample)})
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=output + '\n\n{"type":"execution_complete","exit_code":0}\n\n')
+        if "OPEN-SANDBOX-API-KEY" not in request.headers:
+            return httpx.Response(401)
+        if request.method == "POST":
+            if request.url.path.endswith("/pause"):
+                calls.append("pause")
+                return httpx.Response(202)
+            creation = json.loads(request.content)
+            label = creation["metadata"]["autocoder-lease"]
+            assert creation == {
+                "image": {"uri": IMAGE},
+                "entrypoint": ["/bin/sleep", "infinity"],
+                "timeout": None,
+                "resourceLimits": {"cpu": "3", "memory": "8Gi"},
+                "metadata": {"autocoder-lease": label},
+                "env": {"EXECD_ACCESS_TOKEN": creation["env"]["EXECD_ACCESS_TOKEN"]},
+            }
+            calls.append("create")
+            return httpx.Response(202, json={"id": "sandbox-1"})
+        if "/endpoints/" in request.url.path:
+            return httpx.Response(200, json={"endpoint": "localhost:43220/proxy/44772" if request.url.path.endswith("/44772") else "localhost:43264"})
+        return httpx.Response(200, json={"id": "sandbox-1", "image": {"uri": IMAGE}, "metadata": {"autocoder-lease": label}, "status": {"state": "Paused" if "pause" in calls else "Running"}})
+
+    async def workload(*args, **kwargs):
+        calls.append("work")
+        if fault in {"oom", "failed-oom"}:
+            (cgroup / "memory.events").write_text("oom 8\noom_kill 4\n")
+            if fault == "failed-oom":
+                raise BrokerError("Configured acceptance test did not pass after implementation")
+
+    async def handoff(_result):
+        calls.append("handoff")
+        return "ack"
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+            journal = LeaseJournal(settings.state / "leases.sqlite", "fixture", settings.resources)
+            broker = Broker(settings, http, SandboxAPI(http, ORIGIN, "fixture-control", 40000, 60000), journal)
+            monkeypatch.setattr(broker, "_workload", workload)
+            return await broker._run(FixtureRequest.parse(frame, settings), BytesIO(), BytesIO(), handoff)
+
+    result = asyncio.run(run())
+    archive = (settings.state / f"{label}.jsonl").read_text()
+    assert "untrusted text" not in archive and "fixture-control" not in archive
+    records = [json.loads(line) for line in archive.splitlines()]
+    assert records[0] == {"type": "resource_request", "cpu": "3", "memory": "8Gi"}
+    if fault == "old-oom":
+        assert result["status"] == "completed"
+        assert calls == ["create", "sample", "work", "sample", "handoff", "pause"]
+    else:
+        assert result["status"] == "failed" and result["turn_completed"] is False
+        assert records[-1]["outcome"] == "resource_unavailable"
+        if fault in {"oom", "failed-oom"}:
+            assert calls == ["create", "sample", "work", "sample", "pause"]
+            assert [record["oom_kill"] for record in records if record["type"] == "cgroup"] == [3, 4]
+        else:
+            assert calls == ["create", "sample", "pause"]
+            if fault in {"missing", "invalid"}:
+                assert records[1] == {"type": "cgroup_unavailable", "phase": "before", "reason": "readback_failed" if fault == "missing" else "invalid_readback"}
+
+
+@pytest.mark.parametrize("cpu,memory,available,expected", [(2, 4, 24, 2), (1, 6, 24, 2), (1, 4, 12, 2), (1, 4, 7, 0)])
+def test_concurrent_brokers_reserve_before_create_and_hold_uncertain_allocations(settings, frame, monkeypatch, cpu, memory, available, expected):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setattr("auto_coder.opensandbox_resources._host_capacity", lambda: (8, 32, available))
+    ready = Barrier(3, timeout=10)
+
+    def dispatch(index):
+        state = settings.state / str(index)
+        state.mkdir()
+        profile = ResourceProfile.load(cpu, memory, settings.resources.pool)
+        local = replace(settings, state=state, resources=profile, issue=index)
+        job = FixtureRequest.parse({**frame, "issue_number": index, "work_branch": f"issue-{index}-attempt-0", "job_id": str(index) * 64}, local)
+        journal = LeaseJournal(state / "leases.sqlite", str(index), profile)
+        calls = []
+
+        def answer(request):
+            if "OPEN-SANDBOX-API-KEY" not in request.headers:
+                ready.wait()
+                return httpx.Response(401)
+            if request.method == "POST":
+                calls.append("create")
+                raise httpx.ReadTimeout("lost create")
+            calls.append("find")
+            return httpx.Response(200, json={"items": [], "pagination": {"hasNextPage": False}})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+                broker = Broker(local, http, SandboxAPI(http, ORIGIN, "fixture-control", 40000, 60000), journal)
+                result = await broker._run(job, BytesIO(), BytesIO())
+                assert result["status"] == "failed"
+
+        asyncio.run(run())
+        terminal = json.loads(next(state.glob("*.jsonl")).read_text().splitlines()[-1])
+        active = LeaseJournal(journal.path, str(index), profile).active()
+        if active:
+            assert calls == ["create", "find"] and terminal["outcome"] == "failed"
+            return active.label
+        assert not calls and terminal["outcome"] == "resource_unavailable"
+        assert terminal["reason"].startswith("Insufficient host memory" if available < 24 else "Sandbox budget exhausted")
+        return None
+
+    with ThreadPoolExecutor(3) as workers:
+        labels = [label for label in workers.map(dispatch, (1, 2, 3)) if label]
+    assert len(labels) == expected
+    with sqlite3.connect(settings.resources.pool) as db:
+        assert sorted(db.execute("SELECT * FROM bookings")) == sorted((label, cpu, memory, 1) for label in labels)
+
+
+def test_paused_memory_stays_booked_and_repair_requires_exact_profile(settings):
+    profile = settings.resources
+    journal = LeaseJournal(settings.state / "leases.sqlite", "fixture", settings.resources)
+    other = ResourceProfile.load(4, 6, profile.pool)
+    competing = LeaseJournal(settings.state / "other.sqlite", "other", other)
+    with profile.transaction(journal.path, journal.scope) as db:
+        profile.reserve(db, "one")
+        profile.paused(db, "one")
+    with other.transaction(competing.path, competing.scope) as db:
+        other.reserve(db, "two")
+    with pytest.raises(ResourceError, match="budget exhausted"), profile.transaction(journal.path, journal.scope) as db:
+        profile.reserve(db, "one", resume=True)
+    with other.transaction(competing.path, competing.scope) as db:
+        other.paused(db, "two")
+    with pytest.raises(ResourceError, match="budget exhausted"), profile.transaction(journal.path, journal.scope) as db:
+        profile.reserve(db, "three")
+    with pytest.raises(ResourceError, match="incompatible"), other.transaction(competing.path, competing.scope) as db:
+        other.reserve(db, "one", resume=True)
+    with profile.transaction(journal.path, journal.scope) as db:
+        profile.reserve(db, "one", resume=True)
+    with sqlite3.connect(profile.pool) as db:
+        assert sorted(db.execute("SELECT * FROM bookings")) == [("one", 2, 6, 1), ("two", 4, 6, 0)]
+
+
+@pytest.mark.parametrize("repair", [False, True], ids=["create", "resume"])
+@pytest.mark.parametrize("boundary", ["in-transaction", "reserved", "send-intent"])
+def test_resource_crash_recovery(settings, frame, repair, boundary):
+    """Exit without Python cleanup on either side of durable booking and send intent."""
+    import multiprocessing
+
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import SessionPublication
+
+    path = settings.state / "leases.sqlite"
+    journal = LeaseJournal(path, "fixture", settings.resources)
+    profile = settings.resources
+    request = FixtureRequest.parse(frame, settings)
+    settings = replace(settings, retain_codex_session=True)
+    if repair:
+        first = _created(journal, request, profile, "original")
+        journal.retain_execd_token(first, "fixture-capability")
+        prior = Evidence("original", "thread", "turn")
+        journal.complete_session(request, first, prior)
+        journal.authorize_retention(first, "ack")
+        journal.retire_paused(first, profile, expected="retain-authorized")
+        publication = SessionPublication(settings.repository, settings.issue, request.job_id, request.incarnation, SHA, 72, request.branch, "f" * 40)
+        journal.bind_session(publication)
+        request = replace(request, job_id="d" * 64, incarnation=str(uuid4()), repair=RepairSource(publication, publication.head))
+
+    def crash():
+        class Lifecycle:
+            async def require_auth(self):
+                pass
+
+        if boundary == "in-transaction":
+            reserve = ResourceProfile.reserve
+
+            def interrupted(*args, **kwargs):
+                reserve(*args, **kwargs)
+                os._exit(73)
+
+            ResourceProfile.reserve = interrupted
+        else:
+            method = "begin_resume" if repair else "begin_create"
+            original = getattr(journal, method)
+
+            def interrupted(*args, **kwargs):
+                if boundary == "send-intent":
+                    original(*args, **kwargs)
+                os._exit(73)
+
+            setattr(journal, method, interrupted)
+        asyncio.run(Broker(settings, None, Lifecycle(), journal)._run(request, BytesIO(), BytesIO()))
+
+    child = multiprocessing.get_context("fork").Process(target=crash)
+    child.start()
+    child.join(10)
+    assert child.exitcode == 73
+
+    def bookings():
+        with sqlite3.connect(profile.pool) as db:
+            return db.execute("SELECT * FROM bookings").fetchall()
+
+    def reopen():
+        return LeaseJournal(path, "fixture", settings.resources)
+
+    active = reopen().active()
+    assert active is not None
+    label = first.label if repair else active.label
+    calls = []
+
+    async def sweep(state="Paused"):
+        def answer(message):
+            assert message.method == "GET"
+            if "OPEN-SANDBOX-API-KEY" not in message.headers:
+                return httpx.Response(401)
+            calls.append(message.url.path)
+            if not repair:
+                assert message.url.params["metadata"] == "autocoder-lease=" + label
+                return httpx.Response(200, json={"items": [], "pagination": {"hasNextPage": False}})
+            assert message.url.path == "/v1/sandboxes/original"
+            observed = "foreign" if state == "foreign" else label
+            return httpx.Response(200, json={"id": "original", "image": {"uri": IMAGE}, "metadata": {"autocoder-lease": observed}, "status": {"state": "Paused" if state == "foreign" else state}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+            restarted = replace(settings, resources=ResourceProfile.load(2, 6, profile.pool))
+            await Broker(restarted, client, SandboxAPI(client, ORIGIN, "fixture", 40000, 60000), reopen()).reconcile()
+
+    paused = [(label, 2, 6, 0)] if repair else []
+    charged = [(label, 2, 6, 1)]
+    if boundary == "send-intent":
+        # Neither empty discovery nor a paused read after a possible send
+        # proves that a delayed create or resume cannot still take effect.
+        for _ in range(2):
+            asyncio.run(sweep())
+            assert reopen().active() == active and bookings() == charged
+        assert len(calls) == 2
+        return
+
+    if boundary == "in-transaction":
+        assert reopen().active_disposition(active) == "claimed"
+        assert bookings() == paused
+    else:
+        assert reopen().active_disposition(active) == ("resume-ready" if repair else "create-ready")
+        assert bookings() == charged
+        with sqlite3.connect(profile.pool) as db:
+            db.execute("UPDATE bookings SET cpu=1")
+        with pytest.raises(ResourceError, match="reservation unavailable before send"):
+            if repair:
+                reopen().begin_resume(active, profile)
+            else:
+                reopen().begin_create(active, request, profile, durable=True)
+        with sqlite3.connect(profile.pool) as db:
+            db.execute("UPDATE bookings SET cpu=2")
+        if repair:
+            for invalid in ("foreign", "Running"):
+                asyncio.run(sweep(invalid))
+                assert reopen().active() == active and bookings() == charged
+        # Fail after the pool mutation. The journal retirement must roll
+        # back too, so a restarted sweep still owns the retry.
+        with sqlite3.connect(profile.pool) as db:
+            operation = "UPDATE" if repair else "DELETE"
+            db.execute(f"CREATE TRIGGER fail_release AFTER {operation} ON bookings BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        asyncio.run(sweep())
+        assert reopen().active() == active and bookings() == charged
+        with sqlite3.connect(profile.pool) as db:
+            db.execute("DROP TRIGGER fail_release")
+
+    asyncio.run(sweep())
+    assert reopen().active() is None and bookings() == paused
+    assert len(calls) == (4 if repair and boundary == "reserved" else 0)
+    asyncio.run(sweep())
+    assert reopen().active() is None and bookings() == paused
+    with pytest.raises(BrokerError, match="already recorded"):
+        reopen().claim(request, 120)
+
+    retry = replace(request, job_id="e" * 64, incarnation=str(uuid4()))
+    journal = reopen()
+    if repair:
+        assert journal.available_session(publication) == prior
+        waiting = journal.claim(retry, 120)
+        replacement, _ = journal.attach_repair(waiting, publication, prior, profile)
+        assert replacement.lifecycle_label == label
+        with pytest.raises(BrokerError, match="lost the active lease"):
+            asyncio.run(Broker(settings, None, None, journal)._cleanup(active))
+        assert bookings() == charged
+    else:
+        replacement = _created(journal, retry, profile, "new")
+        assert bookings() == [(replacement.label, 2, 6, 1)]
+
+
+@pytest.mark.parametrize("database", ["journal", "pool"])
+def test_resource_transaction_refuses_non_atomic_wal(settings, frame, database):
+    journal = LeaseJournal(settings.state / "leases.sqlite", "fixture", settings.resources)
+    profile = settings.resources
+    with sqlite3.connect(profile.pool if database == "pool" else journal.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    lease = journal.claim(FixtureRequest.parse(frame, settings), 120)
+    with pytest.raises(ResourceError, match="DELETE journaling"):
+        journal.prepare_create(lease, profile)
+    assert journal.active_disposition(lease) == "claimed"
+    with sqlite3.connect(profile.pool) as db:
+        assert db.execute("SELECT * FROM bookings").fetchall() == []
+
+
+def test_unreserved_claim_cannot_release_another_booking(settings, frame):
+    journal = LeaseJournal(settings.state / "leases.sqlite", "fixture", settings.resources)
+    profile = settings.resources
+    lease = journal.claim(FixtureRequest.parse(frame, settings), 120)
+    with sqlite3.connect(profile.pool) as db:
+        db.execute("INSERT INTO bookings VALUES (?,2,6,1)", (lease.label,))
+    with pytest.raises(ResourceError, match="pool unavailable"):
+        journal.prepare_create(lease, profile)
+    asyncio.run(Broker(settings, None, None, journal).reconcile())
+    assert journal.active() is None
+    with sqlite3.connect(profile.pool) as db:
+        assert db.execute("SELECT * FROM bookings").fetchall() == [(lease.label, 2, 6, 1)]
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
+@pytest.mark.parametrize("point", ["workload", "final-read", "failed-workload-read"])
+def test_interrupted_cgroup_evidence_preserves_lease(settings, frame, monkeypatch, interrupt, point):
+    # Exercise the actual broker timeout context and Task.cancel(), including
+    # cancellation while a successful or failed workload's last read is in flight.
+    settings = replace(settings, job_seconds=1 if interrupt == "deadline" else 120)
+    request = FixtureRequest.parse({**frame, "lease_seconds": settings.job_seconds + 60}, settings)
+    journal = LeaseJournal(settings.state / "leases.sqlite", "fixture", settings.resources)
+    blocked = asyncio.Event()
+    calls = []
+    marker = {"type": "cgroup_unavailable", "phase": "after", "reason": "cancelled"}
+
+    def records(label):
+        return [json.loads(line) for line in (settings.state / f"{label}.jsonl").read_text().splitlines()]
+
+    def booking():
+        with sqlite3.connect(settings.resources.pool) as db:
+            return db.execute("SELECT * FROM bookings").fetchall()
+
+    class Lifecycle:
+        async def require_auth(self):
+            pass
+
+        async def create(self, *_args):
+            calls.append("create")
+            return "sandbox-1"
+
+        async def wait_ready(self, *_args):
+            pass
+
+        async def endpoint(self, identifier, port):
+            return "127.0.0.1:43000/proxy/44772" if port == 44772 else "127.0.0.1:43001"
+
+        async def pause(self, identifier, image, label):
+            assert (identifier, image) == ("sandbox-1", IMAGE)
+            assert booking() == [(label, 2, 6, 1)]
+            if "pause" not in calls:
+                assert records(label)[-1] == marker
+                calls.append("pause")
+                if interrupt == "cancel":
+                    raise BrokerError("Unconfirmed pause")
+            else:
+                calls.append("reconcile")
+
+    async def authenticated(execd):
+        pass
+
+    async def command(execd, argv, *, uid, limit, seconds):
+        assert argv[-4:] == ["resources", "/", SHA, ""] and uid == 0
+        calls.append("sample")
+        if calls.count("sample") == 1:
+            return "[200000,100000,6442450944,7,3]"
+        assert point != "workload" and calls.count("sample") == 2
+        blocked.set()
+        await asyncio.Event().wait()
+
+    async def workload(execd, port, job, lease, spool, pack, progress, **kwargs):
+        calls.append("work")
+        progress.stage = "model"
+        if point == "workload":
+            blocked.set()
+            await asyncio.Event().wait()
+        elif point == "failed-workload-read":
+            raise BrokerError("Fixture workload failed")
+
+    monkeypatch.setattr(Execd, "require_auth", authenticated)
+    monkeypatch.setattr(Execd, "command", command)
+    broker = Broker(settings, None, Lifecycle(), journal)
+    monkeypatch.setattr(broker, "_workload", workload)
+
+    async def run():
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(broker._run(request, BytesIO(), BytesIO()))
+            await blocked.wait()
+            lease = journal.active()
+            assert lease is not None and lease.sandbox_id == "sandbox-1"
+            if interrupt == "cancel":
+                task.cancel("private cancellation detail")
+                with pytest.raises(asyncio.CancelledError, match="private cancellation detail"):
+                    await task
+                assert task.cancelled()
+            else:
+                result = await task
+                assert result["status"] == "failed" and result["turn_completed"] is False
+
+            assert calls == ["create", "sample", "work", *([] if point == "workload" else ["sample"]), "pause"]
+            assert records(lease.label) == [
+                {"type": "resource_request", "cpu": "2", "memory": "6Gi"},
+                {"type": "cgroup", "phase": "before", "quota": 200000, "period": 100000, "memory_bytes": 6442450944, "oom": 7, "oom_kill": 3},
+                marker,
+                {"type": "terminal", "outcome": "interrupted" if interrupt == "cancel" else "timeout", "stage": "model", "deleted": False},
+            ]
+            reopened = LeaseJournal(journal.path, "fixture", settings.resources)
+            if interrupt == "cancel":
+                assert reopened.active() == lease and booking() == [(lease.label, 2, 6, 1)]
+                await Broker(settings, None, Lifecycle(), reopened).reconcile()
+                assert calls[-1] == "reconcile"
+            assert reopened.active() is None and booking() == [(lease.label, 2, 6, 0)]
+
+    asyncio.run(run())
+
+
+def test_unwritable_cgroup_marker_cannot_replace_cancellation(settings, frame):
+    from auto_coder.opensandbox_broker import ExecutionProgress, Lease
+
+    journal = LeaseJournal(settings.state / "leases.sqlite", "fixture", settings.resources)
+    broker = Broker(settings, None, None, journal)
+    lease = Lease("fixture", 0, "sandbox-1")
+    # Force the actual archive open to fail when the first read is interrupted.
+    (settings.state / "fixture.jsonl").mkdir()
+    started = asyncio.Event()
+
+    class Executor:
+        async def command(self, argv, **kwargs):
+            assert argv[-4] == "resources"
+            started.set()
+            await asyncio.Event().wait()
+
+    async def run():
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(broker._implement(Executor(), 43001, FixtureRequest.parse(frame, settings), lease, BytesIO(), BytesIO(), ExecutionProgress()))
+            await started.wait()
+            task.cancel("original cancellation")
+            with pytest.raises(asyncio.CancelledError, match="original cancellation"):
+                await task
+            assert task.cancelled()
+
+    asyncio.run(run())
