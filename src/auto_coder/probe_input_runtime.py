@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-import select
+import selectors
 import shutil
 import stat
 import subprocess
@@ -254,16 +254,25 @@ class PreparedInputs:
         return self._process
 
 
+def _readable_pipes(channels: list[int], timeout: float) -> list[int]:
+    # A busy controller can own pipes above select()'s FD_SETSIZE. poll
+    # also reports hangup so the caller can drain data and verify EOF.
+    with selectors.PollSelector() as selector:
+        for fd in channels:
+            selector.register(fd, selectors.EVENT_READ)
+        return [key.fd for key, _ in selector.select(timeout)]
+
+
 def _ready(process: subprocess.Popen[bytes], receipt: InputReceipt) -> object:
     assert process.stdout is not None
-    if not select.select([process.stdout], [], [], 15)[0]:
+    if not _readable_pipes([process.stdout.fileno()], 15):
         raise NetworkUnavailable("private namespace launch timed out")
     line = os.read(process.stdout.fileno(), 4096)
     if not line.endswith(b"\n"):
         # No release has been sent. Only the trusted bootstrap can have
         # produced stderr. Keep a bounded, redacted setup diagnostic.
         detail = ""
-        if process.stderr is not None and select.select([process.stderr], [], [], 0)[0]:
+        if process.stderr is not None and _readable_pipes([process.stderr.fileno()], 0):
             detail = redact_string(os.read(process.stderr.fileno(), 1024).decode(errors="replace")).strip()
         raise NetworkUnavailable(f"private namespace launch unavailable: {detail}")
     report = json.loads(line)

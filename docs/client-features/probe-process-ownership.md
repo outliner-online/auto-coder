@@ -47,6 +47,11 @@ after direct exit and leaves descendant cleanup to the controller. A
 nonzero exit may be meaningful evidence. Missing acknowledgement leaves
 the start unknown and consumes the release opportunity.
 
+The controller polls readiness, setup errors, lifecycle and output pipes
+even when Linux assigns descriptors of 1024 or higher. The same readiness
+timeout, execution deadline and stream EOF checks apply. Pipe readiness
+alone supplies no evidence of membership, release or execution.
+
 On exit, cancellation, timeout, setup failure or abandoned preparation
 the controller issues `cgroup.kill`, reaps the launcher and observes
 `populated 0` in `cgroup.events`. The settlement budget is three seconds.
@@ -67,6 +72,23 @@ from the controller leaf, replacing the example with its delegated parent.
 export AUTO_CODER_TEST_PROBE_DELEGATION=/sys/fs/cgroup/example.service
 bash scripts/test.sh --ci-tests-only -q tests/test_probe_process_owner.py
 ```
+
+To check ordinary review through adjudication, run the following in the
+same leaf with room for three descriptors numbered 1024 or higher.
+
+```sh
+bash scripts/test.sh --ci-tests-only -q \
+  tests/test_pr_adversarial_validation_evidence.py::test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard \
+  tests/test_pr_adversarial_validation_evidence.py::test_ownership_refusal_precedes_failed_adjudication
+```
+
+The high-descriptor variants duplicate the real launcher's controller-side
+read ends before the handshake. Both the transport and malformed reply
+cases require completed execution before adjudication fails. A separate
+undelegated control requires refusal before release. On a failed start,
+the test assertion includes available pipe range flags and the controller
+refusal site, error category and numeric errno when known. These diagnostics
+stay in the test output and exclude exception text and program output.
 
 On GitHub-hosted Ubuntu 24.04, only source shards assigned these tests
 use `scripts/run_probe_profile.sh` to start a transient systemd service

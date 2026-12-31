@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import select
 import shutil
 import subprocess
 import sys
@@ -20,7 +19,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .invocation_process_supervisor import _OutputCapture
-from .probe_input_runtime import InputReceipt, InputsUnavailable, NetworkReceipt, PreparedInputs, ProbeInputs, _prepare, tree_digest
+from .probe_input_runtime import InputReceipt, InputsUnavailable, NetworkReceipt, PreparedInputs, ProbeInputs, _prepare, _readable_pipes, tree_digest
 from .verification_probes import MAX_PROBE_OUTPUT_BYTES, MAX_PROBE_TIMEOUT_SECONDS
 
 _CGROUP = Path("/sys/fs/cgroup")
@@ -295,7 +294,7 @@ class _Observation:
         channels = list(self.streams)
         if lifecycle:
             channels.append(self.group.status)
-        for fd in select.select(channels, [], [], timeout)[0]:
+        for fd in _readable_pipes(channels, timeout):
             data = os.read(fd, 65536)
             if fd == self.group.status:
                 self.status += data
