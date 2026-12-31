@@ -3777,12 +3777,15 @@ class AutomationEngine:
                         logger.info("Specification review for {}#{} is {}: {}", observation.repository, observation.pr_number, assessment.status, assessment.detail)
                         return assessment
                 service = SpecificationMergeService(SpecificationAdoptionService(candidates, work))
-                result = await service.advance(self, observation, published=published)
-                if published and result.status == "adopted":
-                    # Only acknowledge the exact occurrence authorized inside the sender.
-                    settled = await asyncio.to_thread(work.specification, observation.binding_id)
-                    if settled and settled.ticket:
-                        observation = self.current_specification_occurrence(repo_name, settled.ticket) or observation
+                if published is None:
+                    result = await service.advance(self, observation)
+                else:
+                    result = await service.advance(self, observation, published=published)
+                    if result.status == "adopted":
+                        # Only acknowledge the exact occurrence authorized inside the sender.
+                        settled = await asyncio.to_thread(work.specification, observation.binding_id)
+                        if settled and settled.ticket:
+                            observation = self.current_specification_occurrence(repo_name, settled.ticket) or observation
                 if result.status in {"adopted", "withdrawn", "rejected"}:
                     self.acknowledge_planning_pr_observation(observation)
                     if result.status == "adopted" and registered.state != "adopted":
