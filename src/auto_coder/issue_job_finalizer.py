@@ -585,9 +585,6 @@ class IssueJobFinalizer:
         if remote_sha and remote_sha != commit_sha:
             return self._head_conflict(claim)
         if remote_sha != commit_sha:
-            dispatch = self._store.get_effect_strict(job_id, record.execution_incarnation, "pr_dispatch")
-            if dispatch is not None and dispatch.state != "failed":
-                return self._head_conflict(claim)
             if record.explicit_destination or private_retry:
                 # A PR can outlive its deleted work ref. Recreating it would
                 # attach this job's changes to an unverified publication.
