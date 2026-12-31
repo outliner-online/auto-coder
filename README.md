@@ -12,6 +12,11 @@ A Python application that automates application development using an AI CLI back
 - **Report Generation**: Detailed reports of processing results
 - **PR Mergeability Handling**: Automated detection and remediation of non-mergeable PRs through base branch updates and intelligent conflict resolution
 
+On Linux, an enrolled operator can [inspect an Issue, submit assigned OpenSandbox work
+or retry PR creation through a local controller socket](docs/client-features/development-controller.md).
+The [systemd examples](examples/development-controller/) use Linux peer identity
+for operator requests and the controller App for publication.
+
 ### 🚀 Automated Workflow
 1. **Issue Processing**: Retrieve open issues and analyze with Gemini AI
 2. **PR Processing**: Retrieve open PRs and evaluate risk levels
