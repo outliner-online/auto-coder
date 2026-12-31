@@ -11,6 +11,7 @@ A Python application that automates application development using an AI CLI back
 - **Feature Proposals**: Automatic proposal of new features from repository analysis
 - **Report Generation**: Detailed reports of processing results
 - **PR Mergeability Handling**: Automated detection and remediation of non-mergeable PRs through base branch updates and intelligent conflict resolution
+- Check [OpenSandbox network capacity](docs/client-features/opensandbox-network-capacity.md) with `python -I -S -B src/auto_coder/opensandbox_capacity.py` on the configured development controller. Extended pools require the paired allocator module on the host. Unavailable readings return `unknown`.
 
 ### 🚀 Automated Workflow
 1. **Issue Processing**: Retrieve open issues and analyze with Gemini AI
