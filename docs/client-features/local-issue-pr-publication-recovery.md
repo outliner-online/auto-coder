@@ -78,3 +78,33 @@ the finalizer confirms the live PR coordinates before attaching the PR to the
 job or its implementation slot. A mismatch leaves the existing publication
 attempt pending. Recovery can resume when the original destination and
 ownership are again verifiable, without another create request.
+
+## Inspecting an unconfirmed create
+
+After worker exit, read the `pr_dispatch` effect for the job ID and execution
+incarnation with `LocalJobStore.get_effect_strict`. Inspection does not run
+finalization. When the create POST has a request outcome, the indeterminate
+effect's JSON evidence records its `attempt_id`, HTTP `status`, `classification`,
+`delivery` and `github_request_id`. A token mint, redirected GET or later
+lookup cannot supply those fields. Unavailable status or request ID is `null`.
+Retained IDs are at most 128 ASCII characters, start with a letter or digit
+and contain only letters, digits, colons and hyphens. Before recording the
+POST event or dispatch evidence, the controller filters credential and
+request field echoes. It also omits IDs that share eight consecutive
+characters with the request, source summary or Issue title, ignoring case
+and surrounding text. A short title can still overlap a hexadecimal group
+in a legitimate ID. The record excludes header maps, request content,
+provider messages and response bodies.
+
+For example, 422 and 502 can both be classified as `remote_error`. A response
+interrupted after headers retains the observed status. A 201 response without
+a usable PR number (a positive integer) records `response_processing_failure`
+and leaves publication pending. A 302 followed by a failed GET
+retains the POST's `redirect` evidence. A timeout before headers has no status
+and retains `indeterminate_after_possible_send`. None of these
+observations authorizes another create or implementation. An absent PR on
+lookup leaves the dispatch evidence intact. Successful reconciliation replaces
+it with the existing `reconciled:<number>` receipt.
+
+Regression coverage is in
+`tests/test_issue_job_finalizer.py::test_controller_create_evidence_survives_restart`.

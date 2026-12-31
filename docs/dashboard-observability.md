@@ -3490,6 +3490,14 @@ no renderer or event-schema fields. The production finalization boundary and
 its restart dispositions are exercised by
 `tests/test_issue_job_finalizer.py`; run
 `bash scripts/test.sh tests/test_issue_job_finalizer.py tests/test_dashboard_observability.py`.
+
+When the create response lacks a usable PR number, `issue.pr-publication` reports
+`FAILED` and `issue.local-publication-finalization` remains `DEFERRED`.
+The dispatch receipt retains the POST evidence independently of the trace.
+`bash scripts/test.sh tests/test_issue_job_finalizer.py::test_controller_create_evidence_survives_restart`
+checks the mounted detail view for missing, zero and nonnumeric PR numbers and inspects the
+reopened store across failed and successful attempts.
+
 # Codex retirement-accounting fence
 
 Initial-PR recovery stops observing after durable queue handoff or verified

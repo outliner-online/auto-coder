@@ -113,6 +113,68 @@ class GitHubRequestRefused(GitHubRequestError):
     """An admission decision made before the transport sent any bytes."""
 
 
+@dataclass
+class RequestCapture:
+    """Keep the first matching wire attempt and its own body classification."""
+
+    method: str
+    endpoint_template: str
+    repository: str | None
+    private_values: tuple[str, ...] = field(repr=False)
+    outcome: GitHubRequestOutcome | None = None
+
+    def observe(self, outcome: GitHubRequestOutcome) -> None:
+        context = outcome.context
+        if (context.method, context.endpoint_template, context.repository) != (self.method, self.endpoint_template, self.repository):
+            return
+        if self.outcome is None or self.outcome.context.attempt_id == context.attempt_id:
+            self.outcome = outcome
+
+    def safe_metadata(self, metadata: GitHubResponseMetadata, credentials: tuple[str, ...]) -> GitHubResponseMetadata:
+        # An untrusted response can echo even a syntactically valid token or
+        # part of the private request. Filter before logging or retaining it.
+        identifier = metadata.github_request_id
+        if identifier is None:
+            return metadata
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:-]{0,127}", identifier):
+            return replace(metadata, github_request_id=None)
+        key = identifier.casefold()
+        if any(value and (key in value.casefold() or value.casefold() in key) for value in credentials):
+            return replace(metadata, github_request_id=None)
+        # Compare contiguous spans of the bounded ID, independent of any
+        # surrounding text. Eight characters avoid incidental short words
+        # and individual four-digit hex groups in GitHub request IDs.
+        span = 8
+        for value in self.private_values:
+            private = value.casefold()
+            if key in private or (private and private in key and not re.fullmatch(r"[0-9a-f]{1,4}", private)):
+                return replace(metadata, github_request_id=None)
+            if any(key[i : i + span] in private for i in range(len(key) - span + 1)):
+                return replace(metadata, github_request_id=None)
+        return metadata
+
+
+_request_capture: ContextVar[RequestCapture | None] = ContextVar("github_request_capture", default=None)
+
+
+@contextmanager
+def capture_github_request(method: str, endpoint: str, *, private_values: tuple[str, ...]) -> Iterator[RequestCapture]:
+    """Observe one operation without replacing admission or governor hooks."""
+    _, template, repository, _ = _safe_endpoint(httpx.URL(endpoint))
+    capture = RequestCapture(method, template, repository, private_values)
+    token = _request_capture.set(capture)
+    try:
+        yield capture
+    except GitHubRequestRefused as exc:
+        # An admission refusal has no wire event. A redirect or credential
+        # checkout can also be refused inside this same operation.
+        capture.observe(exc.outcome)
+        raise
+    finally:
+        _request_capture.reset(token)
+        capture.private_values = ()
+
+
 class GitHubReadCancelled(RuntimeError):
     """An unsent read whose caller can now use local observation evidence."""
 
@@ -433,6 +495,9 @@ def _access_context(context: GitHubRequestContext, request: httpx.Request, graph
 def _access_event(context: GitHubRequestContext, event: str, outcome: GitHubRequestOutcome | None = None) -> None:
     """Emit only allowed metadata; no request/response bodies or error text."""
     try:
+        capture = _request_capture.get()
+        if capture is not None and outcome is not None and outcome.provenance is RequestProvenance.NETWORK:
+            capture.observe(outcome)
         payload: dict[str, object] = {
             "event": event,
             "operation_id": context.operation_id,
@@ -729,6 +794,9 @@ class DiagnosticTransport(httpx.BaseTransport):
             _access_event(context, "wire_failure", cancelled)
             raise
         metadata = response_metadata(response.headers)
+        capture = _request_capture.get()
+        if capture is not None:
+            metadata = capture.safe_metadata(metadata, credentials)
         outcome = GitHubRequestOutcome(context, response.status_code, classify_response(response.status_code, metadata), RequestProvenance.NETWORK, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, metadata, (time.monotonic() - started) * 1000)
         # Record every raw response here, before redirects, cache reconstruction
         # or body handling can drop an intermediate attempt or change its status.
@@ -847,7 +915,8 @@ def finalize_read_failure(
     """
     header_credentials = tuple(value for key, value in response.request.headers.items() if key.lower() in ("authorization", "cookie"))
     credentials = header_credentials + tuple(part for value in header_credentials for part in value.split() if len(part) >= 4)
-    metadata = response_metadata(response.headers)
+    # Keep the filtered wire identifier when an interrupted body is logged.
+    metadata = base.metadata if _request_capture.get() is not None else response_metadata(response.headers)
     outcome = GitHubRequestOutcome(
         base.context,
         response.status_code,

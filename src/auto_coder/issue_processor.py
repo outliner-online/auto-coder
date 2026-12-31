@@ -40,7 +40,7 @@ from .issue_destination import IssueDestination
 from .issue_destination import implementation_branch as bound_implementation_branch
 from .issue_destination import require_pr_destination, synchronous_target_refusal
 from .issue_dispatch import AdapterOutcome
-from .issue_job_finalizer import PrCreationDefinitelyUnsent, PrCreationEvidence, publication_attempt_marker
+from .issue_job_finalizer import PrCreationDefinitelyUnsent, PrCreationEvidence, is_attributable_pr_number, publication_attempt_marker
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from .label_manager import LabelManager, LabelManagerContext, LabelOperationError, filter_legacy_auto_coder_label, resolve_pr_labels_with_priority
 from .logger_config import get_gh_logger, get_logger
@@ -53,6 +53,7 @@ from .shutdown_context import new_work_allowed
 from .specification_repository import PairResolution, SpecificationRepositoryAdmission, format_specification_repository_binding
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
+from .util.github_request_outcome import GitHubApiOutcome, RequestCapture, capture_github_request
 from .utils import CommandExecutor
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
 from .worktree_utils import LocalPreparationNotStartedError
@@ -1515,6 +1516,26 @@ def _is_local_issue_publication(job: "LocalJobRecord") -> bool:
     return not job.cloud_predecessor and not job.cloud_hosted_check and provider in OrdinaryIssueAdapterComposition.LOCAL_JOB_PROVIDERS and provider != "codex-exec-cloud"
 
 
+def _create_failure_diagnostic(attempt: RequestCapture | None) -> str:
+    """Project only the create attempt's public facts into the indeterminate receipt."""
+    if attempt is None or attempt.outcome is None:
+        return ""
+    outcome = attempt.outcome
+    classification = outcome.classification.value
+    if outcome.classification is GitHubApiOutcome.SUCCESS:
+        # A status line alone cannot establish a usable creation response.
+        classification = "redirect" if outcome.status is not None and 300 <= outcome.status < 400 else "response_processing_failure"
+    return json.dumps(
+        {
+            "attempt_id": outcome.context.attempt_id,
+            "status": outcome.status,
+            "delivery": outcome.delivery.value,
+            "classification": classification,
+            "github_request_id": outcome.metadata.github_request_id,
+        }
+    )
+
+
 def _create_pr_for_issue(
     repo_name: str,
     issue_data: Dict[str, Any],
@@ -1550,6 +1571,7 @@ def _create_pr_for_issue(
     issue_number = issue_data.get("number", "unknown")
     issue_title = issue_data.get("title", "Unknown")
     create_request_entered = False
+    create_attempt = None
 
     def publication_authority():
         contract = revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots, publication=True)
@@ -1669,7 +1691,7 @@ def _create_pr_for_issue(
                 api = get_ghapi_client(github_client.token)
 
             # Create the PR
-            logger.info(f"Creating PR for issue #{issue_number} via GhApi: {pr_title}")
+            logger.info(f"Creating PR for issue #{issue_number} via GhApi")
             # This assignment is the authoritative boundary between a
             # definitely-unsent preparation failure and an ambiguous provider
             # result. Nothing before the following call can have created a PR.
@@ -1680,12 +1702,21 @@ def _create_pr_for_issue(
                 if (publication_job.repository, publication_job.target_number, publication_job.job_id, publication_job.work_branch, publication_job.implementation_target_branch) != (repo_name, issue_number, publication_attempt, work_branch, base_branch):
                     raise ValueError("Issue publication parameters contradict the retained job")
                 IssueJobWorkspaceProducer.require_live_target(publication_job)
-            create_request_entered = True
-            pr_response = api.pulls.create(owner, repo, title=pr_title, body=pr_body, head=work_branch, base=base_branch)
+            capture = capture_github_request("POST", f"/repos/{repo_name}/pulls", private_values=(pr_title, pr_body, work_branch, base_branch, f"{issue_title}\n{llm_response}")) if publication_job is not None else nullcontext()
+            with capture as create_attempt:
+                create_request_entered = True
+                pr_response = api.pulls.create(owner, repo, title=pr_title, body=pr_body, head=work_branch, base=base_branch)
 
             # If successful, we get a response dict
             pr_number = pr_response.get("number")
             require_pr_destination(github_client, repo_name, int(issue_number), pr_number, base_branch, head_ref=work_branch, head_repository=repo_name, observed=pr_response)
+            if publication_job is not None and not is_attributable_pr_number(pr_number):
+                # Preserve the existing accepted-without-number path. The finalizer
+                # leaves this pending without attempting immediate reconciliation.
+                reason = "provider acceptance omitted an attributable PR number"
+                _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": reason})
+                return PrCreationEvidence("accepted", reason, dispatch_diagnostic=_create_failure_diagnostic(create_attempt))
+            create_attempt = None
             pr_url = pr_response.get("html_url")
             response_author = pr_response.get("user")
             observed_author = None
@@ -1774,11 +1805,14 @@ def _create_pr_for_issue(
             message = f"Successfully created PR for issue #{issue_number}: {pr_title}"
             return PrCreationEvidence("accepted", message, int(pr_number) if isinstance(pr_number, int) else None) if return_publication_evidence else message
         except Exception as e:
-            logger.error(f"Failed to create PR via GhApi for issue #{issue_number}: {e}")
-            _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": str(e)})
-            message = f"Failed to create PR for issue #{issue_number}: {e}"
+            # The escaping exception can describe a different operation (for
+            # example, a credential mint). Never copy its text into job evidence.
+            reason = type(e).__name__ if publication_job is not None and create_request_entered else str(e)
+            logger.error(f"Failed to create PR via GhApi for issue #{issue_number}: {reason}")
+            _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": reason})
+            message = f"Failed to create PR for issue #{issue_number}: {reason}"
             disposition = "unknown" if create_request_entered else "definitely_unsent"
-            return PrCreationEvidence(disposition, message) if return_publication_evidence else message
+            return PrCreationEvidence(disposition, message, dispatch_diagnostic=_create_failure_diagnostic(create_attempt)) if return_publication_evidence else message
 
     except Exception as e:
         logger.error(f"Error creating PR for issue #{issue_number}: {e}")

@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Mapping, Optional, TypeGuard
 
 from .checkout_lock import checkout_lock
 from .git_branch import git_commit_with_retry
@@ -65,6 +65,11 @@ class PrCreationEvidence:
     disposition: str
     diagnostic: str = ""
     pr_number: Optional[int] = None
+    dispatch_diagnostic: str = ""
+
+
+def is_attributable_pr_number(number: object) -> TypeGuard[int]:
+    return isinstance(number, int) and not isinstance(number, bool) and number > 0
 
 
 def publication_attempt_marker(publication_attempt: str) -> str:
@@ -675,8 +680,8 @@ class IssueJobFinalizer:
                     if create_result.disposition == "definitely_unsent":
                         raise PrCreationDefinitelyUnsent(create_result.diagnostic)
                     if create_result.disposition == "accepted":
-                        if not isinstance(create_result.pr_number, int) or isinstance(create_result.pr_number, bool) or create_result.pr_number <= 0:
-                            self._store.record_effect(claim, "pr_dispatch", "indeterminate", "provider acceptance omitted an attributable PR number")
+                        if not is_attributable_pr_number(create_result.pr_number):
+                            self._store.record_effect(claim, "pr_dispatch", "indeterminate", create_result.dispatch_diagnostic or "provider acceptance omitted an attributable PR number")
                             return IssuePublicationResult(job_id, "pending", diagnostic="provider acceptance omitted an attributable PR number")
                         self._store.record_effect(claim, "pr_dispatch", "completed", f"accepted:{create_result.pr_number}")
                         self._store.record_effect(
@@ -686,7 +691,7 @@ class IssueJobFinalizer:
                             f"provider accepted create for PR #{create_result.pr_number}",
                         )
                     elif create_result.disposition == "unknown":
-                        self._store.record_effect(claim, "pr_dispatch", "indeterminate", create_result.diagnostic or "provider send outcome is unknown")
+                        self._store.record_effect(claim, "pr_dispatch", "indeterminate", create_result.dispatch_diagnostic or create_result.diagnostic or "provider send outcome is unknown")
                 else:
                     # Lightweight adapters that return normally have crossed
                     # their create boundary. Production adapters return the
