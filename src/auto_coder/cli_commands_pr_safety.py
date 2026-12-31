@@ -109,3 +109,64 @@ def recover_issue_publication(repo: str, job: str, pr: int, expected_head: str, 
         click.echo(json.dumps(asdict(result), sort_keys=True))
     except Exception as exc:
         raise click.ClickException(redact_string(f"Manual publication recovery unavailable: {exc}")) from exc
+
+
+@pr_safety_group.command(name="retry-issue-pr-creation")
+@click.option("--repo", required=True)
+@click.option("--job", help="Original retained Issue job ID.")
+@click.option("--issue", type=click.IntRange(min=1), help="Select the unique retained job with this Issue and pushed SHA.")
+@click.option("--expected-head", required=True, help="Full SHA of the original pushed result.")
+@click.option("--github-token", envvar="GITHUB_TOKEN", hidden=True)
+def retry_issue_pr_creation(repo: str, job: str | None, issue: int | None, expected_head: str, github_token: str | None) -> None:
+    """Reconcile or retry only an unresolved Issue PR create for this pushed job."""
+    from functools import partial
+
+    from .automation_config import AutomationConfig
+    from .deployment_channel import validate_repository_ownership
+    from .execution_trace import EventKind, Outcome, get_trace_collector
+    from .implementation_slots import ImplementationSlotRepository
+    from .issue_job_finalizer import IssueJobFinalizer
+    from .issue_processor import publish_issue_job_pr
+    from .local_job_handoff import LocalJobStore
+    from .security_utils import redact_string
+    from .util.gh_cache import create_controller_client
+
+    if (job is None) == (issue is None):
+        raise click.UsageError("Specify exactly one of --job or --issue")
+    try:
+        validate_repository_ownership(repo)
+        store = LocalJobStore()
+        if issue is not None:
+            matches = [entry.job for entry in store.issue_job_evidence(repo, issue) if any(effect.name == "push" and effect.state == "completed" and effect.evidence == expected_head for effect in entry.effects)]
+            if len(matches) != 1:
+                raise ValueError("Expected a unique retained Issue job for this pushed head")
+            job = matches[0].job_id
+        assert job is not None
+        record = store.get(job)
+        if record is None or record.repository != repo:
+            raise ValueError("Exact retained job is unavailable in this repository")
+        token = get_github_token_or_fail(github_token)
+        operator = GitHubClient(token=token)
+        github = create_controller_client(repo, provided_token=token)
+        publisher = partial(publish_issue_job_pr, github=github, config=AutomationConfig(repo_name=repo), store=store)
+        finalizer = IssueJobFinalizer(store, ImplementationSlotRepository(repo, 1), github.find_pr_by_head_branch_strict, publisher, github=github)
+        collector = get_trace_collector()
+        stage = "issue.local-publication-finalization"
+        label = "Operator Issue PR creation retry"
+        with collector.start_execution(repository=repo, item_type="issue", item_number=record.target_number, origin="explicit-single-target", stage_id=stage, label=label) as handle:
+            result = finalizer.retry_pr_creation(record, expected_head, operator)
+            outcome = Outcome.COMPLETED if result.disposition == "published" else Outcome.DEFERRED
+            collector.record_event(
+                EventKind.STAGE_RESULT,
+                stage_id=stage,
+                origin="explicit-single-target",
+                label=label,
+                outcome=outcome,
+                facts={"job_id": job, "disposition": result.disposition, "pr_number": result.pr_number, "diagnostic": redact_string(result.diagnostic), "pr_creation_retry": True},
+            )
+            handle.set_outcome(outcome)
+        if result.disposition != "published":
+            raise ValueError(result.diagnostic)
+        click.echo(json.dumps(asdict(result), sort_keys=True))
+    except Exception as exc:
+        raise click.ClickException(redact_string(f"PR creation retry unavailable: {exc}")) from exc

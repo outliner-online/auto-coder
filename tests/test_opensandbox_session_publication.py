@@ -1,5 +1,6 @@
 """Exact ordinary Issue publication and CI repair with a synthetic broker boundary."""
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -327,7 +328,7 @@ _EXPORT_DRIFT = (
 
 @pytest.mark.parametrize(
     "case,advanced",
-    [(case, False) for case in ("success", "stale_publication", "moved_head", "unknown_execution", "review", "conflict_removed", "conflict_changed", *_EXPORT_DRIFT)]
+    [(case, False) for case in ("success", "retry", "stale_publication", "moved_head", "unknown_execution", "review", "conflict_removed", "conflict_changed", *_EXPORT_DRIFT)]
     + [(case, True) for case in ("formatter", "review_formatter", "review_hook_rewrite", "stale_result", "foreign", "concurrent", "wrong_tree", "merge", "wrong_parent", "multiple", "unavailable", *_EXPORT_DRIFT)],
 )
 def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case, advanced):
@@ -353,8 +354,8 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             (workspace / "scripts/test.sh").write_text('test "$(cat counter.txt)" = 2 && test "$(cat "$1")" = original\n')
         return OPENSANDBOX_DURABLE_OUTPUT
 
-    branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-1"
-    source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial)
+    branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-2" if case == "retry" else "issue-41-attempt-1"
+    source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case == "retry", attempt="2" if case == "retry" else None)
     record = store.get(initial_job.job_id)
     assert record is not None
     journal = LeaseJournal(tmp_path / "broker.sqlite", "scope")
@@ -369,6 +370,8 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     creates = []
 
     def create(*_):
+        if case == "retry":
+            return PrCreationEvidence("unknown", "Lost create response")
         creates.append(17)
         published.update(metadata(git(remote, "rev-parse", branch), record.source_commit))
         published["head"]["ref"] = branch
@@ -386,7 +389,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     bindings = []
 
     def bind(_broker, binding):
-        assert creates == [17]
+        assert len(creates) == 1
         assert finalizer._binding_store("owner/repo").get_by_pr(17).binding.pr_number == 17
         assert git(remote, "rev-parse", branch) == binding.head
         bindings.append(binding)
@@ -394,6 +397,22 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
 
     monkeypatch.setattr(_Broker, "bind_session", bind)
     result = finalizer.finalize(record.job_id)
+    if case == "retry":
+        from tests.test_issue_pr_creation_retry import HOST, invoke_retry
+
+        assert result.disposition == "pending" and bindings == []
+        head = git(remote, "rev-parse", branch)
+        operator = SimpleNamespace(issue_publication_operator_strict=lambda repo: HOST if repo == record.repository else None)
+        outcome = invoke_retry(monkeypatch, store.get(record.job_id), head, published, creates, "success", operator_client=operator)
+        assert outcome.disposition == "published", outcome.diagnostic
+        assert record.upstream_attempt == "2"
+        assert json.loads(store.get_effect_strict(record.job_id, record.execution_incarnation, "pr_create_retry").evidence)[0]["operator"] == HOST
+        assert len(creates) == 1 and creates[0]["head"] == branch
+        assert git(remote, "rev-parse", branch) == head
+        assert store.get(record.job_id).execution_incarnation == record.execution_incarnation
+        assert store.get_effect(record.job_id, record.execution_incarnation, "opensandbox_session").evidence == f"17:{head}"
+        result = finalizer.finalize(record.job_id)
+        case = "success"
     if case == "stale_publication":
         assert result.disposition == "pending" and bindings == []
         assert store.get_effect(record.job_id, record.execution_incarnation, "pr").state == "pending"
@@ -707,7 +726,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     assert git(remote, "show", f"{branch}:counter.txt") == "2"
     assert wakes == [("owner/repo", 17, repaired.candidate_sha)]
     assert len(receipts) == 1 and receipts[0].resulting_head == repaired.candidate_sha
-    assert creates == [17]
+    assert len(creates) == 1
     if advanced:
         assert git(remote, "show", f"{branch}:{FORMAT_PATH}") == FORMATTED.strip()
         assert git(remote, "rev-parse", f"{branch}^^") == bindings[0].head

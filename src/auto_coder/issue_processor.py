@@ -1536,6 +1536,38 @@ def _create_failure_diagnostic(attempt: RequestCapture | None) -> str:
     )
 
 
+def publish_issue_job_pr(record: "LocalJobRecord", summary: str, github: GitHubClient, config: AutomationConfig, store: "LocalJobStore", *, retry_guard: Optional[Callable[[], bool]] = None) -> Union[str, PrCreationEvidence]:
+    """Publish through the controller using the job's original adoption and role."""
+    from .issue_job_finalizer import IssueJobFinalizer
+    from .managed_implementation_handoff import current_job_contract
+
+    repo_name = record.repository
+    contract = current_job_contract(github, record)
+    issue = github.get_issue_strict(repo_name, record.target_number) if retry_guard else github.get_issue(repo_name, record.target_number)
+    if retry_guard and (not isinstance(issue, Mapping) or issue.get("number") != record.target_number or "pull_request" in issue):
+        raise PrCreationDefinitelyUnsent("Cannot verify retained Issue")
+    if not isinstance(issue, dict):
+        issue = {"number": record.target_number, "title": getattr(issue, "title", "Unknown"), "body": getattr(issue, "body", "") or "", "labels": getattr(issue, "labels", []) or []}
+    return _create_pr_for_issue(
+        repo_name,
+        issue,
+        record.work_branch,
+        record.implementation_target_branch,
+        summary,
+        github,
+        config,
+        None,
+        return_publication_evidence=True,
+        publication_attempt=record.job_id,
+        publication_ledger=IssueJobFinalizer.publication_ledger(repo_name, store),
+        publication_job=record,
+        retry_guard=retry_guard,
+        managed_contract=contract,
+        implementation_attempt=record.upstream_attempt,
+        implementation_incarnation=record.upstream_incarnation,
+    )
+
+
 def _create_pr_for_issue(
     repo_name: str,
     issue_data: Dict[str, Any],
@@ -1552,6 +1584,7 @@ def _create_pr_for_issue(
     implementation_incarnation: str = "",
     publication_ledger: Optional[WorkflowPrBindingRepository] = None,
     publication_job: Optional["LocalJobRecord"] = None,
+    retry_guard: Optional[Callable[[], bool]] = None,
 ) -> Union[str, PrCreationEvidence]:
     """
     Create a pull request for the issue.
@@ -1592,26 +1625,27 @@ def _create_pr_for_issue(
         pr_title: Optional[str] = None
         pr_body: Optional[str] = None
 
-        try:
-            commit_log = get_commit_log(cwd=publication_job.workspace_path, base_branch=base_branch) if publication_job else get_commit_log(base_branch=base_branch)
-            pr_message_prompt = render_prompt(
-                "pr.pr_message",
-                issue_number=issue_number,
-                issue_title=issue_title,
-                issue_body=managed_contract.render(),
-                changes_summary=(llm_response or "")[:500],
-                commit_log=commit_log or "(No commit history)",
-            )
-            pr_message_response = run_llm_noedit_prompt(pr_message_prompt)
-            if pr_message_response and pr_message_response.strip():
-                pr_message_json = parse_llm_output_as_json(pr_message_response)
-                if isinstance(pr_message_json, dict):
-                    parsed_title = str(pr_message_json.get("title", "")).strip()
-                    parsed_body = str(pr_message_json.get("body", "")).strip()
-                    pr_title = parsed_title or None
-                    pr_body = parsed_body or None
-        except Exception as e:
-            logger.warning(f"Failed to generate PR message using message backend: {e}")
+        if retry_guard is None:
+            try:
+                commit_log = get_commit_log(cwd=publication_job.workspace_path, base_branch=base_branch) if publication_job else get_commit_log(base_branch=base_branch)
+                pr_message_prompt = render_prompt(
+                    "pr.pr_message",
+                    issue_number=issue_number,
+                    issue_title=issue_title,
+                    issue_body=managed_contract.render(),
+                    changes_summary=(llm_response or "")[:500],
+                    commit_log=commit_log or "(No commit history)",
+                )
+                pr_message_response = run_llm_noedit_prompt(pr_message_prompt)
+                if pr_message_response and pr_message_response.strip():
+                    pr_message_json = parse_llm_output_as_json(pr_message_response)
+                    if isinstance(pr_message_json, dict):
+                        parsed_title = str(pr_message_json.get("title", "")).strip()
+                        parsed_body = str(pr_message_json.get("body", "")).strip()
+                        pr_title = parsed_title or None
+                        pr_body = parsed_body or None
+            except Exception as e:
+                logger.warning(f"Failed to generate PR message using message backend: {e}")
 
         if not pr_title:
             pr_title = f"Fix issue #{issue_number}: {issue_title}"
@@ -1659,7 +1693,10 @@ def _create_pr_for_issue(
             # unavailable lookup.  The compatibility lookup intentionally
             # collapses read failures to ``None`` for observational callers,
             # which would incorrectly authorize a create at this boundary.
-            if isinstance(github_client, GitHubClient):
+            if retry_guard is not None:
+                # The retry guard checks both branch and commit at the send boundary.
+                existing_pr = None
+            elif isinstance(github_client, GitHubClient):
                 existing_pr = github_client.find_pr_by_head_branch_strict(repo_name, work_branch)
             else:
                 existing_pr = github_client.find_pr_by_head_branch(repo_name, work_branch)
@@ -1702,6 +1739,8 @@ def _create_pr_for_issue(
                 if (publication_job.repository, publication_job.target_number, publication_job.job_id, publication_job.work_branch, publication_job.implementation_target_branch) != (repo_name, issue_number, publication_attempt, work_branch, base_branch):
                     raise ValueError("Issue publication parameters contradict the retained job")
                 IssueJobWorkspaceProducer.require_live_target(publication_job)
+            if retry_guard is not None and not retry_guard():
+                return PrCreationEvidence("preexisting", "A prior publication appeared before retry")
             capture = capture_github_request("POST", f"/repos/{repo_name}/pulls", private_values=(pr_title, pr_body, work_branch, base_branch, f"{issue_title}\n{llm_response}")) if publication_job is not None else nullcontext()
             with capture as create_attempt:
                 create_request_entered = True
