@@ -219,7 +219,10 @@ the stage facts. Fetch, inspection, and push errors remain `FAILED`.
 `TestKeepLabelOnPRCreation` in `tests/test_issue_processor.py` exercises these
 production boundaries; see the Local Issue publication admission inventory in
 `docs/dashboard-observability.md` and
-`local-issue-pr-publication-recovery.md`.
+`local-issue-pr-publication-recovery.md`. The missing, zero and nonnumeric PR number cases in
+`tests/test_issue_job_finalizer.py::test_controller_create_evidence_survives_restart`
+check that the mounted view shows a failed create and deferred finalization
+when a successful HTTP status supplies no usable PR number.
 
 Dashboard observability is protected by deterministic tests in the ordinary PR
 shards and by a documented `scripts/test.sh` invocation. The maintained coverage

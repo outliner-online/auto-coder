@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 import auto_coder.issue_job_finalizer as finalizer_module
@@ -34,18 +37,26 @@ def admitted_job(repository, number, delegate=None):
     return adopt_issue(repository, number, pair=pair, delegate=delegate)
 
 
-def publish_job(record, issue, summary, github, config, store):
-    from contextlib import ExitStack
-    from unittest.mock import patch
-
-    from auto_coder.managed_implementation_handoff import current_job_contract
-
+@contextmanager
+def _publication_authority(record, github):
     native = admitted_job(record.repository, record.target_number).github
     with ExitStack() as scope:
-        original_api = github.api_for
-        scope.enter_context(patch.object(github, "api_for", side_effect=lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else original_api(repo, **kw)))
         for method in ("get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
             scope.enter_context(patch.object(github, method, side_effect=getattr(native, method)))
+        yield native
+
+
+def publish_job(record, issue, summary, github, config, store):
+    from auto_coder.managed_implementation_handoff import current_job_contract
+
+    original_api = github.api_for
+
+    def api_for(repo, **kw):
+        if kw.get("required_permissions") == {"contents": "read"}:
+            return native.api_for(repo, **kw)
+        return original_api(repo, **kw)
+
+    with _publication_authority(record, github) as native, patch.object(github, "api_for", side_effect=api_for):
         return _create_pr_for_issue(
             record.repository,
             issue,
@@ -675,6 +686,316 @@ def test_restart_after_create_before_publisher_returns_reconciles_marker(tmp_pat
     assert result.disposition == "published", result.diagnostic
     assert result.pr_number == 196
     assert creates == 1
+
+
+def _retained_publication(tmp_path, monkeypatch, repo):
+    """Seed the completed implementation and push without invoking Git or a provider."""
+    from auto_coder.specification_repository import specification_pair_identity
+
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    admitted = admitted_job(repo, 41)
+    attempt = "attempt-41"
+    SpecificationPairStore().bind(41, attempt, admitted.pair)
+    admitted.provider(attempt, provider="codex")
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        repo,
+        41,
+        attempt,
+        "codex",
+        "implement",
+        specification_repository="owner/spec",
+        specification_branch="planning",
+        specification_pair_identity=specification_pair_identity(admitted.pair),
+        implementation_target_branch="main",
+        adopted_specification_id=admitted.adoption.adoption_id,
+    )
+    assert store.offer_issue(offer, IssueAttemptIdentity(*repo.split("/"), 41, attempt), IssueDispatchGuard())
+    claimed = store.claim(offer.job_id)
+    assert claimed and store.mark_provider_entered(claimed)
+    owner = ImplementationOwner("issue", 41)
+    slots = ImplementationSlotRepository(repo, 2, tmp_path / "slots.json", tmp_path / "retired.json")
+    assert slots.reserve_new(owner)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    branch, source, head = "issue-41", "a" * 40, "b" * 40
+    assert store.bind_workspace(
+        claimed,
+        workspace_path=workspace,
+        source_commit=source,
+        source_ref="refs/remotes/origin/main",
+        work_branch=branch,
+        publication_remote="fixture",
+        owner_incarnation=slots.owner_incarnation(owner),
+        owner_generation=slots.implementation_generation(owner),
+    )
+    manifest = dict(workspace=str(workspace), source_commit=source, work_branch=branch, changed_files={}, workspace_files={}, output="ACTION_SUMMARY: resolved launch-plan-Z921")
+    artifact = store.persist_result_artifact(claimed, InvocationOutcome.COMPLETED, json.dumps(manifest))
+    assert artifact and store.record_result(claimed, InvocationOutcome.COMPLETED, artifact.artifact_id)
+    assert store.mark_downstream_pending(claimed)
+    for name in ("commit", "push"):
+        assert store.record_effect(claimed, name, "completed", head)
+
+    def git_read(_workspace, *args):
+        responses = {"branch": branch, "rev-parse": head, "remote": "fixture", "merge-base": "", "ls-remote": f"{head}\trefs/heads/{branch}"}
+        return subprocess.CompletedProcess(args, 0, stdout=responses[args[0]])
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Publication recovery repeated implementation, commit or push")
+
+    monkeypatch.setattr(IssueJobFinalizer, "_git", staticmethod(git_read))
+    monkeypatch.setattr(IssueJobWorkspaceProducer, "working_file_identities", staticmethod(lambda *_: {}))
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_: "")
+    monkeypatch.setattr(finalizer_module, "git_commit_with_retry", unexpected)
+    monkeypatch.setattr(finalizer_module, "git_push", unexpected)
+    monkeypatch.setattr(LocalJobStore, "mark_provider_entered", unexpected)
+    return store, slots, claimed
+
+
+_INVALID_PR_NUMBERS = {"zero-number": 0, "text-number": "unknown", "negative-number": -1, "boolean-number": True, "float-number": 1.5, "null-number": None}
+
+
+@pytest.mark.parametrize(
+    "case,status,request_id,classification",
+    [
+        ("validation", 422, "ABCD:1AB2:34CD:5678:FA123456", "remote_error"),
+        ("server", 502, "server:51", "remote_error"),
+        ("interrupted", 503, "interrupted:52", "remote_error"),
+        ("missing-id", 404, None, "remote_error"),
+        ("auth", 401, "auth:63", "authentication_failure"),
+        ("errors", 200, "errors:14", "remote_error"),
+        ("timeout", None, None, "transport_failure"),
+        ("accepted", 201, "accepted:27", None),
+        ("echo-authorization", 422, None, "remote_error"),
+        ("echo-token", 422, None, "remote_error"),
+        ("echo-title", 422, None, "remote_error"),
+        ("echo-summary", 422, None, "remote_error"),
+        ("prefix-token", 422, None, "remote_error"),
+        ("prefix-title", 422, None, "remote_error"),
+        ("prefix-head", 422, None, "remote_error"),
+        ("embedded-base", 422, None, "remote_error"),
+        ("prefix-summary", 422, None, "remote_error"),
+        ("hyphen-summary", 422, None, "remote_error"),
+        ("suffix-summary", 422, None, "remote_error"),
+        ("embedded-summary", 422, None, "remote_error"),
+        ("embedded-source", 422, None, "remote_error"),
+        ("embedded-issue", 422, None, "remote_error"),
+        ("short-overlap", 422, "ABCD:1AB2:34CD:5678:FA123456", "remote_error"),
+        ("word-overlap", 422, "fixture-id", "remote_error"),
+        ("numeric", 422, "POST-ID", "remote_error"),
+        ("stale", 422, "POST-ID", "remote_error"),
+        ("redirect", 302, "POST-ID", "redirect"),
+        ("mint", None, None, None),
+        ("refused", None, None, "refused"),
+        ("interrupted", 201, "POST-ID", "response_processing_failure"),
+        ("io-error", 503, "POST-ID", "remote_error"),
+        ("malformed", 201, "POST-ID", "response_processing_failure"),
+        ("missing-number", 201, "POST-ID", "response_processing_failure"),
+        *((case, 201, "POST-ID", "response_processing_failure") for case in _INVALID_PR_NUMBERS),
+        ("bad-url", 422, "POST-ID", "remote_error"),
+        ("bad-header", 502, "POST-ID", "remote_error"),
+        ("wrapped", 422, "POST-ID", "remote_error"),
+    ],
+)
+def test_controller_create_evidence_survives_restart(tmp_path, monkeypatch, case, status, request_id, classification):
+    from auto_coder.automation_engine import AutomationEngine
+    from auto_coder.execution_trace import get_trace_collector
+    from auto_coder.github_request_governor import GitHubRequestDeferred
+    from auto_coder.util.github_request_outcome import GitHubRequestContext, GitHubRequestError, configure_github_request_boundary
+    from tests.test_controller_issue_pr_auth import RenewableProvider
+
+    monkeypatch.chdir(tmp_path)
+    repo = "outliner-online/1234" if case == "numeric" else "owner/repo"
+    store, slots, claimed = _retained_publication(tmp_path, monkeypatch, repo)
+    job_id, execution = claimed.record.job_id, claimed.record.execution_incarnation
+    push = store.get_effect_strict(job_id, execution, "push")
+    assert push is not None and push.state == "completed"
+    if case == "stale":
+        assert store.record_effect(claimed, "pr_dispatch", "failed", json.dumps({"attempt_id": "old-attempt", "status": 502, "github_request_id": "old-id"}))
+        assert store.record_effect(claimed, "pr", "failed", "prior failure")
+    title = {"short-overlap": "ABCD", "word-overlap": "Fix issue #41: fixture"}.get(case, "private-acquisition-Z123")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_: json.dumps({"title": title, "body": "private-summary"}))
+    creates = []
+    visible = []
+    events = []
+    refused = []
+    monkeypatch.setattr("auto_coder.util.github_request_outcome.emit_github_api_event", events.append)
+
+    class InterruptedBody(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"private-partial-body"
+            if case == "io-error":
+                raise OSError("private-io")
+            raise httpx.RemoteProtocolError("private-interruption")
+
+    def respond(_transport, request):
+        if request.method == "GET":
+            data = visible if request.url.path.endswith("/pulls") else {"number": 41, "title": "Update roadmap-Q71B"}
+            return httpx.Response(200, headers={"X-GitHub-Request-Id": "unrelated-read"}, json=data)
+        creates.append(request)
+        if status is None:
+            raise httpx.ReadTimeout("private-interruption", request=request)
+        headers = {"X-Private": "private-header"}
+        auth = request.headers["Authorization"]
+        payload = json.loads(request.read())
+        (summary,) = (line for line in payload["body"].splitlines() if line == "private-summary")
+        reflected = {
+            "echo-authorization": auth,
+            "echo-token": auth.split()[1],
+            "echo-title": payload["title"],
+            "echo-summary": summary,
+            "prefix-token": "trace:" + auth.split()[1],
+            "prefix-title": "trace:" + payload["title"],
+            "prefix-head": "trace:" + payload["head"],
+            "embedded-base": "abc" + payload["base"] + "xyz",
+            "prefix-summary": "trace:" + summary,
+            "hyphen-summary": "trace-" + summary,
+            "suffix-summary": summary + "-trace",
+            "embedded-summary": "abc" + summary.upper() + "xyz",
+            "embedded-source": "abcLaunch-Plan-Z921xyz",
+            "embedded-issue": "abcRoadmap-Q71Bxyz",
+        }
+        identifier = reflected.get(case, request_id)
+        if identifier:
+            headers["X-GitHub-Request-Id"] = identifier
+        if case == "redirect":
+            return httpx.Response(status, headers={**headers, "Location": "/moved"})
+        if case == "malformed":
+            return httpx.Response(status, headers=headers, content=b"<html>private-response")
+        if case == "missing-number":
+            return httpx.Response(status, headers=headers, json={"message": "private-response"})
+        if case in _INVALID_PR_NUMBERS:
+            return httpx.Response(status, headers=headers, json={"number": _INVALID_PR_NUMBERS[case]})
+        if case == "bad-header":
+            return httpx.Response(status, headers={**headers, "X-Other": b"\xff"})
+        if case == "bad-url":
+            return httpx.Response(status, headers=headers, json={"message": "private-response", "documentation_url": "https://[bad"})
+        if case in ("interrupted", "io-error"):
+            return httpx.Response(status, headers=headers, stream=InterruptedBody())
+        if status == 201:
+            pr = _pr_snapshot(91, "issue-41", 41)
+            pr["body"] = payload["body"]
+            visible.append(pr)
+            return httpx.Response(status, headers=headers, json=pr)
+        return httpx.Response(status, headers=headers, json={"message": "private-response", "errors": [{"message": "private-error"}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+
+    class FixtureProvider(RenewableProvider):
+        def credential_for(self, repo_name, required_permissions):
+            if case == "mint" and required_permissions.get("pull_requests") == "write":
+                context = GitHubRequestContext("auth", "mint-attempt", "controller-auth", "https://api.github.com", "POST", "mutation", "/app/installations/{id}/access_tokens")
+                raise GitHubRequestDeferred(context, "request_in_flight", 123)
+            return super().credential_for(repo_name, required_permissions)
+
+    def finalize():
+        provider = FixtureProvider()
+        provider.tokens = ["private-initial", "private-token"]
+        github = GitHubClient(auth_provider=provider, repository=repo)
+        github.get_pr_closing_issues = lambda *_: [41]
+        if case == "wrapped":
+            api_for = github.api_for
+
+            def wrapped_api(repo, **kwargs):
+                api = api_for(repo, **kwargs)
+                if kwargs["required_permissions"].get("pull_requests") != "write":
+                    return api
+
+                def create(*args, **kw):
+                    try:
+                        return api.pulls.create(*args, **kw)
+                    except GitHubRequestError as exc:
+                        raise RuntimeError("private-wrapper") from exc
+
+                return SimpleNamespace(pulls=SimpleNamespace(create=create))
+
+            github.api_for = wrapped_api
+        engine = AutomationEngine(github, AutomationConfig(repo_name=repo))
+        engine.local_job_store = LocalJobStore(store.path)
+
+        governor = engine.github_request_governor
+        governor._wait_budget = 0.1
+
+        def admit(context):
+            try:
+                if case == "refused" and context.method == "POST":
+                    raise GitHubRequestDeferred(context, "rate_limit_cooldown", 123)
+                return governor.admit_blocking(context)
+            except GitHubRequestDeferred:
+                refused.append(context)
+                raise
+
+        configure_github_request_boundary(admit, governor.observe)
+        try:
+            with _publication_authority(engine.local_job_store.get(job_id), github) as native, patch("auto_coder.util.gh_cache.create_controller_client", return_value=native):
+                runtime = engine._get_issue_job_runtime(repo, slots)
+                return runtime.finalize(job_id=job_id, origin="startup-recovery")[0]
+        finally:
+            configure_github_request_boundary()
+            engine.github_request_governor.close()
+
+    collector = get_trace_collector()
+    collector.clear()
+    with collector.start_execution(repo, "issue", 41, origin="startup-recovery"):
+        result = finalize()
+    trace = collector.get_snapshot(repository=repo, item_type="issue", item_number=41)
+    assert [event.outcome for event in trace.events if event.stage_id == "issue.pr-publication"] == ["completed" if case == "accepted" else "failed"]
+    if case in ("missing-number", "zero-number", "text-number"):
+        from tests.test_dashboard_observability import _mounted_detail
+
+        with patch("auto_coder.dashboard.ui") as ui:
+            diagram = _mounted_detail(ui, "issue", 41)
+        assert "PR publication" in diagram and "outcome: failed" in diagram
+        assert "publication finalization" in diagram and "outcome: deferred" in diagram
+    expected_posts = 0 if case in ("mint", "refused") else 1
+    if expected_posts:
+        assert [(req.method, req.url.path) for req in creates] == [("POST", f"/repos/{repo}/pulls")], result.diagnostic
+        assert creates[0].headers["Authorization"] == "Bearer private-token"
+        payload = json.loads(creates[0].read())
+        assert payload["title"] == title and "private-summary" in payload["body"]
+    reopened = LocalJobStore(store.path)
+    dispatch = reopened.get_effect_strict(job_id, execution, "pr_dispatch")
+    pr = reopened.get_effect_strict(job_id, execution, "pr")
+    assert dispatch is not None and pr is not None
+    assert "private-" not in dispatch.evidence + pr.evidence + result.diagnostic
+    replay = finalize()
+    assert len(creates) == expected_posts
+    assert reopened.get(job_id).execution_incarnation == execution
+    assert reopened.get_effect_strict(job_id, execution, "push") == push
+    assert reopened.get_effect_strict(job_id, execution, "pr_dispatch") == dispatch
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 41))
+    if case == "accepted":
+        assert result.disposition == replay.disposition == "published"
+        assert result.pr_number == replay.pr_number == 91
+        assert (dispatch.state, dispatch.evidence) == ("completed", "accepted:91")
+        assert owner.implementation_prs == (91,)
+        return
+
+    assert result.disposition == replay.disposition == "pending"
+    assert dispatch.state == "indeterminate"
+    assert pr.state == ("pending" if case == "missing-number" or case in _INVALID_PR_NUMBERS else "indeterminate")
+    assert owner.implementation_prs == ()
+    if case == "mint":
+        assert "mint-attempt" not in dispatch.evidence
+        assert "request_in_flight" not in dispatch.evidence
+        assert "definitely_not_sent" not in dispatch.evidence
+        return
+    evidence = json.loads(dispatch.evidence)
+    if case == "refused":
+        assert evidence["attempt_id"] == refused[0].attempt_id
+        assert evidence["classification"] == classification
+        assert evidence["delivery"] == "definitely_not_sent"
+        assert evidence["status"] is evidence["github_request_id"] is None
+        return
+    if case == "redirect":
+        assert any(context.endpoint_template == "/moved" for context in refused)
+    (post,) = [event for event in events if event["method"] == "POST" and event["event"] in {"wire_failure", "wire_response"}]
+    assert evidence["attempt_id"] == post["attempt_id"] != "old-attempt"
+    assert evidence["status"] == status
+    assert evidence["classification"] == classification
+    assert evidence["delivery"] == ("indeterminate_after_possible_send" if status is None else "http_response_received")
+    assert evidence["github_request_id"] == request_id
+    assert post["github_request_id"] == request_id
 
 
 def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
