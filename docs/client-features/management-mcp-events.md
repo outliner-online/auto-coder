@@ -22,7 +22,7 @@ with no available target receives an empty array.
 ```json
 {
   "name": "pr.ci_ready",
-  "description": "The worker confirmed required CI for the observed pull request head. Inspect the current PR before taking action.",
+  "description": "Without kind, required product CI passed. Explicitly authorized target-wide subscriptions may also receive spec_pr.created or spec_pr.updated for the paired specification PR. These are not CI verdicts. Recheck the native head before review.",
   "delivery": ["webhook"],
   "inputSchema": {
     "type": "object",
@@ -35,20 +35,39 @@ with no available target receives an empty array.
   },
   "payloadSchema": {
     "type": "object",
-    "properties": {
-      "repository": {"type": "string", "minLength": 1},
-      "pr_number": {"type": "integer", "minimum": 1},
-      "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"}
-    },
-    "required": ["repository", "pr_number", "head_sha"],
-    "additionalProperties": false
+    "oneOf": [
+      {
+        "properties": {
+          "repository": {"type": "string", "minLength": 1},
+          "pr_number": {"type": "integer", "minimum": 1},
+          "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"}
+        },
+        "required": ["repository", "pr_number", "head_sha"],
+        "additionalProperties": false
+      },
+      {
+        "properties": {
+          "repository": {"type": "string", "minLength": 1},
+          "pr_number": {"type": "integer", "minimum": 1},
+          "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+          "kind": {"enum": ["spec_pr.created", "spec_pr.updated"]},
+          "specification_repository": {"type": "string", "minLength": 1},
+          "issues": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "uniqueItems": true}
+        },
+        "required": ["repository", "pr_number", "head_sha", "kind", "specification_repository", "issues"],
+        "additionalProperties": false
+      }
+    ]
   }
 }
 ```
 
 Choose a configured alias from `auto_coder_targets`. Management resolves
 the repository from that alias and checks the current inspection policy.
-Omitting `pr_number` subscribes to all pull requests on the target. The
+Omitting `pr_number` subscribes to all product pull requests on the target.
+Only a separately authorized existing activation can also receive
+[registered specification occurrences](specification-pr-events.md).
+A product PR number always restricts delivery to product CI. The
 payload schema describes the delivered event's `data` object. Readiness
 applies only to that head. Check live CI, reviews, permissions and the
 current head before acting. A subscription or delivery grants no authority

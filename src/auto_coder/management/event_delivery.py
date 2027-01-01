@@ -1,8 +1,9 @@
-"""Bounded delivery of worker-confirmed CI readiness. Never initiates a worker operation."""
+"""Bounded delivery of worker-confirmed PR events. Never initiates a worker operation."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -16,11 +17,11 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Protocol
 
-from auto_coder.ci_ready import ReadyEvent, ReadyPage, ReadyUnavailable
+from auto_coder.ci_ready import ReadyEvent, ReadyPage, ReadyUnavailable, SpecificationEvent
 
 from .event_callback import CallbackEndpointError, WebhookTransport
 from .event_subscription_store import Subscription, SubscriptionStore
-from .event_subscriptions import SubscriptionService
+from .event_subscriptions import EVENT_NAME, SubscriptionService
 from .mcp_runtime_tools import ManagementRuntime
 from .oauth_grants import Unavailable
 
@@ -50,13 +51,33 @@ def _binding(sub: Subscription) -> tuple[str, str]:
     return sub.subscription_id, sub.activation_id
 
 
+def _matches(sub: Subscription, event: ReadyEvent) -> bool:
+    if event.repository != sub.repository:
+        return False
+    if not isinstance(event, SpecificationEvent):
+        return sub.pr_number in (None, event.pr_number)
+    # A product PR filter cannot authorize the same number in another repo.
+    # A CI subscription alone never grants access to a specification pair.
+    if sub.pr_number is not None:
+        return False
+    try:
+        grants = json.loads(os.environ.get("AUTO_CODER_SPEC_PR_EVENTS", "[]"))
+    except (ValueError, RecursionError):
+        return False
+    expected = [sub.subscription_id, sub.activation_id, sub.target_id, sub.repository, event.specification_repository]
+    return isinstance(grants, list) and [row for row in grants if isinstance(row, list) and row[:1] == [sub.subscription_id]] == [expected]
+
+
 def envelope(event: ReadyEvent) -> dict[str, object]:
+    data: dict[str, object] = {"repository": event.repository, "pr_number": event.pr_number, "head_sha": event.head_sha}
+    if isinstance(event, SpecificationEvent):
+        data.update(kind=event.kind, specification_repository=event.specification_repository, issues=list(event.issues))
     return {
         "eventId": event.event_id,
-        "name": "pr.ci_ready",
+        "name": EVENT_NAME,
         "timestamp": event.occurred_at,
         "cursor": None,
-        "data": {"repository": event.repository, "pr_number": event.pr_number, "head_sha": event.head_sha},
+        "data": data,
     }
 
 
@@ -78,6 +99,9 @@ class DeliveryQueue:
                 attempts INTEGER NOT NULL, due REAL NOT NULL, deadline REAL NOT NULL, lease TEXT,
                 PRIMARY KEY(subscription,activation,seq), UNIQUE(subscription,activation,event));
             """)
+
+            if "specification" not in {row["name"] for row in db.execute("PRAGMA table_info(ci_event_pending)")}:
+                db.execute("ALTER TABLE ci_event_pending ADD COLUMN specification TEXT")
 
             # Subscription removal and terminal HTTP 410 clear all local
             # delivery facts in the same transaction as the signing key.
@@ -130,9 +154,10 @@ class DeliveryQueue:
             for seq, event in enumerate(page.events, after + 1):
                 if event.sequence != seq or event.repository != sub.repository:
                     raise ReadyUnavailable()
-                if sub.pr_number is not None and sub.pr_number != event.pr_number:
+                if not _matches(sub, event):
                     continue
-                db.execute("INSERT INTO ci_event_pending VALUES(?,?,?,?,?,?,?,?,0,?,?,NULL)", (*_binding(sub), seq, event.event_id, event.occurred_at, event.repository, event.pr_number, event.head_sha, now, now + _TTL))
+                spec = json.dumps([event.kind, event.specification_repository, event.issues]) if isinstance(event, SpecificationEvent) else None
+                db.execute("INSERT INTO ci_event_pending VALUES(?,?,?,?,?,?,?,?,0,?,?,NULL,?)", (*_binding(sub), seq, event.event_id, event.occurred_at, event.repository, event.pr_number, event.head_sha, now, now + _TTL, spec))
             db.execute("INSERT OR REPLACE INTO ci_event_progress VALUES(?,?,?,?)", (*_binding(sub), sub.watermark, page.events[-1].sequence))
 
     def claim(self, sub: Subscription) -> Claim | None:
@@ -145,6 +170,9 @@ class DeliveryQueue:
             if row is None:
                 return None
             event = ReadyEvent(row["seq"], row["event"], row["occurred"], row["repo"], row["pr"], row["sha"])
+            if row["specification"] is not None:
+                kind, repository, issues = json.loads(row["specification"])
+                event = SpecificationEvent(event.sequence, event.event_id, event.occurred_at, event.repository, event.pr_number, event.head_sha, kind, repository, tuple(issues))
             nonce = secrets.token_hex(16)
             db.execute("UPDATE ci_event_pending SET lease=?, due=?,attempts=attempts+1 WHERE subscription=? AND activation=? AND seq=?", (nonce, now + _LEASE, *_binding(sub), event.sequence))
             return Claim(sub.activation_id, event, nonce, row["attempts"] + 1)
@@ -182,7 +210,7 @@ class EventDelivery:
         source = sub.watermark.split(":")[0]
 
         def eligible() -> bool:
-            return not self.stopped.is_set() and sub.activation_id == claim.activation and event.repository == sub.repository and sub.pr_number in (None, event.pr_number) and view.current(source, event) is True
+            return not self.stopped.is_set() and sub.activation_id == claim.activation and _matches(sub, event) and view.current(source, event) is True
 
         if not eligible():
             return "postpone"
@@ -194,7 +222,7 @@ class EventDelivery:
             if not eligible():
                 return False
             current = self.service.authorize(sub.subscription_id, sub.revision)
-            return current is not None and current == token and self.queue.held(sub, claim) and not self.stopped.is_set()
+            return current is not None and current == token and _matches(sub, event) and self.queue.held(sub, claim) and not self.stopped.is_set()
 
         try:
             status = self.transport.deliver(token.callback_url, token.secret, sub.subscription_id, envelope(event), previous_secret=token.previous_secret, previous_until=token.previous_until, before_send=before_send)
@@ -235,7 +263,8 @@ class EventDelivery:
         if outcome == "retry" and claim.attempt > len(_BACKOFF):
             outcome = "exhausted"
         self.queue.settle(sub, claim, outcome)
-        _LOG.info("CI event delivery %s event=%s attempt=%d", outcome, claim.event.event_id, claim.attempt)
+        kind = claim.event.kind if isinstance(claim.event, SpecificationEvent) else EVENT_NAME
+        _LOG.info("PR event delivery %s kind=%s event=%s attempt=%d", outcome, kind, claim.event.event_id, claim.attempt)
 
     async def _run_target(self, target: str) -> None:
         # Neither the MCP request executor nor another target's pool is used
@@ -250,7 +279,7 @@ class EventDelivery:
                     if work.done():
                         del pending[key]
                         if work.exception() is not None:
-                            _LOG.warning("CI event delivery unavailable")
+                            _LOG.warning("PR event delivery unavailable")
                 slots = 4 - len(pending)
                 if slots:
                     try:
@@ -260,7 +289,7 @@ class EventDelivery:
                             if sub.activation_id not in pending:
                                 pending[sub.activation_id] = loop.run_in_executor(pool, self.step, sub)
                     except Exception:
-                        _LOG.warning("CI event subscriptions unavailable")
+                        _LOG.warning("PR event subscriptions unavailable")
                 await asyncio.sleep(2)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -304,6 +333,6 @@ def configured_delivery(runtime: ManagementRuntime) -> EventDelivery | None:
         service = SubscriptionService(runtime, transport, watermark, available)
         queue = DeliveryQueue(service.store, service.clock)
     except Unavailable:
-        _LOG.warning("CI event storage unavailable")
+        _LOG.warning("PR event storage unavailable")
         return None
     return EventDelivery(queue, service, transport, relays.__getitem__, targets=tuple(relays))

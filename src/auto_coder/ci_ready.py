@@ -1,4 +1,4 @@
-"""Delivery-only view of positive, exact-head worker CI decisions."""
+"""Delivery-only view of exact-head CI decisions and registered specification PRs."""
 
 from __future__ import annotations
 
@@ -36,6 +36,28 @@ class ReadyEvent:
     repository: str
     pr_number: int
     head_sha: str
+
+
+@dataclass(frozen=True)
+class SpecificationEvent(ReadyEvent):
+    """The stream belongs to the product. The PR number belongs to the paired repository."""
+
+    kind: str
+    specification_repository: str
+    issues: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("spec_pr.created", "spec_pr.updated"):
+            raise ValueError("Invalid specification occurrence")
+        repo = self.specification_repository
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", repo) or repo.split("/")[1] in (".", "..") or repo.casefold() == self.repository.casefold():
+            raise ValueError("Invalid specification repository")
+        if not self.issues or any(type(n) is not int or not 0 < n <= _MAX for n in self.issues) or len(set(self.issues)) != len(self.issues):
+            raise ValueError("Invalid specification members")
+        # Leave space for the maximum repository, signed identifiers and
+        # URL-encoded timestamp in the 1024-byte private current query.
+        if len(".".join(map(str, self.issues))) > 560:
+            raise ValueError("Specification members exceed the private confirmation query budget")
 
 
 @dataclass(frozen=True)
@@ -121,15 +143,35 @@ _SCHEMA = (
 )
 
 
-def _schema_seed(db: sqlite3.Connection) -> str | None:
+_SPEC_SCHEMA = (
+    """CREATE TABLE ci_ready_spec_events (
+        repository TEXT NOT NULL, sequence INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+        occurred_at TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL,
+        kind TEXT NOT NULL, specification_repository TEXT NOT NULL, issues TEXT NOT NULL,
+        binding TEXT NOT NULL, PRIMARY KEY(repository,sequence))""",
+    """CREATE TABLE ci_ready_spec_states (
+        binding TEXT PRIMARY KEY, token TEXT NOT NULL, head TEXT, sequence INTEGER,
+        verified_ns INTEGER, receipt_count INTEGER, position INTEGER, creating INTEGER NOT NULL, mutation_parent TEXT)""",
+)
+
+_STREAM = """SELECT repository,sequence,event_id,occurred_at,pr_number,head_sha,NULL AS kind,NULL AS specification_repository,NULL AS issues FROM ci_ready_events
+             UNION ALL SELECT repository,sequence,event_id,occurred_at,pr_number,head_sha,kind,specification_repository,issues FROM ci_ready_spec_events"""
+
+
+def _schema_seed(db: sqlite3.Connection, *, upgrade: bool = False) -> str | None:
     """Recognize only the complete worker-owned DDL, including the native index."""
     objects = {row[0] for row in db.execute("SELECT sql FROM sqlite_master WHERE lower(name) GLOB 'ci_ready_*'")}
     if not objects:
         return None
-    if objects != set(_SCHEMA):
+    if upgrade and objects == set(_SCHEMA):
+        # Preserve the original seed, source IDs, sequence and active cursors.
+        for statement in _SPEC_SCHEMA:
+            db.execute(statement)
+        objects.update(_SPEC_SCHEMA)
+    if objects != set(_SCHEMA + _SPEC_SCHEMA):
         raise ReadyUnavailable()
     row = db.execute("SELECT seed,total_events FROM ci_ready_source WHERE version=1").fetchone()
-    if not row or not re.fullmatch("[0-9a-f]{32}", row[0]) or row[1] != db.execute("SELECT COUNT(*) FROM ci_ready_events").fetchone()[0]:
+    if not row or not re.fullmatch("[0-9a-f]{32}", row[0]) or row[1] != db.execute("SELECT (SELECT COUNT(*) FROM ci_ready_events) + (SELECT COUNT(*) FROM ci_ready_spec_events)").fetchone()[0]:
         raise ReadyUnavailable()
     return row[0]
 
@@ -179,10 +221,16 @@ def _source(db: sqlite3.Connection, repository: str, seed: str | None) -> ReadyP
     row = db.execute("SELECT watermark FROM ci_ready_streams WHERE repository=?", (repository,)).fetchone()
     watermark = row[0] if row else 0
     # A missing interior row, a missing tail or an orphan stream is a gap.
-    totals = db.execute("SELECT COUNT(*), COALESCE(MIN(sequence),1), COALESCE(MAX(sequence),0) FROM ci_ready_events WHERE repository=?", (repository,)).fetchone()
-    if type(watermark) is not int or not 0 <= watermark <= _MAX or tuple(totals) != (watermark, 1, watermark):
+    totals = db.execute(f"SELECT COUNT(*), COUNT(DISTINCT sequence), COALESCE(MIN(sequence),1), COALESCE(MAX(sequence),0) FROM ({_STREAM}) WHERE repository=?", (repository,)).fetchone()
+    if type(watermark) is not int or not 0 <= watermark <= _MAX or tuple(totals) != (watermark, watermark, 1, watermark):
         raise ReadyUnavailable()
     return ReadyPage(source_id, watermark, ())
+
+
+def _advance_stream(db: sqlite3.Connection, repository: str, sequence: int) -> None:
+    """Advance the shared cursor in the transaction that inserted the occurrence."""
+    db.execute("INSERT OR REPLACE INTO ci_ready_streams VALUES(?,?)", (repository, sequence))
+    db.execute("UPDATE ci_ready_source SET total_events=total_events+1 WHERE version=1")
 
 
 def _event(row: sqlite3.Row) -> ReadyEvent:
@@ -193,6 +241,8 @@ def _event(row: sqlite3.Row) -> ReadyEvent:
         raise ReadyUnavailable()
     if not event.occurred_at.endswith("Z") or datetime.fromisoformat(event.occurred_at).tzinfo is None:
         raise ReadyUnavailable()
+    if "kind" in row.keys() and row["kind"] is not None:
+        return SpecificationEvent(event.sequence, event.event_id, event.occurred_at, event.repository, event.pr_number, event.head_sha, row["kind"], row["specification_repository"], tuple(json.loads(row["issues"])))
     return event
 
 
@@ -240,11 +290,12 @@ def _unchanged(db: sqlite3.Connection, state: sqlite3.Row) -> bool:
 class CIReadyReader:
     """Read bounded committed worker events without triggering evaluation."""
 
-    def __init__(self, repository: str, path: Path | None = None, *, identity: tuple[int, int] | None = None, seed: str | None = None) -> None:
+    def __init__(self, repository: str, path: Path | None = None, *, identity: tuple[int, int] | None = None, seed: str | None = None, opened_ns: int = 0) -> None:
         self.repository = repository
         self.path = path or invalidation_path()
         self._identity = identity
         self._seed = seed
+        self._opened_ns = opened_ns
 
     def watermark(self) -> ReadyPage:
         with _database(self.path, identity=self._identity, seed=self._seed) as db:
@@ -257,7 +308,7 @@ class CIReadyReader:
             stream = _source(db, self.repository, self._seed)
             if stream.source_id != source_id or after > stream.watermark:
                 raise ReadyUnavailable()
-            events = tuple(_event(row) for row in db.execute("SELECT * FROM ci_ready_events WHERE repository=? AND sequence>? ORDER BY sequence LIMIT ?", (self.repository, after, limit)))
+            events = tuple(_event(row) for row in db.execute(f"SELECT * FROM ({_STREAM}) WHERE repository=? AND sequence>? ORDER BY sequence LIMIT ?", (self.repository, after, limit)))
             if tuple(event.sequence for event in events) != tuple(range(after + 1, min(after + limit, stream.watermark) + 1)):
                 raise ReadyUnavailable()
             return ReadyPage(source_id, stream.watermark, events)
@@ -266,6 +317,10 @@ class CIReadyReader:
         with _database(self.path, identity=self._identity, seed=self._seed) as db:
             if _source(db, self.repository, self._seed).source_id != source_id or event.repository != self.repository or type(event.sequence) is not int or type(event.pr_number) is not int:
                 raise ReadyUnavailable()
+            if isinstance(event, SpecificationEvent):
+                from .specification_events import current_specification
+
+                return current_specification(db, event, self._opened_ns)
             known = db.execute("SELECT * FROM ci_ready_events WHERE repository=? AND sequence=?", (self.repository, event.sequence)).fetchone()
             if known is None or _event(known) != event:
                 raise ReadyUnavailable()

@@ -14,9 +14,20 @@ from .event_callback import CallbackEndpointError
 from .event_subscriptions import EVENT_NAME, TARGET_PATTERN, SubscriptionService
 from .oauth_grants import AuthenticatedGrant, InvalidRequest, Unavailable
 
+_PR_FIELDS = {
+    "repository": {"type": "string", "minLength": 1},
+    "pr_number": {"type": "integer", "minimum": 1},
+    "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+}
+_SPEC_FIELDS = {
+    **_PR_FIELDS,
+    "kind": {"enum": ["spec_pr.created", "spec_pr.updated"]},
+    "specification_repository": {"type": "string", "minLength": 1},
+    "issues": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "uniqueItems": True},
+}
 _EVENT = {
     "name": EVENT_NAME,
-    "description": "The worker confirmed required CI for the observed pull request head. Inspect the current PR before taking action.",
+    "description": "Without kind, required product CI passed. Explicitly authorized target-wide subscriptions may also receive spec_pr.created or spec_pr.updated for the paired specification PR. These are not CI verdicts. Recheck the native head before review.",
     "delivery": ["webhook"],
     "inputSchema": {
         "type": "object",
@@ -26,13 +37,7 @@ _EVENT = {
     },
     "payloadSchema": {
         "type": "object",
-        "properties": {
-            "repository": {"type": "string", "minLength": 1},
-            "pr_number": {"type": "integer", "minimum": 1},
-            "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
-        },
-        "required": ["repository", "pr_number", "head_sha"],
-        "additionalProperties": False,
+        "oneOf": [{"properties": fields, "required": list(fields), "additionalProperties": False} for fields in (_PR_FIELDS, _SPEC_FIELDS)],
     },
 }
 _METHODS = ("events/list", "events/subscribe", "events/unsubscribe")

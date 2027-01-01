@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from .ci_ready import _SCHEMA, CIReadyReader, Completion, ReadyBatch, ReadyEvent, ReadyTarget, ReadyUnavailable, ReadyVerdict, _completion, _database, _deadline, _event, _pr_revision, _revision, _schema_seed, _source, _unchanged, ci_ready_enabled, invalidation_path
+from .ci_ready import _SCHEMA, _SPEC_SCHEMA, CIReadyReader, Completion, ReadyBatch, ReadyEvent, ReadyTarget, ReadyUnavailable, ReadyVerdict, _advance_stream, _completion, _database, _deadline, _event, _pr_revision, _revision, _schema_seed, _source, _unchanged, ci_ready_enabled, invalidation_path
 from .logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -41,13 +42,14 @@ class CIReadyStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._opened_ns = time.time_ns()
         info = path.stat()
         self._identity = info.st_dev, info.st_ino
         self._seed: str | None = None
 
     def reader(self, repository: str) -> CIReadyReader:
         """Bind private reads to the native file opened by this worker."""
-        return CIReadyReader(repository, self.path, identity=self._identity, seed=self._seed)
+        return CIReadyReader(repository, self.path, identity=self._identity, seed=self._seed, opened_ns=self._opened_ns)
 
     @classmethod
     def confirmed_merge(cls, repository: str, number: int) -> None:
@@ -85,12 +87,12 @@ class CIReadyStore:
                     columns = db.execute("SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk", (table,))
                     if tuple(row[0] for row in columns) != key:
                         raise ReadyUnavailable()
-                seed = _schema_seed(db)
+                seed = _schema_seed(db, upgrade=True)
                 if seed is None:
                     # Only first installation scans the native journal. Keep the
                     # normal busy timeout and abort before commit on overrun.
                     expired = _deadline(db, 1.5)
-                    for statement in _SCHEMA:
+                    for statement in _SCHEMA + _SPEC_SCHEMA:
                         db.execute(statement)
                     seed = uuid4().hex
                     db.execute("INSERT INTO ci_ready_source VALUES(1, ?, 0)", (seed,))
@@ -222,8 +224,7 @@ class CIReadyStore:
                 sequence = stream.watermark + 1
                 event_id = "evt_" + uuid4().hex
                 db.execute("INSERT INTO ci_ready_events VALUES(?,?,?,?,?,?)", (target.repository, sequence, event_id, verdict.verified_at, target.pr_number, target.head_sha))
-                db.execute("INSERT OR REPLACE INTO ci_ready_streams VALUES(?,?)", (target.repository, sequence))
-                db.execute("UPDATE ci_ready_source SET total_events=total_events+1 WHERE version=1")
+                _advance_stream(db, target.repository, sequence)
                 known = db.execute("SELECT * FROM ci_ready_events WHERE repository=? AND pr_number=? AND head_sha=?", key).fetchone()
             event = _event(known)
             db.execute(

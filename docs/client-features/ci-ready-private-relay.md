@@ -18,7 +18,9 @@ repository, channel, instance, address and machine credential.
   returned sequence together with the pending records. For example, when a
   page from 7 returns events 8 and 9 with watermark 12, resume from 9.
 * `current(source_id, event)` checks the original sequence, event ID, UTC
-  occurrence time, repository, PR number and full head SHA. A negative result
+  occurrence time, repository, PR number and full head SHA. For
+  [specification events](specification-pr-events.md) it also checks the
+  kind, paired repository and exact list of work Issues. A negative result
   gives no send authority. It leaves independent PRs available. A new
   invalidation can arrive after a positive response. The recipient must
   recheck the revision before acting.

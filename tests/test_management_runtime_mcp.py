@@ -994,8 +994,11 @@ def test_event_discovery_and_lifecycle_preserve_existing_tools_and_owner(runtime
         assert definition["inputSchema"]["required"] == ["target_id"]
         assert set(definition["inputSchema"]["properties"]) == {"target_id", "pr_number"}
         assert definition["inputSchema"]["properties"]["pr_number"] == {"type": "integer", "minimum": 1}
-        assert definition["payloadSchema"]["additionalProperties"] is False
-        assert set(definition["payloadSchema"]["required"]) == set(definition["payloadSchema"]["properties"]) == {"repository", "pr_number", "head_sha"}
+        ci, spec = definition["payloadSchema"]["oneOf"]
+        assert ci["additionalProperties"] is spec["additionalProperties"] is False
+        assert set(ci["required"]) == set(ci["properties"]) == {"repository", "pr_number", "head_sha"}
+        assert set(spec["required"]) == set(spec["properties"]) == {*ci["required"], "kind", "specification_repository", "issues"}
+        assert spec["properties"]["kind"]["enum"] == ["spec_pr.created", "spec_pr.updated"]
         assert not event_receiver.requests
         first = _mcp(client, token, "events/subscribe", "new", dict(params, ttlMs=90_000))
         assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
