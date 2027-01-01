@@ -6730,7 +6730,8 @@ a native turn. The existing outcomes and trace fields are unchanged.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_continuous.py tests/test_opensandbox_session_publication.py`.
 The production worker test mounts both details, forces overlapping turns
-through the Unix listener and checks reverse-order publication. These
+through the Unix listener and checks each assignment's verified model start,
+terminal result and reverse-order publication. These
 offline tests use controlled host and GitHub boundaries. See the
 [development integration procedure](client-features/opensandbox-continuous.md).
 
