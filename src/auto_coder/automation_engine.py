@@ -2817,33 +2817,9 @@ class AutomationEngine:
         if existing is not None and existing.store is store and existing.slots is slots:
             return existing
 
-        from .issue_processor import _create_pr_for_issue
+        from .issue_processor import publish_issue_job_pr
 
-        def create_pr(record: Any, summary: str) -> object:
-            from .issue_job_finalizer import IssueJobFinalizer
-            from .managed_implementation_handoff import current_job_contract
-
-            contract = current_job_contract(self.github, record)
-            issue = self.github.get_issue(repo_name, record.target_number)
-            if not isinstance(issue, dict):
-                issue = {"number": record.target_number, "title": getattr(issue, "title", "Unknown"), "body": getattr(issue, "body", "") or "", "labels": getattr(issue, "labels", []) or []}
-            return _create_pr_for_issue(
-                repo_name,
-                issue,
-                record.work_branch,
-                record.implementation_target_branch,
-                summary,
-                self.github,
-                self.config,
-                None,
-                return_publication_evidence=True,
-                publication_attempt=record.job_id,
-                publication_ledger=IssueJobFinalizer.publication_ledger(repo_name, store),
-                publication_job=record,
-                managed_contract=contract,
-                implementation_attempt=record.upstream_attempt,
-                implementation_incarnation=record.upstream_incarnation,
-            )
+        create_pr = partial(publish_issue_job_pr, github=self.github, config=self.config, store=store)
 
         def observe(result: IssuePublicationResult, origin: str, owner_restored: bool) -> None:
             outcome = Outcome.COMPLETED if result.disposition in {"published", "no_change"} else Outcome.FAILED if result.disposition in {"cannot_fix", "failed", "interrupted"} else Outcome.DEFERRED
