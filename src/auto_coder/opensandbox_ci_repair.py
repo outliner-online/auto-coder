@@ -36,7 +36,7 @@ def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: Sessi
         offer = LocalJobOffer(prior.kind, prior.repository, prior.target_number, prior.upstream_attempt, prior.backend_name, prior.invocation_input, adopted_specification_id=prior.adopted_specification_id)
         if not prior.provider_entered or prior.adopted_specification_id != job.adopted_specification_id or prior.state is not LocalJobState.SETTLED or (prior.job_id, prior.input_identity) != (offer.job_id, offer.input_identity):
             raise OpenSandboxIssueError("Unsettled or conflicting previous repair")
-        if prior.kind is LocalJobKind.PR_CI_FAILURE:
+        if prior.kind in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT}:
             claim = store.get_pr_repair_claim(prior.job_id)
             result = authenticated_successful_disposition(store, prior)
             if (
@@ -44,16 +44,20 @@ def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: Sessi
                 or (claim.repository, claim.pr_number, claim.head_repository, claim.head_ref, claim.head_sha) != (publication.repository, publication.pr, publication.repository, publication.ref, prior.source_commit)
                 or claim.upstream_incarnation != prior.upstream_incarnation
                 or claim.workspace_source_ref != prior.source_ref
-                or not claim.failed_check_identities
                 or not result
                 or not result[1].startswith("published:")
             ):
-                raise OpenSandboxIssueError("Unverified previous CI repair")
+                raise OpenSandboxIssueError("Unverified previous PR repair")
             captured = json.loads(prior.invocation_input)
-            if json.loads(captured["invocation_input"])["failed_check_identities"] != list(claim.failed_check_identities) or captured["head_sha"] != claim.head_sha:
-                raise OpenSandboxIssueError("Prior CI evidence changed")
-            if current and set(current.failed_check_identities).intersection(claim.failed_check_identities):
-                raise OpenSandboxIssueError("Previously consumed CI evidence")
+            if captured["head_sha"] != claim.head_sha:
+                raise OpenSandboxIssueError("Prior repair head changed")
+            if prior.kind is LocalJobKind.PR_CI_FAILURE:
+                if not claim.failed_check_identities or json.loads(captured["invocation_input"])["failed_check_identities"] != list(claim.failed_check_identities):
+                    raise OpenSandboxIssueError("Prior CI evidence changed")
+                if current and set(current.failed_check_identities).intersection(claim.failed_check_identities):
+                    raise OpenSandboxIssueError("Previously consumed CI evidence")
+            elif captured["base_identity"] != claim.base_identity:
+                raise OpenSandboxIssueError("Prior conflict base changed")
             candidate = result[1].split(":", 1)[1]
         else:
             candidate = _review_publication(store, prior, publication)

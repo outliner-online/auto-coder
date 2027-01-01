@@ -50,7 +50,11 @@ new-head wake.
 
 The offline production replay in `tests/test_opensandbox_conflict_repair.py`
 starts at `process_pull_request` and uses disposable Git repositories, an
-advanced base ref, synthetic GitHub readback, and a simulated broker turn.
+advanced base ref and synthetic GitHub readback. The continuous replay in
+tests/test_opensandbox_continuous.py also directs two retained assignments
+through the real broker socket. It checks stale base rejection, exact
+native continuation for a dirty merge, controller-only clean publication
+and cleanup of each original sandbox after restart.
 
 Cloud conflict repair serializes its journal and provider send under a shared
 repository lock. A concurrent sender causes an immediate deferral rather than

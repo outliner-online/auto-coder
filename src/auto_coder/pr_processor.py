@@ -2973,11 +2973,11 @@ def _offer_selected_local_pr_repair(
 ) -> Optional[PRRepairResult]:
     """Stop a selected local route at its durable first-effect boundary."""
     from .local_pr_repair_job import LocalPRRepairAdmissionDiagnostic, LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
-    from .opensandbox_issue import OPENSANDBOX_PROVIDER, continuous_repository, opensandbox_session_pr
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
     from .pr_repair_dispatch import LocalPRRepairHandoff
 
     conflict = kind is RepairKind.MERGE_CONFLICT
-    native_session = not (conflict and continuous_repository(repo_name)) and opensandbox_session_pr(repo_name, int(pr_data["number"]))
+    native_session = opensandbox_session_pr(repo_name, int(pr_data["number"]))
     if conflict and not native_session:
         deferred = _conflict_ownership_deferral(repo_name, int(pr_data["number"]), store)
         if deferred is not None:
@@ -5813,10 +5813,10 @@ def _start_mergeability_remediation(
                 log_action(error_msg, False)
                 return actions
 
-            from .opensandbox_issue import continuous_repository, opensandbox_session_pr
+            from .opensandbox_issue import opensandbox_session_pr
 
-            # The retained fixture editor uses the ordinary durable local job.
-            native_session = not continuous_repository(repo_name) and opensandbox_session_pr(repo_name, pr_number)
+            # The retained OpenSandbox owner uses the ordinary durable local job.
+            native_session = opensandbox_session_pr(repo_name, pr_number)
             cloud_repair = None if native_session else _admit_ordinary_cloud_conflict_handoff(repo_name, pr_number, {**pr_details, "number": pr_number}, client)
             if cloud_repair is not None:
                 actions.repair_result = cloud_repair
@@ -16801,9 +16801,9 @@ def _handle_definitive_merge_rejection(
         _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.SKIPPED, {"effect": "merge-conflict", "reason": "dependency-bot PR"})
         return False
 
-    from .opensandbox_issue import continuous_repository, opensandbox_session_pr
+    from .opensandbox_issue import opensandbox_session_pr
 
-    native_session = not continuous_repository(repo_name) and opensandbox_session_pr(repo_name, pr_number)
+    native_session = opensandbox_session_pr(repo_name, pr_number)
     cloud_repair = None if native_session else _dispatch_cloud_conflict_repair(repo_name, pr_info, client)
     if cloud_repair is not None and cloud_repair.disposition is RepairDisposition.ACCEPTED_OR_UNCERTAIN:
         for action in cloud_repair.actions:

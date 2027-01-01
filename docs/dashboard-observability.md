@@ -6807,7 +6807,10 @@ the exact merged head for cleanup.
 `tests/test_opensandbox_conflict_repair.py` replays admission, the original
 session handoff and publication against a live local base ref. It also
 exercises base drift after export and controller-only clean completion.
-Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_conflict_repair.py`.
+The continuous replay in tests/test_opensandbox_continuous.py exercises
+the same stages with two persisted assignments, the broker socket and
+cleanup after restart. The event schema and dashboard projection are shared.
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_conflict_repair.py tests/test_opensandbox_continuous.py::test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up`.
 
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py tests/test_opensandbox_session_publication.py tests/test_opensandbox_broker.py tests/test_specification_product_merge.py::test_retained_delivery_requires_exact_current_native_merge_after_restart

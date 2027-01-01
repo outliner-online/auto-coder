@@ -270,8 +270,8 @@ in-progress remote work (e.g. a cloud handoff) has finished.
 
 #### Sections
 
-For an OpenSandbox merge-conflict repair, `pr.repair-delegation` shows the
-admitted repair job and backend. The worker's `llm.local-execution`
+For fixture and continuous OpenSandbox merge-conflict repairs,
+`pr.repair-delegation` shows the admitted repair job and backend. The worker's `llm.local-execution`
 continuation reports the broker handoff. The PR repair publisher separately
 confirms the updated head. A controller-verified clean merge records the new
 head for retained sandbox cleanup without an LLM execution.

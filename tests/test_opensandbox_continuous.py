@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -255,6 +256,227 @@ def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_an
         assert restarted.available_session(pub) == Evidence("box-" + label, f"thread-{pub.issue}", f"turn-{pub.issue}")
         with pytest.raises(BrokerError):
             restarted.claim(requests[pub.issue], 120)
+
+
+@pytest.mark.usefixtures("repair_controller_identity")
+def test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up(settings, monkeypatch, tmp_path):
+    from auto_coder import development_pr_admission as fence
+    from auto_coder import pr_processor
+    from auto_coder.invocation_admission import InvocationAdmissionGate
+    from auto_coder.local_job_runner import LocalJobRunner
+    from auto_coder.managed_work_settlement import _reconcile_retained_sandbox
+    from auto_coder.opensandbox_broker_payload import _prepare
+    from auto_coder.opensandbox_ci_repair import repair_history
+    from auto_coder.pr_automation_guard import PRCommitHistory
+    from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
+    from auto_coder.pr_repair_dispatch import RepairDisposition
+    from auto_coder.pr_repair_finalizer import PRRepairPublicationDisposition
+    from auto_coder.specification_product_merge import product_merge_policy
+    from auto_coder.specification_work_state import FinalTarget
+
+    route = LocalRoute(tmp_path, monkeypatch)
+    github = route.github
+    config = route.engine.config
+    config.AUTO_MERGE = False
+    config.pr_review_thread_gate = False
+    monkeypatch.setattr(fence, "REPOSITORY", REPO)
+    github.get_authenticated_controller_identity.return_value = None
+    github.get_authenticated_user_login.return_value = "controller"
+    monkeypatch.setattr(github, "get_pr_labels", lambda *_: [], raising=False)
+    github.get_branch_tip_sha_strict.side_effect = lambda repo, branch: git(route.remote, "rev-parse", "refs/heads/" + branch) if repo == REPO else pytest.fail("cross-repository ref read")
+    ids = {number: route.admit(number) for number in (1, 2)}
+    journal = reopen(settings)
+    resumes = []
+    turns = []
+    wakes = []
+
+    class ConflictLifecycle(Lifecycle):
+        async def resume(self, identifier, image, label):
+            assert await self.lease_state(identifier, image, label) == "Paused"
+            resumes.append(identifier)
+            self.states[label] = "Running"
+
+    lifecycle = ConflictLifecycle()
+    service = Broker(settings, None, lifecycle, journal)
+
+    async def authenticated(_execd):
+        pass
+
+    async def implement(_execd, _port, request, lease, spool, pack, progress, **kwargs):
+        assert kwargs["executor_host"] == await kwargs["authorize_executor"]()
+        job = route.jobs.get(request.job_id)
+        assert request.admission == Admission.from_job(job, request.repair)
+        if request.repair:
+            assert request.issue == 1
+            original, sibling = owners[1], owners[2]
+            assert request.repair.publication == original and request.repair.publication != sibling
+            claim = route.jobs.get_pr_repair_claim(job.job_id)
+            assert request.repair.head == request.revision == claim.head_sha
+            assert claim.base_identity == git(route.remote, "rev-parse", "refs/heads/" + claim.base_ref)
+            sandbox = tmp_path / "retained-editor"
+            sandbox.mkdir()
+            (sandbox / "source.pack").write_bytes(pack.read())
+            _prepare(sandbox, request.revision, frozenset(), merge_tree=request.merge_tree)
+            checkout = sandbox / "checkout"
+            assert git(checkout, "rev-parse", "HEAD") == original.head
+            assert "<<<<<<< HEAD\nimplementation 1\n=======\nlatest conflicting base\n>>>>>>>" in (checkout / "value.txt").read_text()
+            prior = journal.consume_session(original, lease)
+            assert prior == Evidence(lease.sandbox_id, "thread-1", "turn-1")
+            turns.append(prior)
+            progress.native = Evidence(prior.sandbox, prior.thread, "conflict-turn")
+            content = b"merged continuous conflict\n"
+        else:
+            assert pack.read(4) == b"PACK"
+            await progress.on_started(f"fixture-model-{request.issue}")
+            progress.native = Evidence(lease.sandbox_id, f"thread-{request.issue}", f"turn-{request.issue}")
+            content = f"implementation {request.issue}\n".encode()
+        progress.output = "ACTION_SUMMARY: Updated value.txt"
+        record = edit("value.txt", content)
+        data = record.pop("data")
+        header = json.dumps(record).encode()
+        spool.write(struct.pack("!I", len(header)) + header + data + bytes(4))
+        spool.seek(0)
+
+    monkeypatch.setattr(broker.Execd, "require_auth", authenticated)
+    monkeypatch.setattr(service, "_implement", implement)
+    owners = {}
+
+    def refresh(repository, number):
+        snapshot = route.read(repository, number)
+        snapshot["base"]["repo"]["id"] = 1
+        head = snapshot["head"]
+        head["sha"] = git(route.remote, "rev-parse", "refs/heads/" + head["ref"])
+        snapshot.update(title="Retained conflict", labels=[], draft=False, changed_files=1, mergeable=False, mergeStateStatus="DIRTY", user={"login": "controller", "id": 42, "type": "User"})
+        return snapshot
+
+    def process(number):
+        current = refresh(REPO, number)
+        with fence.development_pr_scope(fence.DevelopmentPRAdmission(number, current["head"]["sha"])):
+            return pr_processor.process_pull_request(github, config, REPO, current, local_repair_context=pr_processor.LocalPRRepairContext(route.jobs, f"conflict-execution-{number}"))
+
+    def admit_conflict(number):
+        result = process(number)
+        assert result.repair_result is not None, (result.actions_taken, result.error)
+        assert result.repair_result.disposition is RepairDisposition.DEFERRED
+        assert result.repair_result.local_handoff is not None, result.repair_result.reason
+        job = route.jobs.get(result.repair_result.receipt)
+        assert job.kind is LocalJobKind.PR_MERGE_CONFLICT and job.opensandbox_route
+        assert job.backend_name == OPENSANDBOX_PROVIDER
+        return job
+
+    def run_conflict(job):
+        adapters = build_pr_local_job_adapters(github, config, route.jobs, repository_path=route.source, conflict_editor_factory=lambda *_: pytest.fail("replacement editor invoked"))
+        runner = LocalJobRunner(route.jobs, InvocationAdmissionGate(), repository=REPO, capacity=1, adapters=adapters, job_ids=frozenset({job.job_id}))
+        try:
+            assert runner.poll() == 1
+        finally:
+            runner.close(wait=True)
+        return route.jobs.get(job.job_id)
+
+    def finalize(job):
+        publisher = build_pr_repair_finalizer(github, route.jobs, lambda *args: wakes.append(args) or True)
+        claim = route.jobs.get_pr_repair_claim(job.job_id)
+        with fence.development_pr_scope(fence.DevelopmentPRAdmission(job.target_number, claim.head_sha)):
+            return publisher.finalize(job.job_id)
+
+    async def exercise():
+        async with await asyncio.start_unix_server(service.connection, path=settings.socket_path):
+            for number in (1, 2):
+                await asyncio.to_thread(route.run, ids[number])
+                initial = await asyncio.to_thread(route.finalize, ids[number])
+                assert (initial.disposition, initial.pr_number) == ("published", 100 + number), initial
+            with sqlite3.connect(journal.path) as db:
+                for (raw,) in db.execute("SELECT publication FROM codex_session"):
+                    publication = SessionPublication.parse(json.loads(raw))
+                    owners[publication.issue] = publication
+
+            native_api = github.api_for.side_effect
+
+            def api_for(repository, **kwargs):
+                if repository == REPO and kwargs.get("required_permissions") == {"pull_requests": "read"}:
+                    pulls = SimpleNamespace(get=lambda _owner, _repo, *, pull_number: refresh(REPO, pull_number))
+                    return SimpleNamespace(pulls=pulls)
+                return native_api(repository, **kwargs)
+
+            github.api_for.side_effect = api_for
+            github.get_pull_request_metadata_strict.side_effect = refresh
+            github.get_pr_automation_history_strict.side_effect = lambda repo, number: PRCommitHistory(refresh(repo, number)["head"]["sha"], 0, ())
+            monkeypatch.setattr(pr_processor, "_resolve_cloud_conflict_origin", lambda *_: pytest.fail("Cloud fallback for a retained owner"))
+
+            route.advance("first conflicting base")
+            with monkeypatch.context() as scope:
+                scope.delenv("AUTO_CODER_OPENSANDBOX_REPOSITORY")
+                deferred = await asyncio.to_thread(process, owners[1].pr)
+                assert deferred.outcome.value == "deferred", (deferred.actions_taken, deferred.error)
+                assert deferred.repair_result is None or deferred.repair_result.local_handoff is None
+                assert not route.jobs.discover_unsettled()
+
+            old = await asyncio.to_thread(admit_conflict, owners[1].pr)
+            route.advance("latest conflicting base")
+            stale = await asyncio.to_thread(run_conflict, old)
+            assert stale.invocation_outcome is InvocationOutcome.SUPERSEDED and not stale.provider_entered
+            assert (await asyncio.to_thread(finalize, stale)).disposition is PRRepairPublicationDisposition.STALE
+            assert resumes == turns == wakes == []
+
+            git(route.writer, "switch", "-C", "clean-base", "origin/main")
+            (route.writer / "base-only.txt").write_text("main advanced independently\n")
+            git(route.writer, "add", "base-only.txt")
+            git(route.writer, "commit", "-m", "Advance ordinary main")
+            git(route.writer, "push", "origin", "HEAD:refs/heads/main")
+
+            for number in (1, 2):
+                original = owners[number]
+                current = refresh(REPO, original.pr)
+                base = github.get_branch_tip_sha_strict(REPO, current["base"]["ref"])
+                assert current["base"]["sha"] != base
+                job = await asyncio.to_thread(admit_conflict, original.pr)
+                claim = route.jobs.get_pr_repair_claim(job.job_id)
+                assert (claim.head_sha, claim.base_identity) == (original.head, base)
+                completed = await asyncio.to_thread(run_conflict, job)
+                assert completed.invocation_outcome is InvocationOutcome.COMPLETED, completed.diagnostic
+                assert completed.provider_entered == (number == 1)
+                trace = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=original.pr)
+                invocations = [event for event in trace.events if event.stage_id == "llm.local-execution" and event.kind == EventKind.STAGE_RESULT.value and event.facts["invocation_id"] == completed.execution_incarnation]
+                assert [event.facts["invocation_mode"] for event in invocations] == (["continuation"] if number == 1 else [])
+                published = await asyncio.to_thread(finalize, completed)
+                assert published.disposition is PRRepairPublicationDisposition.PUBLISHED, published
+                candidate = published.candidate_sha
+                assert git(route.remote, "rev-list", "--parents", "-n", "1", original.ref).split() == [candidate, original.head, base]
+                assert wakes[-1] == (REPO, original.pr, candidate)
+                history = repair_history(route.jobs, replace(route.jobs.get(job.job_id), job_id=""), original)
+                assert [receipt.resulting_head for receipt in history] == ([candidate] if number == 1 else [])
+                current_turns = reopen(settings).available_session(original).history
+                assert current_turns == (("turn-1", "conflict-turn") if number == 1 else ("turn-2",))
+                tree = git(route.remote, "rev-parse", f"{candidate}^{{tree}}")
+                native_merge = git(route.remote, "commit-tree", tree, "-p", base, "-p", candidate, "-m", "Native product merge")
+                cleanup = {**proof(original, candidate), "merge": native_merge}
+                client = _Broker(str(settings.socket_path), settings.worker_uid, settings.image)
+                with pytest.raises(OpenSandboxIssueError):
+                    await asyncio.to_thread(client.authorize_merge_cleanup, {**cleanup, "head": original.head})
+                policy = product_merge_policy(github)
+                role = policy.contracts.product_role(REPO, original.pr, require_managed=True)
+                state = policy.work.work(REPO, number)
+                assert role.publication_attempt == original.job
+                verification = f"external-delivery:{role.binding_id}:{state.generation}:{native_merge}"
+                target = FinalTarget("pr", REPO, role.target_branch, candidate, original.pr, role.binding_id, verification)
+                terminal = policy.work.record_external_delivery(state, target, native_merge, apply=True)
+                await asyncio.to_thread(_reconcile_retained_sandbox, github, terminal)
+                assert len(journal.pending_cleanups()) == number - 1
+                route.published[original.ref].update(state="closed", merged=True, merged_at="2027-01-01T00:00:00Z", merge_commit_sha=native_merge)
+                await asyncio.to_thread(_reconcile_retained_sandbox, github, terminal)
+                assert len(journal.pending_cleanups()) == number
+                if number == 1:
+                    assert reopen(settings).available_session(owners[2]).thread == "thread-2"
+            assert len(turns) == len(resumes) == 1 and resumes == [turns[0].sandbox]
+            assert len(wakes) == 2
+
+    asyncio.run(exercise())
+    restarted = reopen(settings)
+    assert len(restarted.pending_cleanups()) == 2
+    asyncio.run(Broker(settings, None, lifecycle, restarted).reconcile())
+    assert not reopen(settings).pending_cleanups()
+    assert len(lifecycle.removed) == 2 and set(lifecycle.removed) == {"box-" + label for label in lifecycle.states}
+    assert not route.prompts
 
 
 def test_pr_conflicts_are_scoped_to_opensandbox_ownership(settings, monkeypatch, tmp_path):
@@ -1109,7 +1331,7 @@ def test_two_assignments_keep_independent_repair_ordinals_across_restart(setting
     frame = admission_frame(first.issue, first)
     frame.update(merge_tree="a" * 40)
     frame["admission_digest"] = admission_digest(frame)
-    with pytest.raises(BrokerError, match="Unsupported fixture request protocol"):
+    with pytest.raises(ValueError, match="Invalid repair admission"):
         FixtureRequest.parse(frame, settings)
 
     first_head = history[first.issue][-1].resulting_head

@@ -155,7 +155,7 @@ class FixtureRequest:
         merge_tree = ""
         if publication:
             expected.add("repair")
-            if not settings.continuous and "merge_tree" in value:
+            if "merge_tree" in value:
                 expected.add("merge_tree")
                 tree = value["merge_tree"]
                 if not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}", tree):
@@ -214,7 +214,7 @@ class FixtureRequest:
         if type(size) is not int or size <= 0:
             raise BrokerError("Invalid pinned source size")
         if admission:
-            admission.validate(settings.repository, publication.pr if publication else issue, job_id, repair, branch)
+            admission.validate(settings.repository, publication.pr if publication else issue, job_id, repair, branch, staged_conflict=bool(merge_tree))
         return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, merge_tree)
 
 

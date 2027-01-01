@@ -191,8 +191,9 @@ window. Once a repair has a verified publication, further independently
 admitted CI or review corrections can resume the same assignment until merge.
 An uncertain resume stays spent. Unscoped review defers while the exact PR
 selector is active. Ordinary [merge conflict handling](merge-conflict-handling.md)
-can use the retained fixture session when the original publication is verified.
-[Continuous assignments](opensandbox-continuous.md) defer conflict repair.
+can use the original retained session when its publication is verified.
+[Continuous assignments](opensandbox-continuous.md) use the same conflict
+job with the existing broker admission and native history.
 
 1. Root prepares a **separate synthetic development repository and adopted
    test Issue** with an ordinary CI check and two tracked acceptance cases.
