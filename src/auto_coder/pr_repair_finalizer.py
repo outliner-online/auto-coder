@@ -361,9 +361,9 @@ class PRRepairJobFinalizer:
             return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "downstream state was not retained")
         record = self._store.get(job_id) or record
         claim = LocalJobClaim(record, True)
-        if record.backend_name == OPENSANDBOX_PROVIDER and manifest.completion_source != "controller_verified_merge":
+        if record.backend_name == OPENSANDBOX_PROVIDER:
             try:
-                record_session_repair_publication(record, ref=manifest.head_ref, admitted_head=manifest.head_sha, resulting_head=candidate)
+                record_session_repair_publication(record, ref=manifest.head_ref, admitted_head=manifest.head_sha, resulting_head=candidate, controller_verified_merge=manifest.completion_source == "controller_verified_merge")
             except (RuntimeError, ValueError, OSError):
                 return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "broker repair publication receipt is unconfirmed")
         wake = self._store.get_effect_strict(job_id, record.execution_incarnation, "ci_wake")

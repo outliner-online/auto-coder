@@ -123,6 +123,9 @@ class _Broker:
     def record_repair_publication(self, receipt: RepairPublication) -> None:
         self._publication_request("repair_publication", asdict(receipt))
 
+    def record_clean_merge_publication(self, receipt: RepairPublication) -> None:
+        self._publication_request("clean_merge_publication", asdict(receipt))
+
     def authorize_merge_cleanup(self, proof: dict[str, object]) -> None:
         self._publication_request("merge_cleanup", proof)
 
@@ -459,7 +462,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
     return "ACTION_SUMMARY: Validated OpenSandbox changes" if repair else "ACTION_SUMMARY: Validated OpenSandbox implementation changes"
 
 
-def record_session_repair_publication(job: LocalJobRecord, *, ref: str, admitted_head: str, resulting_head: str) -> None:
+def record_session_repair_publication(job: LocalJobRecord, *, ref: str, admitted_head: str, resulting_head: str, controller_verified_merge: bool = False) -> None:
     """Send the controller's verified publication, never a model assertion."""
     receipt = RepairPublication.parse(
         dict(
@@ -472,4 +475,8 @@ def record_session_repair_publication(job: LocalJobRecord, *, ref: str, admitted
             resulting_head=resulting_head,
         )
     )
-    _Broker.configured().record_repair_publication(receipt)
+    broker = _Broker.configured()
+    if controller_verified_merge:
+        broker.record_clean_merge_publication(receipt)
+    else:
+        broker.record_repair_publication(receipt)

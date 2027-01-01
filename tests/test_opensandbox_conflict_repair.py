@@ -14,6 +14,7 @@ from auto_coder.automation_config import AutomationConfig
 from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState
 from auto_coder.opensandbox_broker import FixtureRequest, LeaseJournal
+from auto_coder.opensandbox_broker_transport import BrokerError
 from auto_coder.opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, _Broker
 from auto_coder.opensandbox_native_session import Evidence
 from auto_coder.opensandbox_session_binding import RepairSource
@@ -33,7 +34,7 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
     from auto_coder.invocation_admission import InvocationAdmissionGate
     from auto_coder.local_job_runner import LocalJobRunner
     from auto_coder.opensandbox_broker import Settings
-    from auto_coder.opensandbox_broker_payload import _prepare
+    from auto_coder.opensandbox_broker_payload import _prepare, verify_successor
     from auto_coder.pr_automation_guard import PRCommitHistory
     from tests.test_issue_job_finalizer import admitted_job
 
@@ -71,6 +72,7 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
 
     bindings = []
     receipts = []
+    clean_receipts = []
 
     def bind(_broker, publication):
         journal.bind_session(publication)
@@ -80,8 +82,16 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
         journal.record_repair_publication(receipt)
         receipts.append(receipt)
 
+    def receive_clean_receipt(_broker, receipt):
+        assert git(remote, "rev-parse", branch) == receipt.resulting_head
+        journal.record_clean_merge_publication(receipt)
+        clean_receipts.append(receipt)
+        if len(clean_receipts) == 1:
+            raise opensandbox_issue.OpenSandboxIssueError("Simulated lost clean merge acknowledgement")
+
     monkeypatch.setattr(_Broker, "bind_session", bind)
     monkeypatch.setattr(_Broker, "record_repair_publication", receive_receipt)
+    monkeypatch.setattr(_Broker, "record_clean_merge_publication", receive_clean_receipt)
     published = {}
 
     def create(*_args):
@@ -281,6 +291,15 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
 
     with fence.development_pr_scope(admission):
         repaired = publisher.finalize(job_id)
+        if case == "clean_merge":
+            assert repaired.disposition is PRRepairPublicationDisposition.PENDING
+            assert repaired.diagnostic == "broker repair publication receipt is unconfirmed"
+            assert wakes == []
+            journal = LeaseJournal(journal.path, "scope")
+            publisher = build_pr_repair_finalizer(github, store, lambda *args: wakes.append(args) or True)
+            replay = publisher.finalize(job_id)
+            assert replay.candidate_sha == repaired.candidate_sha
+            repaired = replay
     assert repaired.disposition is PRRepairPublicationDisposition.PUBLISHED, repaired.diagnostic
     assert git(remote, "rev-list", "--parents", "-n", "1", branch).split() == [repaired.candidate_sha, head, live_base]
     assert git(remote, "show", f"{branch}:base-only.txt") == "preserve the live base change"
@@ -288,3 +307,23 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
     assert git(remote, "show", f"{branch}:counter.txt") == expected
     assert wakes == [(repo, number, repaired.candidate_sha)]
     assert [receipt.resulting_head for receipt in receipts] == ([repaired.candidate_sha] if case == "conflict" else [])
+    if case == "clean_merge":
+        assert len(clean_receipts) == 2 and clean_receipts[0] == clean_receipts[1]
+        assert journal.available_session(publication) == original_turn
+        candidate_tree = git(remote, "rev-parse", f"{repaired.candidate_sha}^{{tree}}")
+        with pytest.raises(RuntimeError, match="contradicts the native successor"):
+            verify_successor(remote, repaired.candidate_sha, head, candidate_tree)
+        merged = git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit-tree", candidate_tree, "-p", live_base, "-p", repaired.candidate_sha, "-m", "Native delivery")
+        proof = dict(repository=repo, pr=number, publication_attempt=publication.job, head=repaired.candidate_sha, merge=merged)
+        for bad_head in (head, live_base):
+            with pytest.raises(BrokerError, match="observed head"):
+                journal.authorize_merge_cleanup({**proof, "head": bad_head})
+            assert journal.merge_cleanup() is None
+        journal.authorize_merge_cleanup(proof)
+        restarted = LeaseJournal(journal.path, "scope")
+        restarted.authorize_merge_cleanup(proof)
+        assert restarted.merge_cleanup() == (original_turn.sandbox, lease.label, "pending")
+        with pytest.raises(BrokerError, match="durable intent"):
+            restarted.authorize_merge_cleanup({**proof, "head": head})
+    else:
+        assert clean_receipts == []

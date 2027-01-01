@@ -2037,7 +2037,8 @@ def test_native_resume_requires_explicit_remote_host_before_turn(tmp_path, selec
     asyncio.run(execute())
 
 
-def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path, settings, frame):
+@pytest.mark.parametrize("clean_merge", [False, True])
+def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path, settings, frame, clean_merge):
     from tempfile import TemporaryDirectory
 
     from auto_coder.opensandbox_issue import OpenSandboxIssueError, _Broker
@@ -2063,16 +2064,24 @@ def test_repaired_merge_requires_durable_publication_over_broker_socket(tmp_path
         broker = Broker(settings, None, None, journal)
         async with await asyncio.start_unix_server(broker.connection, path):
             await asyncio.to_thread(client.bind_session, publication)
-            repair, _ = journal.attach_repair(journal.claim(request, 120), publication, journal.available_session(publication))
-            journal.confirm_reactivation(repair)
-            journal.consume_session(publication)
-            journal.complete_repair(publication, Evidence("original", "thread", "second"), repair)
-            journal.authorize_retention(repair, "repair-ack")
-            journal.retire(repair, "accepted-retained")
+            if not clean_merge:
+                repair, _ = journal.attach_repair(journal.claim(request, 120), publication, journal.available_session(publication))
+                journal.confirm_reactivation(repair)
+                journal.consume_session(publication)
+                journal.complete_repair(publication, Evidence("original", "thread", "second"), repair)
+                journal.authorize_retention(repair, "repair-ack")
+                journal.retire(repair, "accepted-retained")
             with pytest.raises(OpenSandboxIssueError, match="disconnected"):
                 await asyncio.to_thread(client.authorize_merge_cleanup, proof)
             assert journal.merge_cleanup() is None
-            await asyncio.to_thread(client.record_repair_publication, receipt)
+            if clean_merge:
+                await asyncio.to_thread(client.record_clean_merge_publication, receipt)
+                await asyncio.to_thread(client.record_clean_merge_publication, receipt)
+                with pytest.raises(OpenSandboxIssueError, match="disconnected"):
+                    await asyncio.to_thread(client.record_clean_merge_publication, replace(receipt, resulting_head="b" * 40))
+                assert journal.available_session(publication) == Evidence("original", "thread", "first")
+            else:
+                await asyncio.to_thread(client.record_repair_publication, receipt)
             with pytest.raises(OpenSandboxIssueError, match="disconnected"):
                 await asyncio.to_thread(client.authorize_merge_cleanup, {**proof, "head": publication.head})
             assert journal.merge_cleanup() is None

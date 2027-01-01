@@ -209,6 +209,7 @@ class LeaseJournal:
                     db.execute(f"ALTER TABLE codex_session ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
 
             db.execute("CREATE TABLE IF NOT EXISTS merge_cleanup (slot INTEGER PRIMARY KEY CHECK(slot=1), proof TEXT NOT NULL, " "sandbox TEXT NOT NULL, label TEXT NOT NULL, state TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS clean_merge_publications (sequence INTEGER PRIMARY KEY, job TEXT NOT NULL, incarnation TEXT NOT NULL, " "receipt TEXT NOT NULL, repair_publication TEXT NOT NULL, UNIQUE(job, incarnation))")
 
     def bind_closed_bridge(self, lease: Lease, digest: str, *, fresh: bool) -> None:
         with sqlite3.connect(self.path) as db:
@@ -258,6 +259,12 @@ class LeaseJournal:
                     raise BrokerError("A consumed repair lacks verified publication")
                 repair = RepairPublication.parse(json.loads(row[2]))
                 head, accepted_label = repair.resulting_head, row[5]
+            clean = db.execute(
+                "SELECT receipt FROM clean_merge_publications WHERE repair_publication=? ORDER BY sequence DESC LIMIT 1",
+                (row[2],),
+            ).fetchone()
+            if clean:
+                head = RepairPublication.parse(json.loads(clean[0])).resulting_head
             if (
                 proof["head"] != head
                 or db.execute(
@@ -372,6 +379,27 @@ class LeaseJournal:
             if (original.repository, original.pr, original.ref, row[1]) != (receipt.repository, receipt.pr, receipt.ref, receipt.admitted_head) or receipt.resulting_head in {original.head, original.source}:
                 raise BrokerError("Repair publication contradicts the original session binding")
             db.execute("UPDATE codex_session SET repair_publication=? WHERE slot=1", (payload,))
+
+    def record_clean_merge_publication(self, receipt: RepairPublication) -> None:
+        """Retain a verified controller publication solely for merge cleanup."""
+        payload = json.dumps(asdict(receipt), sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT receipt FROM clean_merge_publications WHERE job=? AND incarnation=?", (receipt.job, receipt.incarnation)).fetchone()
+            if prior is not None:
+                if prior != (payload,):
+                    raise BrokerError("Clean merge publication conflicts with its durable receipt")
+                return
+            row = db.execute("SELECT publication,used,repair_publication FROM codex_session WHERE publication<>''").fetchone()
+            if row is None or (row[1] and not row[2]) or db.execute("SELECT 1 FROM merge_cleanup").fetchone():
+                raise BrokerError("No settled retained session for clean merge publication")
+            original = SessionPublication.parse(json.loads(row[0]))
+            if (receipt.repository, receipt.pr, receipt.ref) != (original.repository, original.pr, original.ref) or receipt.resulting_head in {original.head, original.source}:
+                raise BrokerError("Clean merge publication contradicts the original session binding")
+            db.execute(
+                "INSERT INTO clean_merge_publications(job,incarnation,receipt,repair_publication) VALUES(?,?,?,?)",
+                (receipt.job, receipt.incarnation, payload, row[2]),
+            )
 
     def retain_execd_token(self, lease: Lease, token: str) -> None:
         with sqlite3.connect(self.path) as db:
@@ -1083,7 +1111,7 @@ class Broker:
                 if not 0 < length <= _REQUEST_LIMIT:
                     return
                 header = object_response(json.loads((await reader.readexactly(length)).decode("utf-8"), object_pairs_hook=_unique_object))
-                control_kind = next((name for name in ("bind_session", "repair_publication", "merge_cleanup") if set(header) == {"protocol", name}), None)
+                control_kind = next((name for name in ("bind_session", "repair_publication", "clean_merge_publication", "merge_cleanup") if set(header) == {"protocol", name}), None)
                 if control_kind is not None and type(header["protocol"]) is int and header["protocol"] == _PROTOCOL and self.settings.retain_codex_session:
                     async with self.operation:
                         if control_kind == "bind_session":
@@ -1098,6 +1126,8 @@ class Broker:
                             if any(not isinstance(proof[key], str) or not re.fullmatch(pattern, str(proof[key])) for key, pattern in (("publication_attempt", r"[0-9a-f]{64}"), ("head", r"[0-9a-f]{40}"), ("merge", r"[0-9a-f]{40}"))):
                                 raise BrokerError("Invalid merge cleanup identity")
                             self.journal.authorize_merge_cleanup(proof)
+                        elif control_kind == "clean_merge_publication":
+                            self.journal.record_clean_merge_publication(RepairPublication.parse(header[control_kind]))
                         else:
                             self.journal.record_repair_publication(RepairPublication.parse(header[control_kind]))
                     payload = json.dumps(header, separators=(",", ":")).encode()

@@ -6703,7 +6703,10 @@ the retained owner. The worker records a PR-scoped `llm.local-execution`
 in continuation mode for the broker handoff. Authority loss during source
 export produces a failed execution before broker entry. The existing PR
 repair publisher owns the merge commit, exact-head push and new-head wake.
-A controller-verified clean merge needs no provider execution.
+A controller-verified clean merge records a broker association after exact
+head readback and before the existing new-head wake. This path emits no
+provider execution stage. The broker uses the association when confirming
+the exact merged head for cleanup.
 
 `tests/test_opensandbox_conflict_repair.py` replays admission, the original
 session handoff and publication against a live local base ref. It also
