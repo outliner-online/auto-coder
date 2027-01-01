@@ -3405,6 +3405,16 @@ and `tests/test_entity_invalidation.py::test_worker_reports_deferred_pr_with_rep
 | Parent/dependency reconciliation admission deferral (issue #2302) | `tests/test_pending_work_resumption.py::test_wrapped_reconciliation_admission_deferral_is_durably_retained`, `tests/test_pending_work_resumption.py::test_capacity_refill_durably_retains_wrapped_admission_deferral`, and `tests/test_entity_invalidation.py::test_worker_retains_wrapped_stage_routing_admission_deferral` exercise the production Issue-processing, capacity-refill, and durable-invalidation boundaries. A typed, definitely-not-sent governor refusal wrapped by parent reconciliation is emitted as `Deferred`, with repository, Issue, stage, reason, API origin, retry deadline, and delivery certainty in the existing loguru stream, and is retained by the existing pending-work or invalidation stage. No dashboard schema changes are required: the existing Issue stage outcome remains `Deferred`; this change preserves typed admission evidence and durable resumption rather than introducing a new outcome or event shape. |
 | Received native-parent throttle reconciliation | `tests/test_parent_transmitted_throttle.py::test_transmitted_parent_403_at_capacity_dispatch` drives the real cached HTTP boundary through capacity refill and pending-work resumption. `tests/test_dashboard_observability.py::test_parent_transport_failure_reaches_mounted_detail` verifies the existing `issue.parent-reconciliation` stage reaches the mounted detail view as `Deferred`, with the received throttle reason and original delivery certainty. Primary and secondary throttle responses remain distinct from ordinary forbidden 403 and parent 404; readiness is checked afresh before implementation. No event schema changes are required. |
 
+## Managed ordinary review backend startup failure
+
+The existing `pr.adversarial-validation` deferral reports the sanitized backend
+startup diagnosis in `reason` once the managed review inputs are reconfirmed.
+If the inputs changed, the stage reports the identity mismatch. The dashboard
+displays the existing reason field. Run `bash scripts/test.sh --ci-tests-only
+tests/test_adversarial_validation_pr_flow.py::test_managed_review_startup_diagnostic_preserves_input_fence -q`
+to verify the final action, stage reason and absence of review publication,
+merge or repair.
+
 # Local unresolved-review correction
 
 Fresh adversarial failure and cached-report replay now use that same local

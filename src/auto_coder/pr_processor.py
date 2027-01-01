@@ -37,6 +37,7 @@ from .accepted_finding_bridge import AMBIGUOUS, ASSOCIATED, BINDING_CURRENT, Acc
 from .adversarial_validation_attempts import AdversarialValidationAttempt, AdversarialValidationAttemptRepository, ClosureRecovery, ClosureReviewTarget, ScopedReconciliationAlreadyStarted
 from .adversarial_validation_scheduler import AdversarialValidationScheduler
 from .adversarial_validator import (
+    ADVERSARIAL_BACKEND_STARTUP_FAILURE,
     AdversarialValidationContext,
     AdversarialValidationResult,
     NativeRecoveryContinuation,
@@ -6790,9 +6791,11 @@ def _record_review_wait(
     actions: List[str],
     processing_status: Optional[ProcessedPRResult],
     reason: str,
+    *,
+    action: Optional[str] = None,
 ) -> None:
     """Report a reconciliation/evidence wait as pending work, never as completion."""
-    actions.append(f"Review of PR #{pr_number} is waiting for reconciliation evidence: {reason}; no repair or approval was issued")
+    actions.append(action or f"Review of PR #{pr_number} is waiting for reconciliation evidence: {reason}; no repair or approval was issued")
     if isinstance(actions, PRReviewCoordinationResult):
         actions.record_disposition(ReviewDisposition.RECONCILIATION_WAIT)
     _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.DEFERRED, {"examined_head": head_sha, "reason": reason, "review_disposition": ReviewDisposition.RECONCILIATION_WAIT.value})
@@ -8147,6 +8150,10 @@ def _coordinate_pr_review(
                 raise ValueError("The adopted specification or implementation head/base changed during review")
             if not result.review_input_context_identity or validation_input_identity(current) != result.review_input_context_identity:
                 raise ValueError("The review does not identify the current adopted specification and product revision")
+            if result.result == "BLOCKED" and result.diagnostic_category == ADVERSARIAL_BACKEND_STARTUP_FAILURE:
+                # The identity binds the prepared inputs. Startup failures stop before managed verdict retention.
+                _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, result.summary, action=f"Adversarial validation blocked PR #{pr_number}. {result.summary}")
+                return False
             observation = verifier.record_pr(managed, pr_number, current, result, resuming_deferred=resuming_deferred)
             if result.allows_auto_merge and observation.status != "pass":
                 raise ValueError(observation.reason or "Product requirements were not verified on the adopted specification and product revision")
