@@ -689,6 +689,8 @@ apply. A queue receipt or thread start alone proves no repair.
 
 ### Operator follow-up for a stopped PR CI repair
 
+The same command supports [retained OpenSandbox PR sessions](opensandbox-issue-implementation.md#operator-follow-up-in-the-retained-pr-session).
+
 Use the **settled PR CI repair job ID** from controller storage. The publishing
 Issue job identifies the original conversation, and the stopped repair job
 identifies the turn to follow. Supply additional instructions in a file or use
@@ -701,9 +703,10 @@ auto-coder --force process-issues --repo "$repository" \
 ```
 
 The PR must still be open at the repair's admitted repository, branch, head
-and base, with a complete current CI failure. The original Cloud backend must
-still be enabled for the repository. Ordinary automation, ownership, adopted
-specification and repair allowance gates apply. The settled job needs its
+and base, with a complete current CI failure on that exact revision. Use the
+ordinary repair routes for review-only findings or a direct-child head. The
+original Cloud backend must still be enabled for the repository. Ordinary
+automation, ownership, adopted specification and repair allowance gates apply. The settled job needs its
 execution result with zero file changes and the latest confirmed native
 `CANNOT_FIX` turn, bound to the recorded send and original publication. Active,
 unconfirmed, mismatched or additional turns and exhausted native history

@@ -14,6 +14,7 @@ import pytest
 from auto_coder import pr_processor
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.codex_exec_cloud_push import _origin as canonical_cloud_origin
+from auto_coder.execution_trace import EventKind
 from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
@@ -1716,9 +1717,9 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
     from auto_coder import cli_commands_main as commands
     from auto_coder import cloud_pr_followup
     from auto_coder.cli import main
-    from auto_coder.cloud_pr_followup import ci_followup_attempt
     from auto_coder.llm_backend_config import get_llm_config
     from auto_coder.lock_manager import LockManager
+    from auto_coder.operator_followup import ci_followup_attempt
 
     store, pr = f.store, f.native.pr
     checkout = f.root
@@ -1939,7 +1940,9 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
     assert result["target_outcome"] == "deferred" and len(f.calls) == 1
     assert followup and followup.provider_entered
     events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=6282).events
-    assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("admission_status") == "admitted" and event.facts.get("job_id") == followup.job_id for event in events)
+    starts = [event for event in events if event.kind == EventKind.EXECUTION_STARTED.value and event.stage_id == "pr.execution"]
+    assert len(starts) == 1
+    assert any(event.execution_id == starts[0].execution_id and event.stage_id == "pr.repair-delegation" and event.facts.get("admission_status") == "admitted" and event.facts.get("job_id") == followup.job_id for event in events)
     assert f.native.pr["head"]["sha"] == stopped.source_commit
     assert git(f.case.remote, "for-each-ref", "--format=%(refname) %(objectname)") == refs_before
     captured = json.loads(json.loads(followup.invocation_input)["invocation_input"])

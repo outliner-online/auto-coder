@@ -58,6 +58,9 @@ require a settled publication chain and the complete ordered native history.
 The authenticated header carries the ordered public receipts in
 `repair_history` after the first correction. The admission digest includes
 these receipts. Private thread and turn IDs stay in the broker journal.
+An empty CI turn contributes a receipt with identical admitted and resulting
+heads. The [operator follow-up command](opensandbox-issue-implementation.md#operator-follow-up-in-the-retained-pr-session)
+can use that settled turn at the exact current PR head.
 
 Merge conflicts cannot use the retained CI or review continuation. Before
 Cloud routing, a local offer or a queued editor's entry, the worker checks

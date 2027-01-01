@@ -216,7 +216,8 @@ class PRRepairWorkspaceProducer:
         fetched = self._git(workspace, "rev-parse", f"{head_private_ref}^{{commit}}")
         advanced_from = ""
         if fetched != authority.head_sha:
-            from .cloud_pr_followup import ci_followup_input, follows_pr_head
+            from .cloud_pr_followup import follows_pr_head
+            from .operator_followup import ci_followup_input
 
             if not follows_pr_head(record) or ci_followup_input(record):
                 raise PRRepairWorkspaceError("authorized PR head ref no longer resolves to retained H")

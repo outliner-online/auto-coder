@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
 from .ci_repair_authority import CIRepairAuthority, evaluate_ci_repair_snapshot
-from .local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobStore, PRRepairAdmission
+from .local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobStore, LocalPRRepairEvidenceConsumed, PRRepairAdmission
 from .local_review_repair import LocalReviewRepairStore
 from .logger_config import get_logger
 from .managed_implementation_contract import ManagedImplementationContracts
@@ -151,7 +151,10 @@ def offer_local_pr_repair_job(
         conflict_eligible,
         complete_failure,
     )
-    job = (store or LocalJobStore()).offer_pr_repair(offer, admission, repair_store)
+    try:
+        job = (store or LocalJobStore()).offer_pr_repair(offer, admission, repair_store)
+    except LocalPRRepairEvidenceConsumed as exc:
+        return refuse(str(exc))
     if job is None:
         return refuse("Local repair persistence or competing edit ownership prevented admission")
     return job

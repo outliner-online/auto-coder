@@ -51,6 +51,7 @@ class RepairSource:
     head: str
     successor_tree: str = ""
     history: tuple[RepairPublication, ...] = ()
+    followup_job: str = ""
 
     @property
     def parent(self) -> str:
@@ -60,11 +61,15 @@ class RepairSource:
     def validate_head(publication: SessionPublication, head: str, history: tuple[RepairPublication, ...]) -> None:
         if not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}", head) or head == publication.source:
             raise ValueError("Invalid OpenSandbox repair revision")
-        if history and (head == publication.head or any(head == item.admitted_head for item in history) or any(head == item.resulting_head for item in history[:-1])):
+        if history and head != history[-1].resulting_head and (head == publication.head or any(head in (item.admitted_head, item.resulting_head) for item in history)):
             raise ValueError("Obsolete OpenSandbox repair revision")
 
     def __post_init__(self) -> None:
         self.validate_head(self.publication, self.head, self.history)
+        latest = self.history[-1] if self.history else None
+        if self.followup_job:
+            if latest is None or (self.followup_job, self.head) != (latest.job, latest.resulting_head):
+                raise ValueError("OpenSandbox follow-up does not match the latest retained repair and head")
         if self.head == self.parent:
             if self.successor_tree != "":
                 raise ValueError("Unexpected successor on the published revision")
@@ -83,11 +88,11 @@ class RepairPublication:
     resulting_head: str
 
     @classmethod
-    def parse(cls, value: object) -> RepairPublication:
+    def parse(cls, value: object, *, allow_no_change: bool = False) -> RepairPublication:
         if not isinstance(value, dict) or set(value) != set(cls.__dataclass_fields__):
             raise ValueError("Invalid repair publication identity")
         result = cls(**value)
-        if type(result.pr) is not int or result.pr < 1 or result.admitted_head == result.resulting_head:
+        if type(result.pr) is not int or result.pr < 1 or (result.no_change and not allow_no_change):
             raise ValueError("Invalid repair publication target")
         for field, pattern in (
             (result.repository, r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+"),
@@ -100,6 +105,10 @@ class RepairPublication:
             if not isinstance(field, str) or not re.fullmatch(pattern, field):
                 raise ValueError("Invalid repair publication field")
         return result
+
+    @property
+    def no_change(self) -> bool:
+        return self.admitted_head == self.resulting_head
 
 
 @dataclass(frozen=True)

@@ -2900,11 +2900,11 @@ def _local_pr_repair_operation_identity(
         retry += 1
 
 
-def admit_cloud_ci_followup(repo: str, number: int, github: GitHubClient, config: AutomationConfig, context: LocalPRRepairContext) -> PRRepairResult:
-    """Offer one correction for the exact stopped Cloud repair selected by the operator."""
+def admit_pr_followup(repo: str, number: int, github: GitHubClient, config: AutomationConfig, context: LocalPRRepairContext) -> PRRepairResult:
+    """Offer one correction for the exact retained repair selected by the operator."""
     from .ci_observation import WorkflowObservation
     from .ci_repair_authority import ci_fact_identity
-    from .cloud_pr_followup import ci_followup_attempt, correction_origin, stopped_ci_repair, verify_ci_followup_turn, verify_correction_history
+    from .operator_followup import ci_followup_attempt, followup_coordinates, select_pr_followup, verify_followup_route
 
     followup = config.cloud_followup
     assert followup is not None
@@ -2915,9 +2915,9 @@ def admit_cloud_ci_followup(repo: str, number: int, github: GitHubClient, config
         return PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
 
     try:
-        stopped, claim = stopped_ci_repair(store, repo, number, followup.job_id)
+        stopped = select_pr_followup(store, repo, number, followup.job_id)
         if store.pr_repair_for_attempt(repo, number, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id)):
-            return refuse("Cloud PR CI follow-up already has a durable attempt. Reconcile without resending")
+            return refuse("PR CI follow-up already has a durable attempt. Reconcile without resending")
         if store.unsettled_pr_repair(repo, number):
             return refuse("PR has an active or unsettled repair. Reconcile before following up")
         if not _is_automatic_test_fix_enabled(config, repo):
@@ -2926,23 +2926,16 @@ def admit_cloud_ci_followup(repo: str, number: int, github: GitHubClient, config
         metadata = github.get_pull_request_metadata_strict(repo, number)
         head, base = metadata["head"], metadata["base"]
         exact = (head["repo"]["full_name"], head["ref"], head["sha"], base["repo"]["full_name"], base["ref"], base["sha"])
-        if metadata["number"] != number or metadata["state"] != "open" or metadata.get("merged") or metadata.get("merged_at") or exact != (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity):
-            return refuse("Stopped Cloud PR CI repair does not match the open PR's exact head and base")
+        coordinates = followup_coordinates(store, stopped)
+        if metadata["number"] != number or metadata["state"] != "open" or metadata.get("merged") or metadata.get("merged_at") or exact != coordinates:
+            return refuse("Selected PR repair does not match the open PR's exact head and base")
         if _is_unsafe_codex_cloud_branch(metadata):
-            return refuse("Cloud PR CI follow-up requires an owned feature branch")
+            return refuse("PR CI follow-up requires an owned feature branch")
         route = _select_recovered_review_repair_route(repo, metadata, github, None, ci=True)
-        origin = correction_origin(stopped)
-        if route.disposition is not ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS or route.recovered_origin != origin or route.backend_name != stopped.backend_name:
-            return refuse(f"Stopped Cloud PR CI repair authority changed: {route.reason}")
-        _, thread, source_id = origin.split(":", 2)
-        source = store.get(source_id)
-        if not source or source.adopted_specification_id != stopped.adopted_specification_id:
-            return refuse("Stopped Cloud PR CI repair lacks its original publication or adoption")
-        _, ids, _ = verify_correction_history(store, source, thread)
-        verify_ci_followup_turn(store, stopped, origin, ids)
-        explicit_checkout = not route.controller_ci_author and get_current_branch() == claim.head_ref
-        with current_ci_failure_authority(github, repo, number, claim.head_sha, recovery_policies=config.CI_CANCELLATION_RECOVERY) as authority:
-            if not authority.allowed or authority.head_sha != claim.head_sha:
+        verify_followup_route(store, stopped, route)
+        explicit_checkout = not route.controller_ci_author and get_current_branch() == head["ref"]
+        with current_ci_failure_authority(github, repo, number, head["sha"], recovery_policies=config.CI_CANCELLATION_RECOVERY) as authority:
+            if not authority.allowed or authority.head_sha != head["sha"]:
                 return refuse(f"Current exact-head CI repair authority is unavailable: {authority.reason}")
             failures = set(authority.failure_identities)
             run_ids = sorted({int(fact.execution.run_id) for fact in authority.current_facts if isinstance(fact, WorkflowObservation) and ci_fact_identity(fact) in failures})
@@ -2952,7 +2945,7 @@ def admit_cloud_ci_followup(repo: str, number: int, github: GitHubClient, config
             assert result is not None
             return result
     except (KeyError, TypeError, ValueError, RuntimeError) as exc:
-        return refuse(f"Cloud PR CI follow-up refused: {exc}")
+        return refuse(f"PR CI follow-up refused: {exc}")
 
 
 def _offer_selected_local_pr_repair(
@@ -2982,8 +2975,8 @@ def _offer_selected_local_pr_repair(
         native_session = False
     else:
         native_session = opensandbox_session_pr(repo_name, int(pr_data["number"]))
-    if native_session and (kind is not RepairKind.CI_FAILURE or cloud_followup is not None):
-        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only ordinary CI continuation")
+    if native_session and kind is not RepairKind.CI_FAILURE:
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session selection permits only CI continuation through this repair route")
     publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True) if kind is RepairKind.CI_FAILURE else None
     if selected_publication is not None and publication != selected_publication:
         return PRRepairResult(RepairDisposition.DEFERRED, reason="Synchronous publication authority changed before CI admission")
@@ -3054,7 +3047,7 @@ def _offer_selected_local_pr_repair(
     backend_name = OPENSANDBOX_PROVIDER if native_session else publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
     try:
         if cloud_followup:
-            from .cloud_pr_followup import ci_followup_attempt
+            from .operator_followup import ci_followup_attempt
 
             operation_identity = ci_followup_attempt(cloud_followup.job_id)
             settled_prior = None
@@ -17049,9 +17042,10 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
         failed_checks = captured["failed_checks"]
         if not isinstance(failed_checks, list) or (not failed_checks and not captured.get("failed_ci_urls")):
             return None
-        from .cloud_pr_followup import ci_followup_input, follows_pr_head
+        from .cloud_pr_followup import follows_pr_head
         from .local_job_handoff import LocalJobRecord
         from .managed_implementation_contract import ManagedImplementationContracts
+        from .operator_followup import ci_followup_input
 
         cloud_ci_resolution = None
         controller_ci_authority = None

@@ -226,7 +226,7 @@ class _Broker:
                     if "repair" in request:
                         _require_clean_source(workspace, str(identity["source_commit"]))
 
-                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish)
+                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=request.get("allow_empty_repair") is True)
                 client.settimeout(max(deadline - time.monotonic(), 0))
                 client.sendall(receipt_token)
                 (length,) = struct.unpack("!I", _receive(client, 4, deadline))
@@ -334,7 +334,7 @@ def _result_path(workspace: Path, name: str) -> Path:
     return path
 
 
-def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], finish: Callable[[], None]) -> None:
+def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], finish: Callable[[], None], *, allow_empty: bool = False) -> None:
     with TemporaryDirectory(dir=workspace.parent) as staging, TemporaryFile(dir=staging) as additions:
         indexed: dict[Path, tuple[Path | None, bool]] = {}
         while length := struct.unpack("!I", read(4))[0]:
@@ -377,7 +377,7 @@ def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], f
                         raise OpenSandboxIssueError("OpenSandbox returned a file edit without changes")
             indexed[path] = (stage, executable)
         finish()
-        if not indexed or any(parent in indexed for path in indexed for parent in path.parents):
+        if (not indexed and not allow_empty) or any(parent in indexed for path in indexed for parent in path.parents):
             raise OpenSandboxIssueError("OpenSandbox result is empty or contains conflicting paths")
         for path, (staged_file, executable) in indexed.items():
             if staged_file is None:
@@ -415,6 +415,8 @@ def _validate_result(result: object, identity: dict[str, object]) -> None:
 
 def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: RepairSource | None = None, authorize_repair: Callable[[], bool] | None = None, authorize_issue: Callable[[], bool] | None = None) -> str:
     """Submit one isolated turn and import a cleaned-up, exact-source result."""
+    from .local_job_handoff import LocalJobKind
+
     require_job_route(job)
     broker = _Broker.configured()
     if len(prompt.encode()) > _PROMPT_LIMIT or not re.fullmatch("[0-9a-f]{40}", job.source_commit):
@@ -437,8 +439,12 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         if (job.repository, job.target_number, job.source_commit) != (repair.publication.repository, repair.publication.pr, repair.head):
             raise OpenSandboxIssueError("OpenSandbox repair assignment changed")
         session["repair"] = asdict(repair.publication)
+        if job.kind is LocalJobKind.PR_CI_FAILURE:
+            session["allow_empty_repair"] = True
         if repair.history:
             session["repair_history"] = [asdict(item) for item in repair.history]
+        if repair.followup_job:
+            session["repair_followup_job"] = repair.followup_job
         if repair.successor_tree:
             session["successor_tree"] = repair.successor_tree
             session["successor_paths"] = _successor_paths(workspace, repair)

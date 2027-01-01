@@ -98,7 +98,8 @@ class CloudDelivery:
         ):
             raise WorkspaceHandoffError("Cloud delivery lost job or workspace authority")
         if job.kind == LocalJobKind.PR_CI_FAILURE and sha is None:
-            from .cloud_pr_followup import ci_followup_input, follows_pr_head
+            from .cloud_pr_followup import follows_pr_head
+            from .operator_followup import ci_followup_input
 
             # Reserve only the unique staging ref. The destination may advance
             # during the turn. Readback and publication still bind the edit base.

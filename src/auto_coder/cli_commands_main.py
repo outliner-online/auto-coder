@@ -177,7 +177,7 @@ async def _run_process_issues_daemon(
     is_flag=True,
     help="Authorize a durable Issue retry or a targeted --cloud-followup PR CI retry. Requires --only and --force.",
 )
-@click.option("--cloud-followup", nargs=2, metavar="STOPPED_JOB_ID FILE", help="Use an operator follow-up file (- for stdin) on a stopped Cloud Issue or PR CI repair thread. Requires --force, --retry and one matching URL.")
+@click.option("--cloud-followup", nargs=2, metavar="JOB_ID FILE", help="Send operator instructions from a file (- for stdin) to a retained PR repair or stopped Cloud Issue. Requires --force, --retry and one matching URL.")
 @click.option("--hosted-check", help="Require .github/workflows/file.yml::Exact job name on the published head.")
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
@@ -309,25 +309,22 @@ def process_issues(
     configured_cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
     selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
+    broker_only_followup = False
     if followup:
         from .local_job_handoff import LocalJobStore
+        from .operator_followup import select_pr_followup, validate_pr_followup_backend
 
         assert only_target
         try:
             stopped_number = int(only_target.rsplit("/", 1)[1])
             if pr_followup:
-                from .cloud_pr_followup import stopped_ci_repair
-
-                stopped, _ = stopped_ci_repair(LocalJobStore(), repo_name, stopped_number, followup.job_id)
+                stopped = select_pr_followup(LocalJobStore(), repo_name, stopped_number, followup.job_id)
+                broker_only_followup = validate_pr_followup_backend(config, stopped)
             else:
                 stopped = followup.stopped(LocalJobStore(), repo_name, stopped_number)
         except (ValueError, RuntimeError) as exc:
             raise click.ClickException(str(exc)) from exc
-        if pr_followup:
-            backend = config.get_backend_config(stopped.backend_name)
-            if not backend or not backend.enabled or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud":
-                raise click.ClickException("Stopped PR CI repair backend is no longer enabled as Codex Cloud")
-        elif stopped.backend_name not in selected_backends or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud":
+        if not pr_followup and (stopped.backend_name not in selected_backends or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud"):
             raise click.ClickException("Stopped Cloud backend is no longer in the repository's ordinary pool")
         selected_backends = [stopped.backend_name]
     if not selected_backends and not resume:
@@ -356,9 +353,9 @@ def process_issues(
     # Startup validates only the candidate that can be attempted first. Later
     # fallbacks validate their own prerequisites when selected, so an unused
     # local executable or workspace does not block an earlier remote handoff.
-    if not resume:
+    if not (resume or broker_only_followup):
         check_backend_prerequisites([primary_backend])
-    if resume or config.resolve_backend_type(primary_backend) not in TASK_ONLY_BACKEND_TYPES:
+    if resume or (not broker_only_followup and config.resolve_backend_type(primary_backend) not in TASK_ONLY_BACKEND_TYPES):
         ensure_test_script_or_fail()
 
     backend_list_str = ", ".join(selected_backends)
@@ -425,7 +422,7 @@ def process_issues(
     # than aborting startup: an earlier remote candidate that the
     # ordinary policy would actually select must not be blocked merely
     # because a later, unused local fallback's prerequisites are missing.
-    synchronous_backends = [] if resume else [name for name in selected_backends if config.resolve_backend_type(name) not in TASK_ONLY_BACKEND_TYPES]
+    synchronous_backends = [] if resume or broker_only_followup else [name for name in selected_backends if config.resolve_backend_type(name) not in TASK_ONLY_BACKEND_TYPES]
     manager = None
 
     # Initialize LLM backend manager singleton
@@ -462,7 +459,7 @@ def process_issues(
         logger.info("Ordinary backend pool has no synchronous candidate; the general LLM manager stays uninitialized until a synchronous operation needs one.")
 
     message_manager = None
-    if not resume and config.get_active_noedit_backends():
+    if not (resume or broker_only_followup) and config.get_active_noedit_backends():
         try:
             message_manager = build_message_backend_manager(models=models)
         except Exception as exc:

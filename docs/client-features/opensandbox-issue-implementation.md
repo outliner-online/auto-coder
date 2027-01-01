@@ -390,6 +390,37 @@ consumed. The broker never replays the same job and incarnation. The worker
 currently treats a failed handoff generically; this change does not authorize
 automatic worker retry or replay of an existing repair job.
 
+### Operator follow-up in the retained PR session
+
+Use the latest settled PR repair job ID and the existing targeted command.
+The instructions file can be replaced with `-` to read from stdin.
+
+```sh
+auto-coder --force process-issues --repo "$repository" \
+  --only "https://github.com/$repository/pull/$pr" --retry --no-auto-merge --disable-webhook \
+  --cloud-followup "$repair_job_id" "$instructions_file" --result-file "$receipt"
+```
+
+The PR must still be open at the repair's verified resulting head and exact
+base, with fresh CI failure authority on that revision. A published review
+correction can supply the settled predecessor for this CI repair. Use ordinary
+review admission for review-only findings and ordinary CI admission to evaluate
+a direct-child head. An empty CI turn settles as `CANNOT_FIX` and keeps its
+place in native history. Ordinary processing defers the same head, base and
+failure evidence. The operator can select the latest settled empty turn for
+another follow-up while that evidence is current. File changes require the
+configured acceptance tests and exact-head publication checks.
+
+The recorded PR owner and existing OpenSandbox session selection determine
+the route even after the ordinary default backend changes. An explicitly
+disabled recorded backend blocks the command. Repositories that already use
+the session selector can continue without a separate backend table. The broker
+verifies the ordered history and resumes the original assignment and native thread.
+The operator instructions become part of one durable successor job. Repeated
+delivery of the same command reports the retained attempt. A published repair
+still requires fresh PR validation. This command shares admission, execution
+and publication with the [Cloud PR CLI](codex-exec-cloud.md#operator-follow-up-for-a-stopped-pr-ci-repair).
+
 ## Retained sibling identity
 
 An initial Issue publication can bind the accepted retained sibling's native

@@ -143,7 +143,7 @@ def send(replay, tmp_path, monkeypatch, *, refusal=None, attempt=1, authority=cu
         diagnostic=f"pr:{PR}",
     )
     store.get_execution_result_artifact.return_value = LocalJobResultArtifact(initial.result_reference, publication.job, publication.incarnation, InvocationOutcome.COMPLETED, worker.OPENSANDBOX_DURABLE_OUTPUT)
-    store.published_correction_candidates.return_value = ()
+    store.retained_correction_candidates.return_value = ()
     effects = {"publication": str(PR), "pr": str(PR), "association": str(PR), "commit": HEAD, "push": HEAD, "opensandbox_session": f"{PR}:{HEAD}"}
     store.issue_publications.side_effect = lambda repository, pr: (initial,) if (repository, pr) == (REPO, PR) else ()
     store.get_effect_strict.side_effect = lambda job_id, incarnation, name: LocalJobEffect(job_id, incarnation, name, "completed", effects[name]) if (job_id, incarnation) == (publication.job, publication.incarnation) else None

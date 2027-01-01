@@ -7853,13 +7853,13 @@ class AutomationEngine:
                     increment_attempt(repo_name, item_number)
 
             if pr_followup:
-                from .pr_processor import admit_cloud_ci_followup
+                from .pr_processor import admit_pr_followup
 
                 if not explicit_only:
                     raise ValueError("PR CI follow-up requires explicit single-target retry authority")
                 owner = implementation_slots.resolve_owner("pr", candidate.data, self.github)
                 context = LocalPRRepairContext(self._get_local_job_store(), implementation_slots.current_execution_id(owner) or "")
-                result.repair_result = admit_cloud_ci_followup(repo_name, item_number, self.github, config, context)
+                result.repair_result = admit_pr_followup(repo_name, item_number, self.github, config, context)
                 result.outcome = PRProcessingOutcome.DEFERRED
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
                 result.target_reason = result.repair_result.reason
@@ -8815,34 +8815,43 @@ class AutomationEngine:
                             result.errors.append(resumed.error)
                         return explicit_result()
 
-                    # Use unified processing function
-                    processing_args = (repo_name, candidate, self.config, cloud_mode)
-                    if explicit_only and retry_request_id is not None:
-                        processing_result = self._process_single_candidate_unified(
-                            *processing_args,
-                            explicit_only=True,
-                            force=force,
-                            origin="explicit-single-target",
-                            retry=retry,
-                            retry_request_id=retry_request_id,
-                        )
-                    elif explicit_only:
-                        processing_result = self._process_single_candidate_unified(
-                            *processing_args,
-                            explicit_only=True,
-                            force=force,
-                            origin="explicit-single-target",
-                            retry=retry,
-                        )
-                    else:
-                        processing_result = self._process_single_candidate_unified(*processing_args, origin="explicit-single-target")
-
                     from .issue_dispatch import DispatchOutcome
 
-                    if explicit_only and candidate.type == processing_result.type == "issue" and processing_result.number == number and processing_result.dispatch_result is not None and processing_result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED:
-                        self._complete_explicit_local_issue(repo_name, processing_result)
-                    if explicit_only and candidate.type == processing_result.type == "pr" and processing_result.number == number and processing_result.repair_result is not None and processing_result.repair_result.local_handoff is not None:
-                        self._complete_explicit_local_pr_repair(repo_name, processing_result)
+                    # A PR follow-up admits and runs one job in the same execution scope.
+                    with ExitStack() as trace_scope:
+                        handle = None
+                        if followup and candidate.type == "pr":
+                            ambient = current_scope()
+                            if ambient is None or (ambient.repository, ambient.item_type, ambient.item_number) != (repo_name, "pr", number):
+                                handle = trace_scope.enter_context(get_trace_collector().start_execution(repo_name, "pr", number, origin="explicit-single-target", stage_id="pr.execution"))
+
+                        processing_args = (repo_name, candidate, self.config, cloud_mode)
+                        if explicit_only and retry_request_id is not None:
+                            processing_result = self._process_single_candidate_unified(
+                                *processing_args,
+                                explicit_only=True,
+                                force=force,
+                                origin="explicit-single-target",
+                                retry=retry,
+                                retry_request_id=retry_request_id,
+                            )
+                        elif explicit_only:
+                            processing_result = self._process_single_candidate_unified(
+                                *processing_args,
+                                explicit_only=True,
+                                force=force,
+                                origin="explicit-single-target",
+                                retry=retry,
+                            )
+                        else:
+                            processing_result = self._process_single_candidate_unified(*processing_args, origin="explicit-single-target")
+
+                        if explicit_only and candidate.type == processing_result.type == "issue" and processing_result.number == number and processing_result.dispatch_result is not None and processing_result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED:
+                            self._complete_explicit_local_issue(repo_name, processing_result)
+                        if explicit_only and candidate.type == processing_result.type == "pr" and processing_result.number == number and processing_result.repair_result is not None and processing_result.repair_result.local_handoff is not None:
+                            self._complete_explicit_local_pr_repair(repo_name, processing_result)
+                        if handle is not None:
+                            handle.set_outcome(_map_candidate_result_outcome(processing_result))
 
                     if explicit_only:
                         result.target_actions = list(processing_result.actions)

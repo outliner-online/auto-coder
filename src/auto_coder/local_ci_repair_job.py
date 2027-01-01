@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -91,6 +91,7 @@ class LocalCIRepairJobAdapter:
 
     def invoke_at_provider_entry(self, job: LocalJobRecord, checkpoint: Callable[[], bool]) -> LocalJobExecutionResult:
         from .cloud_pr_followup import ci_evidence, follows_pr_head
+        from .operator_followup import ci_followup_input
 
         begin_invocation_observation()
         claim = self._claim(job)
@@ -175,6 +176,9 @@ class LocalCIRepairJobAdapter:
                         raise LocalJobProviderEntryRefused("Mismatched CI observation")
                     diagnostics = session_diagnostics(github, authority, metadata)
                     prompt = render_prompt("opensandbox.session_ci_repair", include_header=False, repository=job.repository, pr=job.target_number, head=retained.head_sha, evidence=diagnostics.render(retained.failed_check_identities))
+                    followup = ci_followup_input(job)
+                    if followup:
+                        prompt = render_prompt("opensandbox.repair_followup", include_header=False, task=prompt, instruction=followup[1])
                 except Exception as exc:
                     raise LocalJobProviderEntryRefused("OpenSandbox publication or CI repair inputs are unavailable") from exc
                 if not checkpoint():
@@ -201,7 +205,8 @@ class LocalCIRepairJobAdapter:
                     output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair)
                 manifest = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=observed_invocations())
                 if not manifest.changed_files:
-                    return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "", "OpenSandbox repair produced no changed files")
+                    stopped = replace(manifest, outcome=InvocationOutcome.CANNOT_FIX.value)
+                    return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, stopped.to_json(), "OpenSandbox repair produced no changed files")
                 return LocalJobExecutionResult(InvocationOutcome.COMPLETED, manifest.to_json(), "publication pending")
             assert correction is not None
             if not checkpoint():

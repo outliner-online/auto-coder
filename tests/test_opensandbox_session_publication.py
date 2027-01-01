@@ -15,7 +15,7 @@ import pytest
 from auto_coder import local_job_handoff, opensandbox_issue, pr_processor
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.ci_repair_authority import CIRepairAuthority
-from auto_coder.execution_trace import get_trace_collector
+from auto_coder.execution_trace import EventKind, get_trace_collector
 from auto_coder.issue_dispatch import IssueDispatchGuard
 from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState
@@ -258,7 +258,123 @@ FORMAT_PATH = "client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts"
 FORMATTED = 'if (!(node instanceof Text)) {\n    throw new Error("Expected plain editable text");\n}\n'
 
 
-def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, resources):
+def _operator_cli(monkeypatch, tmp_path, source, github, store, slots, stopped, published, current_ci, broker_calls, *, ordinary_replay=None):
+    from click.testing import CliRunner
+
+    from auto_coder import cli_commands_main as commands
+    from auto_coder.cli import main
+    from auto_coder.operator_followup import ci_followup_attempt, ci_followup_input
+    from auto_coder.util.github_action import DetailedChecksResult
+    from tests.test_dashboard_observability import _mounted_detail
+
+    monkeypatch.chdir(source)
+    config_file = tmp_path / "llm_config.toml"
+    default_config = '[backend]\ndefault = "codex"\n'
+    config_file.write_text(f"{default_config}[backends.{OPENSANDBOX_PROVIDER}]\nenabled = false\n")
+    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(config_file))
+    monkeypatch.setattr(commands, "create_controller_client", lambda *_a, **_kw: github)
+    monkeypatch.setattr("auto_coder.auth_utils.verify_github_access", lambda *_a, **_kw: True)
+    monkeypatch.setattr("auto_coder.cli.check_for_updates_and_restart", lambda: None)
+    monkeypatch.setattr("auto_coder.cli.record_startup_options", lambda *_: None)
+    for name in ("setup_logger", "setup_progress_footer_logging", "start_health_monitoring"):
+        monkeypatch.setattr(commands, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(commands, "check_backend_prerequisites", lambda *_: pytest.fail("Follow-up consulted a local backend executable"))
+    monkeypatch.setattr("auto_coder.automation_engine.AutomationEngine._get_implementation_slots", lambda *_: slots)
+    github.get_pr_details.side_effect = lambda pr: pr
+    monkeypatch.setattr(pr_processor, "current_ci_failure_authority", current_ci)
+
+    def offline_checks(status, repository, *, github_client):
+        assert (status.ids, repository, github_client) == ([303], "owner/repo", github)
+        return DetailedChecksResult(failed_checks=[{"name": "fixture-test", "job_id": 303}])
+
+    monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", offline_checks)
+    receipt = tmp_path / "operator.json"
+    args = ["--force", "process-issues", "--repo", "owner/repo", "--only", "https://github.com/owner/repo/pull/17", "--retry", "--no-auto-merge", "--disable-webhook", "--result-file", str(receipt)]
+    instruction = "The second failure is in the later.txt check."
+    followup_args = [*args, "--cloud-followup", stopped.job_id, "-"]
+    attempt = ci_followup_attempt(stopped.job_id)
+    cli = CliRunner()
+    prior_calls = len(broker_calls)
+    pr_reads = github.get_pull_request_metadata_strict.call_count
+    disabled = cli.invoke(main, followup_args, input=instruction, catch_exceptions=False)
+    assert disabled.exit_code == 1 and "no longer enabled as OpenSandbox" in disabled.output
+    assert github.get_pull_request_metadata_strict.call_count == pr_reads
+    assert not receipt.exists() and len(broker_calls) == prior_calls
+    assert store.pr_repair_for_attempt("owner/repo", 17, LocalJobKind.PR_CI_FAILURE, attempt) is None
+    config_file.write_text(default_config)
+
+    def invoke(arguments, message=instruction):
+        run = cli.invoke(main, arguments, input=message, catch_exceptions=False)
+        assert run.exit_code == 0, run.output
+        return json.loads(receipt.read_text())
+
+    read_pr = github.get_pull_request_metadata_strict.side_effect
+
+    def moved_revision(changed, *args):
+        live = read_pr(*args)
+        return {**live, changed: {**live[changed], "sha": "a" * 40}}
+
+    trace = get_trace_collector()
+    for changed in ("head", "base"):
+        trace.clear()
+        with monkeypatch.context() as mismatch:
+            mismatch.setattr(github.get_pull_request_metadata_strict, "side_effect", lambda *args, field=changed: moved_revision(field, *args))
+            refused = invoke(followup_args)
+            assert refused["target_outcome"] == "deferred" and "exact head and base" in refused["target_reason"], changed
+        events = trace.get_snapshot(repository="owner/repo", item_type="pr", item_number=17).events
+        assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("admission_status") == "deferred" and event.facts.get("job_id") == stopped.job_id for event in events)
+        assert len(broker_calls) == prior_calls
+        assert store.pr_repair_for_attempt("owner/repo", 17, LocalJobKind.PR_CI_FAILURE, attempt) is None
+
+    @contextmanager
+    def green_ci(*_args, **_kwargs):
+        yield CIRepairAuthority(False, "No current terminal CI failure", published["head"]["sha"])
+
+    with monkeypatch.context() as green:
+        green.setattr(pr_processor, "current_ci_failure_authority", green_ci)
+        refused = invoke(followup_args)
+    assert refused["target_outcome"] == "deferred" and "No current terminal CI failure" in refused["target_reason"]
+    assert len(broker_calls) == prior_calls
+    assert store.pr_repair_for_attempt("owner/repo", 17, LocalJobKind.PR_CI_FAILURE, attempt) is None
+
+    def send(predecessor, message, outcome):
+        trace.clear()
+        accepted = invoke([*args, "--cloud-followup", predecessor.job_id, "-"], message)
+        assert accepted["target_outcome"] == "deferred" and "fresh PR validation" in accepted["target_reason"]
+        job = store.pr_repair_for_attempt("owner/repo", 17, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(predecessor.job_id))
+        assert job is not None and job.state is LocalJobState.SETTLED and job.invocation_outcome is outcome, (accepted, job)
+        assert job.backend_name == predecessor.backend_name == OPENSANDBOX_PROVIDER
+        assert accepted["configured_primary_backend"] == OPENSANDBOX_PROVIDER
+        assert job.source_commit == published["head"]["sha"]
+        assert ci_followup_input(job) == (predecessor.job_id, message)
+        assert store.get(predecessor.job_id) == predecessor
+        events = trace.get_snapshot(repository="owner/repo", item_type="pr", item_number=17).events
+        starts = [event for event in events if event.kind == EventKind.EXECUTION_STARTED.value and event.stage_id == "pr.execution"]
+        assert len(starts) == 1
+        admitted = next(event for event in events if event.stage_id == "pr.repair-delegation" and event.facts.get("admission_status") == "admitted" and event.facts.get("job_id") == job.job_id)
+        ran = next(event for event in events if event.stage_id == "llm.local-execution" and event.outcome == "completed" and event.facts.get("invocation_id") == job.execution_incarnation and event.facts.get("invocation_mode") == "continuation")
+        finished = next(event for event in events if event.kind == EventKind.EXECUTION_FINISHED.value)
+        assert starts[0].execution_id == admitted.execution_id == ran.execution_id == finished.execution_id
+        assert starts[0].sequence < admitted.sequence < ran.sequence < finished.sequence
+        with patch("auto_coder.dashboard.ui") as ui:
+            diagram = _mounted_detail(ui, "pr", 17, "owner/repo")
+            assert "local repair admission" in diagram and f"Local LLM call: {OPENSANDBOX_PROVIDER}" in diagram
+        return job
+
+    first = send(stopped, instruction, InvocationOutcome.CANNOT_FIX if ordinary_replay else InvocationOutcome.COMPLETED)
+    config_file.write_text(f"{default_config}[backends.{OPENSANDBOX_PROVIDER}]\nenabled = true\n")
+    duplicate = invoke(followup_args)
+    assert duplicate["target_outcome"] == "deferred" and "Reconcile" in duplicate["target_reason"]
+    assert len(broker_calls) == prior_calls + 1
+    if ordinary_replay:
+        ordinary_replay(first)
+        assert len(broker_calls) == prior_calls + 1
+        assert not store.unsettled_pr_repair("owner/repo", 17)
+        send(first, "Use the current diagnostic to update later.txt.", InvocationOutcome.COMPLETED)
+        assert len(broker_calls) == prior_calls + 2
+
+
+def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, resources, *, no_change=False):
     """Exercise the broker with only lifecycle, executor transport and model offline."""
     import asyncio
     import json
@@ -300,7 +416,8 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         assert request["successor_paths"] == [FORMAT_PATH]
     else:
         assert later and "successor_paths" not in request and parsed.repair.head == parsed.repair.history[-1].resulting_head
-    expected = Evidence(first.sandbox_id, "thread-1", "turn-2", ("turn-1",)) if later else Evidence(first.sandbox_id, "thread-1", "turn-1")
+    turn_ids = tuple(f"turn-{index}" for index in range(1, len(parsed.repair.history) + 2))
+    expected = Evidence(first.sandbox_id, "thread-1", turn_ids[-1], turn_ids[:-1])
     head = parsed.repair.head
     assert head != publication.head and head == git(workspace, "rev-parse", "HEAD")
     sibling = tmp_path / "retained" / request["job_id"]
@@ -392,8 +509,9 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         assert turn.current.sandbox == first.sandbox_id
         turn.before_resume()
         events.append("turn")
-        (checkout / ("later.txt" if later else "counter.txt")).write_text("3\n" if later else "2\n")
-        turn.current.thread, turn.current.turn = turn.prior.thread, "turn-3" if later else "turn-2"
+        if not no_change:
+            (checkout / ("later.txt" if later else "counter.txt")).write_text("3\n" if later else "2\n")
+        turn.current.thread, turn.current.turn = turn.prior.thread, f"turn-{len(turn_ids) + 1}"
 
     monkeypatch.setattr(broker, "Execd", Executor)
     monkeypatch.setattr(broker, "executor_relay", relay)
@@ -404,7 +522,7 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
     async def handoff(result):
         assert result["source_commit"] == head and result["turn_completed"] is True
         spool.seek(0)
-        _import_changes(workspace, spool.read, lambda: None)
+        _import_changes(workspace, spool.read, lambda: None, allow_empty=parsed.allow_empty_repair)
         return "repair-ack"
 
     # Reproduce the exact pre-upgrade lease schema, retaining private rows.
@@ -422,12 +540,15 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
     service = broker.Broker(settings, None, Lifecycle(), reopened)
     result = asyncio.run(service._run(parsed, spool, pack, handoff))
     assert result["status"] == "completed" and result["source_commit"] == head
-    assert events == ["resume", "checkout", "turn", "acceptance", "pause"]
-    with pytest.raises(BrokerError, match="consumed"):
-        reopened.available_session(publication)
+    assert events == ["resume", "checkout", "turn", *([] if no_change else ["acceptance"]), "pause"]
+    if no_change:
+        assert reopened.available_session(publication).history == (*turn_ids, f"turn-{len(turn_ids) + 1}")
+    else:
+        with pytest.raises(BrokerError, match="consumed"):
+            reopened.available_session(publication)
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT publication FROM codex_session").fetchone() == (json.dumps(vars(publication), sort_keys=True),)
-        assert db.execute("SELECT sandbox,thread,turn,used FROM codex_session").fetchone() == (first.sandbox_id, "thread-1", "turn-1", 2 if later else 1)
+        assert db.execute("SELECT sandbox,thread,turn,used FROM codex_session").fetchone() == (first.sandbox_id, "thread-1", "turn-1", len(turn_ids))
         assert db.execute("SELECT sandbox_id,native_turn FROM leases WHERE generation=1").fetchone() == (first.sandbox_id, "turn-2")
         assert db.execute("SELECT repair_head FROM leases WHERE job=?", (request["job_id"],)).fetchone() == (head,)
     return expected
@@ -551,6 +672,8 @@ _EXPORT_DRIFT = (
         (case, True)
         for case in (
             "second",
+            "operator_followup",
+            "operator_repeat",
             "later_revoked",
             "later_wrong_role",
             "second_review",
@@ -608,7 +731,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         return OPENSANDBOX_DURABLE_OUTPUT
 
     branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-2" if case == "retry" else "issue-41-attempt-1"
-    source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case == "retry", attempt="2" if case == "retry" else None)
+    source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case in {"retry", "operator_followup", "operator_repeat"}, attempt="2" if case == "retry" else None)
     record = store.get(initial_job.job_id)
     assert record is not None
     journal = LeaseJournal(tmp_path / "broker.sqlite", "scope", resources)
@@ -930,7 +1053,12 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     def execute(_self, request, workspace, identity, pack, _seconds):
         broker_entries.append(tuple(active))
         if advanced:
-            broker_calls.append(_offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources))
+            no_change = case in {"operator_followup", "operator_repeat"} and len(broker_calls) == 1
+            if case == "operator_followup" and len(broker_calls) == 2:
+                assert "The second failure is in the later.txt check." in request["prompt"]
+            if case == "operator_repeat" and len(broker_calls) == 2:
+                assert "Use the current diagnostic to update later.txt." in request["prompt"]
+            broker_calls.append(_offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, no_change=no_change))
             return
         assert pack.read(4) == b"PACK"
         assert request["durable_session"] is True and request["source_commit"] == identity["source_commit"] == head
@@ -977,7 +1105,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     completed = store.get(admitted.receipt)
     assert completed is not None and completed.backend_name == OPENSANDBOX_PROVIDER
     assert git(remote, "rev-parse", branch) == head
-    chain_case = case in {"second", "later_revoked", "later_wrong_role", "second_review", "second_review_lost", "second_formatter", "reused_ci", "stale_ci", "lost_receipt", "corrupt_result"}
+    chain_case = case in {"second", "operator_followup", "operator_repeat", "later_revoked", "later_wrong_role", "second_review", "second_review_lost", "second_formatter", "reused_ci", "stale_ci", "lost_receipt", "corrupt_result"}
     if not chain_case and case not in ("success", "formatter", "stale_result"):
         assert completed.invocation_outcome is not InvocationOutcome.COMPLETED
         if "_export_" in case:
@@ -1049,7 +1177,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             published["head"]["sha"] = head
             admission = fence.DevelopmentPRAdmission(17, head)
             if case.startswith("second_review"):
-                from auto_coder.opensandbox_ci_repair import repair_history
+                from auto_coder.opensandbox_ci_repair import followup_coordinates, repair_history
 
                 review = run_review()
                 assert store.settle(local_job_handoff.LocalJobClaim(review, True), "PR validation wake scheduled")
@@ -1057,6 +1185,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
                 assert git(remote, "show", f"{branch}:later.txt") == "3"
                 assert journal.available_session(bindings[0]).history == ("turn-1", "turn-2", "turn-3")
                 assert repair_history(store, replace(review, job_id="0" * 64), bindings[0]) == tuple(receipts)
+                assert followup_coordinates(store, store.get(review.job_id)) == ("owner/repo", branch, receipts[1].resulting_head, "owner/repo", "main", record.source_commit)
                 journal.authorize_merge_cleanup({**proof, "head": receipts[1].resulting_head})
                 assert journal.merge_cleanup() == (lease.sandbox_id, lease.label, "pending")
                 return
@@ -1066,6 +1195,25 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
                 fact = fresh.facts[0]
                 fresh = replace(fresh, facts=(replace(fact, execution=replace(fact.execution, run_id="303")),))
             authority = CIRepairAuthority(True, "current exact-head CI failure", head, fresh)
+            if case == "operator_repeat":
+                from auto_coder.local_pr_repair_job import local_pr_repair_evidence_identity
+
+                evidence_id = local_pr_repair_evidence_identity(completed.adopted_specification_id, head, record.source_commit, RepairKind.CI_FAILURE, authority.failure_identities)
+
+                def ordinary_replay(empty_turn):
+                    assert empty_turn.upstream_incarnation == evidence_id and empty_turn.upstream_attempt != evidence_id
+                    with pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(store, "ordinary-replay")):
+                        replay = pr_processor._offer_selected_local_pr_repair("owner/repo", published, RepairKind.CI_FAILURE, github, ci_authority=authority)
+                    assert replay.local_handoff is None and f"{empty_turn.job_id} already settled" in replay.reason
+                    assert store.pr_repair_for_attempt("owner/repo", 17, LocalJobKind.PR_CI_FAILURE, evidence_id) is None
+                    assert git(remote, "rev-parse", branch) == head and len(receipts) == 1
+
+                _operator_cli(monkeypatch, tmp_path, source, github, store, slots, store.get(completed.job_id), published, current_ci, broker_calls, ordinary_replay=ordinary_replay)
+                assert [entry.history for entry in broker_calls] == [("turn-1",), ("turn-1", "turn-2"), ("turn-1", "turn-2", "turn-3")]
+                assert journal.available_session(bindings[0]) == Evidence(lease.sandbox_id, "thread-1", "turn-4", ("turn-1", "turn-2", "turn-3"))
+                assert len(receipts) == 2 and git(remote, "rev-parse", f"{branch}^") == head
+                assert git(remote, "show", f"{branch}:later.txt") == "3" and creates == [17]
+                return
             if case == "corrupt_result":
                 with sqlite3.connect(store.path) as db:
                     db.execute("UPDATE local_job_effects SET evidence='{}' WHERE job_id=? AND name='push'", (completed.job_id,))
@@ -1100,6 +1248,24 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
                 with patch("auto_coder.dashboard.ui") as ui:
                     assert f"Local LLM call: {OPENSANDBOX_PROVIDER}" in _mounted_detail(ui, "pr", 17, "owner/repo")
             trace.clear()
+            if case == "operator_followup":
+                assert repair_finalizer.finalize(later.job_id).disposition is PRRepairPublicationDisposition.CANNOT_FIX
+                later = store.get(later.job_id)
+                assert later.state is LocalJobState.SETTLED and later.invocation_outcome is InvocationOutcome.CANNOT_FIX
+                assert git(remote, "rev-parse", branch) == head and len(wakes) == len(receipts) == 1
+                assert [entry.history for entry in broker_calls] == [("turn-1",), ("turn-1", "turn-2")]
+                with pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(store, "ordinary-replay")):
+                    replay = pr_processor._offer_selected_local_pr_repair("owner/repo", published, RepairKind.CI_FAILURE, github, ci_authority=authority)
+                assert replay.local_handoff is None and f"{later.job_id} already settled" in replay.reason
+                assert not store.unsettled_pr_repair("owner/repo", 17)
+                _operator_cli(monkeypatch, tmp_path, source, github, store, slots, later, published, current_ci, broker_calls)
+                assert broker_calls[-1] == Evidence(lease.sandbox_id, "thread-1", "turn-3", ("turn-1", "turn-2"))
+                assert len(broker_calls) == 3 and len(receipts) == 2
+                assert journal.available_session(bindings[0]).history == ("turn-1", "turn-2", "turn-3", "turn-4")
+                assert git(remote, "rev-parse", f"{branch}^") == head
+                assert git(remote, "show", f"{branch}:later.txt") == "3"
+                assert creates == [17]
+                return
             if case.startswith("later_"):
                 assert later.provider_entered and later.invocation_outcome is InvocationOutcome.FAILED
                 assert [event.outcome for event in results] == ["failed"]
