@@ -8,7 +8,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .ci_observation import ObservationSubject
 from .ci_repair_authority import CIRepairAuthority
+from .ci_repair_diagnostics import CIRepairDiagnostics, collect_ci_repair_diagnostics
 from .local_ci_repair_execution import (
     CorrectionPorts,
     LocalCIRepairRequest,
@@ -20,7 +22,6 @@ from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefu
 from .local_llm_observability import observe_local_llm_call
 from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
-from .opensandbox_ci_diagnostics import session_diagnostics
 from .opensandbox_ci_repair import original_publication, require_session_target, resolve_session_publication
 from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
 from .opensandbox_session_binding import SessionPublication
@@ -41,6 +42,7 @@ class DurableCICorrection:
     execution_context: Callable[[], AbstractContextManager[object]] = nullcontext
     initial_reads: ExitStack = field(default_factory=ExitStack)
     controller_ci_authority: Callable[[], bool] | None = None
+    cloud_metadata: dict | None = None
 
     @contextmanager
     def entry_reads(self) -> Iterator[None]:
@@ -115,6 +117,7 @@ class LocalCIRepairJobAdapter:
             raise LocalJobProviderEntryRefused("captured backend or correction inputs are unavailable")
 
         controller_authority = correction.controller_ci_authority if correction is not None else None
+        tested_head = retained.head_sha
         if cloud_ci:
             # Native failure evidence belongs to the tested revision, even
             # when the verified branch advanced before workspace preparation.
@@ -123,6 +126,7 @@ class LocalCIRepairJobAdapter:
                 expected = ci_evidence(job.repository, captured["ci_tested_sha"], retained.failed_check_identities)
                 if any(captured.get(k) != v for k, v in expected.items()):
                     raise ValueError("Captured CI evidence changed")
+                tested_head = captured["ci_tested_sha"]
             except (KeyError, ValueError, TypeError) as exc:
                 raise LocalJobProviderEntryRefused("Captured CI evidence is missing or inconsistent") from exc
         if cloud_ci and controller_authority is None:
@@ -173,8 +177,8 @@ class LocalCIRepairJobAdapter:
                     subject = authority.snapshot.subject if authority.snapshot else None
                     if subject is None or subject.api_origin != "https://api.github.com" or (subject.repository, subject.pr_number, subject.head_sha) != (job.repository, job.target_number, retained.head_sha):
                         raise LocalJobProviderEntryRefused("Mismatched CI observation")
-                    diagnostics = session_diagnostics(github, authority, metadata)
-                    prompt = render_prompt("opensandbox.session_ci_repair", include_header=False, repository=job.repository, pr=job.target_number, head=retained.head_sha, evidence=diagnostics.render(retained.failed_check_identities))
+                    diagnostics = collect_ci_repair_diagnostics(github, subject, retained.failed_check_identities, metadata, authority)
+                    prompt = render_prompt("opensandbox.session_ci_repair", include_header=False, repository=job.repository, pr=job.target_number, head=retained.head_sha, evidence=diagnostics.render(subject.head_sha, retained.failed_check_identities))
                 except Exception as exc:
                     raise LocalJobProviderEntryRefused("OpenSandbox publication or CI repair inputs are unavailable") from exc
                 if not checkpoint():
@@ -206,6 +210,14 @@ class LocalCIRepairJobAdapter:
                     return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "", "OpenSandbox repair produced no changed files")
                 return LocalJobExecutionResult(InvocationOutcome.COMPLETED, manifest.to_json(), "publication pending")
             assert correction is not None
+            diagnostic_text, failed_tests = correction.diagnostics, correction.failed_tests
+            if correction.cloud_metadata is not None:
+                subject = ObservationSubject("https://api.github.com", job.repository, job.target_number, tested_head)
+                diagnostics = collect_ci_repair_diagnostics(github, subject, retained.failed_check_identities, correction.cloud_metadata, authority)
+                if diagnostics.current is not None and not diagnostics.current():
+                    diagnostics = CIRepairDiagnostics()
+                diagnostic_text = diagnostics.render(subject.head_sha, retained.failed_check_identities)
+                failed_tests = diagnostics.failed_tests()
             if not checkpoint():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
             observed_job = self._store.get(job.job_id)
@@ -222,8 +234,8 @@ class LocalCIRepairJobAdapter:
             with bind_muse_job_observation(self._store, observed_job, job.runner_owner, authorize_entry=recheck), correction.execution_context():
                 result = execute_correction_without_publication(
                     correction.request,
-                    correction.diagnostics,
-                    correction.failed_tests,
+                    diagnostic_text,
+                    failed_tests,
                     correction.ports,
                     correction.extract_failed_tests,
                 )

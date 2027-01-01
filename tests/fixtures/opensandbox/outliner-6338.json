@@ -1,0 +1,39 @@
+{
+  "headSha": "7b5643469e5a92f23c925d0a0d6060dc2091eb7d",
+  "run": 53086978845,
+  "status": "completed",
+  "conclusion": "failure",
+  "jobs": [
+    {"databaseId": 164395768096, "name": "", "conclusion": "failure", "excerpt": []},
+    {"databaseId": 164395768089, "name": "", "conclusion": "failure", "excerpt": []},
+    {"databaseId": 164395768041, "name": "", "conclusion": "failure", "excerpt": []},
+    {"databaseId": 164393745867, "name": "", "conclusion": "failure", "excerpt": [
+      "AssertionError: 1 != 0 : shard 1 native Mocha exit was 1"
+    ]},
+    {"databaseId": 164393661864, "name": "", "conclusion": "failure", "excerpt": []},
+    {"databaseId": 164390112335, "name": "new-3b", "conclusion": "failure", "excerpt": [
+      "1) [new-3b] › e2e/new/grd-insert-pending-authority-5612cafe.spec.ts:16:5 › pending Add row refuses a real permission change ",
+      "Error: expect(locator).toContainText(expected) failed",
+      "Error: element(s) not found"
+    ]},
+    {"databaseId": 164390112302, "name": "tables", "conclusion": "failure", "excerpt": [
+      "1) [tables] › e2e/tables/grd-grid-width-numeric-readonly-5c1d8e2a.spec.ts:23:5 › Grid numeric widths follow the production read-only origin › read-only transition disables both placements and preserves",
+      "Error: expect(locator).toBeDisabled() failed",
+      "Expected: disabled",
+      "Error: expect(received).toBeLessThanOrEqual(expected)",
+      "Expected: <= 65",
+      "Received:    395.5"
+    ]},
+    {"databaseId": 164390112286, "name": "new-4", "conclusion": "failure", "excerpt": [
+      "1) [new-4] › e2e/new/rpl-grid-source-authority-5194c2f1.spec.ts:92:1 › Selection scope replaces only the selected production Grid cell ",
+      "Error: expect(locator).toHaveText(expected) failed",
+      "Expected: \"Hits: 1\"",
+      "Received: \"Hits: 2\""
+    ]},
+    {"databaseId": 164390112152, "name": "", "conclusion": "failure", "excerpt": []},
+    {"databaseId": 164390059323, "name": "unit", "conclusion": "failure", "excerpt": [
+      " FAIL   unit  src/services/yjstable/kanbanQueryRunner.lifecycle.test.ts > Kanban lifecycle invalidation > invalidates current evidence synchronously when the primary schema changes",
+      "AssertionError: expected { status: 'loading', …(8) } to match object { status: 'success', current: false }"
+    ]}
+  ]
+}
