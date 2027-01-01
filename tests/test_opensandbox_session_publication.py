@@ -263,6 +263,7 @@ def _operator_cli(monkeypatch, tmp_path, source, github, store, slots, stopped, 
 
     from auto_coder import cli_commands_main as commands
     from auto_coder.cli import main
+    from auto_coder.llm_backend_config import active_repo_context
     from auto_coder.operator_followup import ci_followup_attempt, ci_followup_input
     from auto_coder.util.github_action import DetailedChecksResult
     from tests.test_dashboard_observability import _mounted_detail
@@ -294,9 +295,15 @@ def _operator_cli(monkeypatch, tmp_path, source, github, store, slots, stopped, 
     followup_args = [*args, "--cloud-followup", stopped.job_id, "-"]
     attempt = ci_followup_attempt(stopped.job_id)
     cli = CliRunner()
+
+    def run_cli(arguments, message=instruction):
+        # CliRunner runs in-process. Give each command its own repository configuration context.
+        with active_repo_context(None):
+            return cli.invoke(main, arguments, input=message, catch_exceptions=False)
+
     prior_calls = len(broker_calls)
     pr_reads = github.get_pull_request_metadata_strict.call_count
-    disabled = cli.invoke(main, followup_args, input=instruction, catch_exceptions=False)
+    disabled = run_cli(followup_args)
     assert disabled.exit_code == 1 and "no longer enabled as OpenSandbox" in disabled.output
     assert github.get_pull_request_metadata_strict.call_count == pr_reads
     assert not receipt.exists() and len(broker_calls) == prior_calls
@@ -304,7 +311,7 @@ def _operator_cli(monkeypatch, tmp_path, source, github, store, slots, stopped, 
     config_file.write_text(default_config)
 
     def invoke(arguments, message=instruction):
-        run = cli.invoke(main, arguments, input=message, catch_exceptions=False)
+        run = run_cli(arguments, message)
         assert run.exit_code == 0, run.output
         return json.loads(receipt.read_text())
 
