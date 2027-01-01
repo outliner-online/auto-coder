@@ -160,6 +160,133 @@ def test_take_pr_actions_preserves_structured_adversarial_failure() -> None:
     assert actions == ["Adversarial review publication blocked PR #100"]
 
 
+@pytest.mark.parametrize("scenario", ["missing-muse", "missing-muse-stale-input", "pass-stale-input", "pass-stale-revision"])
+def test_managed_review_startup_diagnostic_preserves_input_fence(scenario, monkeypatch):
+    from auto_coder import adversarial_validator, muse_client, pr_processor
+    from auto_coder.execution_trace import Outcome
+    from auto_coder.issue_context import IssueOracleResolution, VerifiedIssueOracle
+    from auto_coder.llm_backend_config import LLMBackendConfiguration
+    from auto_coder.managed_implementation_contract import ManagedImplementationContract, ManagedImplementationContracts
+    from auto_coder.quota_selector import BackendQuotaEvaluation
+    from auto_coder.specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, parse_specification_artifact
+    from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+    from auto_coder.specification_work_state import AdoptedRevision
+
+    repo, planning, number, issue = "owner/repo", "owner/planning", 100, 99
+    head, base, revision = "a" * 40, "b" * 40, "c" * 40
+    pr = {
+        "number": number,
+        "state": "open",
+        "title": "Preserve reviewed behavior",
+        "body": "Fixes #99",
+        "labels": [],
+        "head": {"ref": "feature", "sha": head, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "sha": base},
+        "user": {"login": "implementer"},
+    }
+    reference = SpecificationArtifactReference(repo, planning, issue, revision, "changes/99.md")
+    artifact = parse_specification_artifact(reference, b"## Requirements\nREQ-001: Preserve the reviewed behavior.\n")
+    assert isinstance(artifact, SpecificationArtifactSuccess)
+    pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(repo, 31, "main"), ResolvedRepositoryIdentity(planning, 41, "main"), planning)
+    adoption = AdoptedRevision(revision, repo, issue, pair, planning, 71, revision, revision, reference.path)
+    managed = ManagedImplementationContract(adoption, artifact)
+    oracle = VerifiedIssueOracle(issue, "Adopted change specification", artifact.text, retrieval_mode="adopted_specification")
+    resolution = IssueOracleResolution(candidates=(issue,), issues=(oracle,), managed_contract=managed)
+    for module in (adversarial_validator, pr_processor):
+        monkeypatch.setattr(module, "resolve_issue_oracles", Mock(return_value=resolution))
+    monkeypatch.setattr(ManagedImplementationContracts, "resolve_pr", Mock(return_value=managed))
+
+    github = controller_github_mock()
+    github.get_pull_request_metadata_strict.return_value = pr
+    github.get_pull_request.return_value = pr
+    github.get_pull_request_head_sha_strict.return_value = head
+    github.get_pr_comments_strict.return_value = []
+    github.get_pr_reviews_strict.return_value = []
+    github.get_pr_review_threads_strict.return_value = []
+    github.get_pr_diff.return_value = "diff --git a/a.py b/a.py\n-old\n+new\n"
+    github.get_pr_changed_file_count.return_value = 1
+    config = AutomationConfig()
+    config.AUTO_MERGE = True
+    config.ENABLE_ADVERSARIAL_VALIDATION = True
+    processing = ProcessedPRResult(pr, outcome=PRProcessingOutcome.SUCCESS)
+
+    llm_config = LLMBackendConfiguration.load_from_dict({"backend_pr_adversarial_validation": {"order": ["muse-reviewer"]}, "backends": {"muse-reviewer": {"backend_type": "muse", "model": "muse-spark-1.3"}}})
+    monkeypatch.setattr("auto_coder.cli_helpers.get_llm_config", lambda: llm_config)
+    monkeypatch.setattr(muse_client, "get_llm_config", lambda: llm_config)
+    monkeypatch.setenv("AUTOCODER_MUSE_CLI", "muse")
+    monkeypatch.setattr("auto_coder.quota_selector.evaluate_backend_quota", lambda **kwargs: BackendQuotaEvaluation(kwargs["backend_name"]))
+    monkeypatch.setattr("auto_coder.quota_selector.rank_high_score_backends_by_quota", lambda names, _config: names)
+
+    def change_inputs():
+        if scenario == "pass-stale-revision":
+            github.get_pull_request_metadata_strict.return_value = {**pr, "base": {**pr["base"], "sha": "d" * 40}}
+        else:
+            github.get_pull_request_metadata_strict.return_value = {**pr, "title": "Changed while review was in progress"}
+
+    def missing_cli(*_args, **_kwargs):
+        if scenario == "missing-muse-stale-input":
+            change_inputs()
+        raise FileNotFoundError("synthetic private launch details")
+
+    def stale_pass(repository, data, automation_config, **kwargs):
+        context = adversarial_validator.build_adversarial_validation_context(repository, data, automation_config, kwargs["github_client"])
+        change_inputs()
+        return AdversarialValidationResult(
+            result="PASS",
+            summary="The adopted requirement passed",
+            requirement_coverage=[RequirementCoverageEntry("#99/REQ-001", "VERIFIED", "Reviewed behavior")],
+            review_input_context_identity=adversarial_validator.validation_input_identity(context),
+        )
+
+    version_probe = Mock(side_effect=missing_cli)
+    monkeypatch.setattr(muse_client, "subprocess", SimpleNamespace(run=version_probe, TimeoutExpired=muse_client.subprocess.TimeoutExpired))
+    if scenario.startswith("pass-"):
+        monkeypatch.setattr(pr_processor, "run_adversarial_validation", stale_pass)
+    # The admitted review checkout is simulated by this module's source fixture.
+    monkeypatch.setattr(adversarial_validator, "CommandExecutor", SimpleNamespace(run_command=lambda *_args, **_kwargs: CommandResult(success=True, stdout=head, stderr="", returncode=0)))
+
+    verifier = Mock()
+    verifier.ordinary_verdict.return_value = None
+    with (
+        patch("auto_coder.specification_product_verification.product_verifier", return_value=verifier),
+        patch.object(pr_processor, "check_github_actions_and_exit_if_in_progress", return_value=True),
+        patch.object(pr_processor, "_get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
+        patch.object(pr_processor, "_check_github_actions_status", side_effect=authoritative_ci_status(success=True, ids=[1])),
+        patch.object(pr_processor, "_get_claimed_review_thread_state", return_value=ClaimedReviewThreadGateState()),
+        patch.object(pr_processor, "isolated_pr_head_worktree", return_value=nullcontext()),
+        patch.object(pr_processor, "_publish_effective_review") as publish,
+        patch.object(pr_processor, "_merge_pr") as merge,
+        patch.object(pr_processor, "_dispatch_effective_correction") as repair,
+        patch.object(pr_processor, "_record_pr_stage", wraps=pr_processor._record_pr_stage) as record_stage,
+        patch.object(adversarial_validator, "run_llm_prompt") as run_review,
+    ):
+        actions = _handle_pr_merge(github, repo, pr, config, {}, processing_status=processing)
+
+    diagnostic = "Adversarial review backend 'muse-reviewer' could not start. CLI executable not found. Check the installation and configured command or PATH."
+    reasons = {
+        "missing-muse": diagnostic,
+        "missing-muse-stale-input": "The review does not identify the current adopted specification and product revision",
+        "pass-stale-input": "The review does not identify the current adopted specification and product revision",
+        "pass-stale-revision": "The adopted specification or implementation head/base changed during review",
+    }
+    reason = reasons[scenario]
+    assert reason in actions[-1]
+    assert (diagnostic in actions[-1]) is (scenario == "missing-muse")
+    assert "synthetic private launch details" not in "\n".join(actions)
+    assert processing.outcome is PRProcessingOutcome.DEFERRED and processing.error is None
+    record_stage.assert_any_call(number, "pr.adversarial-validation", f"pr#{number} adversarial validation", Outcome.DEFERRED, {"examined_head": head, "reason": reason, "review_disposition": "RECONCILIATION_WAIT"})
+    if scenario.startswith("pass-"):
+        version_probe.assert_not_called()
+    else:
+        version_probe.assert_called_once_with(["muse", "--version"], capture_output=True, text=True, timeout=60)
+    run_review.assert_not_called()
+    verifier.record_pr.assert_not_called()
+    publish.assert_not_called()
+    merge.assert_not_called()
+    repair.assert_not_called()
+    github.merge_pull_request.assert_not_called()
+
+
 @pytest.mark.usefixtures("thread_closure_specification")
 @pytest.mark.parametrize("failure_mode", ["publication-retry", "receipt-cleanup-observability", "publication-rollback-storage-loss"])
 def test_real_thread_closure_reuses_reply_after_pr_publication_failure(receipt_scenario, monkeypatch, tmp_path, failure_mode):

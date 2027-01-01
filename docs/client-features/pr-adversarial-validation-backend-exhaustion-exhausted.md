@@ -10,8 +10,15 @@ backend type is not `claude`/`codex`/`muse` are excluded from that route entirel
 confirmed quota/usage-capacity exhausted by a successful current quota observation.
 Missing/failed usage retrieval ("quota-unknown") and any non-quota unavailability
 (missing prerequisites, auth failure, backend-manager construction failure,
-execution failure) never produce `EXHAUSTED`; a candidate in either state keeps the
-route runnable or falls back to the existing generic `BLOCKED` outcome.
+execution failure) never produce `EXHAUSTED`. A quota-eligible candidate can still
+fail to start. If backend-manager construction fails, ordinary PR review returns
+`BLOCKED` with the selected backend name and a sanitized startup diagnosis, such
+as a missing CLI executable. Raw exception text and command arguments are excluded.
+
+For managed PRs, the final processing result reports that diagnosis after confirming
+the adopted specification and product inputs. If the inputs changed, the identity
+diagnostic takes precedence. A startup failure leaves processing deferred before
+recording a managed review verdict or issuing an approval, merge or repair.
 
 `EXHAUSTED` is fail-closed like every other non-`PASS` result: it never authorizes
 automatic merge and is never treated as an actionable corrective verdict (it does not

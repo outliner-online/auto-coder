@@ -3,6 +3,7 @@
 import importlib.util
 import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ import click
 from .automation_config import AutomationConfig
 from .backend_manager import BackendManager
 from .llm_backend_config import BACKEND_DEFINITIONS, OPENSANDBOX_PROVIDER, LLMBackendConfiguration, get_llm_config
+from .security_utils import redact_string
 
 # Backend client modules are imported lazily inside their factory functions.
 # Importing them eagerly pulls in heavy optional dependencies (e.g. aider and
@@ -925,36 +927,6 @@ def is_read_only_review_capable_backend(backend_name: Optional[str], config: Opt
     return normalized in READ_ONLY_REVIEW_CAPABLE_TYPES
 
 
-def _build_adversarial_validation_manager_from_capable_backends(capable_backends: List[str], config: Any, execution_cwd: Optional[str] = None, *, use_noedit_options: bool = True) -> Optional[BackendManager]:
-    """Build a local reviewer with the calling review role's execution mode."""
-    from .quota_selector import rank_high_score_backends_by_quota
-
-    selected_backends = rank_high_score_backends_by_quota(capable_backends, config)
-    if not selected_backends:
-        return None
-    primary_backend = selected_backends[0]
-
-    models = {}
-    for backend_name in selected_backends:
-        models[backend_name] = config.get_model_for_backend(backend_name) or backend_name
-
-    try:
-        return build_backend_manager(
-            selected_backends=selected_backends,
-            primary_backend=primary_backend,
-            models=models,
-            use_noedit_options=use_noedit_options,
-            capture_codex_final_message=True,
-            automatic_session_resume=False,
-        )
-    except Exception as e:
-        from .logger_config import get_logger
-
-        logger = get_logger(__name__)
-        logger.warning(f"Failed to create backend manager for adversarial validation: {e}")
-        return None
-
-
 def _resolve_adversarial_validation_candidate_route(validation_kind: Optional[str], config: Any) -> List[str]:
     """Return the raw, unfiltered candidate route for adversarial validation.
 
@@ -1038,12 +1010,30 @@ class AdversarialValidationAvailability:
     REQ-004). ``retry_not_before_epoch`` carries the earliest authoritative
     quota reset time among the exhausted candidates when every one of them
     reported one, else a finite cooldown from now (REQ-006).
+    ``startup_diagnostic`` describes a failed manager construction using only
+    a sanitized backend name and a fixed cause.
     """
 
     backend_manager: Optional[BackendManager] = None
     exhausted: bool = False
     retry_not_before_epoch: Optional[float] = None
     quota_policy_denial: bool = False
+    startup_diagnostic: str = ""
+
+
+def _review_backend_startup_diagnostic(backend_name: str, exc: Exception) -> str:
+    # Exception text can include executable paths, command arguments and secrets.
+    name = redact_string(backend_name) if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", backend_name) else "[configured reviewer]"
+    errors = (exc, exc.__cause__)
+    if any(isinstance(error, FileNotFoundError) for error in errors):
+        cause = "CLI executable not found. Check the installation and configured command or PATH."
+    elif any(isinstance(error, PermissionError) for error in errors):
+        cause = "Permission denied when starting the CLI."
+    elif any(isinstance(error, subprocess.TimeoutExpired) for error in errors):
+        cause = "CLI startup check timed out."
+    else:
+        cause = "Backend initialization failed. Check the reviewer configuration and CLI installation."
+    return f"Adversarial review backend '{name}' could not start. {cause}"
 
 
 def resolve_adversarial_validation_availability(validation_kind: Optional[str] = None, execution_cwd: Optional[str] = None, *, required_backend_name: Optional[str] = None) -> AdversarialValidationAvailability:
@@ -1073,7 +1063,7 @@ def resolve_adversarial_validation_availability(validation_kind: Optional[str] =
     if not otherwise_valid:
         return AdversarialValidationAvailability()
 
-    from .quota_selector import evaluate_backend_quota, resolve_quota_selection_strategy
+    from .quota_selector import evaluate_backend_quota, rank_high_score_backends_by_quota, resolve_quota_selection_strategy
 
     quota_strategy = resolve_quota_selection_strategy(config)
     observation_time = time.time()
@@ -1105,17 +1095,26 @@ def resolve_adversarial_validation_availability(validation_kind: Optional[str] =
             retry_not_before_epoch = observation_time + ADVERSARIAL_VALIDATION_EXHAUSTION_DEFAULT_COOLDOWN_SECONDS
         return AdversarialValidationAvailability(exhausted=True, retry_not_before_epoch=retry_not_before_epoch, quota_policy_denial=policy_denial)
 
-    # At least one otherwise-valid candidate is quota-runnable (including a
-    # candidate whose usage could not be retrieved, which remains runnable per
-    # REQ-003). A construction/execution failure for it falls back to the
-    # existing generic None outcome (non-quota unavailable, REQ-003), never
-    # EXHAUSTED, because it is not part of the quota-ineligible set above.
-    manager = _build_adversarial_validation_manager_from_capable_backends(
-        quota_eligible,
-        config,
-        execution_cwd=execution_cwd,
-        use_noedit_options=required_backend_name is not None or validation_kind not in {"pr", "strong_pr"},
-    )
+    selected_backends = rank_high_score_backends_by_quota(quota_eligible, config)
+    if not selected_backends:
+        return AdversarialValidationAvailability()
+    primary_backend = selected_backends[0]
+    models = {name: config.get_model_for_backend(name) or name for name in selected_backends}
+    try:
+        manager = build_backend_manager(
+            selected_backends=selected_backends,
+            primary_backend=primary_backend,
+            models=models,
+            use_noedit_options=required_backend_name is not None or validation_kind not in {"pr", "strong_pr"},
+            capture_codex_final_message=True,
+            automatic_session_resume=False,
+        )
+    except Exception as exc:
+        from .logger_config import get_logger
+
+        diagnostic = _review_backend_startup_diagnostic(primary_backend, exc)
+        get_logger(__name__).warning(diagnostic)
+        return AdversarialValidationAvailability(startup_diagnostic=diagnostic)
     return AdversarialValidationAvailability(backend_manager=manager)
 
 

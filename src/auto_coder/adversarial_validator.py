@@ -99,6 +99,7 @@ ADVERSARIAL_VALIDATION_COMMENT_LIMIT = 60000
 ADVERSARIAL_VALIDATION_COMMENT_FIELD_LIMIT = 2000
 ADVERSARIAL_VALIDATION_COVERAGE_ID_LIMIT = 20
 ADVERSARIAL_VALIDATION_CACHE_VERSION = "v11"
+ADVERSARIAL_BACKEND_STARTUP_FAILURE = "adversarial_validation_backend_startup_failure"
 ADVERSARIAL_ADJACENT_EXPLORATION_BUDGET = 8
 ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET = 300
 ADVERSARIAL_TARGETED_OBSERVATION_BUDGET = 8
@@ -5383,6 +5384,16 @@ def run_adversarial_validation(
         # separately resolved ``strong_pr`` route.
         availability = resolve_adversarial_validation_availability(validation_kind="pr", required_backend_name=repeat_owner_hint.backend_name) if repeat_owner_hint is not None else resolve_adversarial_validation_availability(validation_kind="pr")
         backend_manager = availability.backend_manager
+
+        if backend_manager is None and availability.startup_diagnostic:
+            return retain_evidence(
+                AdversarialValidationResult(
+                    result="BLOCKED",
+                    summary=availability.startup_diagnostic,
+                    diagnostic_category=ADVERSARIAL_BACKEND_STARTUP_FAILURE,
+                    review_input_context_identity=validation_input_identity(context),
+                )
+            )
 
         if backend_manager is None and availability.exhausted:
             # Every otherwise-valid backend is confirmed quota/usage exhausted
