@@ -79,3 +79,10 @@ The deterministic Linux regression suite is
 no dashboard event schema or processing outcome taxonomy: it supplies the existing
 local execution boundary's filesystem-enforcement fact and the supervisor's
 existing `pre-start-unavailable` outcome.
+
+An explicitly opted-in [supervised review suite](local-review-runtime-providers.md#operator-run-suite-with-short-private-scratch)
+uses the same policy in its own non-root Codex launch. Its writable roots
+are the separate suite checkout and one short allocated leaf. The model's
+invocation retains its usual roots. The controller keeps the allocation
+parent, sibling claims, launch metadata and captured results outside both
+sets of writable roots.

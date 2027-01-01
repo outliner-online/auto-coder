@@ -127,6 +127,7 @@ class SupervisedInvocationResult:
     policy_violation: bool = False
     stdout_complete: Optional[bool] = None
     stderr_complete: Optional[bool] = None
+    denial_observation_complete: bool = False
 
     @property
     def writer_complete(self) -> bool:
@@ -587,6 +588,7 @@ class InvocationProcessSupervisor:
             policy_violation=bool(policy_denials),
             stdout_complete=stdout_complete,
             stderr_complete=stderr_complete,
+            denial_observation_complete=bool(monitors) and not monitor_failures and outcome in (InvocationOutcome.SUCCEEDED, InvocationOutcome.FAILED),
         )
 
     def authorize_replacement(self, predecessor: SupervisedInvocationResult, *, controller_decision: bool) -> bool:

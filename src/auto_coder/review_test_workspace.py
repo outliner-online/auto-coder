@@ -101,6 +101,25 @@ def stage_bound_review_provider(workspace: Path, caller: Path, head: str, invoca
     return staged
 
 
+def supervised_review_tier() -> ReviewTier:
+    binding = _REVIEW_REPOSITORY.get()
+    if binding is None:
+        raise ReviewRuntimePreparationError("supervised suite requires a bound editable review")
+    return binding[1]
+
+
+@contextmanager
+def record_supervised_preparation(head: str, invocation_id: str) -> Iterator[None]:
+    started = monotonic()
+    facts: dict[str, str | bool] = {"tier": supervised_review_tier(), "head_sha": head, "invocation_id": invocation_id, "runtime_provider": True, "supervised_scratch": True}
+    try:
+        yield
+    except (OSError, ValueError, RuntimeError) as exc:
+        _record(Outcome.FAILED, {**facts, "reason": redact_string(str(exc))[:1000]}, started)
+        raise
+    _record(Outcome.COMPLETED, facts, started)
+
+
 def _file_digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

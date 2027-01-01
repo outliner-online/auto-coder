@@ -127,21 +127,26 @@ def _prepare_invocation_runtime(context: _SupervisedCommandContext, environment:
     return runtime
 
 
-def _prepare_editable_codex_uv_cache(boundary: "LocalExecutionBoundary", environment: Dict[str, str]) -> Optional[Path]:
-    """Preserve the package cache before the invocation HOME is replaced."""
-    if boundary.backend_type.lower() != "codex" or not boundary.editable:
-        return None
-
+def editable_codex_cache_paths(workspace: Path, environment: Dict[str, str]) -> tuple[Path, Path]:
+    """Identify the original home and writable cache before creating either."""
     original_home = Path(environment.get("HOME", str(Path.home()))).resolve()
     configured_cache = environment.get("UV_CACHE_DIR")
     if configured_cache:
         cache = Path(configured_cache)
         if not cache.is_absolute():
-            cache = boundary.binding.workspace / cache
+            cache = workspace / cache
     else:
         xdg_cache = Path(environment.get("XDG_CACHE_HOME", ""))
         cache = (xdg_cache if xdg_cache.is_absolute() else original_home / ".cache") / "uv"
-    cache = cache.resolve()
+    return original_home, cache.resolve()
+
+
+def _prepare_editable_codex_uv_cache(boundary: "LocalExecutionBoundary", environment: Dict[str, str]) -> Optional[Path]:
+    """Preserve the package cache before the invocation HOME is replaced."""
+    if boundary.backend_type.lower() != "codex" or not boundary.editable:
+        return None
+
+    original_home, cache = editable_codex_cache_paths(boundary.binding.workspace, environment)
 
     # Never create a cache inside protected caller state or grant an ancestor
     # of the controller home, caller, or invocation workspace as a cache root.

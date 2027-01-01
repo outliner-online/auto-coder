@@ -1313,6 +1313,17 @@ configuration and staging. Runtime readiness and actual check outcomes appear
 in the review evidence. Run `bash scripts/test.sh tests/test_review_runtime_provider.py`
 for real launcher process, failure and isolation controls.
 
+For #3495, an opted-in operator run records a separate result on
+`local.review-test-preparation` with `supervised_scratch=true`. The
+existing PR Detail stage shows the head, tier, invocation, elapsed time and
+redacted preparation failure when applicable. No scratch grant or raw
+report is added to the event. Completion means the controller obtained
+complete evidence and verified cleanup. A nonzero native exit with a report
+can reach either reviewer. Missing evidence or failed cleanup blocks entry.
+Run `bash scripts/test.sh tests/test_review_runtime_provider.py::test_supervised_entry_prepares_before_reviewer tests/test_review_runtime_provider.py::test_operator_result_requires_complete_launcher_output`
+for the producer, pre-start refusal and simulated observation controls.
+These check the emitted facts without driving the dashboard or performing inference.
+
 For #3451, `pr.strong-audit` remains DEFERRED on reuse of a saved
 INCONCLUSIVE. The reason identifies the wait and `latest_outcome` preserves
 the current diagnostic. For the legacy checkout interruption the reason
