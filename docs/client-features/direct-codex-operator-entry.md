@@ -22,6 +22,10 @@ none by default and requires one explicit --credential-env selection per key. Ac
 authentication compatibility is not established by this change. The entry must
 not be used to revisit denied credential discovery or bypass a rejected path.
 
+The agent inherits the controller's `GIT_ALLOW_PROTOCOL` verbatim when set,
+including an empty allowlist. When unset, Git uses its default transport policy.
+The file-only exception for private workspace seeding applies to the seed clone.
+
 The result is a retained private workspace plus direct-child boundary evidence,
 not a validated immutable artifact. It performs no caller writeback, git
 commit/push, GitHub update, or deployment. Inspection/capture, verification of

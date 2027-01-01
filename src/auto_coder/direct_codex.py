@@ -80,12 +80,12 @@ def codex_arguments(request: DirectCodexRequest) -> tuple[str, ...]:
 
 
 def private_environment(home: Path, temporary: Path, supplied: Mapping[str, str]) -> dict[str, str]:
-    """Allow only explicit provider credentials; never copy ambient auth/config."""
+    """Keep the controller's Git transport policy and explicitly selected credentials."""
     allowed = {"OPENAI_API_KEY", "CODEX_API_KEY"}
     unknown = set(supplied) - allowed
     if unknown:
         raise DirectCodexError("unsupported environment keys: " + ", ".join(sorted(unknown)))
-    return {
+    environment = {
         "PATH": os.defpath,
         "HOME": str(home),
         "CODEX_HOME": str(home / ".codex"),
@@ -94,6 +94,10 @@ def private_environment(home: Path, temporary: Path, supplied: Mapping[str, str]
         "GIT_CONFIG_NOSYSTEM": "1",
         **supplied,
     }
+    transport_policy = os.environ.get("GIT_ALLOW_PROTOCOL")
+    if transport_policy is not None:
+        environment["GIT_ALLOW_PROTOCOL"] = transport_policy
+    return environment
 
 
 def selected_credentials(names: Sequence[str], environment: Mapping[str, str]) -> dict[str, str]:

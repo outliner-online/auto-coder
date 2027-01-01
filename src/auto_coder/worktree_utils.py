@@ -505,7 +505,15 @@ def _capture_git_patch(root: Path, destination: Path, *args: str) -> Path:
 def _seed_private_repository(snapshot: _SourceSnapshot) -> None:
     root = snapshot.binding.caller_root
     workspace = snapshot.binding.workspace
-    clone = subprocess.run(["git", "clone", "--no-hardlinks", "--no-checkout", str(root), str(workspace)], capture_output=True)
+    # Only this clone may use file transport. Ignore inherited Git configuration
+    # and templates so URL rewriting cannot redirect the captured absolute path.
+    clone_env = dict(os.environ, GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT="0")
+    clone_env.pop("GIT_CONFIG_PARAMETERS", None)
+    clone = subprocess.run(
+        ["git", "clone", "--no-hardlinks", "--no-checkout", "--no-recurse-submodules", "--template=", "--", str(root), str(workspace)],
+        env=clone_env,
+        capture_output=True,
+    )
     if clone.returncode != 0:
         detail = clone.stderr.decode("utf-8", errors="replace").strip()
         raise WorkspacePreparationError(f"private repository clone failed: {detail}")
