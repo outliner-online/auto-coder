@@ -294,7 +294,7 @@ def disconnect(observer):
     [(False, kind) for kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart", "review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
     + [(True, kind) for kind in ("ci", "review", "unknown", "busy", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal")]
     + [("ui", "review"), ("queued", "ci"), (False, "disconnected_ci"), (False, "disconnected_ci_lost_owner")]
-    + [("queued", "diagnostics-available"), (False, "diagnostics-dns"), (False, "diagnostics-wrong-attempt")],
+    + [("queued", "diagnostics-available"), (False, "diagnostics-dns"), (False, "diagnostics-wrong-attempt"), (False, "diagnostics-projection")],
     indirect=["published"],
 )
 def test_original_thread(published, monkeypatch, kind):
@@ -302,11 +302,12 @@ def test_original_thread(published, monkeypatch, kind):
     replay = None
     if kind.startswith("diagnostics-"):
         from auto_coder.ci_repair_authority import current_ci_failure_authority
-        from tests.test_opensandbox_ci_diagnostics import outliner_6338_replay
+        from tests.test_opensandbox_ci_diagnostics import outliner_6338_replay, projection_replay
 
         diagnostic_case = kind.removeprefix("diagnostics-")
         pr = fixture.native.pr
-        replay = outliner_6338_replay(diagnostic_case, repository="owner/repo", pr_number=91, head=pr["head"]["sha"])
+        coordinates = dict(repository="owner/repo", pr_number=91, head=pr["head"]["sha"])
+        replay = projection_replay(**coordinates) if diagnostic_case == "projection" else outliner_6338_replay(diagnostic_case, **coordinates)
         with current_ci_failure_authority(replay, "owner/repo", 91, replay.head) as authority:
             assert authority.allowed
             fixture.diagnostic_authority = authority
@@ -576,7 +577,15 @@ def test_original_thread(published, monkeypatch, kind):
         assert fixture.store.get_effect_strict(job.job_id, completed.execution_incarnation, "commit") is None
         assert not fixture.store.repair_push_attempts("owner/repo", 91, 250)
         assert fixture.thread.comments[0].body == "Correct the retained value regression"
-    if replay is not None:
+    if replay is not None and diagnostic_case == "projection":
+        from tests.test_opensandbox_ci_diagnostics import assert_projected_failure_records
+
+        assert_projected_failure_records(prompt)
+        focus = prompt.partition("Failed test files reported by CI (focused local checks apply to these only):\n")[2]
+        assert "- tests/test_sum.py\n" in focus
+        assert "- tests/test_cart.py\n" in focus
+        assert "- e2e/cart.spec.ts\n" in focus
+    elif replay is not None:
         from tests.test_opensandbox_ci_diagnostics import KANBAN_TARGET, NEW_3B_TARGET, NEW_4_TARGET, TABLES_TARGET, assert_outliner_6338_evidence
 
         assert_outliner_6338_evidence(prompt, replay, diagnostic_case)

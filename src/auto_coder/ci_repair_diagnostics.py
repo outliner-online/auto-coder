@@ -45,11 +45,12 @@ _STATE_FIELD = r"(?:(?:status|state): '(?:idle|pending|loading|ready|success|fai
 _STATE_OBJECT = rf"\{{ {_STATE_FIELD}(?:, {_STATE_FIELD})?(?:, (?:…|\.\.\.)\([0-9]{{1,5}}\))? \}}"
 _LOCATOR = r"""(?:locator\(['"][\w.# -]{1,80}['"]\)|getByRole\(['"](?:table|row|cell|grid|rowgroup|columnheader|button)['"]\))"""
 _PLAYWRIGHT_REPORT = re.compile(rf"([0-9]+\) \[[\w.-]+\] › {_LOCATION})(?: › .*)?", re.ASCII)
+_PLAYWRIGHT_PROGRESS = re.compile(rf"(✘ +[0-9]+ \[[\w.-]+\] › {_LOCATION})(?: › .*?)?((?: \(retry #[0-9]+\))? \([0-9]+(?:\.[0-9]+)?(?:ms|s|m)\))", re.ASCII)
+_PYTEST_REPORT = re.compile(r"FAILED +((?:(?!\.\.?/)[\w.-]+/)*[\w.-]+\.py(?:::\w+){0,3})(?:\[.*\])?(?: - .*)?", re.ASCII)
 _VITEST_REPORT = re.compile(rf"FAIL +(?:(?:\|[\w.-]+\||[\w.-]+) +)?({_JS_TEST})(?: > .*)?", re.ASCII)
 _COUNT_TEXT = re.compile(rf'(Expected|Received):\s*"[A-Za-z][A-Za-z ]{{0,23}}: ({_NUMBER})"', re.ASCII)
 _FAILURE = re.compile(
-    rf"✘ +[0-9]+ \[[\w.-]+\] › {_LOCATION} › [\w .,-]{{1,120}}(?: \(retry #[0-9]+\))? \([0-9]+(?:\.[0-9]+)?(?:ms|s|m)\)"
-    rf"|Error: expect\((?:locator|page|received)\)\.(?:not\.)?{_MATCHER}\((?:expected)?\) failed"
+    rf"Error: expect\((?:locator|page|received)\)\.(?:not\.)?{_MATCHER}\((?:expected)?\) failed"
     r"|Error: expect\(received\)\.toBe(?:LessThan|GreaterThan)(?:OrEqual)?\(expected\)"
     rf"|AssertionError: expected {_STATE_OBJECT} to match object {_STATE_OBJECT}"
     rf"|AssertionError: expected {_VALUE} to (?:not )?(?:be|equal|deeply equal|include) {_VALUE}(?: // (?:Object\.is|deep) equality)?"
@@ -57,7 +58,6 @@ _FAILURE = re.compile(
     r"|AssertionError: expected (?:\[\s*(?:…|\.\.\.)\([0-9]+\)\s*\]|\[\]) to have a length of [0-9]+ but got [0-9]+"
     r"|(?:Error: (?:locator|page)\.\w+: )?Test timeout of [0-9]{1,9}ms exceeded\."
     r"|TimeoutError: (?:locator|page)\.\w+: Timeout [0-9]{1,9}ms exceeded\."
-    r"|FAILED [\w./-]+\.py(?:::\w+){1,3}(?: - \w*Error)?"
     r"|(?:E +)?AssertionError(?:: assert [0-9]+ (?:==|!=|<|>) [0-9]+)?"
     r"|[\w./-]+\.tsx?\([0-9]+,[0-9]+\): error TS[0-9]{4,5}",
     re.ASCII,
@@ -95,13 +95,17 @@ def _safe(line: str) -> bool:
 
 
 def _is_failure(line: str) -> bool:
-    return bool(_FAILURE.fullmatch(line) or _PLAYWRIGHT_REPORT.fullmatch(line) or _VITEST_REPORT.fullmatch(line))
+    return bool(_FAILURE.fullmatch(line) or _PLAYWRIGHT_REPORT.fullmatch(line) or _PLAYWRIGHT_PROGRESS.fullmatch(line) or _PYTEST_REPORT.fullmatch(line) or _VITEST_REPORT.fullmatch(line))
 
 
 def _project_record(line: str) -> str:
     """Keep typed fields from reports that can embed arbitrary text."""
     if playwright := _PLAYWRIGHT_REPORT.fullmatch(line):
         return playwright[1]
+    if (progress := _PLAYWRIGHT_PROGRESS.fullmatch(line)) and _safe(line):
+        return progress[1] + progress[2]
+    if pytest := _PYTEST_REPORT.fullmatch(line):
+        return f"FAILED {pytest[1]}"
     if vitest := _VITEST_REPORT.fullmatch(line):
         return f"FAIL {vitest[1]}"
     if (number_in_text := _COUNT_TEXT.fullmatch(line)) and _safe(line):

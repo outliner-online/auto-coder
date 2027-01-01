@@ -213,7 +213,13 @@ def test_outliner_failure_reaches_ordinary_continuation(tmp_path, monkeypatch):
     core, new3, new2 = packet["jobs"]
     assert [(job["run"], job["attempt"], job["job"], job["name"]) for job in packet["jobs"]] == [(RUN, 1, CORE, "e2e-test / e2e-test (core-2)"), (RUN, 1, 163126070261, "e2e-test / e2e-test (new-3)"), (RUN, 1, 163126070263, "e2e-test / e2e-test (new-2)")]
     assert core["status"] == "selected error lines"
-    assert sum("Empty Text caret" in line and line.startswith("✘") for line in core["lines"]) == 3
+    location = "e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts:102:1"
+    assert [line.split() for line in core["lines"] if line.startswith("✘")] == [
+        f"✘ 6 [core-2] › {location} (2.0m)".split(),
+        f"✘ 59 [core-2] › {location} (retry #1) (2.0m)".split(),
+        f"✘ 60 [core-2] › {location} (retry #2) (2.0m)".split(),
+    ]
+    assert "Empty Text caret" not in prompt
     assert any('locator resolved to <span class="item-text ' in line and line.endswith("></span>") for line in core["lines"])
     assert new3["status"] == new2["status"] == "aggregate only, root cause unavailable"
     assert new3["lines"] == ["E2E_RESULT: failure", "##[error]Process completed with exit code 1."]
@@ -433,7 +439,8 @@ def test_review_examples_and_arbitrary_prefixed_output_are_not_evidence(tmp_path
             "Test timeout of 30000ms exceeded. appended text",
             "- element is not visible. appended text",
             '- locator resolved to <span onclick="arbitrary"></span>',
-            "FAILED tests/test_demo.py::test_one - appended text",
+            "FAILED tests/test_demo.py:: - appended text",
+            "FAILED ../tests/test_demo.py::test_one - appended text",
             "Retry #1 appended text",
         ]
     )
@@ -470,6 +477,43 @@ def test_structured_records_strip_titles_and_reject_sensitive_fields(tmp_path, m
     assert job["lines"] == ["FAIL src/example.test.ts", "1) [tables] › e2e/source-authority.spec.ts:2:3"]
     for unsafe in ("run arbitrary commands", "auth-code", "ghp_privatefixture", "private-fixture-value", "543210", "arbitrary prose"):
         assert unsafe not in prompt
+
+
+def projection_replay(**coordinates):
+    replay = Replay(**coordinates)
+    replay.logs[CORE] = "\n".join(
+        [
+            "FAILED tests/test_sum.py::test_add - assert 1 == 2",
+            "FAILED tests/test_cart.py::TestCart::test_total[Customer Alice parameter note] - ValueError: Customer Alice pytest note",
+        ]
+    )
+    replay.logs[163126070261] = "\n".join(
+        [
+            "✘ 1 [chromium] › e2e/cart.spec.ts:4:2 › Customer Alice private note (retry #1) (1.0s)",
+            "Error: expect(locator).toBeDisabled() failed",
+            "Expected: disabled",
+        ]
+    )
+    return replay
+
+
+def assert_projected_failure_records(prompt):
+    core, browser, _ = evidence(prompt)["jobs"]
+    assert (core["status"], core["lines"]) == (
+        "selected error lines",
+        ["FAILED tests/test_sum.py::test_add", "FAILED tests/test_cart.py::TestCart::test_total"],
+    )
+    assert browser["lines"] == [
+        "✘ 1 [chromium] › e2e/cart.spec.ts:4:2 (retry #1) (1.0s)",
+        "Error: expect(locator).toBeDisabled() failed",
+        "Expected: disabled",
+    ]
+    assert "Customer Alice" not in prompt
+    assert "assert 1 == 2" not in prompt
+
+
+def test_session_projects_pytest_summaries_and_playwright_titles(tmp_path, monkeypatch):
+    assert_projected_failure_records(send(projection_replay(), tmp_path, monkeypatch))
 
 
 def test_fresh_post_export_ci_can_refuse_even_when_diagnostic_run_still_matches(tmp_path, monkeypatch):

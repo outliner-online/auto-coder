@@ -133,9 +133,12 @@ limits, invalid or empty logs, and logs with no usable details. A failed log
 read leaves independent jobs eligible for collection.
 
 The common collector scans the bounded response for recognized failure records
-before applying its 6,000 encoded character allowance per job. Vitest
-`FAIL` records retain the test file and Playwright reports retain the project
-and source location. The test titles in these records are discarded.
+before applying its 6,000 encoded character allowance per job. Pytest
+`FAILED` summaries retain the test location and discard parameter values and
+failure messages. Vitest `FAIL` records retain the test file. Numbered
+Playwright reports and progress failures retain the project and source
+location. Progress failures also retain retry and timing fields. These
+projections discard test titles.
 Recognized assertions can retain typed state fields, numeric comparisons,
 locator states and numeric values embedded in short text labels. Shard exit
 assertions are aggregate evidence. Only aggregate status is shown when the
