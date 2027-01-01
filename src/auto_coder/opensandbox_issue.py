@@ -188,7 +188,9 @@ class _Broker:
                 def finish() -> None:
                     nonlocal receipt_token
                     receipt_token = bytes(_receive(client, 32, deadline))
-                    if "repair" in request:
+                    if "merge_tree" in request:
+                        _require_merge_snapshot(workspace, str(identity["source_commit"]), str(request["merge_tree"]))
+                    elif "repair" in request:
                         _require_clean_source(workspace, str(identity["source_commit"]))
 
                 _import_changes(workspace, lambda size: _receive(client, size, deadline), finish)
@@ -243,6 +245,11 @@ def _require_clean_source(workspace: Path, head: str) -> None:
         raise OpenSandboxIssueError("OpenSandbox repair workspace changed")
 
 
+def _require_merge_snapshot(workspace: Path, head: str, tree: str) -> None:
+    if _git(workspace, "rev-parse", "HEAD") != head or _git(workspace, "write-tree") != tree or _git(workspace, "diff", "--name-only") or _git(workspace, "ls-files", "--others", "--exclude-standard"):
+        raise OpenSandboxIssueError("OpenSandbox staged merge snapshot changed")
+
+
 def _successor_paths(workspace: Path, repair: RepairSource) -> list[str]:
     parent = repair.publication.head
     verify_successor(workspace, repair.head, parent, repair.successor_tree)
@@ -254,8 +261,8 @@ def _successor_paths(workspace: Path, repair: RepairSource) -> list[str]:
     return paths
 
 
-def _source_pack(job: LocalJobRecord, workspace: Path, pack: BinaryIO, *, detached: bool = False) -> int:
-    """Pack the pinned commit and its tree explicitly, without traversing parents."""
+def _source_pack(job: LocalJobRecord, workspace: Path, pack: BinaryIO, *, detached: bool = False, merge_tree: str = "") -> int:
+    """Pack the pinned commit and required trees without traversing parents."""
     branch = f"refs/heads/{job.work_branch}"
     try:
         if _git(workspace, "rev-parse", "HEAD") != job.source_commit or (not detached and _git(workspace, "rev-parse", "--verify", branch) != job.source_commit):
@@ -265,6 +272,9 @@ def _source_pack(job: LocalJobRecord, workspace: Path, pack: BinaryIO, *, detach
         # Gitlinks identify commits in other repositories. Their identifiers
         # are retained in the parent tree, never fetched or packed as objects.
         objects = {job.source_commit, tree} | {oid for mode, oid in entries.values() if mode != "160000"}
+        if merge_tree:
+            objects.add(merge_tree)
+            objects.update(oid for mode, oid in tree_entries(workspace, merge_tree).values() if mode != "160000")
         subprocess.run(
             ["git", "pack-objects", "--stdout", "--window=0", "--no-reuse-delta"],
             cwd=workspace,
@@ -393,6 +403,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
     issue = repair.publication.issue if repair else job.target_number
     handoff_seconds = _worker_handoff_seconds(job.repository, issue)
     session: dict[str, object] = {}
+    merge_tree = ""
     if opensandbox_session_issue(job.repository, issue):
         session["durable_session"] = True
     if repair:
@@ -404,8 +415,16 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         if repair.successor_tree:
             session["successor_tree"] = repair.successor_tree
             session["successor_paths"] = _successor_paths(workspace, repair)
+        if job.kind.value == "pr_merge_conflict":
+            # The ordinary conflict runner owns MERGE_HEAD. Send its staged
+            # content to the editor while retaining H as the source revision.
+            merge_tree = _git(workspace, "write-tree")
+            session["merge_tree"] = merge_tree
     with TemporaryFile(dir=workspace.parent) as pack:
-        size = _source_pack(job, workspace, pack, detached=True) if repair and job.kind.value == "pr_review_correction" else _source_pack(job, workspace, pack)
+        if merge_tree:
+            size = _source_pack(job, workspace, pack, merge_tree=merge_tree)
+        else:
+            size = _source_pack(job, workspace, pack, detached=True) if repair and job.kind.value == "pr_review_correction" else _source_pack(job, workspace, pack)
         if repair:
             # The worker has already checkpointed entry. A failed read here
             # must finish this attempt, never release an unentered claim.
@@ -415,7 +434,10 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
                 raise OpenSandboxIssueError("OpenSandbox repair authority unavailable after export") from exc
             if not authorized or not opensandbox_session_issue(job.repository, issue) or not opensandbox_session_pr(job.repository, job.target_number):
                 raise OpenSandboxIssueError("OpenSandbox repair authority changed during export")
-            _require_clean_source(workspace, repair.head)
+            if merge_tree:
+                _require_merge_snapshot(workspace, repair.head, merge_tree)
+            else:
+                _require_clean_source(workspace, repair.head)
         broker.execute(
             {
                 **identity,

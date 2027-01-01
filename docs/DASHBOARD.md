@@ -270,6 +270,11 @@ in-progress remote work (e.g. a cloud handoff) has finished.
 
 #### Sections
 
+For an OpenSandbox merge-conflict repair, `pr.repair-delegation` shows the
+admitted repair job and backend. The worker's `llm.local-execution`
+continuation reports the broker handoff. The PR repair publisher separately
+confirms the updated head.
+
 For two-tier PR review, `pr.two-tier-review-effect` confirms publication of the
 authenticated review and its separate finding threads, not implementation or
 merge completion. Strong findings remain open until the review cycle accepts

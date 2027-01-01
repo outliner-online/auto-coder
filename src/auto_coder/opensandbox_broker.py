@@ -120,6 +120,7 @@ class FixtureRequest:
     source_size: int
     repair: RepairSource | None = None
     branch: str = ""
+    merge_tree: str = ""
 
     @classmethod
     def parse(cls, value: dict[str, object], settings: Settings) -> FixtureRequest:
@@ -129,8 +130,15 @@ class FixtureRequest:
         if durable:
             expected.add("durable_session")
         repair = None
+        merge_tree = ""
         if publication:
             expected.add("repair")
+            if "merge_tree" in value:
+                expected.add("merge_tree")
+                tree = value["merge_tree"]
+                if not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}", tree):
+                    raise BrokerError("Invalid staged conflict tree")
+                merge_tree = tree
             if "successor_tree" in value:
                 expected.update(("successor_tree", "successor_paths"))
                 repair = RepairSource(publication, cast(str, value.get("source_commit")), cast(str, value["successor_tree"]))
@@ -160,7 +168,7 @@ class FixtureRequest:
         size = value["source_size"]
         if type(size) is not int or size <= 0:
             raise BrokerError("Invalid pinned source size")
-        return cls(job_id, incarnation, prompt, size, repair, branch)
+        return cls(job_id, incarnation, prompt, size, repair, branch, merge_tree)
 
 
 @dataclass(frozen=True)
@@ -863,7 +871,10 @@ class Broker:
         stock = await self._verify_dependency_stock(execd, [*clean, *python, "dependency-stock", root, revision, ""])
         mode, argument = "prepare", disposable
         successor = request.repair if request.repair and request.repair.successor_tree else None
-        if stock is not None:
+        if request.merge_tree:
+            mode = "prepare-conflict"
+            argument = json.dumps([json.loads(disposable), successor.publication.head if successor else "", successor.successor_tree if successor else "", stock, request.merge_tree])
+        elif stock is not None:
             mode = "prepare-stock"
             argument = json.dumps([json.loads(disposable), *stock, successor.publication.head if successor else "", successor.successor_tree if successor else ""])
         elif successor:

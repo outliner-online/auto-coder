@@ -6695,11 +6695,20 @@ and the broker keeps the cleanup intent and quarantine state in its private
 journal. These records, private bridge attestations and executor capabilities
 are outside dashboard events. No event schema changes.
 
-A retained owner blocks conflict fallback through the existing deferred
-repair result, including after selector drift. A failed authority check
-after source export uses the existing execution failure path. The worker
-checkpoint alone does not prove that the broker received a repair. The
-publication regressions below verify that distinction for CI and review.
+### OpenSandbox merge-conflict repair (#3565)
+
+Ordinary PR processing records `pr.repair-delegation` with
+`repair_kind=merge_conflict` and `backend=codex-opensandbox` when it admits
+the retained owner. The worker records a PR-scoped `llm.local-execution`
+in continuation mode for the broker handoff. Authority loss during source
+export produces a failed execution before broker entry. The existing PR
+repair publisher owns the merge commit, exact-head push and new-head wake.
+A controller-verified clean merge needs no provider execution.
+
+`tests/test_opensandbox_conflict_repair.py` replays admission, the original
+session handoff and publication against a live local base ref. It also
+exercises base drift after export and controller-only clean completion.
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_conflict_repair.py`.
 
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py tests/test_opensandbox_session_publication.py tests/test_opensandbox_broker.py tests/test_specification_product_merge.py::test_retained_delivery_requires_exact_current_native_merge_after_restart

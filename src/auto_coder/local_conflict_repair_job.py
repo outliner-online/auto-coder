@@ -10,10 +10,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .conflict_resolver import ConflictInspection, inspect_conflicts
+from .execution_trace import Outcome, get_trace_collector
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobResultArtifact, LocalJobStore
 from .local_job_runner import LocalConflictBaseSuperseded, LocalJobExecutionResult, LocalJobProviderEntryRefused
+from .local_llm_observability import observe_local_llm_call
 from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContract, ManagedImplementationContracts
 from .muse_background_observation import bind_muse_job_observation
+from .opensandbox_ci_repair import original_publication, resolve_session_publication
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue
 from .pr_repair_workspace import PRRepairSource, PRRepairWorkspaceError, PRRepairWorkspaceProducer
 from .prompt_loader import render_prompt
 
@@ -184,14 +188,33 @@ class LocalConflictRepairJobAdapter:
                 manifest = self._workspaces.capture_result(claim, prepared, InvocationOutcome.COMPLETED, "clean exact-head merge", completion_source="controller_verified_merge")
                 return LocalJobExecutionResult(InvocationOutcome.COMPLETED, manifest.to_json(), "clean merge; editor not entered")
 
-            editor = self._editor_factory(job.backend_name, job)
+            session = job.backend_name == OPENSANDBOX_PROVIDER
+            if session:
+                retained = prepared.authority
+                try:
+                    source = resolve_session_publication(self._store, job, github=self._github, head_repository=retained.head_repository, head_ref=retained.head_ref, head_sha=retained.head_sha, base_sha=retained.base_identity, conflict=True)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    raise LocalJobProviderEntryRefused("OpenSandbox conflict source is unavailable") from exc
+            else:
+                editor = self._editor_factory(job.backend_name, job)
             if not checkpoint():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
             observed_job = self._store.get(job.job_id)
             if observed_job is None or observed_job.execution_incarnation != job.execution_incarnation or observed_job.runner_owner != job.runner_owner:
                 raise RuntimeError("conflict repair job changed before execution")
-            with bind_muse_job_observation(self._store, observed_job, job.runner_owner):
-                response = editor(self._prompt(job, metadata, "\n".join(merge.inspection.marker_paths), contract), prepared.workspace)
+            prompt = self._prompt(job, metadata, "\n".join(merge.inspection.marker_paths), contract)
+            if session:
+
+                def authorize_repair() -> bool:
+                    return self._store.get(job.job_id) == observed_job and self._store.get_pr_repair_claim(job.job_id) == retained and original_publication(self._store, job, retained.head_repository, retained.head_ref) == source.publication and self.authorize_provider_entry(job)
+
+                trace = get_trace_collector().start_execution(job.repository, "pr", job.target_number, origin="local-backend", stage_id="pr.execution", label="OpenSandbox merge-conflict execution", facts={"job_id": job.job_id, "source_commit": retained.head_sha})
+                with trace, observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
+                    response = invoke_opensandbox_issue(observed_job, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair)
+                    trace.set_outcome(Outcome.COMPLETED)
+            else:
+                with bind_muse_job_observation(self._store, observed_job, job.runner_owner):
+                    response = editor(prompt, prepared.workspace)
             outcome = _classify_editor_output(response or "")
             if outcome is not InvocationOutcome.COMPLETED:
                 manifest = self._workspaces.capture_result(claim, prepared, outcome, response or "missing model output", editing_invocations=observed_invocations())

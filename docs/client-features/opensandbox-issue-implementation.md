@@ -151,8 +151,9 @@ native session before launching the first model and permits one
 continuation for that binding within 24 hours.
 A consumed claim remains consumed on failure, timeout or an unknown response.
 An unverified head, an expired binding, a conflicting publication, or a second
-repair request cannot start another model. Unscoped review and merge-conflict repair
-defer while the exact PR selector is active.
+repair request cannot start another model. Unscoped review defers while the
+exact PR selector is active. Ordinary [merge conflict handling](merge-conflict-handling.md)
+can use the same retained session when the original publication is verified.
 
 1. Root prepares a **separate synthetic development repository and adopted
    test Issue** with an ordinary CI check and two tracked acceptance cases.
@@ -364,8 +365,12 @@ queued local execution check durable ownership. A local publication role
 whose job evidence is missing also blocks fallback pending reconciliation.
 Ownership evidence alone never authorizes resumption.
 
-CI and review share the broker's atomic continuation claim. Both lanes
-require the same [publication and repair source](#first-repair-after-a-direct-branch-advance).
+CI, review, and merge-conflict editing share the broker's atomic continuation
+claim and the same [publication and repair source](#first-repair-after-a-direct-branch-advance).
+For merge conflicts the controller exports the staged merge tree and
+revalidates the current base branch tip after export. The broker takes its
+before-edit snapshot from that tree. The shared PR repair publisher records
+the exact resulting head for any completed continuation it publishes.
 
 The first ordinary OpenSandbox review derives a fresh scope from still-open
 canonical blockers and a fresh native discussion read. It binds the exact
