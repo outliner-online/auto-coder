@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import os
+import json
 import re
 from typing import TYPE_CHECKING
 
-from .local_job_handoff import InvocationOutcome, LocalJobState
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxIssueError, opensandbox_session_issue, opensandbox_session_pr
-from .opensandbox_session_binding import RepairSource, SessionPublication
+from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxIssueError, opensandbox_session_issue, opensandbox_session_pr, require_job_route
+from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord, LocalJobStore
@@ -16,46 +16,113 @@ if TYPE_CHECKING:
 
 def resolve_session_publication(store: LocalJobStore, job: LocalJobRecord, *, github: object, head_repository: str, head_ref: str, head_sha: str, base_sha: str) -> RepairSource:
     publication = original_publication(store, job, head_repository, head_ref)
-    original = publication.head
-    if not re.fullmatch("[0-9a-f]{40}", head_sha):
-        raise OpenSandboxIssueError("Missing repair revision")
-    tree = "" if original == head_sha else github.get_direct_successor_tree_strict(job.repository, original, head_sha)  # type: ignore[attr-defined]
-    source = RepairSource(publication, head_sha, tree)
+    history = repair_history(store, job, publication)
+    RepairSource.validate_head(publication, head_sha, history)
+    parent = history[-1].resulting_head if history else publication.head
+    tree = "" if parent == head_sha else github.get_direct_successor_tree_strict(job.repository, parent, head_sha)  # type: ignore[attr-defined]
+    source = RepairSource(publication, head_sha, tree, history)
     require_session_target(github, job, publication, head_sha, base_sha)
     return source
 
 
+def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: SessionPublication) -> tuple[RepairPublication, ...]:
+    """Reconstruct only durable controller publications, including pre-upgrade CI jobs."""
+    from .local_job_workspace_cleanup import authenticated_successful_disposition
+
+    history: list[RepairPublication] = []
+    current = store.get_pr_repair_claim(job.job_id) if job.kind is LocalJobKind.PR_CI_FAILURE else None
+    for prior in store.published_correction_candidates(job):
+        require_job_route(prior)
+        offer = LocalJobOffer(prior.kind, prior.repository, prior.target_number, prior.upstream_attempt, prior.backend_name, prior.invocation_input, adopted_specification_id=prior.adopted_specification_id)
+        if not prior.provider_entered or prior.adopted_specification_id != job.adopted_specification_id or prior.state is not LocalJobState.SETTLED or (prior.job_id, prior.input_identity) != (offer.job_id, offer.input_identity):
+            raise OpenSandboxIssueError("Unsettled or conflicting previous repair")
+        if prior.kind is LocalJobKind.PR_CI_FAILURE:
+            claim = store.get_pr_repair_claim(prior.job_id)
+            result = authenticated_successful_disposition(store, prior)
+            if (
+                not claim
+                or (claim.repository, claim.pr_number, claim.head_repository, claim.head_ref, claim.head_sha) != (publication.repository, publication.pr, publication.repository, publication.ref, prior.source_commit)
+                or claim.upstream_incarnation != prior.upstream_incarnation
+                or claim.workspace_source_ref != prior.source_ref
+                or not claim.failed_check_identities
+                or not result
+                or not result[1].startswith("published:")
+            ):
+                raise OpenSandboxIssueError("Unverified previous CI repair")
+            captured = json.loads(prior.invocation_input)
+            if json.loads(captured["invocation_input"])["failed_check_identities"] != list(claim.failed_check_identities) or captured["head_sha"] != claim.head_sha:
+                raise OpenSandboxIssueError("Prior CI evidence changed")
+            if current and set(current.failed_check_identities).intersection(claim.failed_check_identities):
+                raise OpenSandboxIssueError("Previously consumed CI evidence")
+            candidate = result[1].split(":", 1)[1]
+        else:
+            candidate = _review_publication(store, prior, publication)
+        history.append(RepairPublication.parse(dict(repository=publication.repository, pr=publication.pr, ref=publication.ref, job=prior.job_id, incarnation=prior.execution_incarnation, admitted_head=prior.source_commit, resulting_head=candidate)))
+    return tuple(history)
+
+
+def _review_publication(store: LocalJobStore, prior: LocalJobRecord, publication: SessionPublication) -> str:
+    from .local_review_repair import LocalReviewRepairStore, local_review_repair_db_path
+    from .pr_correction_job import PRCorrectionJobAdapter, verified_correction_artifact
+
+    request = PRCorrectionJobAdapter._request(prior)
+    retained = LocalReviewRepairStore(local_review_repair_db_path(publication.repository)).get(request)
+    artifact = verified_correction_artifact(store, prior, prior.invocation_outcome)
+    if not artifact:
+        raise OpenSandboxIssueError("Missing previous review result")
+    outcome = json.loads(artifact.output)
+    recovered = store.get_effect_strict(prior.job_id, prior.execution_incarnation, "opensandbox_review_recovery")
+    if (
+        not retained
+        or retained.phase != "awaiting_validation"
+        or not retained.invocation_entered
+        or retained.publication_send_state != "entered"
+        or (retained.local_job_id, retained.head_sha, retained.head_ref) != (prior.job_id, prior.source_commit, publication.ref)
+        or (request.repository, request.pr_number, request.head_repository, request.head_ref, request.head_sha, request.adopted_specification_id) != (publication.repository, publication.pr, publication.repository, publication.ref, prior.source_commit, prior.adopted_specification_id)
+        or request.attempt_id != prior.upstream_attempt
+        or not request.scoped_input
+        or not request.scoped_discussions
+        or prior.upstream_incarnation != f"{retained.incarnation}:{prior.owner_generation}"
+        or not isinstance(outcome, dict)
+        or not (
+            (artifact.outcome is InvocationOutcome.COMPLETED and outcome.get("published") is True and outcome.get("phase") == "awaiting_validation")
+            or (artifact.outcome is InvocationOutcome.FAILED and outcome.get("phase") in ("publication_pending", "awaiting_validation") and recovered and recovered.state == "completed" and recovered.evidence == f"{artifact.artifact_id}:{retained.result_sha}")
+        )
+    ):
+        raise OpenSandboxIssueError("Unverified previous review repair")
+    return retained.result_sha
+
+
 def original_publication(store: LocalJobStore, job: LocalJobRecord, head_repository: str, head_ref: str) -> SessionPublication:
+    from .local_job_workspace_cleanup import authenticated_successful_disposition
+
     if job.backend_name != OPENSANDBOX_PROVIDER or not opensandbox_session_pr(job.repository, job.target_number) or head_repository != job.repository:
         raise OpenSandboxIssueError("OpenSandbox repair target is not selected")
-    issue_selector = os.environ.get("AUTO_CODER_OPENSANDBOX_SESSION_ISSUE", "")
-    match = re.fullmatch(re.escape(job.repository) + r"#([1-9][0-9]{0,8})", issue_selector)
-    if not match or not opensandbox_session_issue(job.repository, int(match[1])):
+    require_job_route(job)
+    owners = store.issue_publications(job.repository, job.target_number)
+    if len(owners) != 1 or not opensandbox_session_issue(job.repository, owners[0].target_number):
         raise OpenSandboxIssueError("OpenSandbox source Issue is not selected")
-    expected_pr = str(job.target_number)
-    if not job.adopted_specification_id:
-        raise OpenSandboxIssueError("Missing adopted specification")
-    matches = []
-    for evidence in store.issue_job_evidence(job.repository, int(match[1])):
-        record = evidence.job
-        effects = {effect.name: effect.evidence for effect in evidence.effects if effect.state == "completed"}
-        original = effects.get("commit")
-        if (
-            original
-            and record.backend_name == OPENSANDBOX_PROVIDER
-            and record.provider_entered
-            and record.state is LocalJobState.SETTLED
-            and record.invocation_outcome is InvocationOutcome.COMPLETED
-            and record.diagnostic == f"pr:{expected_pr}"
-            and record.adopted_specification_id == job.adopted_specification_id
-            and record.work_branch == head_ref
-            and (effects.get("pr"), effects.get("association"), effects.get("push"), effects.get("opensandbox_session")) == (expected_pr, expected_pr, original, f"{expected_pr}:{original}")
-        ):
-            matches.append((record, original))
-    if len(matches) != 1:
-        raise OpenSandboxIssueError("Exact initial OpenSandbox PR publication is missing, stale or conflicting")
-    record, original = matches[0]
-    return SessionPublication.parse(dict(repository=record.repository, issue=record.target_number, job=record.job_id, incarnation=record.execution_incarnation, source=record.source_commit, pr=job.target_number, ref=record.work_branch, head=original))
+    publication = verified_publication(store, owners[0], job.target_number, job.adopted_specification_id, head_ref)
+    if authenticated_successful_disposition(store, owners[0]) != (owners[0].result_reference, f"published:{job.target_number}:{publication.head}"):
+        raise OpenSandboxIssueError("Original OpenSandbox result is unverified")
+    return publication
+
+
+def verified_publication(store: LocalJobStore, record: LocalJobRecord, pr: int, adoption: str, head_ref: str) -> SessionPublication:
+    """Require the settled owner and all effects for its exact incarnation."""
+    require_job_route(record)
+    if not adoption or record.adopted_specification_id != adoption or record.work_branch != head_ref or not record.provider_entered or record.state is not LocalJobState.SETTLED or record.invocation_outcome is not InvocationOutcome.COMPLETED or record.diagnostic != f"pr:{pr}":
+        raise OpenSandboxIssueError("Missing or stale initial OpenSandbox publication")
+    effects = {}
+    for name in ("commit", "push", "pr", "association", "opensandbox_session"):
+        effect = store.get_effect_strict(record.job_id, record.execution_incarnation, name)
+        if effect is None or effect.state != "completed":
+            raise OpenSandboxIssueError("Missing OpenSandbox publication evidence")
+        effects[name] = effect.evidence
+    original = effects["commit"]
+    if (effects["pr"], effects["association"], effects["push"], effects["opensandbox_session"]) != (str(pr), str(pr), original, f"{pr}:{original}"):
+        raise OpenSandboxIssueError("Conflicting OpenSandbox publication evidence")
+    return SessionPublication.parse(dict(repository=record.repository, issue=record.target_number, job=record.job_id, incarnation=record.execution_incarnation, source=record.source_commit, pr=pr, ref=record.work_branch, head=original))
 
 
 def require_session_target(github: object, job: LocalJobRecord, publication: SessionPublication, head_sha: str, base_sha: str) -> dict:

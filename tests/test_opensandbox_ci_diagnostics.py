@@ -15,7 +15,7 @@ from auto_coder import opensandbox_issue as worker
 from auto_coder import pr_processor
 from auto_coder.ci_repair_authority import current_ci_failure_authority
 from auto_coder.ci_repair_diagnostics import _safe
-from auto_coder.local_job_handoff import InvocationOutcome, LocalIssueJobEvidence, LocalJobEffect, LocalJobKind, LocalJobRecord, LocalJobState, RetainedPRRepairClaim
+from auto_coder.local_job_handoff import InvocationOutcome, LocalJobEffect, LocalJobKind, LocalJobRecord, LocalJobResultArtifact, LocalJobState, RetainedPRRepairClaim
 from auto_coder.opensandbox_session_binding import SessionPublication
 from auto_coder.util.gh_cache import AttemptArchiveBudgetExceeded, JobLogFailure, JobLogTransferUnavailable
 
@@ -158,10 +158,14 @@ def send(replay, tmp_path, monkeypatch, *, refusal=None, attempt=1, authority=cu
         state=LocalJobState.SETTLED,
         provider_entered=True,
         invocation_outcome=InvocationOutcome.COMPLETED,
+        result_reference="04a3ccdbf2d44937a0d4a77f7d26f28bf31b1c40abcaabb6f17b23586623d8db",
         diagnostic=f"pr:{replay.pr_number}",
     )
-    effects = {"pr": str(replay.pr_number), "association": str(replay.pr_number), "commit": replay.head, "push": replay.head, "opensandbox_session": f"{replay.pr_number}:{replay.head}"}
-    store.issue_job_evidence.return_value = (LocalIssueJobEvidence(initial, tuple(LocalJobEffect(publication.job, publication.incarnation, name, "completed", value) for name, value in effects.items())),)
+    store.get_execution_result_artifact.return_value = LocalJobResultArtifact(initial.result_reference, publication.job, publication.incarnation, InvocationOutcome.COMPLETED, worker.OPENSANDBOX_DURABLE_OUTPUT)
+    store.published_correction_candidates.return_value = ()
+    effects = {"publication": str(replay.pr_number), "pr": str(replay.pr_number), "association": str(replay.pr_number), "commit": replay.head, "push": replay.head, "opensandbox_session": f"{replay.pr_number}:{replay.head}"}
+    store.issue_publications.side_effect = lambda repository, pr: (initial,) if (repository, pr) == (replay.repository, replay.pr_number) else ()
+    store.get_effect_strict.side_effect = lambda job_id, incarnation, name: LocalJobEffect(job_id, incarnation, name, "completed", effects[name]) if (job_id, incarnation) == (publication.job, publication.incarnation) else None
     role = SimpleNamespace(publication_attempt=publication.job, members=(publication.issue,), implementation_adoption=job.adopted_specification_id, target_branch="main")
     route = pr_processor.ReviewRepairRouteDecision(pr_processor.ReviewRepairRouteDisposition.LOCAL_REQUIRED, "fixture", backend_name=job.backend_name, source_role=role)
     monkeypatch.setattr(pr_processor, "_select_recovered_review_repair_route", lambda *a, **kw: route)

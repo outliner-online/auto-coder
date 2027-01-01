@@ -26,7 +26,7 @@ from .local_review_repair import (
     recover_confirmed_local_review_repair,
 )
 from .muse_background_observation import bind_muse_job_observation
-from .opensandbox_ci_repair import original_publication, require_session_target, resolve_session_publication
+from .opensandbox_ci_repair import original_publication, repair_history, require_session_target, resolve_session_publication
 from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr, record_session_repair_publication
 from .review_feedback_marker import is_adjudication_feedback
 
@@ -57,7 +57,8 @@ def resume_pr_correction_publication(job: LocalJobRecord, job_store: LocalJobSto
         raise RuntimeError("local correction result artifact is unavailable")
     result = json.loads(artifact.output)
     phase = str(result.get("phase", ""))
-    if phase != "publication_pending":
+    retry_receipt = job.backend_name == OPENSANDBOX_PROVIDER and job.invocation_outcome is InvocationOutcome.FAILED and phase == "awaiting_validation"
+    if phase != "publication_pending" and not retry_receipt:
         return phase
     request = PRCorrectionJobAdapter._request(job)
     if github_client is None:
@@ -67,16 +68,24 @@ def resume_pr_correction_publication(job: LocalJobRecord, job_store: LocalJobSto
     from .pr_automation_guard import assess_pr_automation
 
     publication_authorizer = lambda: assess_pr_automation(github_client, request.repository, request.pr_number).allowed
+    repairs = LocalReviewRepairStore(local_review_repair_db_path(request.repository))
     if job.backend_name == OPENSANDBOX_PROVIDER:
         adapter = PRCorrectionJobAdapter(github_client, build_captured_executor, job_store)
         publication_authorizer = lambda: adapter._can_publish(job, request)
+        if job_store.get(job.job_id) != job or job.state is not LocalJobState.DOWNSTREAM_EFFECTS_PENDING or verified_correction_artifact(job_store, job, InvocationOutcome.FAILED) != artifact:
+            raise RuntimeError("OpenSandbox recovery artifact changed")
+        retained = repairs.get(request)
+        if retry_receipt or (retained and retained.phase == "awaiting_validation"):
+            # Push readback already succeeded. Only the exact broker acknowledgment
+            # can be reconciled, even if the first reply was lost.
+            adapter.confirm_recovered_publication(job, request, repairs)
+            return "awaiting_validation"
     ledger = RepairAllowanceLedger()
     snapshot = ledger.get_snapshot("https://api.github.com", request.repository, request.pr_number)
     generation = snapshot.get_outstanding_generation()
     if generation is None or generation.generation_id != job.owner_generation:
         raise RuntimeError("local correction allowance changed before publication recovery")
     authority = LocalRepairAllowanceAuthority(ledger, request, generation.generation_id, snapshot.epoch)
-    repairs = LocalReviewRepairStore(local_review_repair_db_path(request.repository))
     outcome = execute_local_review_repair(
         request,
         store=repairs,
@@ -87,8 +96,8 @@ def resume_pr_correction_publication(job: LocalJobRecord, job_store: LocalJobSto
     )
     if outcome.phase == "publication_pending":
         raise RuntimeError(outcome.reason)
-    if job.backend_name == OPENSANDBOX_PROVIDER and outcome.published and not adapter._confirm_native_publication(job, request, repairs):
-        raise RuntimeError("OpenSandbox repair publication receipt is unconfirmed")
+    if job.backend_name == OPENSANDBOX_PROVIDER and outcome.published:
+        adapter.confirm_recovered_publication(job, request, repairs)
     return outcome.phase
 
 
@@ -209,7 +218,13 @@ class PRCorrectionJobAdapter:
                         raise RuntimeError("OpenSandbox review authority changed before isolated entry")
 
                     def authorize_repair() -> bool:
-                        return current == request and self.job_store.get(job.job_id) == execution and original_publication(self.job_store, job, request.head_repository, request.head_ref) == source.publication and self._authority_is_current(job, prepared_provider=True)
+                        return (
+                            current == request
+                            and self.job_store.get(job.job_id) == execution
+                            and original_publication(self.job_store, job, request.head_repository, request.head_ref) == source.publication
+                            and repair_history(self.job_store, job, source.publication) == source.history
+                            and self._authority_is_current(job, prepared_provider=True)
+                        )
 
                     with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
                         return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=source, authorize_repair=authorize_repair).output
@@ -368,12 +383,28 @@ class PRCorrectionJobAdapter:
             require_session_target(self.github_client, job, publication, request.head_sha, request.scoped_base_sha)
         return True
 
+    def confirm_recovered_publication(self, job: LocalJobRecord, request: LocalReviewRepairRequest, store: LocalReviewRepairStore) -> None:
+        retained = store.get(request)
+        if not retained or not self._confirm_native_publication(job, request, store) or store.get(request) != retained:
+            raise RuntimeError("OpenSandbox repair publication receipt is unconfirmed")
+        if not self.job_store.record_effect(LocalJobClaim(job, True), "opensandbox_review_recovery", "completed", f"{job.result_reference}:{retained.result_sha}"):
+            raise RuntimeError("OpenSandbox review recovery was not retained")
+
     def _confirm_native_publication(self, job: LocalJobRecord, request: LocalReviewRepairRequest, store: LocalReviewRepairStore) -> bool:
         from .development_pr_admission import development_repair_observation
 
         try:
             retained = store.get(request)
-            if retained is None or retained.local_job_id != job.job_id or retained.phase != "awaiting_validation" or retained.publication_send_state != "entered" or (retained.head_sha, retained.head_ref) != (request.head_sha, request.head_ref):
+            if (
+                retained is None
+                or not retained.invocation_entered
+                or retained.local_job_id != job.job_id
+                or retained.phase != "awaiting_validation"
+                or retained.publication_send_state != "entered"
+                or (retained.head_sha, retained.head_ref) != (request.head_sha, request.head_ref)
+                or (request.repository, request.pr_number, request.attempt_id, request.adopted_specification_id) != (job.repository, job.target_number, job.upstream_attempt, job.adopted_specification_id)
+                or job.upstream_incarnation != f"{retained.incarnation}:{job.owner_generation}"
+            ):
                 return False
             publication = original_publication(self.job_store, job, request.head_repository, request.head_ref)
             execution = self.job_store.get(job.job_id)
@@ -500,9 +531,9 @@ class PRCorrectionJobAdapter:
         return LocalJobExecutionResult(result, json.dumps(asdict(outcome), sort_keys=True), outcome.reason)
 
 
-def _failed_execution_artifact(jobs: LocalJobStore, job: LocalJobRecord) -> LocalJobResultArtifact | None:
+def verified_correction_artifact(jobs: LocalJobStore, job: LocalJobRecord, expected: InvocationOutcome | None) -> LocalJobResultArtifact | None:
     artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
-    if not artifact or artifact.outcome is not InvocationOutcome.FAILED or artifact.artifact_id != job.result_reference:
+    if not artifact or artifact.outcome is not expected or job.invocation_outcome is not expected or artifact.artifact_id != job.result_reference:
         return None
     material = json.dumps([job.job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":"))
     if hashlib.sha256(material.encode()).hexdigest() != artifact.artifact_id:
@@ -545,7 +576,7 @@ def classify_settled_correction(job: LocalJobRecord, request: LocalReviewRepairR
         or PRCorrectionJobAdapter._request(job) != request
     ):
         return SettledCorrection.UNVERIFIED
-    artifact = _failed_execution_artifact(jobs, job)
+    artifact = verified_correction_artifact(jobs, job, InvocationOutcome.FAILED)
     result = json.loads(artifact.output) if artifact else None
     if not isinstance(result, dict) or result.get("executed") is not True or result.get("published") is not False or result != asdict(LocalReviewRepairOutcome("indeterminate", f"local backend outcome is indeterminate: {row.reason}", executed=True)):
         return SettledCorrection.UNVERIFIED
@@ -609,7 +640,7 @@ def _consume_disconnected_review(jobs: LocalJobStore, repository: str, number: i
         repository,
     ):
         return None
-    artifact = _failed_execution_artifact(jobs, job)
+    artifact = verified_correction_artifact(jobs, job, InvocationOutcome.FAILED)
     if artifact is None:
         return None
     result = json.loads(artifact.output)

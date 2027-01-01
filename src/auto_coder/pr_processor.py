@@ -2990,7 +2990,7 @@ def _offer_selected_local_pr_repair(
     if publication and publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE):
         return PRRepairResult(RepairDisposition.DEFERRED, reason=publication.reason)
     origin = publication.recovered_origin if publication else ""
-    if native_session and (origin or _is_codex_or_claude_pr(pr_data)):
+    if native_session and (not publication or publication.backend_name != OPENSANDBOX_PROVIDER or origin or _is_codex_or_claude_pr(pr_data)):
         return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session conflicts with provider ownership")
     context = _local_pr_repair_context.get()
     if context is None or not context.implementation_execution_id:
@@ -3048,6 +3048,8 @@ def _offer_selected_local_pr_repair(
     except Exception as exc:
         return PRRepairResult(RepairDisposition.DEFERRED, reason=f"Local repair awaits the adopted specification: {exc}")
     adoption_id = managed.adoption.adoption_id if managed else ""
+    if native_session and (not adoption_id or not publication or not publication.source_role or publication.source_role.implementation_adoption != adoption_id):
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox repair requires the current publication adoption")
     evidence_identity = local_pr_repair_evidence_identity(adoption_id, head_sha, base_identity, kind, failed)
     backend_name = OPENSANDBOX_PROVIDER if native_session else publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
     try:
@@ -13113,9 +13115,12 @@ def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_
         admission = IssueDispatchGuard().inspect(IssueAttemptIdentity(owner, name, record.target_number, record.upstream_attempt), import_legacy=False)
         if not admission or not admission.provider or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
             raise ValueError("published implementation admission is unavailable or contradictory")
-        if record.backend_name == OPENSANDBOX_PROVIDER:
+        if OPENSANDBOX_PROVIDER in (record.backend_name, admission.provider):
+            from .opensandbox_ci_repair import verified_publication
+
             if admission.provider != OPENSANDBOX_PROVIDER or not opensandbox_session_pr(repo_name, int(pr_data["number"])):
                 raise ValueError("OpenSandbox publication no longer has an exact session selection")
+            verified_publication(store, record, int(pr_data["number"]), role.implementation_adoption, role.head_ref)
             if (role.repository, role.pr_number, role.members, role.head_repository, role.head_ref, role.target_branch) != (repo_name, int(pr_data["number"]), (record.target_number,), repo_name, record.work_branch, record.implementation_target_branch):
                 raise ValueError("OpenSandbox workflow publication role changed")
             if CloudManager(repo_name).read_bindings_strict().get(str(pr_data["number"])) is not None:

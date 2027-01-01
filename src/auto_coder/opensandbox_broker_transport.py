@@ -20,6 +20,8 @@ from typing import AsyncIterator, Awaitable, BinaryIO, Callable, cast
 
 import httpx
 
+from .opensandbox_resources import ResourceProfile
+
 EXECD_PORT = 44772
 EXEC_SERVER_PORT = 8080
 JOB_UID = 1000
@@ -88,7 +90,7 @@ class SandboxAPI:
             if response.status_code not in {401, 403}:
                 raise BrokerError("OpenSandbox lifecycle endpoint must enforce authentication")
 
-    async def create(self, image: str, label: str, verifier: str, ttl: int | None) -> str:
+    async def create(self, image: str, label: str, verifier: str, ttl: int | None, resources: ResourceProfile) -> str:
         value = await self._json(
             "POST",
             "",
@@ -97,7 +99,7 @@ class SandboxAPI:
                 "image": {"uri": image},
                 "entrypoint": ["/bin/sleep", "infinity"],
                 "timeout": ttl,
-                "resourceLimits": {"cpu": "2", "memory": "2Gi"},
+                "resourceLimits": resources.limits,
                 "metadata": {"autocoder-lease": label},
                 "env": {"EXECD_ACCESS_TOKEN": "sha256:" + verifier},
             },

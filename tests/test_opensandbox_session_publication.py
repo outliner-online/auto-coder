@@ -15,6 +15,7 @@ import pytest
 from auto_coder import local_job_handoff, opensandbox_issue, pr_processor
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.ci_repair_authority import CIRepairAuthority
+from auto_coder.execution_trace import get_trace_collector
 from auto_coder.issue_dispatch import IssueDispatchGuard
 from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState
@@ -28,48 +29,65 @@ from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_p
 from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
 from auto_coder.pr_repair_finalizer import PRRepairPublicationDisposition
 from tests.test_issue_job_finalizer import _completed_job, _finalizer, git
+from tests.test_opensandbox_broker import resource_profile
 from tests.test_z_local_ci_repair_job import Harness, metadata, snapshot
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands", "repair_controller_identity")
 
 
-def test_broker_binding_is_exact_expiring_and_single_use(tmp_path, monkeypatch):
+@pytest.fixture
+def resources(tmp_path, monkeypatch):
+    return resource_profile(tmp_path, monkeypatch)
+
+
+def test_broker_binding_is_exact_expiring_and_single_use(tmp_path, monkeypatch, resources):
     import auto_coder.opensandbox_broker as broker
 
     monkeypatch.setattr(broker.time, "time", lambda: 1000)
-    journal = LeaseJournal(tmp_path / "broker.sqlite", "scope")
+    journal = LeaseJournal(tmp_path / "broker.sqlite", "scope", resources)
     publication = SessionPublication("owner/repo", 41, "a" * 64, "11111111-1111-4111-8111-111111111111", "b" * 40, 17, "issue-41-attempt-1", "c" * 40)
     request = FixtureRequest(publication.job, publication.incarnation, "fixture", 1, branch=publication.ref)
-    journal.reserve_session(request)
-    with pytest.raises(BrokerError, match="already reserved"):
-        journal.reserve_session(replace(request, job_id="d" * 64))
+    lease = journal.claim(request, 180)
+    journal.prepare_create(lease, resources)
+    journal.begin_create(lease, request, resources, durable=True)
     with pytest.raises(BrokerError, match="cannot be bound"):
         journal.bind_session(publication)
-    lease = journal.bind(journal.claim(request, 180), "sandbox-1")
+    lease = journal.bind(lease, "sandbox-1")
+    journal.retain_execd_token(lease, "fixture-token")
     journal.complete_session(request, lease, Evidence("sandbox-1", "thread-1", "turn-1"))
     with pytest.raises(BrokerError, match="cannot be bound"):
         journal.bind_session(publication)
     journal.authorize_retention(lease, "fixture-ack")
-    journal.retire(lease, "accepted-retained")
+    journal.retire_paused(lease, resources, expected="retain-authorized")
+    other = replace(request, job_id="d" * 64)
+    waiting = journal.claim(other, 180)
+    journal.prepare_create(waiting, resources)
+    with pytest.raises(BrokerError, match="already reserved"):
+        journal.begin_create(waiting, other, resources, durable=True)
+    assert journal.retire_unsent(waiting, resources)
     with pytest.raises(BrokerError, match="cannot be bound"):
         journal.bind_session(replace(publication, incarnation="22222222-2222-4222-8222-222222222222"))
     journal.bind_session(publication)
-    reopened = LeaseJournal(journal.path, "scope")
+    reopened = LeaseJournal(journal.path, "scope", resources)
     reopened.bind_session(publication)
     with pytest.raises(BrokerError, match="cannot be bound"):
         reopened.bind_session(replace(publication, pr=18))
+    next_request = replace(request, job_id="e" * 64, incarnation="22222222-2222-4222-8222-222222222222", repair=RepairSource(publication, publication.head))
+    active, _ = reopened.attach_repair(reopened.claim(next_request, 180), publication, reopened.available_session(publication), resources)
+    reopened.begin_resume(active, resources)
+    reopened.confirm_reactivation(active)
     with pytest.raises(BrokerError, match="unavailable, expired or consumed"):
-        reopened.consume_session(replace(publication, head="d" * 40))
+        reopened.consume_session(replace(publication, head="d" * 40), active)
     monkeypatch.setattr(broker.time, "time", lambda: 1000 + 86400)
     with pytest.raises(BrokerError, match="expired"):
-        reopened.consume_session(publication)
+        reopened.consume_session(publication, active)
     monkeypatch.setattr(broker.time, "time", lambda: 1001)
     ready = Barrier(2, timeout=5)
 
     def claim(ledger):
         ready.wait()
         try:
-            return ledger.consume_session(publication)
+            return ledger.consume_session(publication, active)
         except BrokerError as exc:
             assert "consumed" in str(exc)
             return None
@@ -78,14 +96,169 @@ def test_broker_binding_is_exact_expiring_and_single_use(tmp_path, monkeypatch):
         results = list(pool.map(claim, [journal, reopened]))
     assert results.count(Evidence("sandbox-1", "thread-1", "turn-1")) == results.count(None) == 1
     with pytest.raises(BrokerError, match="consumed"):
-        journal.consume_session(publication)
+        journal.consume_session(publication, active)
+
+
+def _legacy_first_repair(path):
+    """Represent the first published repair in the frozen #3511 schema."""
+    with sqlite3.connect(path) as db:
+        db.execute("""UPDATE codex_session SET repair_lease=l.label,repair_turn=l.native_turn,repair_sandbox=l.sandbox_id,
+                      repair_publication=l.publication_receipt,expires=1 FROM leases l WHERE l.generation=1""")
+        db.execute("DROP INDEX native_generation")
+        for column in ("generation", "prior_head", "successor_tree", "native_turn", "publication_receipt"):
+            db.execute(f"ALTER TABLE leases DROP COLUMN {column}")
+        return db.execute("SELECT publication,thread,turn,repair_turn,repair_sandbox,repair_lease,repair_publication FROM codex_session").fetchone()
+
+
+@pytest.mark.parametrize("fault", ["partial_schema", "duplicate_field", "legacy_missing", "legacy_ambiguous", "legacy_wrong_sibling", "unspent", "spent", "unacknowledged", "missing", "foreign", "stale", "valid"])
+def test_later_lease_requires_exact_predecessor_and_verified_turn(tmp_path, fault, resources):
+    publication = SessionPublication("owner/repo", 41, "a" * 64, "11111111-1111-4111-8111-111111111111", "b" * 40, 17, "issue-41-attempt-1", "c" * 40)
+    journal = LeaseJournal(tmp_path / "broker.sqlite", "scope", resources)
+    initial = FixtureRequest(publication.job, publication.incarnation, "initial", 1, branch=publication.ref)
+    original = journal.claim(initial, 180)
+    journal.prepare_create(original, resources)
+    journal.begin_create(original, initial, resources, durable=True)
+    original = journal.bind(original, "sibling")
+    journal.retain_execd_token(original, "private")
+    journal.complete_session(initial, original, Evidence("sibling", "thread", "initial"))
+    journal.authorize_retention(original, "initial-ack")
+    journal.retire_paused(original, resources, expected="retain-authorized")
+    journal.bind_session(publication)
+    first = replace(initial, job_id="d" * 64, incarnation="22222222-2222-4222-8222-222222222222", repair=RepairSource(publication, publication.head))
+    lease, _ = journal.attach_repair(journal.claim(first, 180), publication, journal.available_session(publication), resources)
+    journal.begin_resume(lease, resources)
+    journal.confirm_reactivation(lease)
+    journal.consume_session(publication, lease)
+    journal.complete_repair(publication, Evidence("sibling", "thread", "first"), lease)
+    journal.authorize_retention(lease, "first-ack")
+    journal.retire_paused(lease, resources, expected="retain-authorized")
+    receipt = RepairPublication(publication.repository, publication.pr, publication.ref, first.job_id, first.incarnation, publication.head, "e" * 40)
+    journal.record_repair_publication(receipt)
+    source = RepairSource(publication, receipt.resulting_head, history=(receipt,))
+    second = replace(initial, job_id="f" * 64, incarnation="33333333-3333-4333-8333-333333333333", repair=source)
+    proof = dict(repository="owner/repo", pr=17, publication_attempt=initial.job_id, head=receipt.resulting_head, merge="a" * 40)
+    with pytest.raises(BrokerError, match="Stale"):
+        journal.claim(replace(second, repair=first.repair), 180)
+    for wrong in (replace(receipt, job="0" * 64), replace(receipt, pr=18), replace(receipt, ref="issue-41-attempt-2"), replace(receipt, admitted_head="a" * 40)):
+        with pytest.raises(BrokerError, match="conflicting"):
+            journal.claim(replace(second, repair=replace(source, history=(wrong,))), 180)
+    for replay in (replace(second, job_id=first.job_id), replace(second, incarnation=first.incarnation)):
+        with pytest.raises(BrokerError, match="already recorded"):
+            journal.claim(replay, 180)
+    if fault == "partial_schema":
+        with sqlite3.connect(journal.path) as db:
+            db.execute("ALTER TABLE leases DROP COLUMN successor_tree")
+        with pytest.raises(BrokerError, match="Incomplete repair generation schema"):
+            LeaseJournal(journal.path, "scope", resources)
+        return
+    if fault == "duplicate_field":
+        with sqlite3.connect(journal.path) as db:
+            db.execute("UPDATE leases SET publication_receipt=? || substr(publication_receipt,2) WHERE generation=1", ('{"pr":17,',))
+        with pytest.raises(BrokerError, match="Malformed repair publication receipt"):
+            journal.claim(second, 180)
+        with pytest.raises(BrokerError, match="Malformed repair publication receipt"):
+            journal.authorize_merge_cleanup(proof)
+        return
+    if fault.startswith("legacy_"):
+        _legacy_first_repair(journal.path)
+        with sqlite3.connect(journal.path) as db:
+            if fault == "legacy_ambiguous":
+                db.execute("UPDATE codex_session SET repair_lease='',repair_turn='',repair_sandbox='',repair_publication=''")
+            elif fault == "legacy_wrong_sibling":
+                db.execute("UPDATE codex_session SET repair_sandbox='other'")
+            else:
+                db.execute("UPDATE codex_session SET repair_publication=''")
+        for _ in range(2):
+            reopened = LeaseJournal(journal.path, "scope", resources)
+            with pytest.raises(BrokerError, match="consumed"):
+                reopened.claim(second, 180)
+            with pytest.raises(BrokerError, match="consumed"):
+                reopened.authorize_merge_cleanup(proof)
+        return
+    if fault in {"missing", "foreign", "stale"}:
+        with sqlite3.connect(journal.path) as db:
+            if fault == "missing":
+                db.execute("UPDATE leases SET normal_ack='' WHERE generation=1")
+            if fault == "foreign":
+                db.execute("UPDATE leases SET lifecycle_label='foreign' WHERE generation=1")
+            if fault == "stale":
+                db.execute("UPDATE leases SET prior_head=? WHERE generation=1", (receipt.resulting_head,))
+        with pytest.raises(BrokerError):
+            journal.claim(second, 180)
+        with pytest.raises(BrokerError):
+            journal.authorize_merge_cleanup(proof)
+        return
+
+    ready = Barrier(2, timeout=5)
+
+    def claim(job):
+        reopened = LeaseJournal(journal.path, "scope", resources)
+        ready.wait()
+        try:
+            return job, reopened.claim(job, 180)
+        except BrokerError as exc:
+            assert "cleanup is pending" in str(exc)
+            return None
+
+    competitor = replace(second, job_id="0" * 64, incarnation="44444444-4444-4444-8444-444444444444")
+    with ThreadPoolExecutor(2) as pool:
+        claims = list(pool.map(claim, [second, competitor]))
+    assert claims.count(None) == 1
+    job, waiting = next(item for item in claims if item)
+    prior = journal.available_session(publication)
+    with pytest.raises(BrokerError, match="attribution"):
+        journal.attach_repair(waiting, publication, replace(prior, earlier_turns=()), resources)
+    active, token = journal.attach_repair(waiting, publication, prior, resources)
+    assert (active.lifecycle_label, active.sandbox_id, token) == (original.label, "sibling", "private")
+    with pytest.raises(BrokerError, match="active lease"):
+        journal.authorize_merge_cleanup(proof)
+    assert journal.active_disposition(active) == journal.resume_ready
+    journal.begin_resume(active, resources)
+    journal.confirm_reactivation(active)
+    reopened = LeaseJournal(journal.path, "scope", resources)
+    if fault == "unspent":
+        reopened.retire_paused(active, resources, expected="pending")
+        assert reopened.available_session(publication) == prior
+        with pytest.raises(BrokerError, match="already recorded"):
+            reopened.claim(job, 180)
+        reopened.authorize_merge_cleanup(proof)
+        assert reopened.merge_cleanup() == ("sibling", original.label, "pending")
+        return
+    assert reopened.consume_session(publication, active) == prior
+    with pytest.raises(BrokerError, match="consumed"):
+        journal.consume_session(publication, active)
+    for wrong in (Evidence("sibling", "thread", "initial"), Evidence("sibling", "thread", "first"), Evidence("sibling", "foreign", "second"), Evidence("foreign", "thread", "second")):
+        with pytest.raises(BrokerError, match="completion"):
+            journal.complete_repair(publication, wrong, active)
+    if fault != "spent":
+        journal.complete_repair(publication, Evidence("sibling", "thread", "second"), active)
+    result = replace(receipt, job=job.job_id, incarnation=job.incarnation, admitted_head=receipt.resulting_head, resulting_head="f" * 40)
+    if fault != "valid":
+        reopened.retire_paused(active, resources, expected="pending")
+        with pytest.raises(BrokerError):
+            reopened.record_repair_publication(result)
+        with pytest.raises(BrokerError, match="consumed"):
+            reopened.available_session(publication)
+        with pytest.raises(BrokerError, match="consumed"):
+            reopened.authorize_merge_cleanup(proof)
+        return
+    journal.authorize_retention(active, "second-ack")
+    journal.retire_paused(active, resources, expected="retain-authorized")
+    for wrong in (replace(result, pr=18), replace(result, incarnation=receipt.incarnation), replace(result, resulting_head=publication.head), replace(result, resulting_head="0" * 40), replace(result, admitted_head=publication.head)):
+        with pytest.raises(BrokerError):
+            reopened.record_repair_publication(wrong)
+    reopened.record_repair_publication(result)
+    assert journal.available_session(publication).history == ("initial", "first", "second")
+    third = replace(initial, job_id="1" * 64, incarnation="55555555-5555-4555-8555-555555555555", repair=RepairSource(publication, result.resulting_head, history=(receipt, result)))
+    third_lease = journal.claim(third, 180)
+    assert third_lease == reopened.active()
 
 
 FORMAT_PATH = "client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts"
 FORMATTED = 'if (!(node instanceof Text)) {\n    throw new Error("Expected plain editable text");\n}\n'
 
 
-def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, *, refusal=False):
+def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, resources, *, refusal=False):
     """Exercise the broker with only lifecycle, executor transport and model offline."""
     import asyncio
     import json
@@ -115,17 +288,23 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         40000,
         60000,
         7200,
+        resources,
         retain_codex_session=True,
         repair_test_case="value.txt",
         controller_version="codex-cli 0.179.0",
     )
     parsed = FixtureRequest.parse(request, settings)
     assert parsed.repair.publication == publication
-    assert request["successor_paths"] == [FORMAT_PATH]
+    later = bool(parsed.repair.history)
+    if parsed.repair.successor_tree:
+        assert request["successor_paths"] == [FORMAT_PATH]
+    else:
+        assert later and "successor_paths" not in request and parsed.repair.head == parsed.repair.history[-1].resulting_head
+    expected = Evidence(first.sandbox_id, "thread-1", "turn-2", ("turn-1",)) if later else Evidence(first.sandbox_id, "thread-1", "turn-1")
     head = parsed.repair.head
     assert head != publication.head and head == git(workspace, "rev-parse", "HEAD")
-    sibling = tmp_path / "retained"
-    sibling.mkdir()
+    sibling = tmp_path / "retained" / request["job_id"]
+    sibling.mkdir(parents=True)
     checkout = sibling / "checkout"
     events = []
 
@@ -160,15 +339,21 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
             mode, _, revision, argument = argv[-4:]
             assert revision == head
             with redirect_stdout(StringIO()) as out:
-                if mode == "prepare-successor":
+                if mode == "prepare":
+                    assert later and uid == 1000
+                    payload._prepare(sibling, revision, frozenset(json.loads(argument)), wire=True)
+                    assert git(checkout, "rev-parse", "HEAD") == head
+                    assert (checkout / "counter.txt").read_text() == "2\n"
+                    events.append("checkout")
+                elif mode == "prepare-successor":
                     assert uid == 1000
                     disposable, parent, tree = json.loads(argument)
-                    assert (parent, tree) == (publication.head, git(workspace, "rev-parse", "HEAD^{tree}"))
+                    assert (parent, tree) == (parsed.repair.parent, git(workspace, "rev-parse", "HEAD^{tree}"))
                     payload._prepare(sibling, revision, frozenset(disposable), wire=True, parent=parent, successor_tree=tree)
                     assert git(checkout, "rev-parse", "HEAD") == head
                     assert git(checkout, "rev-list", "--all") == head
                     assert git(checkout, "remote") == ""
-                    assert (checkout / FORMAT_PATH).read_text() == FORMATTED
+                    assert (checkout / FORMAT_PATH).read_text() == FORMATTED + ("\n" if later else "")
                     events.append("checkout")
                 else:
                     assert mode == "collect" and uid == 0
@@ -182,6 +367,8 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
                 return "--listen <URL>\n--ws-auth <MODE>\n--ws-token-sha256 <HASH>"
             mode, _, revision, argument = argv[-4:]
             assert revision == head
+            if mode == "resources":
+                return "[200000,100000,6442450944,0,0]"
             if mode == "verify-instance":
                 assert argument == first.label
             elif mode == "codex-distribution":
@@ -201,12 +388,12 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
 
     async def model(*_args, turn_factory):
         turn = turn_factory(None, None, None, None)
-        assert turn.prior == Evidence(first.sandbox_id, "thread-1", "turn-1")
+        assert turn.prior == expected
         assert turn.current.sandbox == first.sandbox_id
         turn.before_resume()
         events.append("turn")
-        (checkout / "counter.txt").write_text("partial\n" if refusal else "2\n")
-        turn.current.thread, turn.current.turn = turn.prior.thread, "turn-2"
+        (checkout / ("later.txt" if later else "counter.txt")).write_text("partial\n" if refusal else "3\n" if later else "2\n")
+        turn.current.thread, turn.current.turn = turn.prior.thread, "turn-3" if later else "turn-2"
         return "CANNOT_FIX" if refusal else "ACTION_SUMMARY: Repaired counter"
 
     monkeypatch.setattr(broker, "Execd", Executor)
@@ -225,15 +412,17 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         return "repair-ack"
 
     # Reproduce the exact pre-upgrade lease schema, retaining private rows.
-    journal.bind_closed_bridge(first, "attachment-digest", fresh=True)
+    journal.bind_closed_bridge(first, "attachment-digest", fresh=not later)
     with sqlite3.connect(journal.path) as db:
-        db.execute("ALTER TABLE leases DROP COLUMN repair_head")
+        if not later:
+            db.execute("ALTER TABLE leases DROP COLUMN repair_head")
         original = db.execute("SELECT * FROM codex_session").fetchone()
-    reopened = LeaseJournal(journal.path, "scope")
+    reopened = LeaseJournal(journal.path, "scope", resources)
     reopened.bind_closed_bridge(first, "attachment-digest", fresh=False)
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT * FROM codex_session").fetchone() == original
-        assert db.execute("SELECT disposition,normal_ack,repair_head FROM leases").fetchall() == [("accepted-retained", "fixture-ack", "")]
+        if not later:
+            assert db.execute("SELECT disposition,normal_ack,repair_head FROM leases").fetchall() == [("accepted-retained", "fixture-ack", "")]
     service = broker.Broker(settings, None, Lifecycle(), reopened)
     result = asyncio.run(service._run(parsed, spool, pack, handoff))
     assert result["status"] == "completed" and result["source_commit"] == head
@@ -244,19 +433,23 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         reopened.available_session(publication)
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT publication FROM codex_session").fetchone() == (json.dumps(vars(publication), sort_keys=True),)
-        assert db.execute("SELECT sandbox,thread,turn,repair_sandbox,repair_turn,used FROM codex_session").fetchone() == (first.sandbox_id, "thread-1", "turn-1", first.sandbox_id, "turn-2", 1)
+        assert db.execute("SELECT sandbox,thread,turn,used FROM codex_session").fetchone() == (first.sandbox_id, "thread-1", "turn-1", 2 if later else 1)
+        assert db.execute("SELECT sandbox_id,native_turn FROM leases WHERE generation=1").fetchone() == (first.sandbox_id, "turn-2")
         assert db.execute("SELECT repair_head FROM leases WHERE job=?", (request["job_id"],)).fetchone() == (head,)
-    return Evidence(first.sandbox_id, "thread-1", "turn-1"), OpenSandboxResult(output, durable_session=True)
+    return expected, OpenSandboxResult(output, durable_session=True)
 
 
-def _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch):
+def _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch, continuous):
+    import subprocess
+
     from auto_coder.local_job_handoff import LocalJobOffer, LocalJobStore, PRRepairAdmission
 
     repo = "owner/repo"
+    selector = "AUTO_CODER_OPENSANDBOX_REPOSITORY" if continuous else "AUTO_CODER_OPENSANDBOX_SESSION_PR"
     if case == "conflict_removed":
-        monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_SESSION_PR")
+        monkeypatch.delenv(selector)
     else:
-        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SESSION_PR", "owner/repo#19")
+        monkeypatch.setenv(selector, "owner/different" if continuous else "owner/repo#19")
     store = LocalJobStore(store.path)
     head = published["head"]
     (source / "counter.txt").write_text("conflicting base change\n")
@@ -264,6 +457,8 @@ def _assert_conflict_refused_after_selector_drift(case, store, published, github
     git(source, "commit", "-m", "Conflicting base")
     git(source, "push", "origin", "main")
     base = git(remote, "rev-parse", "main")
+    conflict = subprocess.run(["git", "merge-tree", "--write-tree", head["sha"], base], cwd=remote, capture_output=True, text=True)
+    assert conflict.returncode == 1 and "CONFLICT" in conflict.stdout and "counter.txt" in conflict.stdout
     published["base"]["sha"] = base
     published.update(merged=False, mergeable=False, mergeable_state="dirty")
     github.api_for.return_value.pulls.get.return_value = published
@@ -295,6 +490,9 @@ def _assert_conflict_refused_after_selector_drift(case, store, published, github
     empty = LocalJobStore(store.path.parent / "empty.sqlite")
     assert opensandbox_issue.opensandbox_conflict_blocked(repo, 17, empty)
     assert not opensandbox_issue.opensandbox_conflict_blocked(repo, 18, empty)
+    with patch.object(local_job_handoff, "default_local_job_db_path", return_value=source.parent / "missing.sqlite3"), patch("auto_coder.workflow_pr_binding.WorkflowPrBindingRepository", pr_processor.WorkflowPrBindingRepository):
+        assert pr_processor._conflict_ownership_deferral(repo, 17).disposition is RepairDisposition.DEFERRED
+        assert pr_processor._conflict_ownership_deferral(repo, 18) is None
 
     kind = LocalJobKind.PR_MERGE_CONFLICT
     offer = LocalJobOffer(kind, repo, 17, "queued", "codex", "{}")
@@ -334,10 +532,60 @@ _EXPORT_DRIFT = (
 
 @pytest.mark.parametrize(
     "case,advanced",
-    [(case, False) for case in ("success", "retry", "stale_publication", "moved_head", "unknown_execution", "ci_refusal", "review", "review_refusal", "conflict_removed", "conflict_changed", *_EXPORT_DRIFT)]
-    + [(case, True) for case in ("formatter", "ci_refusal", "review_formatter", "review_refusal", "review_hook_rewrite", "stale_result", "foreign", "concurrent", "wrong_tree", "merge", "wrong_parent", "multiple", "unavailable", *_EXPORT_DRIFT)],
+    [
+        (case, False)
+        for case in (
+            "continuous_ci",
+            "continuous_review",
+            "continuous_conflict_removed",
+            "continuous_conflict_changed",
+            "continuous_ci_export_selector",
+            "continuous_review_export_selector",
+            "continuous_ci_export_generation",
+            "success",
+            "retry",
+            "stale_publication",
+            "moved_head",
+            "unknown_execution",
+            "ci_refusal",
+            "review",
+            "review_refusal",
+            "conflict_removed",
+            "conflict_changed",
+            *_EXPORT_DRIFT,
+        )
+    ]
+    + [
+        (case, True)
+        for case in (
+            "second",
+            "later_revoked",
+            "later_wrong_role",
+            "second_review",
+            "second_review_lost",
+            "second_formatter",
+            "reused_ci",
+            "stale_ci",
+            "lost_receipt",
+            "corrupt_result",
+            "formatter",
+            "ci_refusal",
+            "review_formatter",
+            "review_refusal",
+            "review_hook_rewrite",
+            "stale_result",
+            "foreign",
+            "concurrent",
+            "wrong_tree",
+            "merge",
+            "wrong_parent",
+            "multiple",
+            "unavailable",
+            *_EXPORT_DRIFT,
+        )
+    ],
 )
-def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case, advanced):
+def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case, advanced, resources):
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 
     for key, value in {
@@ -350,6 +598,15 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
+
+    continuous = case.startswith("continuous_")
+    if continuous:
+        for selector in ("ISSUE", "SESSION_ISSUE", "SESSION_PR"):
+            monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_" + selector)
+        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_REPOSITORY", "owner/repo")
+        case = case.removeprefix("continuous_")
+        if case == "ci":
+            case = "success"
 
     def initial(_store, _job, workspace, _prompt):
         (workspace / "counter.txt").write_text("1\n")
@@ -364,14 +621,16 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case == "retry", attempt="2" if case == "retry" else None)
     record = store.get(initial_job.job_id)
     assert record is not None
-    journal = LeaseJournal(tmp_path / "broker.sqlite", "scope")
+    journal = LeaseJournal(tmp_path / "broker.sqlite", "scope", resources)
     initial_request = FixtureRequest(record.job_id, record.execution_incarnation, "fixture", 1, branch=branch)
-    journal.reserve_session(initial_request)
-    lease = journal.bind(journal.claim(initial_request, 180), "sandbox-1")
+    lease = journal.claim(initial_request, 180)
+    journal.prepare_create(lease, resources)
+    journal.begin_create(lease, initial_request, resources, durable=True)
+    lease = journal.bind(lease, "sandbox-1")
     journal.retain_execd_token(lease, "fixture-capability")
     journal.complete_session(initial_request, lease, Evidence("sandbox-1", "thread-1", "turn-1"))
     journal.authorize_retention(lease, "fixture-ack")
-    journal.retire(lease, "accepted-retained")
+    journal.retire_paused(lease, resources, expected="retain-authorized")
     published = {}
     creates = []
 
@@ -503,7 +762,8 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", lambda *_args, **_kw: None)
 
     if case.startswith("conflict_"):
-        _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch)
+        _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch, continuous)
+        assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-1")
         return
 
     exported = []
@@ -512,12 +772,16 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     def export_then_change(*args, **kwargs):
         size = original_pack(*args, **kwargs)
         exported.append(size)
-        if case.endswith("_head"):
+        if case == "later_wrong_role" and receipts:
+            monkeypatch.setattr(IssueDispatchGuard, "inspect", lambda *_args, **_kw: None)
+        elif case == "later_revoked" and receipts:
+            monkeypatch.setattr(ManagedImplementationContracts, "resolve_repair", MagicMock(side_effect=ValueError("Adoption revoked")))
+        elif case.endswith("_head"):
             github.get_pull_request_metadata_strict.side_effect = lambda *_: {**published, "head": {**published["head"], "sha": "a" * 40}}
         elif case.endswith("_base"):
             published["base"]["sha"] = "a" * 40
         elif case.endswith("_selector"):
-            monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_SESSION_PR")
+            monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_REPOSITORY" if continuous else "AUTO_CODER_OPENSANDBOX_SESSION_PR")
         elif case.endswith("_adoption"):
 
             def revoked(*_):
@@ -534,48 +798,69 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             github.get_pr_review_threads_strict.return_value = [replace(discussion, is_resolved=True)]
         return size
 
-    if "_export_" in case:
+    if "_export_" in case or case.startswith("later_"):
         monkeypatch.setattr(opensandbox_issue, "_source_pack", export_then_change)
     receipts = []
+    lost_responses = []
 
     def record_receipt(_broker, receipt):
         assert git(remote, "rev-parse", branch) == receipt.resulting_head
         assert receipt.admitted_head == head
         if advanced:
-            with pytest.raises(BrokerError, match="contradicts"):
+            with pytest.raises(BrokerError, match="accepted repair lease" if lost_responses or (case == "lost_receipt" and receipts) else "contradicts"):
                 journal.record_repair_publication(replace(receipt, admitted_head=bindings[0].head))
         journal.record_repair_publication(receipt)
-        LeaseJournal(journal.path, "scope").record_repair_publication(receipt)
+        LeaseJournal(journal.path, "scope", resources).record_repair_publication(receipt)
         with pytest.raises(BrokerError):
             journal.record_repair_publication(replace(receipt, job="0" * 64))
         with pytest.raises(BrokerError):
             journal.record_repair_publication(replace(receipt, resulting_head="0" * 40))
+        if case == "second_review_lost" and len(receipts) == 1 and not lost_responses:
+            lost_responses.append(receipt)
+            raise OSError("lost review receipt")
         receipts.append(receipt)
 
     def accept_repair(request, binding):
+        if continuous:
+            from auto_coder.opensandbox_session_binding import Admission, admission_digest
+
+            admitted_job = store.get(request["job_id"])
+            assert admitted_job.opensandbox_route == record.opensandbox_route != ""
+            assignment = Admission(**request["admission"])
+            assert admission_digest(request) == request["admission_digest"]
+            assert assignment.adoption == record.adopted_specification_id
+            assert assignment.kind == admitted_job.kind.value
+            if case == "success":
+                assert "untrusted evidence" in request["prompt"] and head in request["prompt"]
+            assert assignment.upstream_incarnation == admitted_job.upstream_incarnation
         waiting = journal.claim(replace(initial_request, job_id=request["job_id"], incarnation=request["execution_incarnation"], repair=RepairSource(binding, request["source_commit"], request.get("successor_tree", ""))), 180)
-        active, _token = journal.attach_repair(waiting, binding, journal.available_session(binding))
+        active, _token = journal.attach_repair(waiting, binding, journal.available_session(binding), resources)
+        journal.begin_resume(active, resources)
         journal.confirm_reactivation(active)
-        prior = journal.consume_session(binding)
+        prior = journal.consume_session(binding, active)
         if case != "unknown_execution":
             journal.complete_repair(binding, Evidence(prior.sandbox, prior.thread, "turn-2"), active)
             premature = RepairPublication(binding.repository, binding.pr, binding.ref, request["job_id"], request["execution_incarnation"], binding.head, "f" * 40)
             with pytest.raises(BrokerError, match="accepted repair lease"):
                 journal.record_repair_publication(premature)
             journal.authorize_retention(active, "repair-ack")
-            journal.retire(active, "accepted-retained")
+            journal.retire_paused(active, resources, expected="retain-authorized")
         return prior
 
     monkeypatch.setattr(_Broker, "record_repair_publication", record_receipt)
 
-    if case.startswith("review"):
+    discussion = None
+
+    def run_review():
+        nonlocal discussion
         from auto_coder.invocation_admission import InvocationAdmissionGate
         from auto_coder.local_job_runner import LocalJobRunner
         from auto_coder.pr_correction_job import PRCorrectionJobAdapter, build_captured_executor
         from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 
         managed.render = lambda: "Fixture adopted counter contract"
-        discussion = ReviewThread(id="review-thread", comments=[ReviewThreadComment(database_id=101, body="Correct counter.txt to 2.", author_login="reviewer", author_id=52)])
+        finding = "Add the missing later.txt value 3." if case.startswith("second_review") else "Correct counter.txt to 2."
+        discussion = ReviewThread(id="review-thread", comments=[ReviewThreadComment(database_id=101, body=finding, author_login="reviewer", author_id=52)])
         github.get_pr_review_threads_strict.return_value = [discussion]
         github.get_pull_request_routing_metadata_strict.return_value = PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 17, "open", published["body"], "owner/repo", branch, head, "alice")
         monkeypatch.setattr(pr_processor, "controller_author_set_for_client", lambda *_: "controller")
@@ -591,7 +876,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             review_calls.append(request)
             assert git(workspace, "rev-parse", "HEAD") == head == identity["source_commit"]
             if advanced:
-                _, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, refusal=case == "review_refusal")
+                _, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, refusal=case == "review_refusal")
                 return result
             assert pack.read(4) == b"PACK"
             assert accept_repair(request, SessionPublication.parse(request["repair"])).thread == "thread-1"
@@ -632,7 +917,18 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             return
         assert git(remote, "rev-parse", f"{branch}^") == head, store.get(jobs[0].job_id)
         assert git(remote, "show", f"{branch}:counter.txt") == "2"
-        assert len(receipts) == 1
+        if case == "second_review_lost":
+            from auto_coder.pr_correction_job import resume_pr_correction_publication
+
+            pending = store.get(jobs[0].job_id)
+            assert pending.invocation_outcome is InvocationOutcome.FAILED
+            assert resume_pr_correction_publication(pending, store, github_client=github) == "awaiting_validation"
+            assert lost_responses == [receipts[1]]
+        assert len(receipts) == (2 if case.startswith("second_review") else 1)
+        return store.get(jobs[0].job_id)
+
+    if case.startswith("review"):
+        run_review()
         return
 
     authority = CIRepairAuthority(True, "current exact-head CI failure", head, snapshot(head))
@@ -654,7 +950,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     def execute(_self, request, workspace, identity, pack, _seconds, *, on_started):
         broker_entries.append(tuple(active))
         if advanced:
-            prior, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, refusal=case == "ci_refusal")
+            prior, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, refusal=case == "ci_refusal")
             broker_calls.append(prior)
             return result
         assert pack.read(4) == b"PACK"
@@ -711,7 +1007,8 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         assert broker_calls == [Evidence("sandbox-1", "thread-1", "turn-1")] and not receipts
         assert git(remote, "show", f"{branch}:counter.txt") == "1"
         return
-    if case not in ("success", "formatter", "stale_result"):
+    chain_case = case in {"second", "later_revoked", "later_wrong_role", "second_review", "second_review_lost", "second_formatter", "reused_ci", "stale_ci", "lost_receipt", "corrupt_result"}
+    if not chain_case and case not in ("success", "formatter", "stale_result"):
         assert completed.invocation_outcome is not InvocationOutcome.COMPLETED
         if "_export_" in case:
             assert len(exported) == 1 and exported[0] > 0
@@ -727,7 +1024,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         else:
             assert broker_calls == [Evidence("sandbox-1", "thread-1", "turn-1")]
             with pytest.raises(BrokerError, match="consumed"):
-                journal.consume_session(bindings[0])
+                journal.available_session(bindings[0])
         return
     assert broker_calls == [Evidence("sandbox-1", "thread-1", "turn-1")]
     assert broker_entries == [(2,)] and not active
@@ -762,6 +1059,127 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         for stale in (head, bindings[0].head):
             with pytest.raises(BrokerError, match="accepted lease"):
                 journal.authorize_merge_cleanup({**proof, "head": stale})
+        if chain_case:
+            original = _legacy_first_repair(journal.path)
+            journal = LeaseJournal(journal.path, "scope", resources)
+            assert journal.available_session(bindings[0]) == Evidence(lease.sandbox_id, "thread-1", "turn-2", ("turn-1",))
+            assert store.get(completed.job_id).state is LocalJobState.SETTLED
+            previous_head = head
+            parent = repaired.candidate_sha
+            head = parent
+            if case == "second_formatter":
+                git(source, "fetch", "origin", branch)
+                git(source, "switch", "--detach", "FETCH_HEAD")
+                (source / FORMAT_PATH).write_text(FORMATTED + "\n")
+                git(source, "commit", "-a", "-m", "Format new correction")
+                git(source, "push", "origin", f"HEAD:refs/heads/{branch}")
+                head = git(remote, "rev-parse", branch)
+                tree = git(remote, "rev-parse", f"{head}^{{tree}}")
+                previous = git(remote, "rev-parse", f"{parent}^{{tree}}")
+            published["head"]["sha"] = head
+            admission = fence.DevelopmentPRAdmission(17, head)
+            if case.startswith("second_review"):
+                from auto_coder.opensandbox_ci_repair import repair_history
+
+                review = run_review()
+                assert store.settle(local_job_handoff.LocalJobClaim(review, True), "PR validation wake scheduled")
+                assert git(remote, "rev-parse", f"{branch}^^") == previous_head
+                assert git(remote, "show", f"{branch}:later.txt") == "3"
+                assert journal.available_session(bindings[0]).history == ("turn-1", "turn-2", "turn-3")
+                assert repair_history(store, replace(review, job_id="0" * 64), bindings[0]) == tuple(receipts)
+                journal.authorize_merge_cleanup({**proof, "head": receipts[1].resulting_head})
+                assert journal.merge_cleanup() == (lease.sandbox_id, lease.label, "pending")
+                return
+            exported.clear()
+            fresh = snapshot(previous_head if case == "stale_ci" else head)
+            if case != "reused_ci":
+                fact = fresh.facts[0]
+                fresh = replace(fresh, facts=(replace(fact, execution=replace(fact.execution, run_id="303")),))
+            authority = CIRepairAuthority(True, "current exact-head CI failure", head, fresh)
+            if case == "corrupt_result":
+                with sqlite3.connect(store.path) as db:
+                    db.execute("UPDATE local_job_effects SET evidence='{}' WHERE job_id=? AND name='push'", (completed.job_id,))
+            with pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(store, "later-repair")):
+                offered = pr_processor._offer_selected_local_pr_repair(
+                    "owner/repo",
+                    published,
+                    RepairKind.CI_FAILURE,
+                    github,
+                    ci_authority=authority,
+                    repair_store=LocalReviewRepairStore(tmp_path / "reviews.sqlite"),
+                    store=store,
+                    failed_checks=({"name": "fixture-test", "id": 303},),
+                )
+            assert offered.receipt and offered.receipt != completed.job_id, offered.reason
+            trace = get_trace_collector()
+            trace.clear()
+            with trace.start_execution("owner/repo", "pr", 17, origin="local-backend"):
+                runner = harness.runner(adapter)
+                try:
+                    assert runner.poll() == 1
+                finally:
+                    runner.close(wait=True)
+            later = store.get(offered.receipt)
+            assert later.execution_incarnation != completed.execution_incarnation
+            events = trace.get_snapshot(repository="owner/repo", item_type="pr", item_number=17).events
+            results = [event for event in events if event.stage_id == "llm.local-execution" and event.outcome]
+            if case == "second":
+                from tests.test_dashboard_observability import _mounted_detail
+
+                assert [(event.outcome, event.facts["invocation_mode"], event.facts["invocation_id"]) for event in results] == [("completed", "continuation", later.execution_incarnation)]
+                with patch("auto_coder.dashboard.ui") as ui:
+                    assert f"Local LLM call: {OPENSANDBOX_PROVIDER}" in _mounted_detail(ui, "pr", 17, "owner/repo")
+            trace.clear()
+            if case.startswith("later_"):
+                assert later.provider_entered and later.invocation_outcome is InvocationOutcome.FAILED
+                assert [event.outcome for event in results] == ["failed"]
+                assert len(broker_calls) == len(receipts) == 1 and git(remote, "rev-parse", branch) == head
+                assert journal.available_session(bindings[0]).turn == "turn-2"
+                return
+            if case in ("stale_ci", "reused_ci", "corrupt_result"):
+                assert results == []
+                assert not later.provider_entered and later.invocation_outcome is not InvocationOutcome.COMPLETED
+                assert len(broker_calls) == len(receipts) == 1 and git(remote, "rev-parse", branch) == head
+                assert journal.available_session(bindings[0]).turn == "turn-2"
+                return
+            assert later.invocation_outcome is InvocationOutcome.COMPLETED, later.diagnostic
+            assert broker_calls[1] == Evidence(lease.sandbox_id, "thread-1", "turn-2", ("turn-1",))
+            assert len(broker_calls) == 2 and len(receipts) == 1
+            with pytest.raises(BrokerError, match="consumed"):
+                journal.authorize_merge_cleanup(proof)
+            with fence.development_pr_scope(admission):
+                if case == "lost_receipt":
+
+                    def lost(_broker, receipt):
+                        journal.record_repair_publication(receipt)
+                        raise OSError("lost response")
+
+                    monkeypatch.setattr(_Broker, "record_repair_publication", lost)
+                    pending = repair_finalizer.finalize(later.job_id)
+                    assert pending.disposition is PRRepairPublicationDisposition.PENDING
+                    assert len(wakes) == 1 and git(remote, "rev-parse", branch) == pending.candidate_sha
+                    monkeypatch.setattr(_Broker, "record_repair_publication", record_receipt)
+                    monkeypatch.setattr("auto_coder.pr_repair_finalizer.git_push", lambda **_kwargs: pytest.fail("second push after lost broker receipt"))
+                    repair_finalizer = build_pr_repair_finalizer(github, store, lambda *args: wakes.append(args) or True)
+                final = repair_finalizer.finalize(later.job_id)
+                assert final.disposition is PRRepairPublicationDisposition.PUBLISHED, final.diagnostic
+            assert store.get(later.job_id).state is LocalJobState.SETTLED
+            assert git(remote, "rev-parse", branch) == final.candidate_sha
+            assert git(remote, "rev-parse", f"{branch}^") == head
+            assert git(remote, "show", f"{branch}:later.txt") == "3"
+            assert [r.admitted_head for r in receipts] == [previous_head, head]
+            assert [r.resulting_head for r in receipts] == [parent, final.candidate_sha]
+            assert wakes == [("owner/repo", 17, parent), ("owner/repo", 17, final.candidate_sha)]
+            journal = LeaseJournal(journal.path, "scope", resources)
+            assert journal.available_session(bindings[0]).history == ("turn-1", "turn-2", "turn-3")
+            with sqlite3.connect(journal.path) as db:
+                assert db.execute("SELECT publication,thread,turn,repair_turn,repair_sandbox,repair_lease,repair_publication FROM codex_session").fetchone() == original
+                assert db.execute("SELECT generation,native_turn,repair_head,publication_receipt FROM leases WHERE generation>0 ORDER BY generation").fetchall() == [(1, "turn-2", previous_head, original[-1]), (2, "turn-3", head, json.dumps(vars(receipts[1]), sort_keys=True))]
+            with pytest.raises(BrokerError):
+                journal.record_repair_publication(receipts[0])
+            with pytest.raises(BrokerError, match="accepted lease"):
+                journal.authorize_merge_cleanup(proof)
+            proof["head"] = final.candidate_sha
         journal.authorize_merge_cleanup(proof)
         assert journal.merge_cleanup() == ("sandbox-1", lease.label, "pending")
 

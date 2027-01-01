@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .local_job_handoff import LocalJobRecord
 
 
 @dataclass(frozen=True)
@@ -44,13 +50,24 @@ class RepairSource:
     publication: SessionPublication
     head: str
     successor_tree: str = ""
+    history: tuple[RepairPublication, ...] = ()
+
+    @property
+    def parent(self) -> str:
+        return self.history[-1].resulting_head if self.history else self.publication.head
+
+    @staticmethod
+    def validate_head(publication: SessionPublication, head: str, history: tuple[RepairPublication, ...]) -> None:
+        if not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}", head) or head == publication.source:
+            raise ValueError("Invalid OpenSandbox repair revision")
+        if history and (head == publication.head or any(head == item.admitted_head for item in history) or any(head == item.resulting_head for item in history[:-1])):
+            raise ValueError("Obsolete OpenSandbox repair revision")
 
     def __post_init__(self) -> None:
-        if not isinstance(self.head, str) or not re.fullmatch("[0-9a-f]{40}", self.head) or self.head == self.publication.source:
-            raise ValueError("Invalid OpenSandbox repair revision")
-        if self.head == self.publication.head:
+        self.validate_head(self.publication, self.head, self.history)
+        if self.head == self.parent:
             if self.successor_tree != "":
-                raise ValueError("Unexpected successor on the original publication")
+                raise ValueError("Unexpected successor on the published revision")
         elif not isinstance(self.successor_tree, str) or not re.fullmatch("[0-9a-f]{40}", self.successor_tree):
             raise ValueError("Missing OpenSandbox successor tree")
 
@@ -83,3 +100,79 @@ class RepairPublication:
             if not isinstance(field, str) or not re.fullmatch(pattern, field):
                 raise ValueError("Invalid repair publication field")
         return result
+
+
+@dataclass(frozen=True)
+class Admission:
+    """Worker attestation from the current durable job, never from model output."""
+
+    kind: str
+    provider: str
+    adoption: str
+    attempt: str
+    upstream_incarnation: str
+    execution: str
+    input_identity: str
+    pair: str
+    destination: str
+    explicit: bool
+
+    @classmethod
+    def from_job(cls, job: LocalJobRecord, repair: RepairSource | None) -> Admission:
+        from .local_job_handoff import LocalJobState
+
+        result = cls(job.kind.value, job.backend_name, job.adopted_specification_id, job.upstream_attempt, job.upstream_incarnation, job.implementation_execution_id, job.input_identity, job.specification_pair_identity, job.implementation_target_branch, job.explicit_destination)
+        if not job.provider_entered or job.state != LocalJobState.RUNNING or not job.runner_owner or job.cloud_predecessor or job.input_identity != hashlib.sha256(job.invocation_input.encode()).hexdigest() or (not repair and job.source_ref != f"refs/remotes/origin/{result.destination}"):
+            raise ValueError("Missing exact running OpenSandbox assignment")
+        result.validate(job.repository, job.target_number, job.job_id, repair, repair.publication.ref if repair else job.work_branch)
+        return result
+
+    def validate(self, repository: str, number: int, job_id: str, repair: RepairSource | None, branch: str) -> None:
+        from .local_job_handoff import LocalJobKind, LocalJobOffer
+        from .opensandbox_issue import OPENSANDBOX_PROVIDER
+
+        kind = LocalJobKind(self.kind)
+        if (
+            self.provider != OPENSANDBOX_PROVIDER
+            or type(self.explicit) is not bool
+            or any(not isinstance(field, str) or not field.strip() for field in (self.adoption, self.attempt, self.upstream_incarnation, self.input_identity))
+            or not re.fullmatch("[0-9a-f]{64}", self.input_identity)
+            or not all(isinstance(field, str) for field in (self.execution, self.pair, self.destination))
+            or (kind != LocalJobKind.PR_REVIEW_CORRECTION and not self.execution)
+        ):
+            raise ValueError("Incomplete OpenSandbox admission")
+        spec_repo = spec_branch = ""
+        if repair:
+            if kind not in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION) or self.pair or self.explicit or number != repair.publication.pr:
+                raise ValueError("Invalid repair admission")
+        else:
+            if kind != LocalJobKind.ISSUE_IMPLEMENTATION or not self.destination or branch != f"issue-{number}-attempt-{self.attempt}":
+                raise ValueError("Invalid Issue admission")
+            pair = json.loads(self.pair)
+            if not isinstance(pair, dict) or not isinstance(pair.get("implementation"), list) or not isinstance(pair.get("specification"), list):
+                raise ValueError("Missing repository pair")
+            product, product_id, target = pair["implementation"]
+            spec_repo, spec_id, spec_branch = pair["specification"]
+            if (
+                product != repository
+                or not isinstance(spec_repo, str)
+                or not spec_repo
+                or spec_repo.casefold() == repository.casefold()
+                or not isinstance(spec_branch, str)
+                or not spec_branch
+                or not isinstance(target, str)
+                or not target
+                or any(type(number) is not int or number <= 0 for number in (product_id, spec_id))
+                or product_id == spec_id
+                or (not self.explicit and target != self.destination)
+            ):
+                raise ValueError("Contradictory repository pair")
+        offer = LocalJobOffer(kind, repository, number, self.attempt, self.provider, "", self.execution, spec_repo, spec_branch, self.destination, self.pair, self.adoption, explicit_destination=self.explicit)
+        if offer.job_id_for_input(self.input_identity) != job_id:
+            raise ValueError("OpenSandbox assignment does not match the admitted job")
+
+
+def admission_digest(header: dict[str, object]) -> str:
+    """Correlate the complete authenticated request with both handoff frames."""
+    content = {key: value for key, value in header.items() if key != "admission_digest"}
+    return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

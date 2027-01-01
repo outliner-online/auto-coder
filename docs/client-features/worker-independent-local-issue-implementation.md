@@ -96,3 +96,5 @@ model access. The broker pauses and retains the sibling after handoff or
 failure. The ordinary Issue result parser classifies a terminal `CANNOT_FIX`
 as a refusal, including when the checkout is unchanged. Publication uses
 the existing manifest and authority checks.
+[Continuous development](opensandbox-continuous.md) uses one such assignment
+per eligible ordinary Issue and preserves the original PR association.
