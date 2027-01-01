@@ -19,7 +19,6 @@ DIRECT_RUNNER_OS = "outliner-direct-runner-os-v1"
 JOB_NAME = "CI infrastructure / Verify bounded direct-runner OS acquisition"
 SCENARIO = "microsoft-unrelated-403"
 MEMBER = "direct-runner-os-regression-2.log"
-MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -69,17 +68,6 @@ def _step_log(text: str, step: dict) -> str:
         if start <= instant < end:
             selected.append(_ANSI.sub("", content))
     return "\n".join(selected)
-
-
-def official_job_log(api: Callable, repository: str, job_id: int) -> str:
-    """Fetch the official job log for a controller-approved repetition."""
-    raw = api(f"/repos/{repository}/actions/jobs/{job_id}/logs", verb="GET")
-    if not isinstance(raw, (str, bytes)):
-        raise ValueError("Official job log unavailable")
-    payload = raw.encode() if isinstance(raw, str) else raw
-    if len(payload) > MAX_JOB_LOG_BYTES:
-        raise ValueError("Official job log exceeds 4 MiB processing bound")
-    return payload.decode("utf-8", errors="strict")
 
 
 def actual_checkout(native: dict, text: str) -> str:

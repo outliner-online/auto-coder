@@ -159,6 +159,8 @@ def published(tmp_path, monkeypatch, client, request):
 
 
 def ci_authority(fixture):
+    if hasattr(fixture, "diagnostic_authority"):
+        return fixture.diagnostic_authority
     pr = fixture.native.pr
     head = pr["head"]["sha"]
     observation = snapshot()
@@ -169,7 +171,7 @@ def ci_authority(fixture):
 def offer_ci(fixture, monkeypatch, *, ordinary=False):
     pr = fixture.native.pr
     authority = ci_authority(fixture)
-    monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Wrong value in fixture output")
+    monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: pytest.fail("Cloud CI diagnostics must not search legacy logs"))
     monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", lambda *_a, **_k: None)
     with pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(fixture.store, getattr(fixture, "execution", "execution-91"))):
         if ordinary:
@@ -291,11 +293,28 @@ def disconnect(observer):
     "published,kind",
     [(False, kind) for kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart", "review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
     + [(True, kind) for kind in ("ci", "review", "unknown", "busy", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal")]
-    + [("ui", "review"), ("queued", "ci"), (False, "disconnected_ci"), (False, "disconnected_ci_lost_owner")],
+    + [("ui", "review"), ("queued", "ci"), (False, "disconnected_ci"), (False, "disconnected_ci_lost_owner")]
+    + [("queued", "diagnostics-available"), (False, "diagnostics-dns"), (False, "diagnostics-wrong-attempt"), (False, "diagnostics-projection")],
     indirect=["published"],
 )
 def test_original_thread(published, monkeypatch, kind):
     fixture = published
+    replay = None
+    if kind.startswith("diagnostics-"):
+        from auto_coder.ci_repair_authority import current_ci_failure_authority
+        from tests.test_opensandbox_ci_diagnostics import outliner_6338_replay, projection_replay
+
+        diagnostic_case = kind.removeprefix("diagnostics-")
+        pr = fixture.native.pr
+        coordinates = dict(repository="owner/repo", pr_number=91, head=pr["head"]["sha"])
+        replay = projection_replay(**coordinates) if diagnostic_case == "projection" else outliner_6338_replay(diagnostic_case, **coordinates)
+        with current_ci_failure_authority(replay, "owner/repo", 91, replay.head) as authority:
+            assert authority.allowed
+            fixture.diagnostic_authority = authority
+        api_for = fixture.native.api_for
+        fixture.native.api_for = lambda *args, **kwargs: replay if {"actions", "checks"} <= kwargs.get("required_permissions", {}).keys() else api_for(*args, **kwargs)
+        fixture.native.authority_key_for = replay.authority_key_for
+        kind = "ci"
     lost_after_send = kind == "disconnected_ci_lost_owner"
     disconnected = kind == "disconnected_ci" or lost_after_send
     if disconnected:
@@ -437,7 +456,7 @@ def test_original_thread(published, monkeypatch, kind):
             if kind != "no_change":
                 offer_ci(fixture, ci, ordinary=True)
         monkeypatch.setattr("auto_coder.ci_repair_authority.current_ci_failure_authority", lambda *_a, **_k: nullcontext(ci_authority(fixture)))
-        monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Wrong value in fixture output")
+        monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: pytest.fail("Cloud CI diagnostics must not search legacy logs"))
     else:
         result = support.ordinary(fixture)
         assert any("durable job" in action for action in result.actions_taken), result.actions_taken
@@ -539,7 +558,11 @@ def test_original_thread(published, monkeypatch, kind):
     if cloud_ci:
         assert f"Tested SHA: {tested}" in prompt
         assert "https://github.com/owner/repo/pull/91" in prompt
-        assert "https://github.com/owner/repo/" + ("runs/1" if kind == "no_change" else "actions/runs/202/attempts/1") in prompt
+        if replay is None:
+            assert "https://github.com/owner/repo/" + ("runs/1" if kind == "no_change" else "actions/runs/202/attempts/1") in prompt
+        else:
+            expected_links = [f"https://github.com/owner/repo/actions/runs/{replay.run_id}/attempts/1", *(f"https://github.com/owner/repo/runs/{check}" for check in replay.check_data)]
+            assert prompt.partition("Failed CI:\n")[2].split("\n\n", 1)[0].splitlines() == expected_links
         assert "NO_CHANGE" in prompt
     if kind == "no_change":
         assert completed.source_commit == head != tested
@@ -554,7 +577,24 @@ def test_original_thread(published, monkeypatch, kind):
         assert fixture.store.get_effect_strict(job.job_id, completed.execution_incarnation, "commit") is None
         assert not fixture.store.repair_push_attempts("owner/repo", 91, 250)
         assert fixture.thread.comments[0].body == "Correct the retained value regression"
-    assert ("Wrong value in fixture output" if cloud_ci else "Correct the retained value regression") in prompt
+    if replay is not None and diagnostic_case == "projection":
+        from tests.test_opensandbox_ci_diagnostics import assert_projected_failure_records
+
+        assert_projected_failure_records(prompt)
+        focus = prompt.partition("Failed test files reported by CI (focused local checks apply to these only):\n")[2]
+        assert "- tests/test_sum.py\n" in focus
+        assert "- tests/test_cart.py\n" in focus
+        assert "- e2e/cart.spec.ts\n" in focus
+    elif replay is not None:
+        from tests.test_opensandbox_ci_diagnostics import KANBAN_TARGET, NEW_3B_TARGET, NEW_4_TARGET, TABLES_TARGET, assert_outliner_6338_evidence
+
+        assert_outliner_6338_evidence(prompt, replay, diagnostic_case)
+        focus = prompt.partition("Failed test files reported by CI (focused local checks apply to these only):\n")[2]
+        for target in (TABLES_TARGET, NEW_3B_TARGET, NEW_4_TARGET):
+            assert (f"- {target}\n" in focus) is (diagnostic_case != "dns")
+        assert (f"- {KANBAN_TARGET}\n" in focus) is (diagnostic_case != "wrong-attempt")
+    else:
+        assert ('"jobs": []' if cloud_ci else "Correct the retained value regression") in prompt
     assert run_job(fixture, job) == 0
     assert len(calls) == 1
     if lost_after_send:
@@ -1645,7 +1685,7 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
 
                 monkeypatch.setattr(cloud_pr_followup, "claim_correction", late_author_change)
 
-            monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: "Fixture CI failure")
+            monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_k: pytest.fail("Cloud CI diagnostics must not search legacy logs"))
             original = CommandExecutor.run_command
 
             def command(argv, *args, **kwargs):
@@ -1782,6 +1822,7 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
         payload = kwargs["stdin_text"]
         assert instruction in payload
         assert "https://github.com/owner/repo/pull/6282" in payload
+        assert "workflow:219345642:run:51611096476:attempt:1" in payload
         assert "51611096476/attempts/1" in payload
         assert f"Exact source commit: {stopped.source_commit}" in payload
         _assert_bootstrap(payload, "refs/heads/issue-6239-attempt-0", stopped.source_commit)

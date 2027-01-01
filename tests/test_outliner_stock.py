@@ -232,8 +232,9 @@ def test_ordinary_implementation_preflight_checks_prepared_stock(product, tmp_pa
         async def offline_relay(port):
             yield "offline"
 
-        async def add_lock(*args):
+        async def add_lock(*args, turn_factory):
             (checkout / "client/src/package-lock.json").write_text("{}")
+            return "ACTION_SUMMARY: Added client/src/package-lock.json."
 
         monkeypatch.setattr("auto_coder.opensandbox_broker.require_executor_auth", offline_auth)
         monkeypatch.setattr("auto_coder.opensandbox_broker.executor_relay", offline_relay)

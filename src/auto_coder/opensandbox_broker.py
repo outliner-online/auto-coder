@@ -32,10 +32,10 @@ from loguru import logger
 from . import opensandbox_broker_payload
 from .opensandbox_assignment_network import assignment_network, network_request, topology_request, verify_topology
 from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, check_codex_distribution, valid_path
-from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
+from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, CodexTurn, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
 from .opensandbox_closed_bridge import load_attachment, load_repair_attachment, verify_attachment
 from .opensandbox_dependency_stock import OUTLINER, OUTLINER_EXECUTOR_ENV, DependencyStockKey, dependency_stock_policy, prepared_stock_image
-from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, OpenSandboxIssueError, _handoff_seconds, _unique_object, opensandbox_development_worker
+from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _allows_empty_delta, _handoff_seconds, _unique_object, opensandbox_development_worker
 from .opensandbox_native_session import Evidence, PersistentTurn
 from .opensandbox_resources import ResourceError, ResourceProfile
 from .opensandbox_session_binding import Admission, RepairPublication, RepairSource, SessionPublication, admission_digest
@@ -90,9 +90,11 @@ class Settings:
 
 @dataclass
 class ExecutionProgress:
+    on_started: Callable[[str], Awaitable[None]] | None = None
     stage: str = "lifecycle"
     native: Evidence | None = None
     prior: Evidence | None = None
+    output: str = ""
 
 
 class ProtectedHarnessChanged(BrokerError):
@@ -811,7 +813,7 @@ async def _snapshot_records(execd: Execd, argv: list[str], *, uid: int) -> dict[
     return records.finish()
 
 
-def _changes(before: dict[str, FileIdentity], after: dict[str, FileIdentity]) -> dict[str, FileIdentity | None]:
+def _changes(before: dict[str, FileIdentity], after: dict[str, FileIdentity], *, allow_empty: bool = False) -> dict[str, FileIdentity | None]:
     result: dict[str, FileIdentity | None] = {}
     for name in sorted(before.keys() | after.keys()):
         original = before.get(name)
@@ -821,7 +823,7 @@ def _changes(before: dict[str, FileIdentity], after: dict[str, FileIdentity]) ->
         if (original and original.mode not in REGULAR_MODES) or (entry and entry.mode not in REGULAR_MODES):
             raise BrokerError("Sandbox changed a symlink or submodule path")
         result[name] = entry
-    if not result:
+    if not result and not allow_empty:
         raise BrokerError("Sandbox result has no file changes")
     if any(str(parent) in result for name in result for parent in PurePosixPath(name).parents):
         raise BrokerError("Sandbox changes overlap an edited parent path")
@@ -873,7 +875,7 @@ def _append_evidence(path: Path, record: dict[str, object]) -> None:
 
 
 class Broker:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient, lifecycle: SandboxAPI, journal: LeaseJournal, *, turn_runner: Callable[..., Awaitable[None]] | None = None) -> None:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, lifecycle: SandboxAPI, journal: LeaseJournal, *, turn_runner: Callable[..., Awaitable[str]] | None = None) -> None:
         self.settings = settings
         self.client = client
         self.lifecycle = lifecycle
@@ -1073,13 +1075,13 @@ class Broker:
             logger.warning("OpenSandbox containment pending for lease {} sandbox {} ({})", lease.label, lease.sandbox_id or "unknown", str(exc) if isinstance(exc, BrokerError) else type(exc).__name__)
             return False
 
-    async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO, handoff: Callable[[dict[str, object]], Awaitable[str]] | None = None) -> dict[str, object]:
+    async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO, handoff: Callable[[dict[str, object]], Awaitable[str]] | None = None, *, on_started: Callable[[str], Awaitable[None]] | None = None) -> dict[str, object]:
         lock = self.operations[request.issue if self.settings.continuous else 0]
         if lock.locked():
             raise BrokerError("OpenSandbox Issue already has an active operation")
         async with lock:
             settings = self.settings
-            progress = ExecutionProgress()
+            progress = ExecutionProgress(on_started=on_started)
             if settings.retain_codex_session and request.repair:
                 progress.prior = self.journal.available_session(request.repair.publication)
             revision = request.execution_revision(self.settings)
@@ -1186,11 +1188,12 @@ class Broker:
                         self.journal.complete_repair(request.repair.publication, progress.native, lease)
                     else:
                         self.journal.complete_session(request, lease, progress.native)
-                _append_evidence(evidence, {"type": "terminal", "outcome": "verified", "stage": progress.stage, "deleted": False})
-                ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True})
+                terminal_outcome = "cannot_fix" if progress.output.strip() == "CANNOT_FIX" else "verified"
+                _append_evidence(evidence, {"type": "terminal", "outcome": terminal_outcome, "stage": progress.stage, "deleted": False})
+                ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True, "output": progress.output})
                 self.journal.authorize_retention(lease, ack)
                 complete = True
-                outcome = "verified"
+                outcome = terminal_outcome
             except TimeoutError:
                 outcome = "timeout"
                 logger.warning("OpenSandbox lease {} timed out (stage={})", lease.label, progress.stage)
@@ -1460,6 +1463,15 @@ class Broker:
                             raise
 
                 prompt = _test_profile_prompt(request.prompt, settings, harness)
+
+                def observe_turn(factory: Callable[..., CodexTurn]) -> Callable[..., CodexTurn]:
+                    def build(reader, writer, output, partial):
+                        turn = factory(reader, writer, output, partial)
+                        turn.on_started = progress.on_started
+                        return turn
+
+                    return build
+
                 if settings.retain_codex_session:
                     if not settings.test_script:
                         prompt += "\n\n" + render_prompt(
@@ -1476,7 +1488,7 @@ class Broker:
                         if self.journal.consume_session(request.repair.publication, lease) != progress.prior:
                             raise BrokerError("Native continuation history changed")
 
-                    await run_codex(
+                    progress.output = await run_codex(
                         settings.codex,
                         settings.codex_home,
                         trusted,
@@ -1486,16 +1498,18 @@ class Broker:
                         bearer,
                         prompt,
                         public_output,
-                        turn_factory=lambda reader, writer, output, partial: PersistentTurn(reader, writer, settings.codex_home, lambda _entry: None, native, progress.prior, output, partial, before_resume=enter_resume),
+                        turn_factory=observe_turn(lambda reader, writer, output, partial: PersistentTurn(reader, writer, settings.codex_home, lambda _entry: None, native, progress.prior, output, partial, before_resume=enter_resume)),
                     )
                     if not native.thread or not native.turn:
                         raise BrokerError("Native session did not confirm a completed turn")
                     progress.native = native
                 else:
                     runner = self.turn_runner or run_codex
-                    await runner(settings.codex, settings.codex_home, trusted, settings.model, cwd, endpoint, bearer, prompt, public_output)
+                    progress.output = await runner(settings.codex, settings.codex_home, trusted, settings.model, cwd, endpoint, bearer, prompt, public_output, turn_factory=observe_turn(CodexTurn))
                 if output_failure is not None:
                     raise output_failure
+                if not progress.output.strip():
+                    raise BrokerError("Codex completed without a terminal agent message")
         # Collection first removes every job UID writer. The fixed payload drops
         # its own privileges before opening any model-writable path.
         progress.stage = "collection"
@@ -1506,18 +1520,20 @@ class Broker:
         affected = sorted(path for path in harness if changed.get(path) != before.get(path))
         if affected:
             raise ProtectedHarnessChanged(affected)
-        delta = _changes(before, changed)
-        progress.stage = "acceptance"
-        await setup(changed)
-        if (await run_test()).strip() != "0":
-            raise BrokerError("Configured acceptance test did not pass after implementation")
-        after = await _snapshot_records(execd, collect, uid=0)
-        if after != changed:
-            affected_names = sorted(name for name in after.keys() | changed.keys() if after.get(name) != changed.get(name))
-            sample = json.dumps([name[:200] for name in affected_names[:8]])
-            logger.warning("OpenSandbox lease {} acceptance snapshot changed (affected_count={} affected_paths={})", lease.label, len(affected_names), sample)
-            raise BrokerError("Configured acceptance test modified the result snapshot")
-        logger.info("OpenSandbox lease {} verified acceptance test exit 0 (required failing baseline: {})", lease.label, self.settings.require_failing_baseline)
+        cannot_fix = progress.output.strip() == "CANNOT_FIX"
+        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None))
+        if not cannot_fix:
+            progress.stage = "acceptance"
+            await setup(changed)
+            if (await run_test()).strip() != "0":
+                raise BrokerError("Configured acceptance test did not pass after implementation")
+            after = await _snapshot_records(execd, collect, uid=0)
+            if after != changed:
+                affected_names = sorted(name for name in after.keys() | changed.keys() if after.get(name) != changed.get(name))
+                sample = json.dumps([name[:200] for name in affected_names[:8]])
+                logger.warning("OpenSandbox lease {} acceptance snapshot changed (affected_count={} affected_paths={})", lease.label, len(affected_names), sample)
+                raise BrokerError("Configured acceptance test modified the result snapshot")
+            logger.info("OpenSandbox lease {} verified acceptance test exit 0 (required failing baseline: {})", lease.label, self.settings.require_failing_baseline)
         progress.stage = "collection"
         await _read_changes(execd, [*guard, "read-changes", root, revision], delta, spool)
 
@@ -1568,9 +1584,13 @@ class Broker:
                 pack.seek(0)
 
                 async def send(value: dict[str, object]) -> None:
-                    payload = json.dumps(value).encode()
+                    payload = json.dumps(value, ensure_ascii=False).encode()
                     writer.write(struct.pack("!I", len(payload)) + payload)
                     await writer.drain()
+
+                async def started(model: str) -> None:
+                    identity = {key: header[key] for key in ("protocol", "job_id", "execution_incarnation", "source_commit", "image")}
+                    await send({**identity, "status": "started", "model": model})
 
                 completion_sent = False
 
@@ -1602,7 +1622,7 @@ class Broker:
                     return challenge.hex()
 
                 disconnected = asyncio.create_task(reader.read(1))
-                operation = asyncio.create_task(self._run(request, spool, pack, handoff))
+                operation = asyncio.create_task(self._run(request, spool, pack, handoff, on_started=started if request.repair is None else None))
                 try:
                     done, _ = await asyncio.wait((operation, disconnected), return_when=asyncio.FIRST_COMPLETED)
                     if disconnected in done and not disconnected.cancelled():

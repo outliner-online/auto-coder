@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, cast
 
 from .opensandbox_broker_transport import BrokerError, CodexTurn, object_response, sandbox_identity
 
@@ -85,7 +85,7 @@ class PersistentTurn(CodexTurn):
                 raise BrokerError("Codex rollout is outside the private Codex home")
         return thread
 
-    async def implement(self, model: str, cwd: str, endpoint: str, bearer: str, prompt: str) -> None:
+    async def implement(self, model: str, cwd: str, endpoint: str, bearer: str, prompt: str) -> str:
         environments = await self.attach_executor(cwd, endpoint, bearer)
         params: dict[str, object] = {
             "model": model,
@@ -111,6 +111,7 @@ class PersistentTurn(CodexTurn):
             metadata = await self.call("thread/resume", {**params, "threadId": self.thread_id, "excludeTurns": False})
         if (metadata.get("cwd"), metadata.get("model"), metadata.get("approvalPolicy"), object_response(metadata.get("sandbox")).get("type")) != (cwd, model, "never", "dangerFullAccess"):
             raise BrokerError("Codex did not confirm the fixture execution policy")
+        self.confirmed_model = cast(str, metadata["model"])
         thread = self.inspect_thread(metadata, self.thread_id, prior_turns)
         if self.prior is None:
             # A new thread can have no rollout yet. The single explicit start
@@ -131,3 +132,4 @@ class PersistentTurn(CodexTurn):
         completed = self.inspect_thread(await self.call("thread/read", {"threadId": self.thread_id, "includeTurns": True}), self.thread_id, (*prior_turns, turn))
         self.verify_environment(completed.get("environments"), cwd)
         self.current.thread, self.current.turn = self.thread_id, turn
+        return self.agent_messages.get(turn, "")

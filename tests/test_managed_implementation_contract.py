@@ -347,7 +347,7 @@ def _run_ci_adapter(job, prepared, scenario, github, config, fault):
     return result
 
 
-@pytest.mark.parametrize("fault", ["none", "unmanaged", "adopt_initial", "adopt_focused", "unavailable_initial", "unavailable_focused", "missing", "wrong_scope", "corrupt", "stale", "changed_after_entry", "changed_after_edit", "closed"])
+@pytest.mark.parametrize("fault", ["none", "legacy_backend", "unmanaged", "adopt_initial", "adopt_focused", "unavailable_initial", "unavailable_focused", "missing", "wrong_scope", "corrupt", "stale", "changed_after_entry", "changed_after_edit", "closed"])
 def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, fault):
     import json
     from types import SimpleNamespace
@@ -357,6 +357,9 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     from auto_coder.automation_config import AutomationConfig
     from auto_coder.local_ci_repair_execution import execute_correction_without_publication
 
+    legacy_backend = fault == "legacy_backend"
+    if legacy_backend:
+        fault = "none"
     scenario = Scenario(tmp_path, runtime=True)
     scenario.ledger = WorkflowPrBindingRepository(PRODUCT)
     race = fault.startswith(("adopt_", "unavailable_"))
@@ -405,7 +408,7 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     elif fault == "stale":
         scenario.adopt("replacement", 71)
 
-    job = SimpleNamespace(repository=PRODUCT, target_number=31, backend_name="codex", adopted_specification_id=captured, invocation_input=json.dumps({"invocation_input": json.dumps({"failed_checks": ["unit"]})}))
+    job = SimpleNamespace(repository=PRODUCT, target_number=31, backend_name="gemini" if legacy_backend else "codex", adopted_specification_id=captured, invocation_input=json.dumps({"invocation_input": json.dumps({"failed_checks": ["unit"]})}))
     prepared = SimpleNamespace(workspace=scenario.p, authority=SimpleNamespace(head_sha=scenario.product_sha, head_ref="product-17"))
     config = AutomationConfig()
     config.repo_name = PRODUCT
@@ -417,7 +420,10 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     singleton = MagicMock(side_effect=AssertionError("legacy singleton"))
     monkeypatch.setattr(pr_processor.GitHubClient, "get_instance", singleton)
     monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **kwargs: manager)
-    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", MagicMock())
+    backend_config = MagicMock()
+    if legacy_backend:
+        backend_config.resolve_backend_type.side_effect = ValueError("gemini has no resolvable implementation type")
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **kwargs: backend_config)
     contexts = MagicMock(wraps=pr_processor.get_linked_issues_context)
     monkeypatch.setattr(pr_processor, "get_linked_issues_context", contexts)
     monkeypatch.setattr(pr_processor, "run_llm_prompt", initial)
@@ -478,6 +484,8 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
         return
     assert result.attempt_started and initial.call_count == 1
     assert initial.call_args.kwargs["backend_manager"] is manager
+    if legacy_backend:
+        assert "FAILED test_selected.py::test_case" in initial.call_args.args[0]
     if fault == "unmanaged":
         assert result.failure_reason == ""
         assert manager.run_test_fix_prompt.call_count == 1

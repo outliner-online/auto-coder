@@ -29,9 +29,8 @@ from .local_job_handoff import (
     LocalJobStore,
     default_local_job_db_path,
 )
-from .opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, OpenSandboxIssueError
 from .opensandbox_issue import _Broker as OpenSandboxBroker
-from .opensandbox_issue import opensandbox_session_issue, require_job_route
+from .opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, OpenSandboxIssueError, opensandbox_session_issue, require_job_route
 from .opensandbox_session_binding import SessionPublication
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -78,6 +77,10 @@ class PrCreationEvidence:
 
 def is_attributable_pr_number(number: object) -> TypeGuard[int]:
     return isinstance(number, int) and not isinstance(number, bool) and number > 0
+
+
+def _opensandbox_durable_result(manifest: Mapping[str, object]) -> bool:
+    return manifest.get("opensandbox_durable_session", manifest.get("output") == OPENSANDBOX_DURABLE_OUTPUT) is True
 
 
 def publication_attempt_marker(publication_attempt: str) -> str:
@@ -376,7 +379,7 @@ class IssueJobFinalizer:
         if record.backend_name == OPENSANDBOX_PROVIDER:
             try:
                 require_job_route(record)
-                if record.opensandbox_route and (manifest.get("output") != OPENSANDBOX_DURABLE_OUTPUT or recovery is not None):
+                if record.opensandbox_route and (not _opensandbox_durable_result(manifest) or recovery is not None):
                     raise OpenSandboxIssueError("Continuous OpenSandbox requires normal durable publication")
             except OpenSandboxIssueError as exc:
                 return IssuePublicationResult(job_id, "pending", diagnostic=str(exc))
@@ -434,7 +437,7 @@ class IssueJobFinalizer:
             # Never enter commit or push recovery, even if the remote ref disappeared.
             if commit_sha != retry.head or recovery_receipt is not None:
                 raise ValueError("The retained publication checkpoints changed")
-            if record.backend_name == OPENSANDBOX_PROVIDER and (manifest.get("output") == OPENSANDBOX_DURABLE_OUTPUT) != opensandbox_session_issue(record.repository, record.target_number):
+            if record.backend_name == OPENSANDBOX_PROVIDER and _opensandbox_durable_result(manifest) != opensandbox_session_issue(record.repository, record.target_number):
                 raise ValueError("OpenSandbox session selection differs from the retained result")
             self._require_remote_head(record, retry.head)
             self._record_retry_request(claim, retry)
@@ -954,9 +957,9 @@ class IssueJobFinalizer:
                 return self._pending(claim, "pr_binding", f"Retaining the product PR's managed role failed: {exc}")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
-        if record.backend_name == OPENSANDBOX_PROVIDER and (manifest.get("output") == OPENSANDBOX_DURABLE_OUTPUT or opensandbox_session_issue(record.repository, record.target_number)):
+        if record.backend_name == OPENSANDBOX_PROVIDER and (_opensandbox_durable_result(manifest) or opensandbox_session_issue(record.repository, record.target_number)):
             try:
-                if manifest.get("output") != OPENSANDBOX_DURABLE_OUTPUT or not opensandbox_session_issue(record.repository, record.target_number):
+                if not _opensandbox_durable_result(manifest) or not opensandbox_session_issue(record.repository, record.target_number):
                     raise ValueError("OpenSandbox durable selection and retained result disagree")
                 commit = self._completed_evidence(record, "commit")
                 publication = SessionPublication.parse(dict(repository=record.repository, issue=record.target_number, job=job_id, incarnation=record.execution_incarnation, source=record.source_commit, pr=pr_number, ref=record.work_branch, head=commit))

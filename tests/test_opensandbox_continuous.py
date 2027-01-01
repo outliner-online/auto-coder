@@ -291,7 +291,7 @@ def admission_frame(number, publication=None, kind=LocalJobKind.PR_CI_FAILURE, *
         offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, REPO, number, attempt, OPENSANDBOX_PROVIDER, "issue inputs", uuid4().hex, "owner/spec", "main", "main", specification_pair_identity(pair), adoption)
     admission = Admission(offer.kind.value, offer.backend_name, adoption, offer.upstream_attempt, uuid4().hex, offer.implementation_execution_id, offer.input_identity, offer.specification_pair_identity, "main", False)
     header = dict(
-        protocol=5,
+        protocol=broker._PROTOCOL,
         repository=REPO,
         image=IMAGE,
         job_id=offer.job_id,

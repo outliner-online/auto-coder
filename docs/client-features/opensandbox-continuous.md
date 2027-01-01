@@ -31,7 +31,7 @@ and requires an uncached destination tip equal to its pinned commit.
 
 The broker accepts the authenticated worker UID as the authority for these
 live reads. The worker and broker must use the same code. The continuous
-v5 execution header adds `admission` and `admission_digest`. It carries the
+v6 execution header adds `admission` and `admission_digest`. It carries the
 job kind, provider, adoption ID, upstream attempt and incarnation, execution
 ID, input digest and admitted repository pair and destination for Issues.
 Review corrections use the repair incarnation and allowance generation in

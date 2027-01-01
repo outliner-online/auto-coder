@@ -227,7 +227,7 @@ class PRCorrectionJobAdapter:
                         )
 
                     with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
-                        return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=source, authorize_repair=authorize_repair)
+                        return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=source, authorize_repair=authorize_repair).output
 
                 executor: Callable[[LocalReviewRepairRequest, str], str] = native_executor
             else:

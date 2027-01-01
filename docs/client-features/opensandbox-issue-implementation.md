@@ -30,7 +30,7 @@ OpenSandbox service, and broker-owned Codex authentication. The socket is
 private to the configured worker and broker principals, who verify kernel
 peer credentials before exchanging the fixture request.
 
-## Broker protocol v5
+## Broker protocol v6
 
 Each Linux Unix stream connection carries one request and, on the normal
 path, a provisional result, acknowledgment, completion receipt and final
@@ -40,7 +40,7 @@ The broker authenticates the worker UID and accepts at most one execution per
 `(job_id, execution_incarnation)`. It enforces the lease independently of the
 client connection. The worker does not retry ambiguous delivery.
 
-- The request header carries `protocol` (integer 5), `job_id`,
+- The request header carries `protocol` (integer 6), `job_id`,
   `execution_incarnation`, `repository`, `issue_number`, `source_commit`,
   `work_branch`, `image`, `lease_seconds` (7260 by default), `prompt` (up to 256 KiB) and
   `source_size` (positive integer). Exactly that many raw pack bytes follow.
@@ -68,6 +68,14 @@ client connection. The worker does not retry ambiguous delivery.
   exec-server and authenticate with a fresh job-scoped bearer. Keep lifecycle,
   GitHub and model authentication on the trusted side. No host command proxy or
   ambient command fallback is part of this protocol.
+- For an initial Issue implementation, the broker can send a `status: "started"`
+  header before the result. It echoes the job, execution incarnation, source and
+  image and carries the model confirmed by the native Codex thread. The broker
+  sends it after the matching `turn/start` reply identifies an in-progress turn.
+  The worker uses this evidence for the shared Issue start comment and execution
+  trace. When the reply supplies a valid turn ID without in-progress evidence,
+  the broker proceeds with completion checks and omits the start header.
+  This frame contains no thread transcript or credentials.
 - The trusted broker checks model completion, source identity at return, and
   the end of all command writers before collecting the sparse set of changes.
   It revokes the job transport and preserves redacted public Codex output
@@ -78,9 +86,20 @@ client connection. The worker does not retry ambiguous delivery.
 - The response echoes `protocol`, `job_id`, `execution_incarnation`,
   `source_commit` and `image` from the verified execution. Acceptance requires
   a provisional header with a non-root Linux `uid` and verified turn completion,
-  followed by a matching `status: "completed"` receipt. The broker requires
-  completion of the admitted Codex turn, a nonempty verified file delta and
-  the operator-selected acceptance test to pass. Socket I/O is bounded by
+  followed by a matching `status: "completed"` receipt. The provisional header
+  carries the redacted final agent message from the admitted thread and
+  completed turn. An explicit final answer takes precedence over phase-less
+  messages. An empty final answer fails the handoff. Redaction masks credentials
+  across line breaks and preserves those breaks for terminal validation.
+  An exact terminal `CANNOT_FIX` can return an empty delta
+  after the same verified collection and receipt exchange. For Issue
+  implementation, CI repair, and review correction refusals, the broker checks
+  protected paths and verifies any tentative edits before handing off the
+  refusal without post-edit acceptance.
+  A valid `ACTION_SUMMARY:` for an initial Issue implementation can accompany
+  an empty delta after the configured acceptance test passes and the snapshot
+  still matches. A successful summary with changes also requires passing
+  acceptance. Empty repair results still require an exact `CANNOT_FIX`. Socket I/O is bounded by
   the worker lease plus a 30-second allowance. The broker bounds upload
   intake, execution, authenticated pause, and result delivery.
 - The broker compares path, Git mode, size and digest metadata and retrieves
@@ -101,11 +120,24 @@ client connection. The worker does not retry ambiguous delivery.
   Failed and unconfirmed handoffs stay `retained` for investigation after
   pause. Only the currently admitted repair can resume the accepted sibling.
   [Verified merge](opensandbox-retained-merge-evidence.md) governs deletion.
-- The result enters the existing filesystem-derived manifest, source,
-  incarnation, ownership and publication checks. Raw job diagnostics and prose
-  do not enter publication. A generic controller summary accompanies the
-  validated changes. A missing broker, failed job, missing completion receipt or
-  invalid or empty result never starts a second provider.
+- The ordinary Issue result parser receives the terminal text. It records a
+  genuine `CANNOT_FIX` as a refusal without producing a publication manifest.
+  A valid `ACTION_SUMMARY:` and verified delta enter the existing
+  filesystem-derived manifest, source, incarnation, ownership and publication
+  checks. An empty delta enters ordinary no-change verification and settlement
+  without a commit, push or product PR. The manifest records durable session
+  selection separately from the summary. An invalid summary fails the ordinary
+  parser. Partial agent output, commentary, tool output and broker diagnostics
+  stay outside the terminal response. A failed invocation or handoff never
+  starts a second provider.
+- CI and review continuation share the same verified terminal response.
+  Both consumers settle `CANNOT_FIX` without publication, even when the handoff
+  includes verified tentative edits.
+  Successful correction still depends on their existing change and
+  publication checks.
+
+Deploy matching v6 worker and broker code together. Existing checkpointed v5
+Issue manifests retain their session selection for publication recovery.
 
 ## Remaining capacity boundaries
 
@@ -280,57 +312,20 @@ required for every live step below.
    Confirm the fixture remote has no new ref or PR and the shared checkout
    and channel configuration still match their pre-trial state.
 5. Use independent fixture Issues for negative cases. Run one with an
-   unavailable broker or failed sandbox and another with an empty result or
-   an intentionally invalid synthetic response. Require a failed job and no
-   completed result, no worker-local model call, and no publication. For a
+   unavailable broker or failed sandbox and another with failing acceptance
+   on unchanged files or an intentionally invalid synthetic response. Require a
+   failed job without a completed result, worker-local model call or publication. For a
    started sibling confirm pause, diagnostic retention and availability of
    any public output. Exercise lease expiry and a rejected handoff separately.
 
 ### Exact CI diagnostics for the continuing session
 
-For the selected development PR, the local CI adapter uses the admitted
-observation and the controller's repository-scoped GitHub client.
-It joins a failed GitHub Actions check to a failed normal PR workflow on the
-same repository, PR and head. The effective run number, workflow, attempt
-and completed job must agree. A first-attempt retrieval hint locates a job
-only when the observer verified its suite and URL. Otherwise the controller
-reads the native check and verifies its job URL and suite. In both cases the
-native job must link back to the check. The controller rechecks the effective
-runs after source export before handing off any job evidence. A changed or
-unverifiable selection at that point stops the handoff. The existing
-post-export check still verifies the live target and reacquires fresh CI
-authority for the same failure identities before broker entry. The excerpts
-do not replace that check or authorize another continuation.
-
-The controller reads at most eight job logs through the native Actions job
-log endpoint. Each download has a 4 MiB and 20 second budget. Only the
-GitHub API receives authentication. The storage read uses the existing
-restricted redirect policy and a separate credential-free client. The
-controller never searches branch history for substitute logs.
-
-The prompt includes up to 64 admitted identities and a single untrusted
-JSON record with filtered, redacted error lines (up to 6,000 encoded
-characters per job). Aggregate exit status, missing associations, unavailable
-logs and truncation are distinguished from test diagnostics. The run head
-does not prove the checkout SHA. Log text cannot authorize a repair,
-change its scope, replenish the continuation or establish passing CI.
+The selected development PR uses the [shared durable CI diagnostics](ci-repair-focused-verification.md#shared-diagnostics-for-cloud-and-opensandbox).
+After source export the controller rechecks effective run identities, the live
+PR target, and a fresh CI observation for the same admitted failure identities.
+A changed or unverifiable selection stops the broker handoff. The evidence is
+delivered as one untrusted JSON record in the existing session continuation.
 The sibling needs no additional network access, files or credentials.
-
-Only recognized records such as failed test locations, timeouts, numeric
-assertions, stack frames and selected Playwright visibility or empty-element
-messages survive extraction. A generic error prefix never admits free text,
-source code or arbitrary expected and received values. The controller drops
-fields with known credential patterns, including AWS access key IDs, secret
-labels and long hexadecimal strings that could be legacy tokens. This can
-also hide legitimate log content. The admitted head comes separately from
-the controller. Authentication headers, signed storage URLs and transport
-exceptions stay out of the prompt.
-
-Filtering cannot identify every secret or misleading instruction in arbitrary
-log output. Even a test title, path or element identifier can carry hostile
-text. JSON quoting keeps the record structured but cannot prevent prompt
-injection. Treat every excerpt as untrusted and check it against the source.
-Unsupported formats can leave a job without usable diagnostics.
 
 Run the offline regressions with the repository wrapper.
 
