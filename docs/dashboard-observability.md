@@ -6633,7 +6633,21 @@ The trace carries no broker socket, raw job response, or credential.
 
 A fresh difficult Issue explicitly targeted by a development worker with
 both matching selectors emits the same OpenSandbox route and handoff events.
-Other difficult targets continue to emit the high-score Cloud route. The
+The [development controller](client-features/development-controller.md)
+requires the assigned OpenSandbox route. If dispatch would select another
+provider, Issue detail shows a deferred dispatch route labeled
+`OpenSandbox assignment unavailable` with `reason=provider_unavailable`
+in the trace. The corresponding `issue.implementation-not-started` event
+records the generation and `provider_started=false`. A later ordinary
+submission can use that generation once the assignment matches.
+An absent host selector stops submit before processing starts.
+The paired PR retry reports `issue.local-publication-finalization` under
+`explicit-single-target`, completed only for confirmed publication and
+otherwise deferred after finalizer entry. Inspection emits no execution.
+Run `bash scripts/test.sh --ci-tests-only tests/test_development_controller.py::test_native_product_entry -q`
+for native processing, the route event and mounted detail.
+
+Outside this controller other difficult targets retain the high-score Cloud route. The
 routing cases are exercised in `tests/test_high_score_cloud_backend.py`.
 
 The operator broker logs the lease, verified revision, workload UID, passing

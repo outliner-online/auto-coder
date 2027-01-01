@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -389,6 +390,9 @@ def _controller_transport(client: httpx.Client | None, api_origin: str) -> httpx
 
 
 def _personal_controller_auth(repo_name: str, provided_token: str | None, transport: httpx.Client, api_origin: str) -> PersonalControllerAuth:
+    # Both the ordinary selector and the reusable specification reader enter here.
+    if os.environ.get("AUTO_CODER_DEVELOPMENT_CONTROLLER") == "1":
+        raise ControllerAuthError("configuration", "controller_app_missing")
     token = provided_token or get_github_token()
     if not token:
         raise ControllerAuthError("personal_token", "unavailable")

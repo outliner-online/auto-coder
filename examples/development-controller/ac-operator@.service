@@ -1,0 +1,23 @@
+[Unit]
+Description=Development Issue controller request
+
+[Service]
+User=ac-controller
+Group=ac-controller
+SupplementaryGroups=ac-broker-clients
+UMask=0077
+WorkingDirectory=/srv/ac-controller/product
+EnvironmentFile=/etc/ac-operator/controller.env
+UnsetEnvironment=GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+ExecStart=/opt/ac-venv/bin/python -I -B -m auto_coder.development_controller serve --repo ${PRODUCT_REPOSITORY} --operator-uid ${OPERATOR_UID}
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/ac-controller/product /var/lib/ac-controller
+LimitCORE=0
+RuntimeMaxSec=3h
+Restart=no
