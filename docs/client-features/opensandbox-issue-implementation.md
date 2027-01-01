@@ -283,49 +283,12 @@ required for every live step below.
 
 ### Exact CI diagnostics for the continuing session
 
-For the selected development PR, the local CI adapter uses the admitted
-observation and the controller's repository-scoped GitHub client.
-It joins a failed GitHub Actions check to a failed normal PR workflow on the
-same repository, PR and head. The effective run number, workflow, attempt
-and completed job must agree. A first-attempt retrieval hint locates a job
-only when the observer verified its suite and URL. Otherwise the controller
-reads the native check and verifies its job URL and suite. In both cases the
-native job must link back to the check. The controller rechecks the effective
-runs after source export before handing off any job evidence. A changed or
-unverifiable selection at that point stops the handoff. The existing
-post-export check still verifies the live target and reacquires fresh CI
-authority for the same failure identities before broker entry. The excerpts
-do not replace that check or authorize another continuation.
-
-The controller reads at most eight job logs through the native Actions job
-log endpoint. Each download has a 4 MiB and 20 second budget. Only the
-GitHub API receives authentication. The storage read uses the existing
-restricted redirect policy and a separate credential-free client. The
-controller never searches branch history for substitute logs.
-
-The prompt includes up to 64 admitted identities and a single untrusted
-JSON record with filtered, redacted error lines (up to 6,000 encoded
-characters per job). Aggregate exit status, missing associations, unavailable
-logs and truncation are distinguished from test diagnostics. The run head
-does not prove the checkout SHA. Log text cannot authorize a repair,
-change its scope, replenish the continuation or establish passing CI.
+The selected development PR uses the [shared durable CI diagnostics](ci-repair-focused-verification.md#shared-diagnostics-for-cloud-and-opensandbox).
+After source export the controller rechecks effective run identities, the live
+PR target, and a fresh CI observation for the same admitted failure identities.
+A changed or unverifiable selection stops the broker handoff. The evidence is
+delivered as one untrusted JSON record in the existing session continuation.
 The sibling needs no additional network access, files or credentials.
-
-Only recognized records such as failed test locations, timeouts, numeric
-assertions, stack frames and selected Playwright visibility or empty-element
-messages survive extraction. A generic error prefix never admits free text,
-source code or arbitrary expected and received values. The controller drops
-fields with known credential patterns, including AWS access key IDs, secret
-labels and long hexadecimal strings that could be legacy tokens. This can
-also hide legitimate log content. The admitted head comes separately from
-the controller. Authentication headers, signed storage URLs and transport
-exceptions stay out of the prompt.
-
-Filtering cannot identify every secret or misleading instruction in arbitrary
-log output. Even a test title, path or element identifier can carry hostile
-text. JSON quoting keeps the record structured but cannot prevent prompt
-injection. Treat every excerpt as untrusted and check it against the source.
-Unsupported formats can leave a job without usable diagnostics.
 
 Run the offline regressions with the repository wrapper.
 

@@ -44,7 +44,12 @@ class CIRepairAuthority:
 
     @property
     def failure_identities(self) -> tuple[str, ...]:
-        return tuple(ci_fact_identity(fact) for fact in self.current_facts if _is_repair_failure(fact))
+        return tuple(ci_fact_identity(fact) for fact in ci_repair_failure_facts(self.snapshot)) if self.snapshot is not None else ()
+
+
+def ci_repair_failure_facts(snapshot: CIObservationSnapshot) -> tuple[CIObservationFact, ...]:
+    """Select repair failures from an observation without granting entry authority."""
+    return tuple(fact for fact in _current_attempt_facts(snapshot) if _is_repair_failure(fact))
 
 
 def ci_fact_identity(fact: CIObservationFact) -> str:

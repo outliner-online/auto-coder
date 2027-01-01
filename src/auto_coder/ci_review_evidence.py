@@ -16,7 +16,8 @@ from .ci_review_logs import ReviewLogs, SearchableLog
 from .github_ci_observer import is_current_ci_observation
 from .hosted_issue_gate import HostedJob
 from .logger_config import get_logger
-from .reviewer_ci_profiles import MAX_JOB_LOG_BYTES, checkout_evidence, hosted_scenarios, ordinary_checkout, standalone_checkout, verify_current_checkout
+from .reviewer_ci_profiles import checkout_evidence, hosted_scenarios, ordinary_checkout, standalone_checkout, verify_current_checkout
+from .util.gh_cache import MAX_JOB_LOG_BYTES
 from .validation_runners import redact_verification_text
 
 logger = get_logger(__name__)
