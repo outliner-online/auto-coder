@@ -22,7 +22,7 @@ from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJ
 from auto_coder.local_review_repair import LocalReviewRepairStore
 from auto_coder.opensandbox_broker import FixtureRequest, LeaseJournal
 from auto_coder.opensandbox_broker_transport import BrokerError
-from auto_coder.opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, _Broker
+from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxResult, _Broker
 from auto_coder.opensandbox_native_session import Evidence
 from auto_coder.opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
@@ -381,7 +381,7 @@ def _operator_cli(monkeypatch, tmp_path, source, github, store, slots, stopped, 
         assert len(broker_calls) == prior_calls + 2
 
 
-def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, resources, *, no_change=False):
+def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, resources, *, no_change=False, refusal=False):
     """Exercise the broker with only lifecycle, executor transport and model offline."""
     import asyncio
     import json
@@ -517,19 +517,23 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         turn.before_resume()
         events.append("turn")
         if not no_change:
-            (checkout / ("later.txt" if later else "counter.txt")).write_text("3\n" if later else "2\n")
+            (checkout / ("later.txt" if later else "counter.txt")).write_text("partial\n" if refusal else "3\n" if later else "2\n")
         turn.current.thread, turn.current.turn = turn.prior.thread, f"turn-{len(turn_ids) + 1}"
+        return "CANNOT_FIX" if refusal else "ACTION_SUMMARY: Repaired counter"
 
     monkeypatch.setattr(broker, "Execd", Executor)
     monkeypatch.setattr(broker, "executor_relay", relay)
     monkeypatch.setattr(broker, "require_executor_auth", offline)
     monkeypatch.setattr(broker, "run_codex", model)
     spool = BytesIO()
+    output = ""
 
     async def handoff(result):
+        nonlocal output
         assert result["source_commit"] == head and result["turn_completed"] is True
+        output = result["output"]
         spool.seek(0)
-        _import_changes(workspace, spool.read, lambda: None, allow_empty=parsed.allow_empty_repair)
+        _import_changes(workspace, spool.read, lambda: None, allow_empty=refusal or no_change)
         return "repair-ack"
 
     # Reproduce the exact pre-upgrade lease schema, retaining private rows.
@@ -547,10 +551,12 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
     service = broker.Broker(settings, None, Lifecycle(), reopened)
     result = asyncio.run(service._run(parsed, spool, pack, handoff))
     assert result["status"] == "completed" and result["source_commit"] == head
-    assert events == ["resume", "checkout", "turn", *([] if no_change else ["acceptance"]), "pause"]
+    assert events == ["resume", "checkout", "turn", *([] if no_change or refusal else ["acceptance"]), "pause"]
+    assert output == ("CANNOT_FIX" if refusal else "ACTION_SUMMARY: Repaired counter")
     if no_change:
         assert reopened.available_session(publication).history == (*turn_ids, f"turn-{len(turn_ids) + 1}")
     else:
+        assert (workspace / ("later.txt" if later else "counter.txt")).read_text() == ("partial\n" if refusal else "3\n" if later else "2\n")
         with pytest.raises(BrokerError, match="consumed"):
             reopened.available_session(publication)
     with sqlite3.connect(journal.path) as db:
@@ -558,7 +564,7 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         assert db.execute("SELECT sandbox,thread,turn,used FROM codex_session").fetchone() == (first.sandbox_id, "thread-1", "turn-1", len(turn_ids))
         assert db.execute("SELECT sandbox_id,native_turn FROM leases WHERE generation=1").fetchone() == (first.sandbox_id, "turn-2")
         assert db.execute("SELECT repair_head FROM leases WHERE job=?", (request["job_id"],)).fetchone() == (head,)
-    return expected
+    return expected, OpenSandboxResult(output, durable_session=True)
 
 
 def _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch, continuous):
@@ -669,7 +675,9 @@ _EXPORT_DRIFT = (
             "stale_publication",
             "moved_head",
             "unknown_execution",
+            "ci_refusal",
             "review",
+            "review_refusal",
             "conflict_removed",
             "conflict_changed",
             *_EXPORT_DRIFT,
@@ -691,7 +699,9 @@ _EXPORT_DRIFT = (
             "lost_receipt",
             "corrupt_result",
             "formatter",
+            "ci_refusal",
             "review_formatter",
+            "review_refusal",
             "review_hook_rewrite",
             "stale_result",
             "foreign",
@@ -706,6 +716,7 @@ _EXPORT_DRIFT = (
     ],
 )
 def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case, advanced, resources):
+    from auto_coder import cloud_pr_followup
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 
     for key, value in {
@@ -735,7 +746,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             (workspace / FORMAT_PATH).write_text('if (!(node instanceof Text)) throw new Error("Expected plain editable text");\n')
             (workspace / "scripts").mkdir()
             (workspace / "scripts/test.sh").write_text('test "$(cat counter.txt)" = 2 && test "$(cat "$1")" = original\n')
-        return OPENSANDBOX_DURABLE_OUTPUT
+        return OpenSandboxResult("ACTION_SUMMARY: Implemented counter", durable_session=True)
 
     branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-2" if case == "retry" else "issue-41-attempt-1"
     source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case in {"retry", "operator_followup", "operator_repeat"}, attempt="2" if case == "retry" else None)
@@ -873,6 +884,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     monkeypatch.setattr(ManagedImplementationContracts, "resolve_pr", lambda *_args, **_kw: managed)
     monkeypatch.setattr(ManagedImplementationContracts, "resolve_repair", lambda *_: managed)
     monkeypatch.setattr(local_job_handoff, "default_local_job_db_path", lambda: store.path)
+    monkeypatch.setattr(cloud_pr_followup, "default_local_job_db_path", local_job_handoff.default_local_job_db_path)
     monkeypatch.setattr(pr_processor, "WorkflowPrBindingRepository", finalizer._binding_store)
     monkeypatch.setattr(
         IssueDispatchGuard,
@@ -992,15 +1004,18 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
 
         review_calls = []
 
-        def review_execute(_self, request, workspace, identity, pack, _seconds):
+        def review_execute(_self, request, workspace, identity, pack, _seconds, *, on_started):
             review_calls.append(request)
             assert git(workspace, "rev-parse", "HEAD") == head == identity["source_commit"]
             if advanced:
-                _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources)
-                return
+                _, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, refusal=case == "review_refusal")
+                return result
             assert pack.read(4) == b"PACK"
             assert accept_repair(request, SessionPublication.parse(request["repair"])).thread == "thread-1"
+            if case == "review_refusal":
+                return OpenSandboxResult("CANNOT_FIX", durable_session=True)
             (workspace / "counter.txt").write_text("2\n")
+            return OpenSandboxResult("ACTION_SUMMARY: Repaired counter", durable_session=True)
 
         monkeypatch.setattr(_Broker, "execute", review_execute)
         outcome = pr_processor._delegate_cloud_review_thread_repair("owner/repo", published, github_client=github, unresolved_threads=(discussion,), config=AutomationConfig())
@@ -1024,6 +1039,13 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             failed = store.get(jobs[0].job_id)
             assert failed.invocation_outcome is InvocationOutcome.FAILED
             assert "differs from the staged tree" in failed.diagnostic
+            return
+        if case == "review_refusal":
+            finished = store.get(jobs[0].job_id)
+            assert finished.invocation_outcome is InvocationOutcome.CANNOT_FIX
+            assert len(review_calls) == 1 and not receipts
+            assert git(remote, "rev-parse", branch) == head
+            assert git(remote, "show", f"{branch}:counter.txt") == "1"
             return
         assert git(remote, "rev-parse", f"{branch}^") == head, store.get(jobs[0].job_id)
         assert git(remote, "show", f"{branch}:counter.txt") == "2"
@@ -1057,7 +1079,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     broker_calls = []
     broker_entries = []
 
-    def execute(_self, request, workspace, identity, pack, _seconds):
+    def execute(_self, request, workspace, identity, pack, _seconds, *, on_started):
         broker_entries.append(tuple(active))
         if advanced:
             no_change = case in {"operator_followup", "operator_repeat"} and len(broker_calls) == 1
@@ -1065,8 +1087,10 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
                 assert "The second failure is in the later.txt check." in request["prompt"]
             if case == "operator_repeat" and len(broker_calls) == 2:
                 assert "Use the current diagnostic to update later.txt." in request["prompt"]
-            broker_calls.append(_offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, no_change=no_change))
-            return
+            refusal = case == "ci_refusal" or (case == "operator_repeat" and no_change)
+            prior, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, no_change=no_change, refusal=refusal)
+            broker_calls.append(prior)
+            return result
         assert pack.read(4) == b"PACK"
         assert request["durable_session"] is True and request["source_commit"] == identity["source_commit"] == head
         assert git(workspace, "rev-parse", "HEAD") == head and workspace != source
@@ -1075,7 +1099,11 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         broker_calls.append(accept_repair(request, binding))
         if case == "unknown_execution":
             raise BrokerError("synthetic lost response")
+        if case == "ci_refusal":
+            (workspace / "counter.txt").write_text("partial\n")
+            return OpenSandboxResult("CANNOT_FIX", durable_session=True)
         (workspace / "counter.txt").write_text("2\n")
+        return OpenSandboxResult("ACTION_SUMMARY: Repaired counter", durable_session=True)
 
     monkeypatch.setattr(_Broker, "execute", execute)
 
@@ -1112,6 +1140,12 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     completed = store.get(admitted.receipt)
     assert completed is not None and completed.backend_name == OPENSANDBOX_PROVIDER
     assert git(remote, "rev-parse", branch) == head
+    if case == "ci_refusal":
+        assert completed.invocation_outcome is InvocationOutcome.CANNOT_FIX
+        assert store.get_result_artifact(completed.result_reference).output == "CANNOT_FIX"
+        assert broker_calls == [Evidence("sandbox-1", "thread-1", "turn-1")] and not receipts
+        assert git(remote, "show", f"{branch}:counter.txt") == "1"
+        return
     chain_case = case in {"second", "operator_followup", "operator_repeat", "later_revoked", "later_wrong_role", "second_review", "second_review_lost", "second_formatter", "reused_ci", "stale_ci", "lost_receipt", "corrupt_result"}
     if not chain_case and case not in ("success", "formatter", "stale_result"):
         assert completed.invocation_outcome is not InvocationOutcome.COMPLETED

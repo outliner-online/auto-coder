@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import AsyncIterator, Awaitable, BinaryIO, Callable
+from typing import AsyncIterator, Awaitable, BinaryIO, Callable, cast
 
 import httpx
 
@@ -412,8 +412,15 @@ def _public_redaction(bearer: str) -> re.Pattern[bytes]:
     return re.compile(pattern, re.IGNORECASE)
 
 
-def redact_public_output(message: str, bearer: str) -> str:
-    return _public_redaction(bearer).sub(b"[redacted]", message.encode("utf-8", errors="replace")).decode()
+def _redact_preserving_lines(match: re.Match[bytes]) -> bytes:
+    # Match credentials across lines, but keep every splitlines() boundary
+    # and mark the masked text on each affected line.
+    return re.sub(r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+", "[redacted]", match[0].decode()).encode()
+
+
+def redact_public_output(message: str, bearer: str, *, preserve_lines: bool = False) -> str:
+    replacement = _redact_preserving_lines if preserve_lines else b"[redacted]"
+    return _public_redaction(bearer).sub(replacement, message.encode("utf-8", errors="replace")).decode()
 
 
 def _emit_partial_public_output(spool: BinaryIO, bearer: str, emit: Callable[[str], None]) -> None:
@@ -449,8 +456,12 @@ class CodexTurn:
         self.writer = writer
         self.sequence = 0
         self.events = 0
+        self.confirmed_model = ""
+        self.on_started: Callable[[str], Awaitable[None]] | None = None
         self.thread_id = ""
         self.finished: dict[str, bool] = {}
+        self.agent_messages: dict[str, str] = {}
+        self.final_answer_turns: set[str] = set()
 
     async def send(self, value: dict[str, object]) -> None:
         self.writer.write(json.dumps(value).encode() + b"\n")
@@ -471,12 +482,19 @@ class CodexTurn:
             if isinstance(params, dict) and self.thread_id and params.get("threadId") == self.thread_id and isinstance(params.get("delta"), str):
                 if self.partial_output is not None:
                     self.partial_output.write(params["delta"].encode("utf-8", errors="replace"))
-        if self.public_output and message.get("method") == "item/completed":
+        if message.get("method") == "item/completed":
             params = message.get("params")
             if isinstance(params, dict) and self.thread_id and params.get("threadId") == self.thread_id:
                 item = params.get("item")
                 if isinstance(item, dict) and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
-                    self.public_output(item["text"])
+                    phase = item.get("phase")
+                    if isinstance(turn_id := params.get("turnId"), str) and turn_id not in self.finished and phase != "commentary":
+                        if phase == "final_answer":
+                            self.final_answer_turns.add(turn_id)
+                        if phase == "final_answer" or turn_id not in self.final_answer_turns:
+                            self.agent_messages[turn_id] = item["text"]
+                    if self.public_output:
+                        self.public_output(item["text"])
                     if self.partial_output is not None:
                         self.partial_output.seek(0)
                         self.partial_output.truncate()
@@ -508,7 +526,7 @@ class CodexTurn:
             raise BrokerError("Codex remote executor did not confirm the job workspace")
         return [{"environmentId": "fixture", "cwd": cwd}]
 
-    async def implement(self, model: str, cwd: str, endpoint: str, bearer: str, prompt: str) -> None:
+    async def implement(self, model: str, cwd: str, endpoint: str, bearer: str, prompt: str) -> str:
         environments = await self.attach_executor(cwd, endpoint, bearer)
         shell_env = {"inherit": "none", "set": {"PATH": "/usr/bin:/bin", "HOME": str(Path(cwd).parent / "home"), "TMPDIR": str(Path(cwd).parent / "tmp")}}
         thread = await self.call(
@@ -517,14 +535,19 @@ class CodexTurn:
         )
         if (thread.get("cwd"), thread.get("model"), thread.get("approvalPolicy")) != (cwd, model, "never"):
             raise BrokerError("Codex thread did not confirm the fixture execution policy")
+        self.confirmed_model = cast(str, thread["model"])
         self.thread_id = sandbox_identity(object_response(thread.get("thread")).get("id"))
-        await self.complete_turn(environments, prompt)
+        turn_id = await self.complete_turn(environments, prompt)
+        return self.agent_messages.get(turn_id, "")
 
     async def complete_turn(self, environments: list[dict[str, str]], prompt: str, *, previous_turn: str = "") -> str:
         result = await self.call("turn/start", {"threadId": self.thread_id, "environments": environments, "input": [{"type": "text", "text": prompt}]})
-        turn_id = sandbox_identity(object_response(result.get("turn")).get("id"))
+        turn = object_response(result.get("turn"))
+        turn_id = sandbox_identity(turn.get("id"))
         if turn_id == previous_turn:
             raise BrokerError("Codex reused the prior turn identity")
+        if self.on_started is not None and turn.get("status") == "inProgress" and turn.get("error") is None:
+            await self.on_started(self.confirmed_model)
         while turn_id not in self.finished:
             self.record(await self.receive())
         if not self.finished[turn_id]:
@@ -532,7 +555,7 @@ class CodexTurn:
         return turn_id
 
 
-async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str, endpoint: str, bearer: str, prompt: str, public_output: Callable[[str], None] | None = None, *, turn_factory: type[CodexTurn] | Callable[..., CodexTurn] | None = None) -> None:
+async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str, endpoint: str, bearer: str, prompt: str, public_output: Callable[[str], None] | None = None, *, turn_factory: type[CodexTurn] | Callable[..., CodexTurn] | None = None) -> str:
     # Only the trusted app-server receives CODEX_HOME. Its commands are disabled
     # locally even if the remote environment becomes unavailable mid-turn.
     environment = {"PATH": "/usr/bin:/bin", "HOME": working, "CODEX_HOME": str(home), "CODEX_EXEC_SERVER_URL": "none"}
@@ -571,7 +594,7 @@ async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str
         if public_output is not None:
             partial = TemporaryFile(dir=working)
         factory = turn_factory or CodexTurn
-        await factory(process.stdout, process.stdin, public_output, partial).implement(model, cwd, endpoint, bearer, prompt)
+        output = await factory(process.stdout, process.stdin, public_output, partial).implement(model, cwd, endpoint, bearer, prompt)
         await stop()
         if partial is not None and public_output is not None:
             partial_attempted = True
@@ -588,3 +611,4 @@ async def run_codex(binary: Path, home: Path, working: str, model: str, cwd: str
             with suppress(Exception):
                 partial.close()
         raise
+    return redact_public_output(output, bearer, preserve_lines=True)

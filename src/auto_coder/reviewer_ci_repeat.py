@@ -26,7 +26,8 @@ from .github_request_governor import GitHubRequestGovernor
 from .logger_config import get_logger
 from .pr_review_execution import _reject_duplicate_object
 from .prompt_loader import render_prompt
-from .reviewer_ci_profiles import DIRECT_RUNNER_OS, JOB_NAME, SCENARIO, actual_checkout, direct_runner_os_evidence, official_job_log, verify_current_checkout
+from .reviewer_ci_profiles import DIRECT_RUNNER_OS, JOB_NAME, SCENARIO, actual_checkout, direct_runner_os_evidence, verify_current_checkout
+from .util.gh_cache import official_job_log
 from .util.github_request_outcome import GitHubRequestError, boundary_hooks
 
 logger = get_logger(__name__)

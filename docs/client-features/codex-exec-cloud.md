@@ -173,6 +173,9 @@ native history is diagnostic only and cannot authorize publication.
 Issues use the admitted implementation target.
 CI and review corrections use the admitted PR head. CI's combined head and
 base evidence and the Issue's remote-tracking ref stay in controller storage.
+The [shared durable CI diagnostics](ci-repair-focused-verification.md#shared-diagnostics-for-cloud-and-opensandbox)
+identify the selected jobs and provide sanitized excerpts for the tested SHA.
+That SHA can differ from the edit base in an eligible same-thread correction.
 
 The final answer contains only `PUSHED_COMMIT` and `ACTION_SUMMARY` lines,
 or `CANNOT_FIX` on refusal. Before dispatch the source tip must equal the

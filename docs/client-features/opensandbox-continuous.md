@@ -31,14 +31,15 @@ and requires an uncached destination tip equal to its pinned commit.
 
 The broker accepts the authenticated worker UID as the authority for these
 live reads. The worker and broker must use the same code. The continuous
-v5 execution header adds `admission` and `admission_digest`. It carries the
+v6 execution header adds `admission` and `admission_digest`. It carries the
 job kind, provider, adoption ID, upstream attempt and incarnation, execution
 ID, input digest and admitted repository pair and destination for Issues.
 Review corrections use the repair incarnation and allowance generation in
 their upstream incarnation. They have no separate implementation slot ID.
 The broker recomputes the existing local offer ID and echoes the digest of
-the complete header excluding that digest in both result frames. The digest
-correlates frames. Peer authentication and the controller's live checks
+the complete header, excluding the digest field itself, in the verified start
+frame, provisional result and completion receipt. The digest correlates
+frames. Peer authentication and the controller's live checks
 supply authority. The [dependency stock](opensandbox-dependency-stock.md) checks and
 [CI diagnostic revalidation](opensandbox-issue-implementation.md#exact-ci-diagnostics-for-the-continuing-session)
 remain mandatory when applicable. The existing pinned source pack, workload checks,

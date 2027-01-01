@@ -19,7 +19,7 @@ import pytest
 from auto_coder import opensandbox_assignment_network as networks
 from auto_coder import opensandbox_broker as broker
 from auto_coder import opensandbox_closed_bridge as bridge
-from auto_coder.execution_trace import get_trace_collector
+from auto_coder.execution_trace import EventKind, get_trace_collector
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState
 from auto_coder.opensandbox_broker import Broker, BrokerError, FixtureRequest, LeaseJournal, Settings
 from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxIssueError, opensandbox_issue_selected, opensandbox_session_pr
@@ -192,10 +192,13 @@ def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_an
             assert initial["subnet"] == kwargs["executor_host"][:-1] + "0/24"
             assert request.revision == (route.release if number == 1 else route.main)
             assert pack.read(4) == b"PACK"
+            assert progress.on_started is not None
+            await progress.on_started(f"fixture-model-{number}")
             await asyncio.wait_for(barrier.wait(), timeout=10)
             await service.reconcile()
             assert lifecycle.states[lease.label] == "Running"
             progress.native = Evidence(lease.sandbox_id, f"thread-{number}", f"turn-{number}")
+            progress.output = f"ACTION_SUMMARY: Changed job {number}"
             change = edit("job.txt", f"changed {number}\n".encode())
             data = change.pop("data")
             header = json.dumps(change).encode()
@@ -216,11 +219,19 @@ def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_an
             for n in (2, 1):
                 job = route.jobs.get(ids[n])
                 assert job.invocation_outcome == InvocationOutcome.COMPLETED, route.jobs.get_result_artifact(job.result_reference)
+                manifest = json.loads(route.jobs.get_result_artifact(job.result_reference).output)
+                assert manifest["output"] == f"ACTION_SUMMARY: Changed job {n}"
+                assert manifest["opensandbox_durable_session"] is True
                 result = await asyncio.to_thread(route.finalize, ids[n])
                 assert (result.disposition, result.pr_number) == ("published", 100 + n), result
                 assert git(route.remote, "show", f"{job.work_branch}:job.txt") == f"changed {n}"
                 trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=n)
                 assert any(event.stage_id == "issue.opensandbox" and event.facts["job_id"] == ids[n] and event.facts["source_commit"] == job.source_commit for event in trace.events)
+                calls = [event for event in trace.events if event.stage_id == "llm.local-execution"]
+                assert [(event.kind, event.outcome, event.facts["model"], event.facts["invocation_id"]) for event in calls] == [
+                    (EventKind.STAGE_STARTED.value, None, f"fixture-model-{n}", job.execution_incarnation),
+                    (EventKind.STAGE_RESULT.value, "completed", f"fixture-model-{n}", job.execution_incarnation),
+                ]
                 with patch("auto_coder.dashboard.ui") as ui:
                     assert "OpenSandbox Issue execution" in _mounted_detail(ui, "issue", n, REPO)
 
@@ -291,7 +302,7 @@ def admission_frame(number, publication=None, kind=LocalJobKind.PR_CI_FAILURE, *
         offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, REPO, number, attempt, OPENSANDBOX_PROVIDER, "issue inputs", uuid4().hex, "owner/spec", "main", "main", specification_pair_identity(pair), adoption)
     admission = Admission(offer.kind.value, offer.backend_name, adoption, offer.upstream_attempt, uuid4().hex, offer.implementation_execution_id, offer.input_identity, offer.specification_pair_identity, "main", False)
     header = dict(
-        protocol=5,
+        protocol=broker._PROTOCOL,
         repository=REPO,
         image=IMAGE,
         job_id=offer.job_id,
@@ -665,10 +676,12 @@ def test_continuous_repair_requires_original_operator_directory_and_generation(s
         assert lease.lifecycle_label == two.label and current == request
         assert progress.prior == journal.consume_session(second, lease) == Evidence(two.sandbox_id, "thread-2", "turn-2")
         progress.native = Evidence(two.sandbox_id, "thread-2", "next")
+        progress.output = "ACTION_SUMMARY: Repaired the second assignment"
         observed.append("turn")
 
     async def handoff(frame):
         assert frame["admission_digest"] == request.digest
+        assert frame["output"] == "ACTION_SUMMARY: Repaired the second assignment"
         return "ack"
 
     def alter(label, name, data):

@@ -12,6 +12,14 @@ bind the same actual client boundary. The synchronous path derives its stable
 identity from the dispatch guard's implementation attempt and retains delivery
 in the shared local-job database without requiring a model reinvocation.
 
+The development OpenSandbox Issue route reaches the same notifier when the
+authenticated broker reports an in-progress native Codex turn for the admitted
+execution. The comment uses the model reported by the Codex thread and can be
+posted while the turn is running. An ID-only start reply or a refusal before
+verified start produces no comment. With an ID-only reply the broker still
+verifies completion of the identified turn. Delivery is independent of the
+eventual turn or handoff result.
+
 The native `codex-exec-cloud` client uses the same delivery marker and identifies
 the dispatch as Codex Cloud, including when the configured alias has another name.
 It queues the notice when the client call unwinds. This gives the stdout observer
@@ -55,6 +63,8 @@ transactional publisher contest.
 The ordinary controller and durable runner replay in
 `tests/test_cloud_issue_start_notification.py` uses a synthetic Cloud transport
 and local Git fixture for an admitted managed push on Issue number 6240.
+The OpenSandbox replay in `tests/test_opensandbox_issue.py` drives ordinary Issue
+admission, the durable runner and the broker using fake external transports.
 
 Indeterminate comment readbacks reserve a per-notification 60-second eligibility
 window in the authoritative local-job SQLite row before strict GitHub I/O. A
