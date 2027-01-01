@@ -15,7 +15,7 @@ from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState
 from auto_coder.opensandbox_broker import FixtureRequest, LeaseJournal
 from auto_coder.opensandbox_broker_transport import BrokerError
-from auto_coder.opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, _Broker
+from auto_coder.opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, OpenSandboxResult, _Broker
 from auto_coder.opensandbox_native_session import Evidence
 from auto_coder.opensandbox_session_binding import RepairSource
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
@@ -148,8 +148,9 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
 
         monkeypatch.setattr(opensandbox_issue, "_source_pack", advance_after_export)
 
-    def execute(_broker, request, workspace, _identity, pack, _seconds):
+    def execute(_broker, request, workspace, _identity, pack, _seconds, *, on_started):
         assert conflict_resolved
+        assert request["protocol"] == 6 and on_started is None
         settings = Settings(tmp_path / "fixture.sock", 1001, 1001, tmp_path, "", tmp_path / "unused", image, repo, issue, old_base, tmp_path / "codex", tmp_path, "fixture", "issue-case", 40000, 60000, 7200, retain_codex_session=True)
         parsed = FixtureRequest.parse(request, settings)
         assert parsed.repair == RepairSource(publication, head)
@@ -177,6 +178,7 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
         header = json.dumps(dict(path="counter.txt", size=len(resolved), digest=hashlib.sha256(resolved).hexdigest(), executable=False)).encode()
         changes = BytesIO(struct.pack("!I", len(header)) + header + resolved + b"\0" * 4)
         opensandbox_issue._import_changes(workspace, changes.read, lambda: None)
+        return OpenSandboxResult("ACTION_SUMMARY: Resolved the retained merge conflict", durable_session=True)
 
     monkeypatch.setattr(_Broker, "execute", execute)
     collector = get_trace_collector()

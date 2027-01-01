@@ -60,7 +60,7 @@ def settings(tmp_path):
 @pytest.fixture
 def frame():
     return {
-        "protocol": 5,
+        "protocol": 6,
         "job_id": "c" * 64,
         "execution_incarnation": "11111111-1111-4111-8111-111111111111",
         "work_branch": "issue-51-attempt-0",
@@ -580,7 +580,7 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
         finally:
             operations.append("revocation")
 
-    async def codex(binary, home, working, model, cwd, endpoint, bearer, prompt, public_output):
+    async def codex(binary, home, working, model, cwd, endpoint, bearer, prompt, public_output, *, turn_factory):
         assert (model, endpoint) == ("fixture-model", "ws://127.0.0.1:45000")
         assert prompt.startswith(frame["prompt"]) if profile_logs else prompt == frame["prompt"]
         assert bearer and cwd.endswith("/checkout")
@@ -595,6 +595,7 @@ def test_broker_returns_only_verified_fixture_changes_and_pauses(tmp_path, monke
             public_output("large public output " + "x" * 12000)
         if model_timeout:
             raise TimeoutError
+        return "ACTION_SUMMARY: Fixed source.py"
 
     monkeypatch.setattr("auto_coder.opensandbox_broker.executor_relay", relay)
     monkeypatch.setattr("auto_coder.opensandbox_broker.run_codex", codex)
@@ -717,7 +718,7 @@ def test_codex_rpc_uses_matching_turn_status_independently_of_model_prose(worksp
             assert [message["method"] for message in writer.messages] == ["initialize", "initialized", "environment/add", "environment/info"]
             return
         if status == "completed" and error is None:
-            assert await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt") is None
+            assert await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt") == "Ordinary model prose."
         else:
             with pytest.raises(BrokerError, match="did not complete"):
                 await turn.implement("fixture-model", "/tmp/fixture", "ws://127.0.0.1:45000", "job-bearer", "fixture prompt")
@@ -1079,6 +1080,7 @@ def test_unix_provisional_handoff_controls_accepted_retention(tmp_path, settings
         from auto_coder.opensandbox_broker import _append_evidence
 
         _append_evidence(tmp_path / f"{_lease.label}.jsonl", {"type": "agent_message", "text": "visible fixture output"})
+        _progress.output = "ACTION_SUMMARY: Added fixture"
         content = b"valid edit"
         name = "ignored.txt" if fault == "ignored" else "new.txt"
         header = json.dumps({"path": name, "size": len(content), "digest": hashlib.sha256(content).hexdigest(), "executable": False}).encode()
@@ -1188,6 +1190,21 @@ def test_partial_public_text_is_streamed_and_redacted_across_chunks():
         _emit_partial_public_output(spool, "secret-value", messages.append)
     assert "".join(messages) == prefix + " [redacted] tail"
     assert len(messages) > 3
+
+
+@pytest.mark.parametrize(
+    "message,bearer,expected",
+    [
+        ("Bearer \r\nfixture-value", "", "[redacted]\r\n[redacted]"),
+        ("api_key:\n\nfixture-value", "", "[redacted]\n\n[redacted]"),
+        ("Bearer \u2028fixture-value", "", "[redacted]\u2028[redacted]"),
+        ("fixture\nvalue", "fixture\nvalue", "[redacted]\n[redacted]"),
+    ],
+)
+def test_terminal_redaction_preserves_line_boundaries(message, bearer, expected):
+    from auto_coder.opensandbox_broker_transport import redact_public_output
+
+    assert redact_public_output(message, bearer, preserve_lines=True) == expected
 
 
 def test_codex_cleanup_and_partial_write_do_not_mask_original_failure(tmp_path, monkeypatch):

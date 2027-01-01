@@ -6,6 +6,12 @@ import json
 from typing import Optional
 
 
+def is_action_summary(output: str) -> bool:
+    """Recognize a single nonempty ACTION_SUMMARY response."""
+    lines = [line for line in output.strip().splitlines() if line.strip()]
+    return len(lines) == 1 and lines[0].startswith("ACTION_SUMMARY:") and bool(lines[0].removeprefix("ACTION_SUMMARY:").strip())
+
+
 def extract_codex_jsonl_message(response: str) -> tuple[bool, Optional[str], Optional[str]]:
     """Extract the final assistant message from a Codex ``--json`` event stream.
 

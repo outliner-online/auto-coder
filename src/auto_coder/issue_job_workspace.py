@@ -19,11 +19,12 @@ from typing import Callable
 from loguru import logger
 
 from .checkout_lock import checkout_lock
-from .cli_event_stream import extract_cli_response
+from .cli_event_stream import extract_cli_response, is_action_summary
 from .git_info import parse_github_repo_from_url
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_destination import retained_destination
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore
+from .opensandbox_issue import OpenSandboxResult
 from .security_utils import redact_string
 from .workspace_ownership import create_owned_workspace
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
@@ -214,7 +215,7 @@ class IssueJobWorkspaceProducer:
         self,
         claim: LocalJobClaim,
         source: IssueJobSource,
-        invoke: Callable[[Path, str], str],
+        invoke: Callable[[Path, str], str | OpenSandboxResult],
         *,
         checkpoint_result: bool = True,
     ) -> IssueJobCheckpoint:
@@ -222,18 +223,13 @@ class IssueJobWorkspaceProducer:
         record = claim.record
         workspace, source_commit, source_ref = self._prepare(claim, source)
         initial_files = self.working_file_identities(workspace)
-        try:
-            output = extract_cli_response(invoke(workspace, claim.record.invocation_input))
-        except BaseException:
-            # RUNNING plus its bound path is deliberately recoverable and cannot be
-            # mistaken for a successful result.
-            raise
+        result = invoke(workspace, claim.record.invocation_input)
+        output = result.output if isinstance(result, OpenSandboxResult) else extract_cli_response(result)
         if not output:
             raise IssueJobWorkspaceError("local invocation returned no confirmed result")
         if output.strip() == "CANNOT_FIX":
             raise IssueJobCannotFix("local invocation returned CANNOT_FIX")
-        lines = [line for line in output.strip().splitlines() if line.strip()]
-        if len(lines) != 1 or not lines[0].startswith("ACTION_SUMMARY:") or not lines[0].removeprefix("ACTION_SUMMARY:").strip():
+        if not is_action_summary(output):
             raise IssueJobWorkspaceError("local invocation did not return a confirmed implementation result; response=" + redact_string(output.strip())[:2000])
 
         head = self._git(workspace, "rev-parse", "HEAD")
@@ -250,6 +246,7 @@ class IssueJobWorkspaceProducer:
                 "changed_files": changed_files,
                 "workspace_files": {name: {"checksum": identity.checksum, "mode": identity.mode, "symlink": identity.symlink} for name, identity in sorted(final_files.items())},
                 "output": output,
+                **({"opensandbox_durable_session": result.durable_session} if isinstance(result, OpenSandboxResult) else {}),
             },
             sort_keys=True,
         )
@@ -281,8 +278,7 @@ class IssueJobWorkspaceProducer:
         workspace = Path(record.workspace_path).resolve()
         if not workspace.is_dir() or not record.source_commit or not record.source_ref:
             raise IssueJobWorkspaceError("retained Issue workspace binding is incomplete")
-        lines = [line for line in output.strip().splitlines() if line.strip()]
-        if len(lines) != 1 or not lines[0].startswith("ACTION_SUMMARY:") or not lines[0].removeprefix("ACTION_SUMMARY:").strip():
+        if not is_action_summary(output):
             raise IssueJobWorkspaceError("recovered invocation did not return a confirmed implementation result")
         if self._git(workspace, "rev-parse", "HEAD") != record.source_commit:
             raise IssueJobWorkspaceError("retained workspace HEAD no longer matches its source")

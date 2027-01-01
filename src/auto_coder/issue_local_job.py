@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Protocol
@@ -18,7 +19,7 @@ from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobContinu
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
 from .local_llm_observability import bind_local_llm_start_callback, observe_local_llm_call, reset_local_llm_start_callback
 from .muse_background_observation import bind_muse_job_observation
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxResult, invoke_opensandbox_issue
 from .prompt_loader import render_prompt
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
@@ -290,7 +291,7 @@ class IssueLocalJobAdapter:
         producer = IssueJobWorkspaceProducer(self._store, implementation_slots=self._slots)
         entered = False
 
-        def run(workspace: Path, prompt: str) -> str:
+        def run(workspace: Path, prompt: str) -> str | OpenSandboxResult:
             nonlocal entered
             from .cli_helpers import build_backend_manager
             from .llm_backend_config import get_llm_config
@@ -313,33 +314,37 @@ class IssueLocalJobAdapter:
             entered_job = self._store.get(job.job_id)
             if entered_job is None or entered_job != replace(observed_job, provider_entered=True):
                 raise RuntimeError("Issue job authority changed during provider entry")
-            if job.backend_name == OPENSANDBOX_PROVIDER:
-                authority = self._dispatch_authority(entered_job)
-                if authority is None or authority.backend_name != job.backend_name or authority.admitted or authority.provider_reference not in {"", job.job_id}:
-                    raise RuntimeError("OpenSandbox job lost its durable provider handoff")
-                if authority.provider == OPENSANDBOX_PROVIDER:
-                    trace = get_trace_collector().start_execution(job.repository, "issue", job.target_number, origin="local-backend", stage_id="issue.opensandbox", label="OpenSandbox Issue execution", facts={"job_id": job.job_id, "source_commit": entered_job.source_commit})
-                    with trace, observe_local_llm_call(backend=job.backend_name, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=False, is_noedit=False):
-                        output = invoke_opensandbox_issue(entered_job, workspace, prompt)
-                        trace.set_outcome(Outcome.COMPLETED)
-                        return output
-                raise RuntimeError("OpenSandbox job has no matching isolated provider authority")
-            config = get_llm_config(repo_name=job.repository)
-            model = config.get_model_for_backend(job.backend_name) or ""
-            manager = build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model})
-            # Command execution uses a context-local root, so independent
-            # runner threads can enter separate private repositories without
-            # mutating or serializing on the process-wide working directory.
-            token = bind_command_execution_cwd(str(workspace))
             notification_token = bind_local_llm_start_callback(lambda start: self._start_notifier.observe_and_publish(entered_job, backend=start.backend, model=start.model, cloud_thread=start.cloud_thread))
             try:
-                if job.cloud_predecessor and manager.get_current_backend_identity()[:2] != (job.backend_name, "codex-exec-cloud"):
-                    raise RuntimeError("Refusing a different Cloud follow-up backend")
-                with bind_muse_job_observation(self._store, entered_job, entered_job.runner_owner, authorize_entry=self.authorize_provider_entry):
-                    return manager._run_llm_cli(prompt)
+                if job.backend_name == OPENSANDBOX_PROVIDER:
+                    authority = self._dispatch_authority(entered_job)
+                    if authority is None or authority.backend_name != job.backend_name or authority.admitted or authority.provider_reference not in {"", job.job_id}:
+                        raise RuntimeError("OpenSandbox job lost its durable provider handoff")
+                    if authority.provider != OPENSANDBOX_PROVIDER:
+                        raise RuntimeError("OpenSandbox job has no matching isolated provider authority")
+                    trace = get_trace_collector().start_execution(job.repository, "issue", job.target_number, origin="local-backend", stage_id="issue.opensandbox", label="OpenSandbox Issue execution", facts={"job_id": job.job_id, "source_commit": entered_job.source_commit})
+                    with trace, ExitStack() as observation:
+
+                        def started(model: str) -> None:
+                            observation.enter_context(observe_local_llm_call(backend=job.backend_name, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=model, invocation_id=job.execution_incarnation, continuation=False, is_noedit=False))
+
+                        output = invoke_opensandbox_issue(entered_job, workspace, prompt, on_started=started)
+                        trace.set_outcome(Outcome.COMPLETED)
+                        return output
+                config = get_llm_config(repo_name=job.repository)
+                model = config.get_model_for_backend(job.backend_name) or ""
+                manager = build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model})
+                # Independent runner threads use separate private roots.
+                token = bind_command_execution_cwd(str(workspace))
+                try:
+                    if job.cloud_predecessor and manager.get_current_backend_identity()[:2] != (job.backend_name, "codex-exec-cloud"):
+                        raise RuntimeError("Refusing a different Cloud follow-up backend")
+                    with bind_muse_job_observation(self._store, entered_job, entered_job.runner_owner, authorize_entry=self.authorize_provider_entry):
+                        return manager._run_llm_cli(prompt)
+                finally:
+                    reset_command_execution_cwd(token)
             finally:
                 reset_local_llm_start_callback(notification_token)
-                reset_command_execution_cwd(token)
 
         # The runner thread does not inherit the dispatcher's repository context.
         # Keep the manager and client on the same repository as the selected alias.

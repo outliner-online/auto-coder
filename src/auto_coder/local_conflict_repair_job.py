@@ -210,7 +210,7 @@ class LocalConflictRepairJobAdapter:
 
                 trace = get_trace_collector().start_execution(job.repository, "pr", job.target_number, origin="local-backend", stage_id="pr.execution", label="OpenSandbox merge-conflict execution", facts={"job_id": job.job_id, "source_commit": retained.head_sha})
                 with trace, observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
-                    response = invoke_opensandbox_issue(observed_job, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair)
+                    response = invoke_opensandbox_issue(observed_job, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair).output
                     trace.set_outcome(Outcome.COMPLETED)
             else:
                 with bind_muse_job_observation(self._store, observed_job, job.runner_owner):
