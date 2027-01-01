@@ -538,3 +538,15 @@ offer reports deferred admission in the same stage. Runner authorization
 refusals, including a legacy offer with unknown native actor information,
 use the existing job checkpoint and leave the provider command unstarted. See the runnable replay
 in the [dashboard observability inventory](../dashboard-observability.md).
+
+## Development controller Issue dispatch
+
+The [development controller](development-controller.md) uses the existing
+explicit Issue execution. Its dispatch route shows a deferred OpenSandbox
+assignment when ordinary selection would leave the assigned provider.
+`tests/test_development_controller.py::test_native_product_entry` checks
+the selected candidate, the production route event and its outcome in
+mounted Issue detail. It also checks the non-start event and ordinary
+resubmission on the same generation. The paired controller's PR-only retry uses the
+existing local publication finalization stage and reports the confirmed
+PR number on completion. See [the route contract](../dashboard-observability.md#development-opensandbox-issue-execution-3499).
