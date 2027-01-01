@@ -558,7 +558,7 @@ refusals, including a legacy offer with unknown native actor information,
 use the existing job checkpoint and leave the provider command unstarted. See the runnable replay
 in the [dashboard observability inventory](../dashboard-observability.md).
 
-## Development controller Issue dispatch
+## Development controller dispatch
 
 The [development controller](development-controller.md) uses the existing
 explicit Issue dispatch route and accepts only an eligible OpenSandbox
@@ -569,3 +569,12 @@ mounted Issue detail. It also checks the non-start event and ordinary
 resubmission on the same generation. The paired controller's PR-only retry uses the
 existing local publication finalization stage and reports the confirmed
 PR number on completion. See [the route contract](../dashboard-observability.md#development-opensandbox-issue-execution-3499).
+
+Broker readiness starts no execution. The controller's `review-pr` command
+uses ordinary single-PR processing.
+`tests/test_review_without_merge.py::test_controller_failed_ci_requires_retained_publication`
+checks deferral at publication ingress for a missing product role and at CI
+repair delegation for a missing session receipt. With complete evidence, the
+same regression verifies that an empty ordinary backend pool still reaches
+native repair admission, records the admitted job ID and resolves the original
+retained session. It checks the ordinary PR detail view for each case.
