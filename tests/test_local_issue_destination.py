@@ -20,7 +20,7 @@ from auto_coder.implementation_slots import ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, IssueDispatchGuard
 from auto_coder.issue_job_finalizer import publication_attempt_marker
 from auto_coder.llm_backend_config import LLMBackendConfiguration
-from auto_coder.local_job_handoff import LocalJobState, LocalJobStore
+from auto_coder.local_job_handoff import InvocationOutcome, LocalJobState, LocalJobStore
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.utils import CommandExecutor
 from tests.test_dashboard_observability import _mounted_detail
@@ -275,6 +275,57 @@ def test_publication_marker_follows_admitted_provider(tmp_path, monkeypatch, cas
     assert "Specification PR: " in body
     assert body.count(marker) == int(local)
     assert legacy not in body
+
+
+def test_queued_local_issue_defers_until_its_alias_returns_from_opensandbox(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from auto_coder import cli_helpers
+    from auto_coder.backend_manager import BackendManager
+    from auto_coder.llm_backend_config import OPENSANDBOX_PROVIDER, get_llm_config
+    from auto_coder.opensandbox_issue import _Broker, retained_issue_handoff
+
+    build_backend_manager = cli_helpers.build_backend_manager
+    route = LocalRoute(tmp_path, monkeypatch)
+    backend_file = tmp_path / "llm_config.toml"
+    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(backend_file))
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", get_llm_config)
+    config = '[backend]\norder = ["isolated"]\n[backends.isolated]\nbackend_type = "{}"\n'
+    backend_file.write_text(config.format("codex"))
+    job_id = route.admit()
+    queued = route.jobs.get(job_id)
+    assert queued.backend_name == "isolated"
+    assert retained_issue_handoff(queued).provider == "codex"
+
+    backend_file.write_text(config.format(OPENSANDBOX_PROVIDER))
+    invoke = Mock(return_value="CANNOT_FIX")
+    factory = Mock(return_value=object())
+    monkeypatch.setattr(cli_helpers, "build_backend_manager", build_backend_manager)
+    monkeypatch.setattr(cli_helpers._ClientFactories, "codex", factory)
+    monkeypatch.setattr(BackendManager, "_run_llm_cli", invoke)
+    monkeypatch.setattr(_Broker, "execute", Mock(side_effect=AssertionError("Queued local work must keep its provider")))
+
+    def poll():
+        runner = route.runtime().new_runner(capacity=1, job_ids=frozenset({job_id}))
+        try:
+            assert runner.poll() == 1
+        finally:
+            runner.close(wait=True)
+
+    poll()
+    pending = route.jobs.get(job_id)
+    assert (pending.state, pending.provider_entered, pending.invocation_outcome) == (LocalJobState.PENDING, False, None)
+    assert (pending.backend_name, pending.upstream_incarnation, pending.implementation_execution_id) == (queued.backend_name, queued.upstream_incarnation, queued.implementation_execution_id)
+    factory.assert_not_called()
+    invoke.assert_not_called()
+
+    backend_file.write_text(config.format("codex"))
+    poll()
+    completed = route.jobs.get(job_id)
+    assert completed.provider_entered and completed.invocation_outcome is InvocationOutcome.CANNOT_FIX
+    factory.assert_called_once_with("isolated")
+    invoke.assert_called_once()
+    _Broker.execute.assert_not_called()
 
 
 def test_daemon_jobs_keep_distinct_sources_and_pr_bases_in_reverse_order(tmp_path, monkeypatch):

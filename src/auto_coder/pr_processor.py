@@ -2966,24 +2966,27 @@ def _offer_selected_local_pr_repair(
 ) -> Optional[PRRepairResult]:
     """Stop a selected local route at its durable first-effect boundary."""
     from .local_pr_repair_job import LocalPRRepairAdmissionDiagnostic, LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
-    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
+    from .opensandbox_ci_repair import find_session_publication, require_session_ownership
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER
     from .pr_repair_dispatch import LocalPRRepairHandoff
 
+    context = _local_pr_repair_context.get()
+    if store is None and context is not None:
+        store = context.store
     conflict = kind is RepairKind.MERGE_CONFLICT
-    native_session = opensandbox_session_pr(repo_name, int(pr_data["number"]))
-    if conflict and not native_session:
-        deferred = _conflict_ownership_deferral(repo_name, int(pr_data["number"]), store)
-        if deferred is not None:
-            return deferred
+    conflict_fence = _conflict_ownership_deferral(repo_name, int(pr_data["number"]), store) if conflict else None
+    native_conflict = conflict_fence is not None
+    if native_conflict and (store is None or context is None):
+        return conflict_fence
     publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True) if kind is RepairKind.CI_FAILURE else None
     if selected_publication is not None and publication != selected_publication:
         return PRRepairResult(RepairDisposition.DEFERRED, reason="Synchronous publication authority changed before CI admission")
     if publication and publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE):
         return PRRepairResult(RepairDisposition.DEFERRED, reason=publication.reason)
     origin = publication.recovered_origin if publication else ""
-    if native_session and (origin or _is_codex_or_claude_pr(pr_data) or (not conflict and (not publication or publication.backend_name != OPENSANDBOX_PROVIDER))):
+    native_session = native_conflict or bool(publication and publication.backend_name == OPENSANDBOX_PROVIDER)
+    if native_session and (origin or _is_codex_or_claude_pr(pr_data)):
         return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session conflicts with provider ownership")
-    context = _local_pr_repair_context.get()
     if context is None or not context.implementation_execution_id:
         return PRRepairResult(RepairDisposition.DEFERRED, reason="Correction requires durable PR admission") if origin or native_session else None
     if store is None:
@@ -3002,21 +3005,6 @@ def _offer_selected_local_pr_repair(
     head_sha = str(head.get("sha") or "")
     base_identity = str(base.get("sha") or "")
     base_repository = str((base.get("repo") or {}).get("full_name") or "")
-    if kind is RepairKind.MERGE_CONFLICT:
-        try:
-            if base_repository != repo_name or not base.get("ref"):
-                raise ValueError("Missing or mismatched PR base repository or branch")
-            base_identity = github_client.get_branch_tip_sha_strict(base_repository, base["ref"])
-        except Exception as exc:
-            reason = f"Local PR repair admission deferred: exact base branch tip is unavailable ({type(exc).__name__})"
-            _record_pr_stage(
-                int(pr_data["number"]),
-                "pr.repair-delegation",
-                f"pr#{pr_data['number']} local repair admission",
-                Outcome.DEFERRED,
-                {"effect": "local-pr-repair-admission", "repair_kind": kind.value, "backend": "", "admission_status": "deferred", "job_id": "", "reason": reason},
-            )
-            return PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
     failed = tuple(getattr(ci_authority, "failure_identities", ()) or ())
     provenance: dict[str, object] = {}
     if origin and publication and publication.evidence and ci_authority is not None:
@@ -3041,6 +3029,27 @@ def _offer_selected_local_pr_repair(
     adoption_id = managed.adoption.adoption_id if managed else ""
     if native_session and (not adoption_id or (not conflict and (not publication or not publication.source_role or publication.source_role.implementation_adoption != adoption_id))):
         return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox repair requires the current publication adoption")
+    if native_conflict:
+        try:
+            original = find_session_publication(store, repo_name, int(pr_data["number"]), str((head.get("repo") or {}).get("full_name") or ""), str(head.get("ref") or ""), adoption_id)
+            require_session_ownership(github_client, original, adoption_id, pr_data, conflict_store=store)
+        except (KeyError, OSError, RuntimeError, ValueError):
+            return conflict_fence
+    if kind is RepairKind.MERGE_CONFLICT:
+        try:
+            if base_repository != repo_name or not base.get("ref"):
+                raise ValueError("Missing or mismatched PR base repository or branch")
+            base_identity = github_client.get_branch_tip_sha_strict(base_repository, base["ref"])
+        except Exception as exc:
+            reason = f"Local PR repair admission deferred: exact base branch tip is unavailable ({type(exc).__name__})"
+            _record_pr_stage(
+                int(pr_data["number"]),
+                "pr.repair-delegation",
+                f"pr#{pr_data['number']} local repair admission",
+                Outcome.DEFERRED,
+                {"effect": "local-pr-repair-admission", "repair_kind": kind.value, "backend": "", "admission_status": "deferred", "job_id": "", "reason": reason},
+            )
+            return PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
     evidence_identity = local_pr_repair_evidence_identity(adoption_id, head_sha, base_identity, kind, failed)
     backend_name = OPENSANDBOX_PROVIDER if native_session else publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
     try:
@@ -3135,8 +3144,6 @@ def _offer_selected_local_pr_repair(
         else:
             local_route = explicit_local_checkout or _has_dependabot_repair_participation(repo_name, final_metadata) or not (_is_codex_or_claude_pr(final_metadata) or _is_dependabot_pr(final_metadata, controller_identity))
             if native_session:
-                from .opensandbox_ci_repair import find_session_publication, require_session_ownership
-
                 original = find_session_publication(store, repo_name, _request.pr_number, _request.head_repository, _request.head_ref, adoption_id)
                 require_session_ownership(github_client, original, adoption_id, final_metadata, conflict_store=store)
         if not local_route:
@@ -5804,10 +5811,8 @@ def _start_mergeability_remediation(
                 log_action(error_msg, False)
                 return actions
 
-            from .opensandbox_issue import opensandbox_session_pr
-
             # The retained OpenSandbox owner uses the ordinary durable local job.
-            native_session = opensandbox_session_pr(repo_name, pr_number)
+            native_session = _conflict_ownership_deferral(repo_name, pr_number) is not None
             cloud_repair = None if native_session else _admit_ordinary_cloud_conflict_handoff(repo_name, pr_number, {**pr_details, "number": pr_number}, client)
             if cloud_repair is not None:
                 actions.repair_result = cloud_repair
@@ -11296,9 +11301,9 @@ def _handle_pr_merge(
 
         # Resolve controller publication before body hints and checkout state.
         publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True)
-        from .opensandbox_issue import opensandbox_session_pr
+        from .opensandbox_issue import OPENSANDBOX_PROVIDER
 
-        if opensandbox_session_pr(repo_name, pr_number) and (publication.source_role is None or publication.recovered_origin or _is_codex_or_claude_pr(pr_data)):
+        if publication.backend_name == OPENSANDBOX_PROVIDER and (publication.source_role is None or publication.recovered_origin or _is_codex_or_claude_pr(pr_data)):
             reason = "OpenSandbox CI continuation awaits an exact local publication without competing provider ownership"
             actions.append(reason)
             actions.repair_result = PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
@@ -13074,7 +13079,7 @@ def _select_recovered_review_repair_route(
     from .issue_publication_recovery import is_local_job_publication_key, resolve_recovered_publication_origin
     from .llm_backend_config import get_llm_config
     from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState, LocalJobStore, default_local_job_db_path
-    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER
     from .workflow_pr_binding import WorkflowPrPurpose
 
     cloud = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CLOUD, "no authoritative explicit local declaration", evidence)
@@ -13131,7 +13136,7 @@ def _select_recovered_review_repair_route(
         if OPENSANDBOX_PROVIDER in (record.backend_name, admission.provider):
             from .opensandbox_ci_repair import verified_publication
 
-            if admission.provider != OPENSANDBOX_PROVIDER or not opensandbox_session_pr(repo_name, int(pr_data["number"])):
+            if admission.provider != OPENSANDBOX_PROVIDER:
                 raise ValueError("OpenSandbox publication no longer has an exact session selection")
             verified_publication(store, record, int(pr_data["number"]), role.implementation_adoption, role.head_ref)
             if (role.repository, role.pr_number, role.members, role.head_repository, role.head_ref, role.target_branch) != (repo_name, int(pr_data["number"]), (record.target_number,), repo_name, record.work_branch, record.implementation_target_branch):
@@ -13954,11 +13959,11 @@ def _delegate_cloud_review_thread_repair(
     route creates a new branch or pull request.
     """
     pr_number = int(pr_data["number"])
-    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER
 
-    native_session = opensandbox_session_pr(repo_name, pr_number)
     route = _select_review_repair_route(repo_name, pr_data, github_client)
-    if native_session and (github_client is None or route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED or route.backend_name != OPENSANDBOX_PROVIDER):
+    native_session = route.backend_name == OPENSANDBOX_PROVIDER
+    if native_session and (github_client is None or route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED):
         return CloudReviewRepairResult(["Exact OpenSandbox review publication is unavailable"], deferred=True)
     if route.pending_correction and config is not None and not validated_head_sha:
         from .pr_correction_job import recover_disconnected_review
@@ -16792,9 +16797,7 @@ def _handle_definitive_merge_rejection(
         _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.SKIPPED, {"effect": "merge-conflict", "reason": "dependency-bot PR"})
         return False
 
-    from .opensandbox_issue import opensandbox_session_pr
-
-    native_session = opensandbox_session_pr(repo_name, pr_number)
+    native_session = _conflict_ownership_deferral(repo_name, pr_number) is not None
     cloud_repair = None if native_session else _dispatch_cloud_conflict_repair(repo_name, pr_info, client)
     if cloud_repair is not None and cloud_repair.disposition is RepairDisposition.ACCEPTED_OR_UNCERTAIN:
         for action in cloud_repair.actions:

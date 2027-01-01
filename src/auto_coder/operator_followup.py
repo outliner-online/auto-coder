@@ -8,7 +8,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore, RetainedPRRepairClaim
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
+from .opensandbox_issue import OPENSANDBOX_PROVIDER
 
 if TYPE_CHECKING:
     from .llm_backend_config import LLMBackendConfiguration
@@ -19,7 +19,7 @@ def validate_pr_followup_backend(config: LLMBackendConfiguration, job: LocalJobR
     """Validate the recorded backend and report whether its startup is broker-only."""
     backend = config.get_backend_config(job.backend_name)
     if job.backend_name == OPENSANDBOX_PROVIDER:
-        # The retained identity and session selector predate a backend table for OpenSandbox.
+        # A retained OpenSandbox repair can outlast its ordinary backend declaration.
         if backend is not None and (not backend.enabled or backend.backend_type not in (None, "", OPENSANDBOX_PROVIDER)):
             raise ValueError("Stopped PR repair backend is no longer enabled as OpenSandbox")
         return True
@@ -92,8 +92,6 @@ def select_pr_followup(store: LocalJobStore, repository: str, number: int, job_i
         return stopped_ci_repair(store, repository, number, job_id)[0]
     if (job.repository, job.target_number) != (repository, number) or job.kind not in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION}:
         raise ValueError("Selected OpenSandbox job does not identify a repair of this PR")
-    if not opensandbox_session_pr(repository, number):
-        raise ValueError("OpenSandbox follow-up PR is not selected")
     if job.state is not LocalJobState.SETTLED or not job.provider_entered or not job.execution_incarnation:
         raise ValueError("OpenSandbox repair has no settled execution")
     return job

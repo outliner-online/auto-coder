@@ -104,6 +104,7 @@ def _completed_job(
     provider=None,
     default_stores=False,
     attempt=None,
+    opensandbox_route="",
 ):
     source, head = repository(tmp_path)
     if tracked_ignored:
@@ -138,6 +139,7 @@ def _completed_job(
         attempt=attempt,
         backend_name=backend_name,
         runner_owner="fixture-runner" if provider else "",
+        opensandbox_route=opensandbox_route,
         destination=destination,
     )
     if specification_pair:

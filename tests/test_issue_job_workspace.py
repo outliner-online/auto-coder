@@ -50,6 +50,7 @@ def claim(
     backend_name: str = "codex",
     destination: str = "main",
     runner_owner: str = "",
+    opensandbox_route: str = "",
 ):
     attempt = attempt or f"attempt-{target}"
     pair_identity = ""
@@ -73,6 +74,7 @@ def claim(
         specification_pair_identity=pair_identity,
         implementation_target_branch=destination,
         explicit_destination=destination != "main",
+        opensandbox_route=opensandbox_route,
         adopted_specification_id=admitted_issue.adoption.adoption_id if admitted_issue else "",
     )
     identity = IssueAttemptIdentity("owner", "repo", target, attempt)

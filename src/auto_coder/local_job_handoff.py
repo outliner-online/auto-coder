@@ -164,6 +164,7 @@ class LocalJobOffer:
     cloud_predecessor: str = ""
     cloud_hosted_check: str = ""
     explicit_destination: bool = False
+    opensandbox_route: str = ""
 
     @property
     def input_identity(self) -> str:
@@ -798,9 +799,13 @@ class LocalJobStore:
 
     @staticmethod
     def _insert(connection: sqlite3.Connection, offer: LocalJobOffer, upstream_incarnation: str) -> None:
-        from .opensandbox_issue import OPENSANDBOX_PROVIDER, continuous_route
+        from .llm_backend_config import OPENSANDBOX_PROVIDER
 
-        route = continuous_route(offer.repository) if offer.backend_name == OPENSANDBOX_PROVIDER else ""
+        route = offer.opensandbox_route
+        if offer.kind in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_MERGE_CONFLICT} and offer.backend_name == OPENSANDBOX_PROVIDER:
+            owners = LocalJobStore._issue_publications(connection, offer.repository, offer.target_number)
+            if len(owners) == 1:
+                route = owners[0].opensandbox_route
         now = time.time()
         connection.execute(
             "INSERT INTO local_jobs "
@@ -1427,20 +1432,24 @@ class LocalJobStore:
     def issue_publications(self, repository: str, pr: int) -> tuple[LocalJobRecord, ...]:
         """Find Issue owners by final result or current-incarnation publication effects."""
         with self._operation_connection() as connection:
-            rows = connection.execute(
-                """
-                SELECT j.* FROM local_jobs j
-                WHERE j.repository=? AND j.kind=? AND (
-                    j.diagnostic=? OR EXISTS (
-                        SELECT 1 FROM local_job_effects e
-                        WHERE e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation
-                          AND e.name IN ('pr','association') AND e.evidence=?
-                    )
+            return self._issue_publications(connection, repository, pr)
+
+    @staticmethod
+    def _issue_publications(connection: sqlite3.Connection, repository: str, pr: int) -> tuple[LocalJobRecord, ...]:
+        rows = connection.execute(
+            """
+            SELECT j.* FROM local_jobs j
+            WHERE j.repository=? AND j.kind=? AND (
+                j.diagnostic=? OR EXISTS (
+                    SELECT 1 FROM local_job_effects e
+                    WHERE e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation
+                      AND e.name IN ('pr','association') AND e.evidence=?
                 )
-                """,
-                (repository, LocalJobKind.ISSUE_IMPLEMENTATION.value, f"pr:{pr}", str(pr)),
             )
-            return tuple(self._record(row) for row in rows)
+            """,
+            (repository, LocalJobKind.ISSUE_IMPLEMENTATION.value, f"pr:{pr}", str(pr)),
+        )
+        return tuple(LocalJobStore._record(row) for row in rows)
 
     def issue_job_evidence(self, repository: str, issue_number: int) -> tuple[LocalIssueJobEvidence, ...]:
         """Read all retained jobs and effects for one exact repository/Issue.

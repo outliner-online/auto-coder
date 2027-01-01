@@ -18,14 +18,15 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING, BinaryIO, Callable
 
 from .cli_event_stream import is_action_summary
+from .llm_backend_config import OPENSANDBOX_PROVIDER
 from .opensandbox_broker_payload import GIT_ENV, _git, _git_records, tree_entries, valid_path, verify_successor
 from .opensandbox_session_binding import Admission, RepairPublication, RepairSource, SessionPublication, admission_digest
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
 if TYPE_CHECKING:
+    from .issue_dispatch import DispatchResult
     from .local_job_handoff import LocalJobRecord, LocalJobStore
 
-OPENSANDBOX_PROVIDER = "codex-opensandbox"
 # Only used to interpret manifests checkpointed before terminal output was retained.
 OPENSANDBOX_DURABLE_OUTPUT = "ACTION_SUMMARY: Validated durable OpenSandbox implementation changes"
 _PROTOCOL = 6
@@ -44,12 +45,12 @@ def _handoff_seconds(job_seconds: int) -> int:
     return job_seconds + _HANDOFF_MARGIN_SECONDS
 
 
-def _worker_handoff_seconds(repository: str, number: int) -> int:
+def _worker_handoff_seconds() -> int:
     raw = os.environ.get("AUTO_CODER_OPENSANDBOX_JOB_SECONDS")
     if raw is None:
         return _handoff_seconds(_DEFAULT_JOB_SECONDS)
-    if not opensandbox_development_worker() or not opensandbox_issue_selected(repository, number) or not re.fullmatch(r"[0-9]{2,4}", raw) or not _MIN_JOB_SECONDS <= int(raw) <= _MAX_JOB_SECONDS:
-        raise OpenSandboxIssueError("Custom OpenSandbox lease requires an exact development Issue and bounded job seconds")
+    if not re.fullmatch(r"[0-9]{2,4}", raw) or not _MIN_JOB_SECONDS <= int(raw) <= _MAX_JOB_SECONDS:
+        raise OpenSandboxIssueError("Custom OpenSandbox lease requires bounded job seconds")
     return _handoff_seconds(int(raw))
 
 
@@ -70,52 +71,30 @@ def _allows_empty_delta(output: str, *, is_repair: bool, allow_empty_repair: boo
     return allow_empty_repair or output.strip() == "CANNOT_FIX" or (not is_repair and is_action_summary(output))
 
 
-def continuous_repository(repository: str) -> bool:
-    selected = os.environ.get("AUTO_CODER_OPENSANDBOX_REPOSITORY")
-    if selected is None:
-        return False
-    if not opensandbox_development_worker() or not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", selected) or any("AUTO_CODER_OPENSANDBOX_" + name in os.environ for name in ("ISSUE", "SESSION_ISSUE", "SESSION_PR", "DIFFICULT_ISSUE")):
-        raise OpenSandboxIssueError("Continuous OpenSandbox requires one development repository without fixture selectors")
-    return selected == repository
-
-
-def continuous_route(repository: str) -> str:
-    if not continuous_repository(repository):
-        return ""
-    broker = _Broker.configured()
-    return hashlib.sha256(json.dumps([repository, broker.path, broker.uid, broker.image]).encode()).hexdigest()
-
-
 def require_job_route(job: LocalJobRecord) -> None:
-    if job.backend_name != OPENSANDBOX_PROVIDER or job.opensandbox_route != continuous_route(job.repository):
+    if job.opensandbox_route and job.opensandbox_route != _Broker.configured().route(job.repository):
         raise OpenSandboxIssueError("OpenSandbox assignment lost its admitted broker route")
-
-
-def opensandbox_issue_selected(repository: str, number: int) -> bool:
-    return continuous_repository(repository) or os.environ.get("AUTO_CODER_OPENSANDBOX_ISSUE") == f"{repository}#{number}"
 
 
 def opensandbox_development_worker() -> bool:
     return "AUTO_CODER_CHANNEL" not in os.environ
 
 
-def opensandbox_session_issue(repository: str, number: int) -> bool:
-    return continuous_repository(repository) or (opensandbox_issue_selected(repository, number) and os.environ.get("AUTO_CODER_OPENSANDBOX_SESSION_ISSUE") == f"{repository}#{number}")
+def retained_issue_handoff(job: LocalJobRecord) -> DispatchResult | None:
+    """Read the exact recorded provider without relying on the current alias."""
+    from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+
+    owner, repository = job.repository.split("/", 1)
+    identity = IssueAttemptIdentity(owner, repository, job.target_number, job.upstream_attempt)
+    dispatch = IssueDispatchGuard().inspect_local_job_authority(identity)
+    if not dispatch or dispatch.identity != identity or not dispatch.provider or dispatch.admitted or (dispatch.backend_name, dispatch.claim_incarnation) != (job.backend_name, job.upstream_incarnation) or dispatch.provider_reference not in {"", job.job_id}:
+        return None
+    return dispatch
 
 
-def opensandbox_session_pr(repository: str, number: int) -> bool:
-    if continuous_repository(repository):
-        from .local_job_handoff import LocalJobStore, default_local_job_db_path
-
-        if not default_local_job_db_path().is_file():
-            raise OpenSandboxIssueError("Local PR ownership store unavailable")
-        owners = LocalJobStore().issue_publications(repository, number)
-        if not any(owner.backend_name == OPENSANDBOX_PROVIDER or owner.opensandbox_route for owner in owners):
-            return False
-        if len(owners) != 1 or owners[0].backend_name != OPENSANDBOX_PROVIDER:
-            raise OpenSandboxIssueError("Conflicting local PR ownership")
-        return True
-    return opensandbox_development_worker() and os.environ.get("AUTO_CODER_OPENSANDBOX_SESSION_PR") == f"{repository}#{number}"
+def opensandbox_issue_owner(job: LocalJobRecord) -> bool:
+    dispatch = retained_issue_handoff(job)
+    return bool(dispatch and dispatch.provider == OPENSANDBOX_PROVIDER)
 
 
 def opensandbox_conflict_blocked(repository: str, number: int, store: LocalJobStore | None = None) -> bool:
@@ -126,30 +105,52 @@ def opensandbox_conflict_blocked(repository: str, number: int, store: LocalJobSt
     from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
     try:
-        if opensandbox_development_worker() and os.environ.get("AUTO_CODER_OPENSANDBOX_SESSION_PR") == f"{repository}#{number}":
-            return True
-        selected = continuous_repository(repository)
         if store is None and default_local_job_db_path().is_file():
             store = LocalJobStore()
-        if store is None and selected:
-            return True
         owners = store.issue_publications(repository, number) if store is not None else ()
         if any(owner.opensandbox_route or owner.backend_name == OPENSANDBOX_PROVIDER for owner in owners):
             return True
+        handoffs = {owner.job_id: retained_issue_handoff(owner) for owner in owners}
+        if any(dispatch and dispatch.provider == OPENSANDBOX_PROVIDER for dispatch in handoffs.values()):
+            return True
 
-        # A local product role survives a missing job database or lost publication effects.
+        # A local product role can outlast the job or its provider evidence.
         ledger = IssueJobFinalizer.publication_ledger(repository, store) if store is not None else WorkflowPrBindingRepository(repository)
         located = ledger.get_by_pr(number)
         if located.disposition in (WorkflowBindingDisposition.UNAVAILABLE, WorkflowBindingDisposition.CONFLICT):
             return True
         role = located.binding
-        return bool(role and role.purpose == WorkflowPrPurpose.IMPLEMENTATION.value and is_local_job_publication_key(role.publication_attempt) and not any(owner.job_id == role.publication_attempt for owner in owners))
-    except (LocalJobStoreUnavailable, OpenSandboxIssueError, OSError, sqlite3.Error, ValueError):
+        return bool(role and role.purpose == WorkflowPrPurpose.IMPLEMENTATION.value and is_local_job_publication_key(role.publication_attempt) and handoffs.get(role.publication_attempt) is None)
+    except (LocalJobStoreUnavailable, OSError, sqlite3.Error, ValueError):
         return True
 
 
-def opensandbox_difficult_issue_selected(repository: str, number: int) -> bool:
-    return opensandbox_development_worker() and os.environ.get("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE") == f"{repository}#{number}"
+@dataclass(frozen=True)
+class BrokerIssueScope:
+    eligible: bool
+    continuous: bool = False
+
+
+def issue_scope_response(header: dict[str, object], repository: str, number: int | None, image: str) -> dict[str, object] | None:
+    """Answer only the requester's target query using existing broker pins."""
+    scope = header.get("issue_scope")
+    if set(header) != {"protocol", "issue_scope"} or type(header["protocol"]) is not int or header["protocol"] != _PROTOCOL or not isinstance(scope, dict):
+        return None
+    if set(scope) != {"repository", "issue_number", "image"} or type(scope["issue_number"]) is not int or scope["issue_number"] < 1 or not isinstance(scope["repository"], str) or not isinstance(scope["image"], str):
+        return None
+    eligible = (scope["repository"], scope["image"]) == (repository, image) and (number is None or scope["issue_number"] == number)
+    return {**header, "eligible": eligible, "continuous": number is None}
+
+
+def broker_issue_scope(repository: str, number: int) -> tuple[BrokerIssueScope | None, str]:
+    """Read scope before offering work and record the exact continuous route."""
+    broker = _Broker.configured()
+    _worker_handoff_seconds()
+    try:
+        scope = broker.issue_eligible(repository, number)
+    except OpenSandboxIssueError:
+        scope = None
+    return scope, broker.route(repository) if scope and scope.continuous else ""
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,9 @@ class _Broker:
     path: str
     uid: int
     image: str
+
+    def route(self, repository: str) -> str:
+        return hashlib.sha256(json.dumps([repository, self.path, self.uid, self.image]).encode()).hexdigest()
 
     def require_peer(self, client: socket.socket) -> None:
         if not hasattr(socket, "SO_PEERCRED"):
@@ -180,21 +184,31 @@ class _Broker:
 
     def _publication_request(self, operation: str, payload: dict[str, object]) -> None:
         request = {"protocol": _PROTOCOL, operation: payload}
+        if self._control(request) != request:
+            raise OpenSandboxIssueError("OpenSandbox refused the exact publication binding")
+
+    def _control(self, request: dict[str, object], timeout: float = 10) -> object:
         wire = json.dumps(request, separators=(",", ":")).encode()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(5)
+                client.settimeout(min(5, timeout))
                 client.connect(self.path)
                 self.require_peer(client)
                 client.sendall(struct.pack("!I", len(wire)) + wire)
                 (length,) = struct.unpack("!I", _receive(client, 4, deadline))
                 if not 0 < length <= _RESULT_HEADER_LIMIT:
-                    raise OpenSandboxIssueError("Invalid OpenSandbox publication receipt")
-                if json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object) != request:
-                    raise OpenSandboxIssueError("OpenSandbox refused the exact publication binding")
+                    raise OpenSandboxIssueError("Invalid OpenSandbox control response")
+                return json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
         except (OSError, ValueError, RecursionError) as exc:
-            raise OpenSandboxIssueError("OpenSandbox publication binding unavailable") from exc
+            raise OpenSandboxIssueError("OpenSandbox broker control unavailable") from exc
+
+    def issue_eligible(self, repository: str, number: int) -> BrokerIssueScope | None:
+        request = {"protocol": _PROTOCOL, "issue_scope": {"repository": repository, "issue_number": number, "image": self.image}}
+        response = self._control(request, timeout=2)
+        if not isinstance(response, dict) or type(eligible := response.get("eligible")) is not bool or type(continuous := response.get("continuous")) is not bool or response != {**request, "eligible": eligible, "continuous": continuous}:
+            return None
+        return BrokerIssueScope(eligible, continuous)
 
     @classmethod
     def configured(cls) -> _Broker:
@@ -245,6 +259,10 @@ class _Broker:
                         on_started(model)
                     result = read_header(_PROVISIONAL_HEADER_LIMIT)
                 output = _validate_result(result, identity)
+                assert isinstance(result, dict)
+                durable = result.get("durable_session", request.get("durable_session", False))
+                if type(durable) is not bool or (request.get("durable_session") is True and not durable):
+                    raise OpenSandboxIssueError("Invalid OpenSandbox session receipt")
                 receipt_token = b""
 
                 def finish() -> None:
@@ -266,7 +284,7 @@ class _Broker:
                 confirmation = receipt.pop("confirm", None) if isinstance(receipt, dict) else None
                 if not isinstance(confirmation, str) or not re.fullmatch("[0-9a-f]{64}", confirmation) or receipt != {**identity, "status": "completed", "ack": receipt_token.hex()}:
                     raise OpenSandboxIssueError("OpenSandbox broker did not confirm validated completion")
-                confirmed = OpenSandboxResult(output, request.get("durable_session") is True)
+                confirmed = OpenSandboxResult(output, durable)
                 # Completion is already verified. A lost confirmation conservatively retains the sandbox.
                 try:
                     client.settimeout(max(deadline - time.monotonic(), 0))
@@ -472,14 +490,11 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         "image": broker.image,
     }
     issue = repair.publication.issue if repair else job.target_number
-    handoff_seconds = _worker_handoff_seconds(job.repository, issue)
+    handoff_seconds = _worker_handoff_seconds()
     session: dict[str, object] = {}
     merge_tree = ""
-    if opensandbox_session_issue(job.repository, issue):
-        session["durable_session"] = True
     if repair:
-        if not session or not opensandbox_session_pr(job.repository, job.target_number):
-            raise OpenSandboxIssueError("OpenSandbox repair selectors are unavailable")
+        session["durable_session"] = True
         if (job.repository, job.target_number, job.source_commit) != (repair.publication.repository, repair.publication.pr, repair.head):
             raise OpenSandboxIssueError("OpenSandbox repair assignment changed")
         session["repair"] = asdict(repair.publication)
@@ -498,6 +513,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
             merge_tree = _git(workspace, "write-tree")
             session["merge_tree"] = merge_tree
     if job.opensandbox_route:
+        session["durable_session"] = True
         session["admission"] = asdict(Admission.from_job(job, repair))
     with TemporaryFile(dir=workspace.parent) as pack:
         if merge_tree:
@@ -511,7 +527,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
                 authorized = authorize_repair is not None and authorize_repair()
             except Exception as exc:
                 raise OpenSandboxIssueError("OpenSandbox repair authority unavailable after export") from exc
-            if not authorized or not opensandbox_session_issue(job.repository, issue) or not opensandbox_session_pr(job.repository, job.target_number):
+            if not authorized:
                 raise OpenSandboxIssueError("OpenSandbox repair authority changed during export")
             if merge_tree:
                 _require_merge_snapshot(workspace, repair.head, merge_tree)

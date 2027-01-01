@@ -352,9 +352,9 @@ def test_retained_opensandbox_cli(tmp_path, monkeypatch, case):
     collector = get_trace_collector()
     collector.clear()
     result = invoke_retry(monkeypatch, record, HEAD, visible, posts, case)
-    success = case in {"success", "paged", "late", "late_during_send", "ordinary_mention"}
+    success = case in {"success", "paged", "late", "late_during_send", "ordinary_mention", "selector"}
     assert result.exit_code == (0 if success else 1), (result.output, result.exception)
-    assert len(posts) == int(case in {"success", "lost", "changed_after", "rest_race", "remote_error", "redirect_307", "redirect_308"}), result.output
+    assert len(posts) == int(case in {"success", "selector", "lost", "changed_after", "rest_race", "remote_error", "redirect_307", "redirect_308"}), result.output
     assert (effect("commit"), effect("push")) == (commit, push)
     assert effect("operator_recovery") is None
     assert store.get(job).execution_incarnation == execution

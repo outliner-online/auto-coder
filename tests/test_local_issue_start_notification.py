@@ -91,10 +91,10 @@ def _wait_for_state(store: LocalJobStore, job_id: str, state: StartNotificationS
     assert retained is not None and retained.state is state
 
 
-def _offer(store: LocalJobStore, tmp_path: Path, *, number: int, attempt: str) -> LocalJobRecord:
-    guard = IssueDispatchGuard(tmp_path / f"dispatch-{number}-{attempt}.sqlite3")
+def _offer(store: LocalJobStore, *, number: int, attempt: str, provider: str = "local") -> LocalJobRecord:
+    guard = IssueDispatchGuard()
     identity = IssueAttemptIdentity("owner", "repo", number, attempt)
-    assert guard.reserve(identity, CandidateHandoff("local-alias", "local")).admitted
+    assert guard.reserve(identity, CandidateHandoff("local-alias", provider)).admitted
     offered = store.offer_issue(
         LocalJobOffer(
             LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -245,13 +245,14 @@ def test_concurrent_claim_has_one_authoritative_publisher(tmp_path: Path) -> Non
     assert notification_body(winners[0]).endswith(marker)
 
 
-def test_production_runner_posts_at_real_adapter_manager_boundary_after_false_start(tmp_path: Path, monkeypatch, _use_real_commands) -> None:
+@pytest.mark.parametrize("provider", ["local", "codex"])
+def test_production_runner_posts_at_real_adapter_manager_boundary_after_false_start(tmp_path: Path, monkeypatch, _use_real_commands, provider: str) -> None:
     """REQ-001/002: exercise handoff -> runner -> adapter -> manager -> client."""
     source, _head = repository(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    false_start = _offer(store, tmp_path, number=2470, attempt="1")
-    actual_start = _offer(store, tmp_path, number=2471, attempt="1")
+    false_start = _offer(store, number=2470, attempt="1", provider=provider)
+    actual_start = _offer(store, number=2471, attempt="1", provider=provider)
     github = RecordingGitHub()
     engine = MagicMock()
     engine.github = github
@@ -284,8 +285,7 @@ def test_production_runner_posts_at_real_adapter_manager_boundary_after_false_st
         order=["actual-alias"],
     )
     manager._get_current_provider_name = lambda _backend: "local-provider"  # type: ignore[method-assign]
-    config = MagicMock()
-    config.get_model_for_backend.return_value = "configured-model"
+    config = LLMBackendConfiguration.load_from_dict({"backends": {"local-alias": {"backend_type": "codex", "model": "configured-model"}}})
     builds = 0
 
     def build_manager(**_kwargs):  # type: ignore[no-untyped-def]
@@ -307,6 +307,7 @@ def test_production_runner_posts_at_real_adapter_manager_boundary_after_false_st
     with (
         patch.object(adapter, "authorize_provider_entry", return_value=True),
         patch("auto_coder.llm_backend_config.get_llm_config", return_value=config),
+        patch("auto_coder.cli_helpers.get_llm_config", return_value=config),
         patch("auto_coder.cli_helpers.build_backend_manager", side_effect=build_manager),
     ):
         assert runner.poll() == 1

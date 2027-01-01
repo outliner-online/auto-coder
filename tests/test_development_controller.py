@@ -85,11 +85,11 @@ def _exchange(tmp_path, *args, packet=None, expected=0, enrolled=None):
             (client_dir / "controller.sock").unlink()
 
 
-def _offer(store, repo, number, attempt):
+def _offer(store, repo, number, attempt, *, backend="codex-opensandbox", provider="local"):
     guard = IssueDispatchGuard()
     identity = IssueAttemptIdentity(*repo.split("/"), number, attempt)
-    assert guard.reserve(identity, CandidateHandoff("codex-opensandbox", "local")).admitted
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, repo, number, attempt, "codex-opensandbox", "private prompt")
+    assert guard.reserve(identity, CandidateHandoff(backend, provider)).admitted
+    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, repo, number, attempt, backend, "private prompt")
     assert store.offer_issue(offer, identity, guard)
     return offer.job_id
 
@@ -110,7 +110,8 @@ def test_inspect_retained_attempts_and_amendment(tmp_path, via_socket):
     assert store.record_effect(claim, "pr_dispatch", "completed", "accepted:17")
     assert store.record_effect(claim, "association", "completed", "17")
     assert store.settle(claim, "private diagnostic")
-    second = _offer(store, PRODUCT, 42, "1")
+    retry = "a" * 32
+    second = _offer(store, PRODUCT, 42, retry, backend="private-alias", provider="codex-opensandbox")
     _offer(store, "foreign/project", 42, "0")
     _offer(store, PRODUCT, 43, "0")
     before = {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in (work.path, store.path)}
@@ -119,7 +120,7 @@ def test_inspect_retained_attempts_and_amendment(tmp_path, via_socket):
         "work": {"generation": work.work(PRODUCT, 42).generation, "adoption": "e" * 32, "held": True, "specification_pr": 31, "result_sha": RESULT},
         "jobs": [
             dict(job_id=first, execution_incarnation=claim.record.execution_incarnation, attempt="0", state="settled", backend="codex-opensandbox", invocation_outcome="completed", pushed_head=HEAD, pr=17, pr_dispatch="completed"),
-            dict(job_id=second, execution_incarnation=None, attempt="1", state="pending", backend="codex-opensandbox", invocation_outcome=None, pushed_head=None, pr=None, pr_dispatch=None),
+            dict(job_id=second, execution_incarnation=None, attempt=retry, state="pending", backend="codex-opensandbox", invocation_outcome=None, pushed_head=None, pr=None, pr_dispatch=None),
         ],
     }
     actual = _exchange(tmp_path, "inspect", "42") if via_socket else controller._dispatch(PRODUCT, os.getuid(), b"inspect 42\n")
@@ -262,8 +263,9 @@ def test_private_values_never_returned():
     assert "private" not in json.dumps(result)
 
 
-def test_no_assignment_never_selects_ordinary_pool(assigned):
-    assert controller._submit(PRODUCT, 43) == "route_unavailable"
+def test_deployment_channel_refuses_development_submit(assigned, monkeypatch):
+    monkeypatch.setenv("AUTO_CODER_CHANNEL", "production")
+    assert controller._submit(PRODUCT, 42) == "route_unavailable"
 
 
 def test_assignment_checks_broker_and_lease(assigned, monkeypatch):
@@ -351,25 +353,24 @@ def test_native_product_entry(tmp_path, monkeypatch, assigned, case):
         collector.clear()
         dispatch = IssueDispatchExecution(DispatchResult(IssueAttemptIdentity("org", "app", 42, "0"), DispatchOutcome.DEFERRED, tracking_complete=False), [])
 
-        def submit(*, assigned_route):
-            with patch("auto_coder.automation_engine.LabelManager"), patch("auto_coder.issue_processor._process_issue_high_score_cloud") as cloud, patch("auto_coder.issue_processor._dispatch_issue_candidates", return_value=dispatch) as send:
-                response = controller._dispatch(PRODUCT, os.getuid(), b"submit 42\n")
-            assert response == dict(repository=PRODUCT, issue=42, action="submit", outcome="deferred")
-            cloud.assert_not_called()
-            if assigned_route:
-                send.assert_called_once()
-                assert send.call_args.args[4] == ["codex-opensandbox"] and send.call_args.kwargs["opensandbox"] is True
-            else:
-                send.assert_not_called()
+        config = tmp_path / "operator-llm.toml"
+        config.write_text('[backend]\norder = ["codex-opensandbox"]\n')
+        monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(config))
+        with patch("auto_coder.automation_engine.LabelManager"), patch("auto_coder.issue_processor._dispatch_issue_candidates", return_value=dispatch) as send:
+            response = controller._dispatch(PRODUCT, os.getuid(), b"submit 42\n")
+        assert response == dict(repository=PRODUCT, issue=42, action="submit", outcome="deferred")
+        if case == "ordinary":
+            send.assert_called_once()
+            assert send.call_args.args[4] == ["codex-opensandbox"]
+        else:
+            send.assert_not_called()
 
-        submit(assigned_route=case == "ordinary")
         events = [event for event in collector.get_snapshot(repository=PRODUCT, item_type="issue", item_number=42).events if event.stage_id == "issue.dispatch-route"]
-        assert [(e.outcome, e.facts["route"]) for e in events] == [("completed" if case == "ordinary" else "deferred", "codex-opensandbox")]
+        assert [(e.outcome, e.facts["route"]) for e in events] == [("completed", "ordinary" if case == "ordinary" else "high-score-cloud")]
         with patch("auto_coder.dashboard.ui") as ui:
             diagram = _mounted_detail(ui, "issue", 42, PRODUCT)
         (route_node,) = [line for line in diagram.splitlines() if "dispatch route" in line]
         assert f"outcome: {events[0].outcome}" in route_node
-        assert ("OpenSandbox assignment unavailable" in route_node) == (case == "difficult")
         if case == "difficult":
             generation = registered_issue_gate(github, PRODUCT, 42, check_dependencies=True).generation
             routing = IssueStageRoutingStore(routing_path)
@@ -380,7 +381,11 @@ def test_native_product_entry(tmp_path, monkeypatch, assigned, case):
             assert LocalJobStore().issue_job_evidence(PRODUCT, 42) == ()
             github.issues[42]["labels"] = []
             assert registered_issue_gate(github, PRODUCT, 42, check_dependencies=True).generation == generation
-            submit(assigned_route=True)
+            with patch("auto_coder.automation_engine.LabelManager"), patch("auto_coder.issue_processor._dispatch_issue_candidates", return_value=dispatch) as send:
+                response = controller._dispatch(PRODUCT, os.getuid(), b"submit 42\n")
+            assert response == dict(repository=PRODUCT, issue=42, action="submit", outcome="deferred")
+            send.assert_called_once()
+            assert send.call_args.args[4] == ["codex-opensandbox"]
             assert routing.is_implementation_owned(PRODUCT, 42, generation)
             assert not routing.implementation_not_started(PRODUCT, 42, generation)
         collector.clear()

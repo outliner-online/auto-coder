@@ -5,6 +5,11 @@ authority. These exclusions appear in the collector log and create no
 worker execution in the dashboard. If an already queued PR loses authority,
 its worker shows a deferred publication origin check before cleanup.
 
+When `serve` starts with an empty ordinary backend pool, retained jobs still
+appear under their recorded provider as recovery runs. A difficult Issue
+that needs a synchronous fallback and has none shows an implementation
+deferral before provider entry.
+
 Ordinary PR CI waiting remains `DEFERRED`. It retains a durable 300-second
 missed-event fallback from the last reconciliation attempt, including across
 restart. Relevant CI webhooks wake evaluation through the existing two-second
@@ -270,11 +275,16 @@ in-progress remote work (e.g. a cloud handoff) has finished.
 
 #### Sections
 
+For OpenSandbox Issue execution, the local LLM stage displays the configured
+backend alias. Its facts also record the backend type and provider.
+
 For fixture and continuous OpenSandbox merge-conflict repairs,
 `pr.repair-delegation` shows the admitted repair job and backend. The worker's `llm.local-execution`
 continuation reports the broker handoff. The PR repair publisher separately
 confirms the updated head. A controller-verified clean merge records the new
 head for retained sandbox cleanup without an LLM execution.
+If a queued local conflict repair's alias is reassigned to OpenSandbox, the
+job remains pending without an LLM execution stage until the alias is restored.
 
 For two-tier PR review, `pr.two-tier-review-effect` confirms publication of the
 authenticated review and its separate finding threads, not implementation or

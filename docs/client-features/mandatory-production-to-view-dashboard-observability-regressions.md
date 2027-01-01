@@ -238,6 +238,17 @@ provider continuation appear in one execution in the mounted PR detail.
 The repeated follow-up case also checks that ordinary admission defers after
 an empty operator turn and that the next manual turn joins the same session.
 
+OpenSandbox Issue implementation uses the common dispatch and local-job
+handoff stages, with the configured alias and provider in the handoff facts.
+`tests/test_opensandbox_issue.py` exercises configuration switches, retained
+execution, and the mounted Issue detail. `tests/test_opensandbox_session_publication.py`
+checks that a retained publication still supplies the continuation route.
+The difficult-Issue policy recheck in
+`tests/test_unified_ordinary_backend_selector.py::test_ranked_opensandbox_alias_rechecks_high_score_eligibility_before_transfer`
+asserts the existing `issue.dispatch.opensandbox-scope` skip and the alternate
+handoff. `tests/test_ci_controller_route.py::test_controller_ci_route_checks_exact_product_role_before_preparation`
+asserts the retained-provider refusal before workspace preparation or provider entry.
+
 Dashboard observability is protected by deterministic tests in the ordinary PR
 shards and by a documented `scripts/test.sh` invocation. The maintained coverage
 inventory maps processing, validation, resumption, CI, merge, and asynchronous
@@ -550,8 +561,8 @@ in the [dashboard observability inventory](../dashboard-observability.md).
 ## Development controller Issue dispatch
 
 The [development controller](development-controller.md) uses the existing
-explicit Issue execution. Its dispatch route shows a deferred OpenSandbox
-assignment when ordinary selection would leave the assigned provider.
+explicit Issue dispatch route and accepts only an eligible OpenSandbox
+backend.
 `tests/test_development_controller.py::test_native_product_entry` checks
 the selected candidate, the production route event and its outcome in
 mounted Issue detail. It also checks the non-start event and ordinary

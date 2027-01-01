@@ -35,10 +35,10 @@ from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, check_co
 from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, CodexTurn, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
 from .opensandbox_closed_bridge import load_attachment, load_repair_attachment, verify_attachment
 from .opensandbox_dependency_stock import OUTLINER, OUTLINER_EXECUTOR_ENV, DependencyStockKey, dependency_stock_policy, prepared_stock_image
-from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, OpenSandboxIssueError, _allows_empty_delta, _handoff_seconds, _unique_object, opensandbox_development_worker
+from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, OpenSandboxIssueError, _allows_empty_delta, _handoff_seconds, _unique_object, issue_scope_response, opensandbox_development_worker
 from .opensandbox_native_session import Evidence, PersistentTurn
 from .opensandbox_resources import ResourceError, ResourceProfile
-from .opensandbox_session_binding import Admission, RepairPublication, RepairSource, SessionPublication, admission_digest
+from .opensandbox_session_binding import Admission, RepairPublication, RepairSource, SessionPublication, admission_digest, valid_issue_work_branch
 from .prompt_loader import render_prompt
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
@@ -198,7 +198,7 @@ class FixtureRequest:
             digest = admission_digest(value)
             if value.get("admission_digest") != digest:
                 raise BrokerError("Mismatched admission identity")
-        if durable != settings.retain_codex_session or (repair and not durable) or set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
+        if (durable and not settings.retain_codex_session) or (repair and not durable) or set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
             raise BrokerError("Unsupported fixture request protocol")
         issue = value["issue_number"]
         revision = value["source_commit"]
@@ -215,7 +215,7 @@ class FixtureRequest:
             raise BrokerError("Invalid Issue job identifier")
         if not isinstance(incarnation, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", incarnation):
             raise BrokerError("Invalid Issue execution incarnation")
-        if not isinstance(branch, str) or not re.fullmatch(rf"issue-{issue}-attempt-(?:0|[1-9][0-9]{{0,8}})", branch):
+        if not valid_issue_work_branch(branch, issue):
             raise BrokerError("Invalid fixture work branch")
         prompt = value["prompt"]
         if not isinstance(prompt, str) or not 0 < len(prompt.encode()) <= _PROMPT_LIMIT:
@@ -1256,7 +1256,7 @@ class Broker:
                         self.journal.complete_session(request, lease, progress.native)
                 terminal_outcome = "cannot_fix" if progress.no_change or progress.output.strip() == "CANNOT_FIX" else "verified"
                 _append_evidence(evidence, {"type": "terminal", "outcome": terminal_outcome, "stage": progress.stage, "deleted": False})
-                ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True, "output": progress.output})
+                ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True, "output": progress.output, **({"durable_session": True} if progress.native is not None else {})})
                 self.journal.authorize_retention(lease, ack)
                 complete = True
                 outcome = terminal_outcome
@@ -1613,15 +1613,23 @@ class Broker:
             peer = cast(socket.socket, writer.get_extra_info("socket"))
             credentials = struct.Struct("iII")
             _, uid, _ = credentials.unpack(peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
-            if uid != self.settings.worker_uid or self.busy:
+            if uid != self.settings.worker_uid:
                 return
-            if not self.settings.continuous:
-                self.busy = admitted = True
             async with asyncio.timeout(10):
                 (length,) = struct.unpack("!I", await reader.readexactly(4))
                 if not 0 < length <= _REQUEST_LIMIT:
                     return
                 header = object_response(json.loads((await reader.readexactly(length)).decode("utf-8"), object_pairs_hook=_unique_object))
+                scope = issue_scope_response(header, self.settings.repository, None if self.settings.continuous else self.settings.issue, self.settings.image)
+                if scope is not None:
+                    payload = json.dumps(scope, separators=(",", ":")).encode()
+                    writer.write(struct.pack("!I", len(payload)) + payload)
+                    await writer.drain()
+                    return
+                if not self.settings.continuous:
+                    if self.busy:
+                        return
+                    self.busy = admitted = True
                 control_kind = next((name for name in ("bind_session", "repair_publication", "clean_merge_publication", "merge_cleanup") if set(header) == {"protocol", name}), None)
                 if control_kind is not None and type(header["protocol"]) is int and header["protocol"] == _PROTOCOL and self.settings.retain_codex_session:
                     clean_receipt = RepairPublication.parse(header[control_kind]) if control_kind == "clean_merge_publication" else None

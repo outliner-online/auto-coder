@@ -23,11 +23,12 @@ from .local_llm_observability import observe_local_llm_call
 from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
 from .opensandbox_ci_repair import original_publication, repair_history, require_session_target, resolve_session_publication
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_issue_owner, retained_issue_handoff
 from .opensandbox_session_binding import SessionPublication
 from .pr_processing_evidence import begin_invocation_observation, observed_invocations
 from .pr_repair_workspace import PreparedPRRepairWorkspace, PRRepairSource, PRRepairWorkspaceProducer
 from .prompt_loader import render_prompt
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrPurpose
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,8 @@ class LocalCIRepairJobAdapter:
 
     def invoke_at_provider_entry(self, job: LocalJobRecord, checkpoint: Callable[[], bool]) -> LocalJobExecutionResult:
         from .cloud_pr_followup import ci_evidence, follows_pr_head
+        from .issue_job_finalizer import IssueJobFinalizer
+        from .issue_publication_recovery import is_local_job_publication_key
         from .operator_followup import ci_followup_input
 
         begin_invocation_observation()
@@ -101,9 +104,29 @@ class LocalCIRepairJobAdapter:
         if retained is None or not retained.failed_check_identities:
             raise LocalJobProviderEntryRefused("retained CI failure authority is unavailable")
         session = job.backend_name == OPENSANDBOX_PROVIDER
-        if session != opensandbox_session_pr(job.repository, job.target_number):
-            raise LocalJobProviderEntryRefused("exact OpenSandbox CI repair route changed")
         try:
+            owners = self._store.issue_publications(job.repository, job.target_number)
+            if session != any(owner.backend_name == OPENSANDBOX_PROVIDER or opensandbox_issue_owner(owner) for owner in owners):
+                raise LocalJobProviderEntryRefused("exact OpenSandbox CI repair route changed")
+            if not session:
+                for owner in owners:
+                    binding = self._store.get_effect_strict(owner.job_id, owner.execution_incarnation, "opensandbox_session")
+                    if binding and binding.state == "completed" and binding.evidence.startswith(f"{job.target_number}:"):
+                        raise LocalJobProviderEntryRefused("exact OpenSandbox CI repair route changed")
+            # A confirmed role can precede the effects that index a publication by PR.
+            located = IssueJobFinalizer.publication_ledger(job.repository, self._store).get_by_pr(job.target_number)
+            if located.disposition in (WorkflowBindingDisposition.CONFLICT, WorkflowBindingDisposition.UNAVAILABLE):
+                raise LocalJobProviderEntryRefused("exact CI repair publication role is unavailable")
+            role = located.binding
+            if role and role.purpose == WorkflowPrPurpose.IMPLEMENTATION.value and is_local_job_publication_key(role.publication_attempt):
+                publication_job = self._store.get(role.publication_attempt)
+                if publication_job is None or (publication_job.repository, publication_job.kind, (publication_job.target_number,)) != (job.repository, LocalJobKind.ISSUE_IMPLEMENTATION, role.members):
+                    raise LocalJobProviderEntryRefused("exact CI repair publication provider is unavailable")
+                handoff = retained_issue_handoff(publication_job)
+                if handoff is None:
+                    raise LocalJobProviderEntryRefused("exact CI repair publication provider is unavailable")
+                if session != (handoff.provider == OPENSANDBOX_PROVIDER):
+                    raise LocalJobProviderEntryRefused("exact OpenSandbox CI repair route changed")
             prepared = self._workspace.prepare(claim, self._ports.source(job))
             cloud_ci = isinstance(job, LocalJobRecord) and follows_pr_head(job)
             if cloud_ci:

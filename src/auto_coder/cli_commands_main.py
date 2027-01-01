@@ -7,7 +7,7 @@ import signal
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import click
 
@@ -18,7 +18,7 @@ from .cli_helpers import build_backend_manager_from_config, build_message_backen
 from .cli_ui import Spinner, create_terminal_link, print_completion_message, print_configuration_summary, sleep_with_countdown
 from .git_utils import extract_number_from_branch, get_current_branch
 from .health_monitor import get_health_monitor, start_health_monitoring
-from .llm_backend_config import TASK_ONLY_BACKEND_TYPES, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
+from .llm_backend_config import BACKEND_DEFINITIONS, TASK_ONLY_BACKEND_TYPES, LLMBackendConfiguration, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
 from .logger_config import get_logger, setup_logger
 from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_independent_review, observed_invocations, redacted_dict
 from .progress_footer import setup_progress_footer_logging
@@ -26,7 +26,102 @@ from .security_utils import redact_data, redact_string
 from .util.gh_cache import GitHubClient, create_controller_client
 from .utils import VERBOSE_ENV_FLAG
 
+if TYPE_CHECKING:
+    from .backend_manager import BackendManager
+
 logger = get_logger(__name__)
+
+
+def _synchronous_command_backends(config: LLMBackendConfiguration) -> list[str]:
+    if config.backend_priority_groups:
+        ordered_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
+    else:
+        active_backends = config.get_active_backends()
+        ordered_backends = [name for name in (config.backend_order or []) if name in active_backends] or [config.default_backend or "codex"]
+    selected = [name for name in ordered_backends if config.is_synchronous_backend(name)]
+    if not selected:
+        raise click.ClickException("Configure a synchronous backend for this command")
+    return selected
+
+
+def _initialize_prompt_managers(
+    config: LLMBackendConfiguration,
+    selected_backends: list[str],
+    models: dict[str, str],
+    *,
+    resume: bool = False,
+) -> "tuple[BackendManager | None, BackendManager | None]":
+    # The general and no-edit/message managers are synchronous prompt clients:
+    # they are never the ordinary per-issue dispatcher (that reads the full
+    # ordinary pool fresh from config and routes task-only remote candidates,
+    # straight to their own provider adapter). Building them
+    # from the full ordinary pool would try to construct a synchronous client
+    # for a task-only remote backend, and an all-remote ordinary policy would
+    # fail bootstrap entirely even though no synchronous manager is needed to
+    # reach ordinary dispatch. Scope each manager to its own synchronous
+    # candidates instead, and leave it uninitialized (rather than resurrecting
+    # an unlisted default) when that candidate list is empty.
+    #
+    # Building either manager also eagerly constructs its selected candidate's
+    # client, which can probe that candidate's own prerequisites (e.g. an
+    # OpenCode/local CLI executable). Neither manager is required to reach
+    # ordinary dispatch, so a construction failure here is isolated rather
+    # than aborting startup: an earlier remote candidate that the
+    # ordinary policy would actually select must not be blocked merely
+    # because a later, unused local fallback's prerequisites are missing.
+    synchronous_backends = [] if resume else [name for name in selected_backends if config.is_synchronous_backend(name)]
+    manager = None
+
+    # Initialize LLM backend manager singleton
+    from .backend_manager import LLMBackendManager
+
+    if synchronous_backends:
+        try:
+            manager = build_backend_manager_from_config(
+                cli_models=models,
+                cli_backends=synchronous_backends,
+            )
+        except Exception as exc:
+            logger.warning(f"Could not initialize the general LLM manager from the ordinary pool's synchronous candidates {synchronous_backends}; leaving it uninitialized so this does not block ordinary dispatch: {exc}")
+            manager = None
+            LLMBackendManager.reset_singleton()
+        else:
+            # force_reinitialize=True so a singleton left over from an earlier
+            # repository/configuration in the same long-lived process is
+            # always rebound to the current effective configuration, rather
+            # than silently reused with stale repository/alias settings.
+            LLMBackendManager.get_llm_instance(
+                default_backend=manager._default_backend,
+                default_client=manager._clients[manager._default_backend],
+                factories=manager._factories,
+                order=manager._all_backends,
+                force_reinitialize=True,
+            )
+    else:
+        # No synchronous candidate in the current ordinary pool: clear any
+        # singleton bound to a previous repository/configuration instead of
+        # leaving it in place, so a later synchronous call cannot silently
+        # run against the wrong repository's manager.
+        LLMBackendManager.reset_singleton()
+        logger.info("Ordinary backend pool has no synchronous candidate; the general LLM manager stays uninitialized until a synchronous operation needs one.")
+
+    message_manager = None
+    if not resume and config.get_active_noedit_backends():
+        try:
+            message_manager = build_message_backend_manager(models=models)
+        except Exception as exc:
+            logger.warning(f"Could not initialize the message/no-edit LLM manager; leaving it uninitialized so this does not block ordinary dispatch: {exc}")
+            message_manager = None
+            LLMBackendManager.reset_noedit_singleton()
+        else:
+            message_backend_list = message_manager._all_backends[:]
+            message_primary_backend = message_manager._default_backend
+            message_backend_str = ", ".join(message_backend_list)
+            logger.info(f"Message backends: {message_backend_str} (default: {message_primary_backend})")
+    else:
+        LLMBackendManager.reset_noedit_singleton()
+        logger.info("No synchronous no-edit backend configured; message/no-edit manager stays uninitialized.")
+    return manager, message_manager
 
 
 def _last_only_target(ctx: click.Context, _parameter: click.Parameter, targets: tuple[str, ...]) -> Optional[str]:
@@ -404,76 +499,7 @@ def process_issues(
     # Initialize clients
     github_client = create_controller_client(repo_name, provided_token=github_token, disable_labels=bool(disable_labels))
 
-    # The general and no-edit/message managers are synchronous prompt clients:
-    # they are never the ordinary per-issue dispatcher (that reads the full
-    # ordinary pool fresh from config and routes task-only remote candidates,
-    # straight to their own provider adapter). Building them
-    # from the full ordinary pool would try to construct a synchronous client
-    # for a task-only remote backend, and an all-remote ordinary policy would
-    # fail bootstrap entirely even though no synchronous manager is needed to
-    # reach ordinary dispatch. Scope each manager to its own synchronous
-    # candidates instead, and leave it uninitialized (rather than resurrecting
-    # an unlisted default) when that candidate list is empty.
-    #
-    # Building either manager also eagerly constructs its selected candidate's
-    # client, which can probe that candidate's own prerequisites (e.g. an
-    # OpenCode/local CLI executable). Neither manager is required to reach
-    # ordinary dispatch, so a construction failure here is isolated rather
-    # than aborting startup: an earlier remote candidate that the
-    # ordinary policy would actually select must not be blocked merely
-    # because a later, unused local fallback's prerequisites are missing.
-    synchronous_backends = [] if resume or broker_only_followup else [name for name in selected_backends if config.resolve_backend_type(name) not in TASK_ONLY_BACKEND_TYPES]
-    manager = None
-
-    # Initialize LLM backend manager singleton
-    from .backend_manager import LLMBackendManager
-
-    if synchronous_backends:
-        try:
-            manager = build_backend_manager_from_config(
-                cli_models=models,
-                cli_backends=synchronous_backends,
-            )
-        except Exception as exc:
-            logger.warning(f"Could not initialize the general LLM manager from the ordinary pool's synchronous candidates {synchronous_backends}; leaving it uninitialized so this does not block ordinary dispatch: {exc}")
-            manager = None
-            LLMBackendManager.reset_singleton()
-        else:
-            # force_reinitialize=True so a singleton left over from an earlier
-            # repository/configuration in the same long-lived process is
-            # always rebound to the current effective configuration, rather
-            # than silently reused with stale repository/alias settings.
-            LLMBackendManager.get_llm_instance(
-                default_backend=manager._default_backend,
-                default_client=manager._clients[manager._default_backend],
-                factories=manager._factories,
-                order=manager._all_backends,
-                force_reinitialize=True,
-            )
-    else:
-        # No synchronous candidate in the current ordinary pool: clear any
-        # singleton bound to a previous repository/configuration instead of
-        # leaving it in place, so a later synchronous call cannot silently
-        # run against the wrong repository's manager.
-        LLMBackendManager.reset_singleton()
-        logger.info("Ordinary backend pool has no synchronous candidate; the general LLM manager stays uninitialized until a synchronous operation needs one.")
-
-    message_manager = None
-    if not (resume or broker_only_followup) and config.get_active_noedit_backends():
-        try:
-            message_manager = build_message_backend_manager(models=models)
-        except Exception as exc:
-            logger.warning(f"Could not initialize the message/no-edit LLM manager; leaving it uninitialized so this does not block ordinary dispatch: {exc}")
-            message_manager = None
-            LLMBackendManager.reset_noedit_singleton()
-        else:
-            message_backend_list = message_manager._all_backends[:]
-            message_primary_backend = message_manager._default_backend
-            message_backend_str = ", ".join(message_backend_list)
-            logger.info(f"Message backends: {message_backend_str} (default: {message_primary_backend})")
-    else:
-        LLMBackendManager.reset_noedit_singleton()
-        logger.info("No synchronous no-edit backend configured; message/no-edit manager stays uninitialized.")
+    manager, message_manager = _initialize_prompt_managers(config, selected_backends, models, resume=resume or broker_only_followup)
 
     engine_config.SKIP_MAIN_UPDATE_WHEN_CHECKS_FAIL = bool(skip_main_update)
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
@@ -770,9 +796,7 @@ def create_feature_issues(
 
     config = get_llm_config(repo_name=repo_name)
 
-    active_backends = config.get_active_backends()
-    ordered_backends = [backend for backend in (config.backend_order or []) if backend in active_backends]
-    selected_backends = ordered_backends or [config.default_backend or "codex"]
+    selected_backends = _synchronous_command_backends(config)
     primary_backend = selected_backends[0]
     models = build_models_map()
     primary_model = models.get(primary_backend)
@@ -911,9 +935,7 @@ def fix_to_pass_tests_command(
 
     config = get_llm_config(repo_name=repo_name)
 
-    active_backends = config.get_active_backends()
-    ordered_backends = [backend for backend in (config.backend_order or []) if backend in active_backends]
-    selected_backends = ordered_backends or [config.default_backend or "codex"]
+    selected_backends = _synchronous_command_backends(config)
     primary_backend = selected_backends[0]
     models = build_models_map()
     primary_model = models.get(primary_backend)
@@ -1091,12 +1113,10 @@ def serve(
 
     config = get_llm_config(repo_name=repo_name)
 
-    active_backends = config.get_active_backends()
-    ordered_backends = [backend for backend in (config.backend_order or []) if backend in active_backends]
-    selected_backends = ordered_backends or [config.default_backend or "codex"]
-    primary_backend = selected_backends[0]
+    selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
+    project_prompt_managers = not selected_backends or any(not config.is_synchronous_backend(name) for name in selected_backends)
+    primary_backend = selected_backends[0] if selected_backends else ""
     models = build_models_map()
-    primary_model = models.get(primary_backend)
 
     # Configure verbose flag and setup logger with specified options
     if verbose:
@@ -1112,35 +1132,35 @@ def serve(
     # Record resource usage and crash diagnostics for this (long running) daemon
     start_health_monitoring()
 
-    # Check prerequisites
-    check_backend_prerequisites(selected_backends)
+    if project_prompt_managers and primary_backend:
+        check_backend_prerequisites([primary_backend])
+        if not BACKEND_DEFINITIONS[config.resolve_backend_type(primary_backend)].task_only:
+            ensure_test_script_or_fail()
+    elif not project_prompt_managers:
+        check_backend_prerequisites(selected_backends)
+        ensure_test_script_or_fail()
 
-    # Ensure required test script is present (fail early)
-    ensure_test_script_or_fail()
-
-    backend_list_str = ", ".join(selected_backends)
     logger.info(f"Starting Auto-Coder Daemon for repository: {repo_name}")
-    logger.info(f"Using backends: {backend_list_str} (default: {primary_backend})")
+    if selected_backends:
+        logger.info(f"Using backends: {', '.join(selected_backends)} (default: {primary_backend})")
+    else:
+        logger.info("The ordinary backend candidate pool is empty. Starting retained work recovery.")
 
     # Initialize clients
     github_client = create_controller_client(repo_name, provided_token=github_token, disable_labels=bool(disable_labels))
-    manager = build_backend_manager_from_config(
-        cli_models=models,
-        cli_backends=selected_backends,
-    )
+    if project_prompt_managers:
+        manager, message_manager = _initialize_prompt_managers(config, selected_backends, models)
+    else:
+        from .backend_manager import LLMBackendManager
 
-    # Initialize LLM backend manager singleton
-    from .backend_manager import LLMBackendManager
-
-    LLMBackendManager.get_llm_instance(
-        default_backend=manager._default_backend,
-        default_client=manager._clients[manager._default_backend],
-        factories=manager._factories,
-        order=manager._all_backends,
-    )
-
-    selected_backends = manager._all_backends[:]
-    message_manager = build_message_backend_manager(models=models)
+        manager = build_backend_manager_from_config(cli_models=models, cli_backends=selected_backends)
+        LLMBackendManager.get_llm_instance(
+            default_backend=manager._default_backend,
+            default_client=manager._clients[manager._default_backend],
+            factories=manager._factories,
+            order=manager._all_backends,
+        )
+        message_manager = build_message_backend_manager(models=models)
 
     configured_cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
@@ -1179,9 +1199,9 @@ def serve(
     except KeyboardInterrupt:
         logger.info("Stopped by user")
     finally:
-        # Close MCP session if present
-        try:
-            manager.close()
-            message_manager.close()
-        except Exception:
-            pass
+        for prompt_manager in (manager, message_manager):
+            if prompt_manager is not None:
+                try:
+                    prompt_manager.close()
+                except Exception:
+                    pass

@@ -21,9 +21,10 @@ from auto_coder import opensandbox_assignment_network as networks
 from auto_coder import opensandbox_broker as broker
 from auto_coder import opensandbox_closed_bridge as bridge
 from auto_coder.execution_trace import EventKind, get_trace_collector
+from auto_coder.llm_backend_config import LLMBackendConfiguration
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState
 from auto_coder.opensandbox_broker import Broker, BrokerError, FixtureRequest, LeaseJournal, Settings
-from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxIssueError, _Broker, opensandbox_issue_selected, opensandbox_session_pr
+from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, BrokerIssueScope, OpenSandboxIssueError, _Broker, opensandbox_conflict_blocked, opensandbox_issue_owner
 from auto_coder.opensandbox_native_session import Evidence
 from auto_coder.opensandbox_session_binding import Admission, RepairPublication, SessionPublication, admission_digest
 from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, specification_pair_identity
@@ -39,7 +40,7 @@ pytestmark = pytest.mark.usefixtures("_use_real_commands")
 @pytest.fixture
 def settings(tmp_path, monkeypatch, host, request):
     path = broker_socket_path(tmp_path, request)
-    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_REPOSITORY", REPO)
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_REPOSITORY", "obsolete/selector")
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(path))
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_BROKER_UID", str(os.getuid()))
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_IMAGE", IMAGE)
@@ -167,13 +168,16 @@ def host(tmp_path, monkeypatch):
     return boundary
 
 
-def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_and_restart(settings, monkeypatch, tmp_path):
+def continuous_worker(tmp_path, monkeypatch):
     route = LocalRoute(tmp_path, monkeypatch)
+    route.llm_config = LLMBackendConfiguration.load_from_dict({"backend": {"order": [OPENSANDBOX_PROVIDER]}})
+    return route
+
+
+def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_and_restart(settings, monkeypatch, tmp_path):
+    route = continuous_worker(tmp_path, monkeypatch)
     route.github.get_branch_tip_sha_strict.side_effect = lambda repo, branch: git(route.remote, "rev-parse", "refs/heads/" + branch)
-    ids = {n: route.admit(n) for n in (1, 2)}
-    jobs = [route.jobs.get(job_id) for job_id in ids.values()]
-    assert len({job.implementation_execution_id for job in jobs}) == len({job.adopted_specification_id for job in jobs}) == 2
-    assert all(job.backend_name == OPENSANDBOX_PROVIDER and job.opensandbox_route for job in jobs)
+    ids = {}
     lifecycle = Lifecycle()
     journal = reopen(settings)
     service = Broker(settings, None, lifecycle, journal)
@@ -212,6 +216,11 @@ def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_an
         monkeypatch.setattr(broker.Execd, "require_auth", authenticated)
         monkeypatch.setattr(service, "_implement", implement)
         async with await asyncio.start_unix_server(service.connection, path=settings.socket_path):
+            for number in (1, 2):
+                ids[number] = await asyncio.to_thread(route.admit, number)
+            jobs = [route.jobs.get(job_id) for job_id in ids.values()]
+            assert len({job.implementation_execution_id for job in jobs}) == len({job.adopted_specification_id for job in jobs}) == 2
+            assert all(job.backend_name == OPENSANDBOX_PROVIDER and job.opensandbox_route for job in jobs)
             runner = route.runtime().new_runner(capacity=2)
             try:
                 assert await asyncio.to_thread(runner.poll) == 2
@@ -242,7 +251,7 @@ def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_an
     route.reopen()
     restarted = reopen(settings)
     assert not restarted.active_leases()
-    assert not opensandbox_session_pr(REPO, 103)
+    assert not route.jobs.issue_publications(REPO, 103)
     with sqlite3.connect(restarted.path) as db:
         assert db.execute("SELECT count(*) FROM closed_bridge").fetchone() == (2,)
         assert db.execute("SELECT count(DISTINCT network), count(DISTINCT subnet), count(DISTINCT container), count(DISTINCT registration) FROM assignment_networks").fetchone() == (2, 2, 2, 2)
@@ -252,7 +261,8 @@ def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_an
     for raw, label in rows:
         pub = SessionPublication.parse(json.loads(raw))
         assert pub.job == ids[pub.issue] and pub.pr == 100 + pub.issue
-        assert opensandbox_session_pr(REPO, pub.pr)
+        (owner,) = route.jobs.issue_publications(REPO, pub.pr)
+        assert opensandbox_issue_owner(owner) and owner.job_id == pub.job
         assert restarted.available_session(pub) == Evidence("box-" + label, f"thread-{pub.issue}", f"turn-{pub.issue}")
         with pytest.raises(BrokerError):
             restarted.claim(requests[pub.issue], 120)
@@ -274,7 +284,7 @@ def test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up(settings
     from auto_coder.specification_product_merge import product_merge_policy
     from auto_coder.specification_work_state import FinalTarget
 
-    route = LocalRoute(tmp_path, monkeypatch)
+    route = continuous_worker(tmp_path, monkeypatch)
     github = route.github
     config = route.engine.config
     config.AUTO_MERGE = False
@@ -284,7 +294,6 @@ def test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up(settings
     github.get_authenticated_user_login.return_value = "controller"
     monkeypatch.setattr(github, "get_pr_labels", lambda *_: [], raising=False)
     github.get_branch_tip_sha_strict.side_effect = lambda repo, branch: git(route.remote, "rev-parse", "refs/heads/" + branch) if repo == REPO else pytest.fail("cross-repository ref read")
-    ids = {number: route.admit(number) for number in (1, 2)}
     journal = reopen(settings)
     resumes = []
     turns = []
@@ -382,8 +391,9 @@ def test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up(settings
     async def exercise():
         async with await asyncio.start_unix_server(service.connection, path=settings.socket_path):
             for number in (1, 2):
-                await asyncio.to_thread(route.run, ids[number])
-                initial = await asyncio.to_thread(route.finalize, ids[number])
+                job_id = await asyncio.to_thread(route.admit, number)
+                await asyncio.to_thread(route.run, job_id)
+                initial = await asyncio.to_thread(route.finalize, job_id)
                 assert (initial.disposition, initial.pr_number) == ("published", 100 + number), initial
             with sqlite3.connect(journal.path) as db:
                 for (raw,) in db.execute("SELECT publication FROM codex_session"):
@@ -403,9 +413,10 @@ def test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up(settings
             github.get_pr_automation_history_strict.side_effect = lambda repo, number: PRCommitHistory(refresh(repo, number)["head"]["sha"], 0, ())
             monkeypatch.setattr(pr_processor, "_resolve_cloud_conflict_origin", lambda *_: pytest.fail("Cloud fallback for a retained owner"))
 
+            route.llm_config = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex"]}})
             route.advance("first conflicting base")
             with monkeypatch.context() as scope:
-                scope.delenv("AUTO_CODER_OPENSANDBOX_REPOSITORY")
+                scope.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(tmp_path / "different.sock"))
                 deferred = await asyncio.to_thread(process, owners[1].pr)
                 assert deferred.outcome.value == "deferred", (deferred.actions_taken, deferred.error)
                 assert deferred.repair_result is None or deferred.repair_result.local_handoff is None
@@ -480,30 +491,28 @@ def test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up(settings
 
 
 def test_pr_conflicts_are_scoped_to_opensandbox_ownership(settings, monkeypatch, tmp_path):
-    route = LocalRoute(tmp_path, monkeypatch)
+    route = continuous_worker(tmp_path, monkeypatch)
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True, continuous=True))
     first, second = route.admit(1), route.admit(2)
     with sqlite3.connect(route.jobs.path) as db:
         db.execute("UPDATE local_jobs SET diagnostic='pr:101' WHERE job_id IN (?,?)", (first, second))
-        db.execute("UPDATE local_jobs SET backend_name='other', opensandbox_route='' WHERE job_id=?", (first,))
-    with pytest.raises(OpenSandboxIssueError, match="Conflicting local PR ownership"):
-        opensandbox_session_pr(REPO, 101)
-    with sqlite3.connect(route.jobs.path) as db:
-        db.execute("UPDATE local_jobs SET backend_name='other', opensandbox_route='' WHERE job_id=?", (second,))
-    assert not opensandbox_session_pr(REPO, 101)
+    assert opensandbox_conflict_blocked(REPO, 101, route.jobs)
+    assert not opensandbox_conflict_blocked(REPO, 102, route.jobs)
 
 
-@pytest.mark.parametrize("drift", ["socket", "lost", "channel", "mixed"])
+@pytest.mark.parametrize("drift", ["socket", "lost", "channel", "image"])
 def test_admitted_issue_cannot_switch_routes_at_restart(settings, monkeypatch, tmp_path, drift):
-    route = LocalRoute(tmp_path, monkeypatch)
+    route = continuous_worker(tmp_path, monkeypatch)
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True, continuous=True))
     job_id = route.admit()
     if drift == "socket":
         monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", "/unrelated")
     elif drift == "lost":
-        monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_REPOSITORY")
+        monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_SOCKET")
     elif drift == "channel":
         monkeypatch.setenv("AUTO_CODER_CHANNEL", "beta")
     else:
-        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_ISSUE", f"{REPO}#1")
+        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_IMAGE", IMAGE.removesuffix("a" * 64) + "f" * 64)
     route.reopen()
     runner = route.runtime().new_runner(capacity=1)
     try:
@@ -732,14 +741,14 @@ def test_invalid_assignment_fails_before_claim(settings, bad):
         frame["admission_digest"] = admission_digest(frame)
     with pytest.raises((BrokerError, ValueError)):
         FixtureRequest.parse(frame, settings)
-    assert not opensandbox_issue_selected("elsewhere/other", 1)
 
 
 @pytest.mark.parametrize("fault", ["moved", "unavailable", "adoption"])
 def test_issue_send_revalidates_after_pack(settings, monkeypatch, tmp_path, fault):
     from auto_coder import managed_implementation_handoff, opensandbox_issue
 
-    route = LocalRoute(tmp_path, monkeypatch)
+    route = continuous_worker(tmp_path, monkeypatch)
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True, continuous=True))
     job_id = route.admit()
     export = opensandbox_issue._source_pack
     calls = []

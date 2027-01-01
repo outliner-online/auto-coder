@@ -171,7 +171,7 @@ def test_worker_resolves_repository_only_cloud_alias(tmp_path, monkeypatch, _use
     override.parent.mkdir(parents=True)
     override.write_text('[backend]\norder = ["local-alias"]\n[backends.local-alias]\nbackend_type = "codex-exec-cloud"\nenvironment_id = "repo-only"\n', encoding="utf-8")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    job = _offer(store, tmp_path, number=3205, attempt="1")
+    job = _offer(store, number=3205, attempt="1", provider="codex-exec-cloud")
     ports = issue_job_authorization_ports(MagicMock(github=RecordingGitHub()))
     adapter = IssueLocalJobAdapter(ports, job.repository, store, None, source)
     runner = LocalJobRunner(store, InvocationAdmissionGate(), repository=job.repository, capacity=1, adapters={LocalJobKind.ISSUE_IMPLEMENTATION: adapter})

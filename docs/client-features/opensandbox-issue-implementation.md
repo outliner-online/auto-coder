@@ -1,27 +1,63 @@
 # Development OpenSandbox Issue implementation
 
-For continuous development, see [per-admission OpenSandbox operation](opensandbox-continuous.md).
-The exact-target procedure below remains available for dedicated fixtures.
+A development worker selects OpenSandbox through the repository's effective
+backend settings. Choose `codex-opensandbox` directly or use a named alias.
 
-A development worker can select one exact Issue for the
-`codex-opensandbox` route. The worker retains the normal adopted specification,
-repository and destination checks, implementation slot, dispatch claim, private
-Git workspace and publication finalizer. The dispatch claim pins the provider
-across a worker restart. A fresh difficult Issue additionally requires an
-explicit single-Issue target and the same exact value in both selectors.
-Default difficult selection, Retry, operator dispatch, review, and Cloud
-continuation keep their current selection rules.
+```toml
+[backend]
+order = ["isolated"]
 
-Set these variables on a dedicated Linux development worker with no
-`AUTO_CODER_CHANNEL` value set in its environment.
+[backends.isolated]
+backend_type = "codex-opensandbox"
+```
+
+Use the existing `[backend_with_high_score_cloud]` policy for fresh difficult
+Issues. The high-score order is independent of the ordinary pool for every
+provider, including OpenSandbox. Explicit difficult operator retries require `codex-exec-cloud` under
+the existing retry contract. Dispatch checks the effective provider again
+after selection. A queued Cloud job whose alias changes providers stays
+pending until its Cloud alias is restored.
+The worker uses the common
+adopted specification, destination, implementation slot, dispatch claim,
+workspace and publication finalizer. The dispatch claim pins the provider
+and alias for admitted work across configuration changes and worker restarts.
+The former trial Issue and PR environment selectors have no effect.
+
+An ordinary operator retry uses the generated implementation attempt ID in
+its existing work branch. The broker and retained publication bind that
+exact branch. A confirmed fixture scope exclusion before handoff lets the
+next eligible supervised candidate take the retry. A worker with
+`AUTO_CODER_CHANNEL` set also declines OpenSandbox before handoff using the
+existing development-worker requirement. Invalid local broker settings
+also decline before handoff, including a lease outside the supported range.
+Before offering work, dispatch checks that the ranked OpenSandbox alias is
+still enabled in the effective ordinary or independent high-score pool that
+selected it. Established work continues under its recorded owner. An unavailable scope read defers dispatch before transfer, and uncertain
+execution delivery keeps the existing owner.
+
+Provision the following transport settings on a dedicated Linux development
+worker with `AUTO_CODER_CHANNEL` unset. The broker independently authorizes
+the fixture repository, Issue, source revision and image.
 
 | Variable | Value |
 | --- | --- |
-| `AUTO_CODER_OPENSANDBOX_ISSUE` | Exact canonical `owner/repo#number` for one fresh implementation |
-| `AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE` | Matching exact Issue for a fresh explicit difficult target on a development worker |
 | `AUTO_CODER_OPENSANDBOX_SOCKET` | Absolute pathname of the operator-owned Unix socket |
 | `AUTO_CODER_OPENSANDBOX_BROKER_UID` | Numeric Linux UID of the trusted broker |
 | `AUTO_CODER_OPENSANDBOX_IMAGE` | Operator-verified workload image reference with an immutable `@sha256:…` digest |
+| `AUTO_CODER_OPENSANDBOX_JOB_SECONDS` | Optional lease length matching broker provisioning |
+
+Synchronous review and generic PR repair continue to use their existing
+backend policies. `create-feature-issues` and `fix-to-pass-tests` omit
+OpenSandbox from their synchronous backend lists. Keep a synchronous
+candidate in the inherited policy or use the existing dedicated synchronous
+settings for those operations. A correction to a retained OpenSandbox
+implementation uses its exact publication and broker-owned session.
+A queued CI repair checks the confirmed local product PR role for its
+original provider before workspace preparation. A provider mismatch or
+unavailable provider evidence defers checkout and CI-log collection, including
+while publication checkpoints are still pending. A recorded session binding
+also prevents a generic CI editor from starting while the dispatch read is
+unavailable. Continuation requires the original provider's authority.
 
 The broker is a separate trust boundary. The checkout supplies both the
 Auto-Coder client and the [development broker and operator runbook](opensandbox-operator-broker.md).
@@ -40,6 +76,12 @@ The broker authenticates the worker UID and accepts at most one execution per
 `(job_id, execution_incarnation)`. It enforces the lease independently of the
 client connection. The worker does not retry ambiguous delivery.
 
+- Before transferring a new Issue job, the dispatcher can ask the authenticated
+  broker whether its existing repository, Issue and image pins cover
+  that target and whether its deployment accepts continuous assignments. The `issue_scope` query sends no prompt or source pack and
+  reserves no execution. A confirmed exclusion lets the dispatcher consider
+  the next configured candidate. An unavailable scope read defers the same
+  attempt before provider entry.
 - The request header carries `protocol` (integer 6), `job_id`,
   `execution_incarnation`, `repository`, `issue_number`, `source_commit`,
   `work_branch`, `image`, `lease_seconds` (7260 by default), `prompt` (up to 256 KiB) and
@@ -176,9 +218,10 @@ probe used two disposable siblings. It supplies no evidence of retained
 sibling continuity. The integrated development route below requires one
 physical sibling with two separate execution leases.
 
-On the selected route the worker adds `durable_session: true` to the
-implementation request and later includes the exact initial publication
-in the repair request. The broker starts a persistent thread and keeps
+A broker provisioned with session retention confirms `durable_session: true`
+in the provisional implementation result. The worker records the session
+binding through the Issue finalizer. A repair request carries
+`durable_session: true` and the exact initial publication. The broker starts a persistent thread and keeps
 the rollout in its private Codex home. Before sending a correction it
 verifies the remote workspace, resumes the original thread, checks its
 exact completed history, sets the new executor with
@@ -192,8 +235,7 @@ request. The worker has no fallback provider.
 The original binding and first continuation have a 24-hour admission
 window. Once a repair has a verified publication, further independently
 admitted CI or review corrections can resume the same assignment until merge.
-An uncertain resume stays spent. Unscoped review defers while the exact PR
-selector is active. Ordinary [merge conflict handling](merge-conflict-handling.md)
+An uncertain resume stays spent. Unscoped review defers for a verified retained PR owner. Ordinary [merge conflict handling](merge-conflict-handling.md)
 can use the original retained session when its publication is verified.
 [Continuous assignments](opensandbox-continuous.md) use the same conflict
 job with the existing broker admission and native history.
@@ -213,9 +255,8 @@ job with the existing broker admission and native history.
    to the broker invocation. Keep `--retain-failed-sandboxes`.
    If selecting shorter jobs, set `AUTO_CODER_OPENSANDBOX_JOB_SECONDS` to
    the same value as the broker's `--job-seconds`.
-3. On the isolated worker set the normal OpenSandbox socket, UID, image and
-   exact Issue selectors. Also set
-   `AUTO_CODER_OPENSANDBOX_SESSION_ISSUE="$FIXTURE_REPOSITORY#$FIXTURE_ISSUE"`.
+3. On the isolated worker configure the socket, UID and image, and choose
+   `codex-opensandbox` in the fixture repository's backend configuration.
    Leave `AUTO_CODER_CHANNEL` unset and disable auto-merge. Start only the
    exact Issue through the usual development Issue entry point with ordinary
    publication enabled. Use a separate trusted publisher that can access
@@ -234,11 +275,8 @@ job with the existing broker admission and native history.
    the original sandbox ID and paused state independently.
    A pending association or binding supplies no repair authority.
 5. After the ordinary CI observation reports the fixture failure on that
-   exact head, set
-   `AUTO_CODER_OPENSANDBOX_SESSION_PR="$FIXTURE_REPOSITORY#$FIXTURE_PR"`
-   on the same development worker. Keep both session selectors active and
-   run the exact PR through normal CI processing with automatic CI repair
-   enabled. The normal CI job verifies the current PR and CI failure,
+   exact head, run the exact PR through normal CI processing with automatic
+   CI repair enabled. The normal CI job verifies the current PR and CI failure,
    fetches the exact head into its private workspace, and hands the pack
    to the broker. The existing repair finalizer publishes the accepted
    delta. Avoid force and manual ledger edits.
@@ -297,7 +335,7 @@ required for every live step below.
    instance to a synthetic fixture repository, its adopted specification and
    the worker UID. Give the fixture a deterministic failing test and a
    permitted one-file fix. Enable `--require-failing-baseline` on the broker
-   for this canary. Set the four variables above for that Issue. Record
+   for this canary. Configure the transport and choose the backend for the fixture repository. Record
    the fixture's expected source SHA and the shared development checkout's
    status. Keep Beta and Release services outside the trial.
 2. Use ordinary Issue admission to obtain the `LOCAL_ACCEPTED` job ID. In the
@@ -365,8 +403,8 @@ a repair. CI requires the same failing checks and attempts under a fresh
 read. Review requires the same canonical blockers and unresolved discussion
 content. A failed check leaves the broker continuation unspent.
 
-Removing or changing the PR selector cannot transfer an OpenSandbox Issue
-publication to a merge-conflict editor. Both local and Cloud admission and
+Changing the configured default leaves an OpenSandbox Issue publication
+with its original owner. Both local and Cloud conflict admission and
 queued local execution check durable ownership. A local publication role
 whose job evidence is missing also blocks fallback pending reconciliation.
 Ownership evidence alone never authorizes resumption.
@@ -416,11 +454,10 @@ failure evidence. The operator can select the latest settled empty turn for
 another follow-up while that evidence is current. Publication of file changes
 requires the configured acceptance tests and exact-head checks.
 
-The recorded PR owner and existing OpenSandbox session selection determine
-the route even after the ordinary default backend changes. An explicitly
-disabled recorded backend blocks the command. Repositories that already use
-the session selector can continue without a separate backend table. The broker
-verifies the ordered history and resumes the original assignment and native thread.
+The recorded PR owner and original broker route determine the continuation
+even after the ordinary default backend changes. An explicitly disabled
+recorded backend blocks the command. The broker verifies the ordered history
+and resumes the original assignment and native thread.
 The operator instructions become part of one durable successor job. Repeated
 delivery of the same command reports the retained attempt. A published repair
 still requires fresh PR validation. This command shares admission, execution
@@ -440,8 +477,8 @@ An uncertain lifecycle resume blocks admission until reconciled. This path
 requires the dedicated Docker backend with in-place unpause semantics.
 Older sibling records without the private capability or instance marker
 cannot continue. There is no replacement fallback and no cross-job return.
-Keep both exact session selectors and the Issue selector configured on
-the development worker for [merge reconciliation](opensandbox-retained-merge-evidence.md).
+Keep the broker available for [merge reconciliation](opensandbox-retained-merge-evidence.md),
+which uses the recorded publication and session binding.
 Unpublished work and diagnostic siblings remain paused for investigation.
 
 ## First repair after a direct branch advance
@@ -477,7 +514,7 @@ missing evidence or a conflicting receipt cannot advance the session.
 ## Subsequent CI and review corrections
 
 Each correction requires a new ordinary admission on the open PR. Use the
-same fixture selectors or continuous repository route, broker state directory, Codex home and paused
+same broker route, state directory, Codex home and paused
 sibling. Keep the selected PR revision exact. Wait for complete current CI
 evidence or actionable scoped review findings, then use normal PR processing.
 An earlier failing check or workflow attempt cannot authorize another CI turn.

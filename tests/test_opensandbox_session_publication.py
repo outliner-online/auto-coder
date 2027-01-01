@@ -567,17 +567,12 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
     return expected, OpenSandboxResult(output, durable_session=True)
 
 
-def _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch, continuous):
+def _assert_conflict_refused_after_authority_drift(case, store, published, github, source, remote, monkeypatch, continuous):
     import subprocess
 
     from auto_coder.local_job_handoff import LocalJobOffer, LocalJobStore, PRRepairAdmission
 
     repo = "owner/repo"
-    selector = "AUTO_CODER_OPENSANDBOX_REPOSITORY" if continuous else "AUTO_CODER_OPENSANDBOX_SESSION_PR"
-    if case == "conflict_removed":
-        monkeypatch.delenv(selector)
-    else:
-        monkeypatch.setenv(selector, "owner/different" if continuous else "owner/repo#19")
     store = LocalJobStore(store.path)
     head = published["head"]
     (source / "counter.txt").write_text("conflicting base change\n")
@@ -592,12 +587,24 @@ def _assert_conflict_refused_after_selector_drift(case, store, published, github
     github.api_for.return_value.pulls.get.return_value = published
     github.get_branch_tip_sha_strict.return_value = base
     with (
+        monkeypatch.context() as drift,
         pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(store, "execution-17")),
         patch.object(pr_processor, "_resolve_cloud_task_origin") as lookup,
         patch.object(pr_processor, "_delegate_cloud_merge_conflict_repair_result") as send,
         patch.object(pr_processor, "_checkout_pr_branch") as checkout,
         patch("auto_coder.local_pr_repair_job.offer_local_pr_repair_job") as offer_job,
     ):
+        if continuous:
+            if case == "conflict_removed":
+                drift.delenv("AUTO_CODER_OPENSANDBOX_SOCKET")
+            else:
+                drift.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(source.parent / "different.sock"))
+        else:
+            retained = IssueDispatchGuard.inspect_local_job_authority
+            if case == "conflict_removed":
+                drift.setattr(IssueDispatchGuard, "inspect_local_job_authority", lambda *_: None)
+            else:
+                drift.setattr(IssueDispatchGuard, "inspect_local_job_authority", lambda *args: replace(retained(*args), provider="codex"))
         actions = pr_processor._start_mergeability_remediation(17, "DIRTY", repo, github)
         local = pr_processor._offer_selected_local_pr_repair(repo, published, RepairKind.MERGE_CONFLICT, github, conflict_eligible=True)
         cloud = pr_processor._dispatch_cloud_conflict_repair(repo, published, github, resolved_origin=SimpleNamespace(provider="codex-cloud", task_id="task_e_17", client=github))
@@ -610,8 +617,9 @@ def _assert_conflict_refused_after_selector_drift(case, store, published, github
     with patch("auto_coder.llm_backend_config.get_llm_config") as config:
         config.return_value.resolve_backend_type.return_value = "codex"
         route = pr_processor._select_recovered_review_repair_route(repo, published, github, None, ci=True)
-        assert route.disposition is pr_processor.ReviewRepairRouteDisposition.UNAVAILABLE
-        assert "exact session selection" in route.reason
+        assert route.disposition is pr_processor.ReviewRepairRouteDisposition.CLOUD
+        assert route.backend_name == OPENSANDBOX_PROVIDER
+        assert route.source_role and route.source_role.pr_number == 17
         config.assert_not_called()
     assert opensandbox_issue.opensandbox_conflict_blocked(repo, 17)
     assert not opensandbox_issue.opensandbox_conflict_blocked(repo, 18, store)
@@ -649,8 +657,6 @@ _EXPORT_DRIFT = (
     "review_export_adoption",
     "review_export_head",
     "review_export_base",
-    "ci_export_selector",
-    "review_export_selector",
     "review_export_draft",
     "ci_export_closed",
     "ci_export_owner",
@@ -667,8 +673,8 @@ _EXPORT_DRIFT = (
             "continuous_review",
             "continuous_conflict_removed",
             "continuous_conflict_changed",
-            "continuous_ci_export_selector",
-            "continuous_review_export_selector",
+            "continuous_ci_export_route",
+            "continuous_review_export_route",
             "continuous_ci_export_generation",
             "success",
             "retry",
@@ -720,9 +726,6 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 
     for key, value in {
-        "AUTO_CODER_OPENSANDBOX_ISSUE": "owner/repo#41",
-        "AUTO_CODER_OPENSANDBOX_SESSION_ISSUE": "owner/repo#41",
-        "AUTO_CODER_OPENSANDBOX_SESSION_PR": "owner/repo#17",
         "AUTO_CODER_OPENSANDBOX_SOCKET": str(tmp_path / "fixture.sock"),
         "AUTO_CODER_OPENSANDBOX_BROKER_UID": "1001",
         "AUTO_CODER_OPENSANDBOX_IMAGE": "fixture@sha256:" + "e" * 64,
@@ -732,9 +735,6 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
 
     continuous = case.startswith("continuous_")
     if continuous:
-        for selector in ("ISSUE", "SESSION_ISSUE", "SESSION_PR"):
-            monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_" + selector)
-        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_REPOSITORY", "owner/repo")
         case = case.removeprefix("continuous_")
         if case == "ci":
             case = "success"
@@ -749,7 +749,12 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         return OpenSandboxResult("ACTION_SUMMARY: Implemented counter", durable_session=True)
 
     branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-2" if case == "retry" else "issue-41-attempt-1"
-    source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case in {"retry", "operator_followup", "operator_repeat"}, attempt="2" if case == "retry" else None)
+    source, remote, store, slots, initial_job = _completed_job(
+        tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case in {"retry", "operator_followup", "operator_repeat"}, attempt="2" if case == "retry" else None, opensandbox_route=_Broker.configured().route("owner/repo") if continuous else ""
+    )
+    config_path = tmp_path / "llm_config.toml"
+    config_path.write_text('[backend]\norder = ["codex"]\n')
+    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(config_path))
     record = store.get(initial_job.job_id)
     assert record is not None
     journal = LeaseJournal(tmp_path / "broker.sqlite", "scope", resources)
@@ -894,7 +899,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", lambda *_args, **_kw: None)
 
     if case.startswith("conflict_"):
-        _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch, continuous)
+        _assert_conflict_refused_after_authority_drift(case, store, published, github, source, remote, monkeypatch, continuous)
         assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-1")
         return
 
@@ -912,8 +917,8 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             github.get_pull_request_metadata_strict.side_effect = lambda *_: {**published, "head": {**published["head"], "sha": "a" * 40}}
         elif case.endswith("_base"):
             published["base"]["sha"] = "a" * 40
-        elif case.endswith("_selector"):
-            monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_REPOSITORY" if continuous else "AUTO_CODER_OPENSANDBOX_SESSION_PR")
+        elif case.endswith("_route"):
+            monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(tmp_path / "other.sock"))
         elif case.endswith("_adoption"):
 
             def revoked(*_):
@@ -1389,8 +1394,8 @@ def test_review_executor_uses_retained_publication_without_constructing_local_ba
     assert adapter.authorize_provider_entry(job)
     assert job.job_id in adapter._executors
     monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_SESSION_PR")
-    assert not adapter.authorize_provider_entry(job)
-    assert job.job_id not in adapter._executors
+    assert adapter.authorize_provider_entry(job)
+    assert job.job_id in adapter._executors
 
 
 def test_first_native_review_scope_is_current_without_settled_history(tmp_path, monkeypatch):

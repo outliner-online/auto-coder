@@ -27,7 +27,7 @@ from .local_review_repair import (
 )
 from .muse_background_observation import bind_muse_job_observation
 from .opensandbox_ci_repair import original_publication, repair_history, require_session_target, resolve_session_publication
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, opensandbox_session_pr, record_session_repair_publication
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, invoke_opensandbox_issue, record_session_repair_publication
 from .review_feedback_marker import is_adjudication_feedback
 
 if TYPE_CHECKING:
@@ -204,8 +204,6 @@ class PRCorrectionJobAdapter:
         with self._executor_lock:
             self._executors.pop(job.job_id, None)
         native_session = job.backend_name == OPENSANDBOX_PROVIDER
-        if native_session != opensandbox_session_pr(job.repository, job.target_number):
-            return False
         authorized = self._authority_is_current(job)
         if authorized:
             request = self._request(job)
@@ -281,7 +279,9 @@ class PRCorrectionJobAdapter:
                 return False
         elif route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
             return False
-        if job.backend_name == OPENSANDBOX_PROVIDER and (not opensandbox_session_pr(job.repository, job.target_number) or route.backend_name != OPENSANDBOX_PROVIDER or not request.feedback_identities or not request.scoped_input or not request.scoped_discussions):
+        if (route.backend_name == OPENSANDBOX_PROVIDER) != (job.backend_name == OPENSANDBOX_PROVIDER):
+            return False
+        if job.backend_name == OPENSANDBOX_PROVIDER and (not request.feedback_identities or not request.scoped_input or not request.scoped_discussions):
             return False
         if route.evidence != metadata:
             return False

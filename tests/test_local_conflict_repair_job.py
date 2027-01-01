@@ -14,10 +14,12 @@ import pytest
 
 from auto_coder import pr_processor
 from auto_coder.automation_config import AutomationConfig
+from auto_coder.backend_manager import BackendManager
+from auto_coder.cli_helpers import _ClientFactories
 from auto_coder.codex_pr_attribution import AttributionDisposition
 from auto_coder.conflict_resolver import inspect_conflicts
 from auto_coder.invocation_admission import InvocationAdmissionGate
-from auto_coder.local_conflict_repair_job import LocalConflictRepairJobAdapter
+from auto_coder.local_conflict_repair_job import LocalConflictRepairJobAdapter, build_conflict_editor
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore, PRRepairAdmission
 from auto_coder.local_job_runner import LocalJobProviderEntryRefused, LocalJobRunner
 from auto_coder.local_review_repair import LocalReviewRepairStore
@@ -58,9 +60,9 @@ def history(tmp_path: Path, *, conflict: bool = True) -> tuple[Path, str, str]:
     return root, head, base
 
 
-def adapter(tmp_path: Path, root: Path, head: str, base: str, editor):  # type: ignore[no-untyped-def]
+def adapter(tmp_path: Path, root: Path, head: str, base: str, editor, *, backend_name: str = "codex"):  # type: ignore[no-untyped-def]
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    offer = LocalJobOffer(LocalJobKind.PR_MERGE_CONFLICT, "owner/repo", 7, "attempt", "codex", "{}")
+    offer = LocalJobOffer(LocalJobKind.PR_MERGE_CONFLICT, "owner/repo", 7, "attempt", backend_name, "{}")
     admission = PRRepairAdmission(
         "owner/repo",
         "feature",
@@ -123,6 +125,54 @@ def test_conflicted_exact_head_is_edited_and_checkpointed_without_publication(tm
     assert git(calls[0], "rev-parse", "HEAD").stdout.strip() == head
     assert git(root, "rev-parse", "HEAD").stdout.strip() == peer_head
     assert (root / "shared.txt").read_text() == "base\n"
+
+
+@pytest.mark.parametrize(
+    "reassigned",
+    ['backend_type = "codex-opensandbox"\n', 'backend_type = "isolated"\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n'],
+    ids=["direct", "through-alias"],
+)
+def test_queued_conflict_repair_waits_for_alias_to_return_from_opensandbox(tmp_path: Path, monkeypatch, _use_real_commands, reassigned: str) -> None:
+    from tests.ordinary_issue_test_support import write_config
+
+    policy = '[backend]\norder = ["repair-alias"]\n[backends.repair-alias]\n'
+    local = policy + 'backend_type = "codex"\n'
+    write_config(tmp_path, local, monkeypatch)
+    root, head, base = history(tmp_path)
+    backend = pr_processor._selected_local_backend_name("owner/repo")
+    assert backend == "repair-alias"
+    store, claim, _, instance = adapter(tmp_path, root, head, base, None, backend_name=backend)
+    instance._editor_factory = build_conflict_editor
+    job_id = claim.record.job_id
+    assert store.release_unentered_claim(claim, "Transfer to runner")
+    factory = Mock()
+    edit = Mock(return_value="CANNOT_FIX")
+    monkeypatch.setattr(_ClientFactories, "codex", factory)
+    monkeypatch.setattr(BackendManager, "run_prompt", edit)
+
+    def run_once() -> None:
+        runner = LocalJobRunner(store, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters={LocalJobKind.PR_MERGE_CONFLICT: instance})
+        try:
+            assert runner.poll() == 1
+        finally:
+            runner.close(wait=True)
+
+    write_config(tmp_path, policy + reassigned, monkeypatch)
+    run_once()
+    pending = store.get(job_id)
+    assert pending is not None and pending.state is LocalJobState.PENDING
+    assert pending.backend_name == backend and not pending.provider_entered
+    assert not pending.result_reference and "now resolves to OpenSandbox" in pending.diagnostic
+    factory.assert_not_called()
+    edit.assert_not_called()
+
+    write_config(tmp_path, local, monkeypatch)
+    run_once()
+    completed = store.get(job_id)
+    assert completed is not None and completed.provider_entered
+    assert completed.invocation_outcome is InvocationOutcome.CANNOT_FIX
+    factory.assert_called_once_with(backend)
+    edit.assert_called_once()
 
 
 def test_changed_authority_before_editor_refuses_entry(tmp_path: Path, _use_real_commands) -> None:

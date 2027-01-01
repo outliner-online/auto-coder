@@ -24,21 +24,29 @@ if TYPE_CHECKING:
     from .verification_probes import VerificationProbeConfiguration
 
 
+OPENSANDBOX_PROVIDER = "codex-opensandbox"
+
+
 class BackendExecution(Enum):
     LOCAL = "local"
     HOSTED = "hosted"
+    ISOLATED_JOB = "isolated-job"
     REMOTE_TASK = "remote-task"
 
 
 @dataclass(frozen=True)
 class BackendDefinition:
-    factory: Callable[["_ClientFactories", str], Any]
+    factory: Callable[["_ClientFactories", str], Any] | None
     execution: BackendExecution = BackendExecution.LOCAL
     required_options: tuple[str, ...] = ()
 
     @property
     def task_only(self) -> bool:
         return self.execution is BackendExecution.REMOTE_TASK
+
+    @property
+    def synchronous(self) -> bool:
+        return self.factory is not None and not self.task_only
 
     @property
     def cloud(self) -> bool:
@@ -48,6 +56,7 @@ class BackendDefinition:
 # Registration must not import clients or load credentials. Only the selected
 # factory is called, with the configured alias and the manager's execution mode.
 BACKEND_DEFINITIONS = {
+    OPENSANDBOX_PROVIDER: BackendDefinition(None, BackendExecution.ISOLATED_JOB),
     "codex": BackendDefinition(lambda clients, name: clients.codex(name)),
     "codex-exec-cloud": BackendDefinition(lambda clients, name: clients.codex_exec_cloud(name), BackendExecution.HOSTED),
     "claude": BackendDefinition(lambda clients, name: clients.claude(name), required_options=("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")),
@@ -662,10 +671,10 @@ class LLMBackendConfiguration:
         # Helper to parse a backend config dict
         def parse_backend_config(name: str, config_data: dict) -> BackendConfig:
             # Set explicit flags based on whether options were actually specified in config
-            # Built-in names select their own factory. Do not let the ordinary
-            # provider route disagree with it during migration to exec --cloud.
+            # Built-in names for these execution types cannot redirect to a
+            # different provider. Separate aliases keep dispatch and entry aligned.
             declared_type = config_data.get("backend_type") or name
-            if name != declared_type and "codex-exec-cloud" in (name, declared_type) and name in BACKEND_DEFINITIONS:
+            if name != declared_type and ({name, declared_type} & {"codex-exec-cloud", OPENSANDBOX_PROVIDER}) and name in BACKEND_DEFINITIONS:
                 raise ValueError(f"Built-in backend '{name}' cannot select backend_type '{declared_type}'. Configure a separate alias instead.")
 
             options_explicitly_set = "options" in config_data
@@ -1519,9 +1528,9 @@ class LLMBackendConfiguration:
             return self.backend_pr_adversarial_validation
         if self.backend_strong_pr_adversarial_validation and self.backend_strong_pr_adversarial_validation.name == backend_name:
             return self.backend_strong_pr_adversarial_validation
-        # Resolve explicit selection without adding a metered cloud provider to
+        # Resolve explicit selection without adding either provider to
         # the implicit pool returned by get_active_backends().
-        if backend_name == "codex-exec-cloud":
+        if backend_name in ("codex-exec-cloud", OPENSANDBOX_PROVIDER):
             return BackendConfig(name=backend_name)
         return None
 
@@ -1555,7 +1564,7 @@ class LLMBackendConfiguration:
                 backend = self.get_backend_config(name)
                 if backend is None:
                     raise ValueError(f"backend selector references unresolvable backend '{name}'")
-                backend_type = self.resolve_backend_type(name)
+                self.resolve_backend_type(name)
                 seen.add(name)
                 if backend.enabled:
                     retained.append(name)
@@ -1574,13 +1583,19 @@ class LLMBackendConfiguration:
                 raise ValueError(f"backend_for_failed_pr references unresolvable backend '{name}'")
             if not backend.enabled:
                 continue
-            if BACKEND_DEFINITIONS[self.resolve_backend_type(name)].task_only:
+            definition = BACKEND_DEFINITIONS[self.resolve_backend_type(name)]
+            if not definition.synchronous:
                 if explicit:
-                    raise ValueError(f"backend_for_failed_pr requires a local backend; '{name}' is task-only")
+                    if definition.task_only:
+                        raise ValueError(f"backend_for_failed_pr requires a local backend; '{name}' is task-only")
+                    raise ValueError(f"backend_for_failed_pr requires a synchronous backend; '{name}' cannot run a generic PR repair")
                 continue
             if name not in selected:
                 selected.append(name)
         return selected
+
+    def is_synchronous_backend(self, name: str) -> bool:
+        return BACKEND_DEFINITIONS[self.resolve_backend_type(name)].synchronous
 
     def resolve_backend_type(self, backend_name: str) -> str:
         """Resolve an alias to a supported executable implementation type."""
@@ -1606,7 +1621,7 @@ class LLMBackendConfiguration:
             candidates = self.backend_for_noedit_order or ([self.backend_for_noedit_default] if self.backend_for_noedit_default else [])
         else:
             candidates = [name for group in self.get_ordinary_priority_groups() for name in group]
-        return [name for name in candidates if self.backends.get(name, BackendConfig(name=name)).enabled and not BACKEND_DEFINITIONS[self.resolve_backend_type(name)].task_only]
+        return [name for name in candidates if self.backends.get(name, BackendConfig(name=name)).enabled and self.is_synchronous_backend(name)]
 
     # Deprecated alias for backward compatibility
     def get_active_message_backends(self) -> List[str]:
@@ -1680,6 +1695,13 @@ class LLMBackendConfiguration:
         Returns the backend_with_high_score_cloud configuration if configured, None otherwise.
         """
         return self.backend_with_high_score_cloud
+
+    def get_high_score_cloud_candidates(self) -> List[str]:
+        """Return the independent difficult-Issue selector before quota filtering."""
+        if self.backend_with_high_score_cloud_order:
+            return list(self.backend_with_high_score_cloud_order)
+        assignment = self.get_backend_with_high_score_cloud()
+        return [assignment.name] if assignment else []
 
     def get_model_for_backend_with_high_score_cloud(self) -> Optional[str]:
         """Get the model for the high-scoring cloud backend.

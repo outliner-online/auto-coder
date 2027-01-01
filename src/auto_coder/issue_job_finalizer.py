@@ -31,7 +31,7 @@ from .local_job_handoff import (
 )
 from .opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, OpenSandboxIssueError
 from .opensandbox_issue import _Broker as OpenSandboxBroker
-from .opensandbox_issue import opensandbox_session_issue, require_job_route
+from .opensandbox_issue import require_job_route, retained_issue_handoff
 from .opensandbox_session_binding import SessionPublication
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -80,8 +80,9 @@ def is_attributable_pr_number(number: object) -> TypeGuard[int]:
     return isinstance(number, int) and not isinstance(number, bool) and number > 0
 
 
-def _opensandbox_durable_result(manifest: Mapping[str, object]) -> bool:
-    return manifest.get("opensandbox_durable_session", manifest.get("output") == OPENSANDBOX_DURABLE_OUTPUT) is True
+def _opensandbox_durable_result(manifest: Mapping[str, object], backend_name: str) -> bool:
+    legacy_receipt = backend_name == OPENSANDBOX_PROVIDER and manifest.get("output") == OPENSANDBOX_DURABLE_OUTPUT
+    return manifest.get("opensandbox_durable_session", legacy_receipt) is True
 
 
 def publication_attempt_marker(publication_attempt: str) -> str:
@@ -377,10 +378,13 @@ class IssueJobFinalizer:
             manifest = json.loads(artifact.output)
         except (TypeError, json.JSONDecodeError):
             return IssuePublicationResult(job_id, "pending", diagnostic="result manifest is unreadable")
-        if record.backend_name == OPENSANDBOX_PROVIDER:
+        if record.opensandbox_route or _opensandbox_durable_result(manifest, record.backend_name):
             try:
+                handoff = retained_issue_handoff(record)
+                if handoff is None or handoff.provider != OPENSANDBOX_PROVIDER:
+                    raise OpenSandboxIssueError("OpenSandbox result lost its admitted provider")
                 require_job_route(record)
-                if record.opensandbox_route and (not _opensandbox_durable_result(manifest) or recovery is not None):
+                if record.opensandbox_route and (not _opensandbox_durable_result(manifest, record.backend_name) or recovery is not None):
                     raise OpenSandboxIssueError("Continuous OpenSandbox requires normal durable publication")
             except OpenSandboxIssueError as exc:
                 return IssuePublicationResult(job_id, "pending", diagnostic=str(exc))
@@ -438,8 +442,6 @@ class IssueJobFinalizer:
             # Never enter commit or push recovery, even if the remote ref disappeared.
             if commit_sha != retry.head or recovery_receipt is not None:
                 raise ValueError("The retained publication checkpoints changed")
-            if record.backend_name == OPENSANDBOX_PROVIDER and _opensandbox_durable_result(manifest) != opensandbox_session_issue(record.repository, record.target_number):
-                raise ValueError("OpenSandbox session selection differs from the retained result")
             self._require_remote_head(record, retry.head)
             self._record_retry_request(claim, retry)
             return self._associate_pr(claim, manifest, managed_contract, owner, retry=retry)
@@ -958,10 +960,12 @@ class IssueJobFinalizer:
                 return self._pending(claim, "pr_binding", f"Retaining the product PR's managed role failed: {exc}")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
-        if record.backend_name == OPENSANDBOX_PROVIDER and (_opensandbox_durable_result(manifest) or opensandbox_session_issue(record.repository, record.target_number)):
+        if _opensandbox_durable_result(manifest, record.backend_name):
             try:
-                if not _opensandbox_durable_result(manifest) or not opensandbox_session_issue(record.repository, record.target_number):
-                    raise ValueError("OpenSandbox durable selection and retained result disagree")
+                handoff = retained_issue_handoff(record)
+                if handoff is None or handoff.provider != OPENSANDBOX_PROVIDER:
+                    raise ValueError("OpenSandbox session binding awaits its admitted provider")
+                require_job_route(record)
                 commit = self._completed_evidence(record, "commit")
                 publication = SessionPublication.parse(dict(repository=record.repository, issue=record.target_number, job=job_id, incarnation=record.execution_incarnation, source=record.source_commit, pr=pr_number, ref=record.work_branch, head=commit))
                 if self._completed_evidence(record, "push") != commit or recovery is not None:

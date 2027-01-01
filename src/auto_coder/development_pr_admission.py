@@ -142,14 +142,13 @@ def development_repair_observation(job: LocalJobRecord, branch: str, candidate: 
         yield
         return
     from .local_job_handoff import LocalJobKind
-    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_session_pr
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER
 
     if (
         not admitted_pr_read(job.repository, job.target_number)
         or job.kind not in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_MERGE_CONFLICT)
         or job.backend_name != OPENSANDBOX_PROVIDER
         or not (job.provider_entered or (job.kind is LocalJobKind.PR_MERGE_CONFLICT and controller_verified_merge))
-        or not opensandbox_session_pr(job.repository, job.target_number)
         or admission.head != job.source_commit
         or not branch
         or candidate == admission.head

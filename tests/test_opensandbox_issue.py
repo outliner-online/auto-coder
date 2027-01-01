@@ -29,7 +29,7 @@ from auto_coder.issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.local_issue_start_notification import notification_marker
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobState, StartNotificationState
 from auto_coder.opensandbox_broker_payload import _prepare
-from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER
+from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, BrokerIssueScope, OpenSandboxResult, _Broker
 from tests.test_dashboard_observability import _mounted_detail
 from tests.test_issue_job_workspace import git
 from tests.test_local_issue_destination import REPO, LocalRoute
@@ -49,16 +49,27 @@ def broker_socket_path(tmp_path, request):
 
 
 @pytest.fixture
-def configured_route(tmp_path, monkeypatch, request):
-    socket_path = str(broker_socket_path(tmp_path, request))
+def configured_broker_socket(tmp_path, monkeypatch, request):
+    socket_path = broker_socket_path(tmp_path, request)
     monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
-    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_ISSUE", f"{REPO}#1")
-    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", socket_path)
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(socket_path))
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_BROKER_UID", str(os.getuid()))
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_IMAGE", IMAGE)
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True))
+    return socket_path
+
+
+@pytest.fixture
+def configured_route(tmp_path, monkeypatch, configured_broker_socket):
     get_trace_collector().clear()
+    from auto_coder.llm_backend_config import get_llm_config
+
     route = LocalRoute(tmp_path, monkeypatch)
-    yield route, Path(socket_path)
+    route.backend_file = tmp_path / "llm_config.toml"
+    route.backend_file.write_text('[backend]\norder = ["isolated"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n')
+    monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(route.backend_file))
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", get_llm_config)
+    yield route, configured_broker_socket
     get_trace_collector().clear()
 
 
@@ -154,8 +165,8 @@ def test_verified_source_pack_returns_to_the_existing_issue_handoff(configured_r
         with patch("auto_coder.dashboard.ui") as ui:
             diagram = _mounted_detail(ui, "issue", 1, REPO)
         assert "local implementation handoff" in diagram
-        # A restart without the selector must honor the retained provider claim.
-        config.delenv("AUTO_CODER_OPENSANDBOX_ISSUE")
+        # A restarted worker honors the already admitted alias after a pool switch.
+        route.backend_file.write_text('[backend]\norder = ["codex-exec-cloud"]\n')
         route.reopen()
 
         def respond(request, source):
@@ -202,12 +213,12 @@ def test_verified_source_pack_returns_to_the_existing_issue_handoff(configured_r
     assert admission is not None and not admission.admitted
     assert (admission.provider, admission.claim_incarnation) == (OPENSANDBOX_PROVIDER, job.upstream_incarnation)
     trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=1)
-    assert any(event.stage_id == "issue.dispatch.local-job" and event.facts["backend_name"] == OPENSANDBOX_PROVIDER for event in trace.events)
+    assert any(event.stage_id == "issue.dispatch.local-job" and event.facts["backend_name"] == "isolated" for event in trace.events)
     assert any(event.stage_id == "llm.local-execution" and event.outcome == "completed" and event.facts["backend_type"] == OPENSANDBOX_PROVIDER for event in trace.events)
     with patch("auto_coder.dashboard.ui") as ui:
         diagram = _mounted_detail(ui, "issue", 1, REPO)
     assert "OpenSandbox Issue execution" in diagram
-    assert f"Local LLM call: {OPENSANDBOX_PROVIDER}" in diagram
+    assert "Local LLM call: isolated" in diagram
     assert route.creates == route.pushes == route.prompts == []
     assert git(route.source, "rev-parse", "HEAD") == route.main
     assert git(route.source, "status", "--porcelain") == "?? local-only.txt"
@@ -229,8 +240,6 @@ def test_sibling_rejects_a_pack_with_unrequested_history(configured_route, tmp_p
 )
 def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_route, tmp_path, monkeypatch, durable, turn_outcome, start_confirmed):
     route, socket_path = configured_route
-    if durable:
-        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SESSION_ISSUE", f"{REPO}#1")
     job_id = route.admit()
     model = "broker-confirmed-model"
     release = tmp_path / "notification-observed"
@@ -293,7 +302,7 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
 
     def comment(repository, number, body):
         assert (repository, number) == (REPO, 1)
-        assert f"- Backend: `{OPENSANDBOX_PROVIDER}`" in body
+        assert "- Backend: `isolated`" in body
         assert f"- Model: `{model}`" in body
         assert notification_marker(job_id) in body
         assert route.jobs.get(job_id).invocation_outcome is None
@@ -479,13 +488,17 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
         _wait_for_state(route.jobs, job_id, StartNotificationState.CONFIRMED)
         route.github.add_comment_to_issue.assert_called_once()
         retained = route.jobs.get_start_notification(job_id)
-        assert (retained.backend_name, retained.model_name) == (OPENSANDBOX_PROVIDER, model)
+        assert (retained.backend_name, retained.model_name) == ("isolated", model)
         assert [(event.kind, event.outcome, event.facts["model"], event.facts["invocation_id"]) for event in calls] == [
             (EventKind.STAGE_STARTED.value, None, model, job.execution_incarnation),
             (EventKind.STAGE_RESULT.value, expected.value, model, job.execution_incarnation),
         ]
+        assert [(event.facts["backend"], event.facts["backend_type"], event.facts["provider"]) for event in calls] == [
+            ("isolated", OPENSANDBOX_PROVIDER, "codex"),
+            ("isolated", OPENSANDBOX_PROVIDER, "codex"),
+        ]
         with patch("auto_coder.dashboard.ui") as ui:
-            assert f"Local LLM call: {OPENSANDBOX_PROVIDER}" in _mounted_detail(ui, "issue", 1, REPO)
+            assert "Local LLM call: isolated" in _mounted_detail(ui, "issue", 1, REPO)
     if expected is InvocationOutcome.COMPLETED:
         assert (Path(job.workspace_path) / "new.txt").read_bytes() == delta
     assert route.creates == route.pushes == route.prompts == []
@@ -862,6 +875,7 @@ for line in sys.stdin:
 @pytest.mark.parametrize("fault", ["missing", "peer", "lost", "foreign-start", "failed", "no-turn", "no-cleanup", "wrong-revision", "root", "empty", "unchanged", "escape", "ignored", "missing-receipt"])
 def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatch, fault):
     route, socket_path = configured_route
+    route.backend_file.write_text('[backend]\norder = ["isolated", "codex-exec-cloud"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n')
     job_id = route.admit()
     post_start = fault in {"empty", "unchanged", "escape", "ignored", "missing-receipt"}
 
@@ -938,12 +952,375 @@ def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatc
     assert git(route.source, "status", "--porcelain") == ""
 
 
-def test_selector_does_not_intercept_other_issues(configured_route):
+@pytest.mark.parametrize("continuous", [False, True], ids=["fixture", "continuous"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["worker", "explicit"])
+def test_pool_switch_selects_new_jobs_and_keeps_previous_cloud_owner(configured_route, monkeypatch, continuous, explicit):
+    from auto_coder.automation_engine import Candidate
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.opensandbox_session_binding import Admission, admission_digest
+
     route, _ = configured_route
-    job = route.run(route.admit(2))
-    assert job.backend_name == "controlled-local"
-    assert job.invocation_outcome is InvocationOutcome.COMPLETED
+    executing = []
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True, continuous))
+    route.github.get_branch_tip_sha_strict.side_effect = lambda _, branch: git(route.remote, "rev-parse", f"refs/heads/{branch}")
+
+    def admit(number):
+        result = route.engine._process_single_candidate_unified(REPO, Candidate("issue", dict(route.snapshots[number]), 0), route.engine.config, explicit_only=explicit, origin="worker")
+        assert result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED, result
+        return result.dispatch_result.provider_reference
+
+    def execute(_broker, request, workspace, identity, pack, _seconds, **_kwargs):
+        assert request["source_commit"] == identity["source_commit"]
+        assert pack.read(4) == b"PACK"
+        executing.append(request["job_id"])
+        if continuous:
+            assignment = Admission(**request["admission"])
+            assert identity["admission_digest"] == admission_digest(request)
+            assert (assignment.backend, assignment.provider, assignment.kind) == ("isolated", OPENSANDBOX_PROVIDER, "issue_implementation")
+        else:
+            assert "admission" not in request
+        (workspace / "job.txt").write_text("implemented " + request["work_branch"] + "\n")
+        return OpenSandboxResult("ACTION_SUMMARY: Implemented fixture", continuous)
+
+    monkeypatch.setattr(_Broker, "execute", execute)
+    for selector in ("ISSUE", "DIFFICULT_ISSUE", "SESSION_ISSUE", "SESSION_PR", "REPOSITORY"):
+        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_" + selector, f"{REPO}#1")
+    route.backend_file.write_text('[backend]\norder = ["codex-exec-cloud"]\n')
+    cloud_id = admit(1)
+    assert route.jobs.get(cloud_id).backend_name == "codex-exec-cloud"
+
+    route.backend_file.write_text('[backend]\norder = ["isolated"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n')
+    route.reopen()
+    sandbox_id = admit(2)
+    assert route.jobs.get(sandbox_id).backend_name == "isolated"
+    assert bool(route.jobs.get(sandbox_id).opensandbox_route) is continuous
+    cloud = route.run(cloud_id)
+
+    route.backend_file.write_text('[backend]\norder = ["codex-exec-cloud"]\n')
+    route.reopen()
+    sandbox = route.run(sandbox_id)
+    assert executing == [sandbox_id], sandbox
+
+    assert cloud.invocation_outcome is sandbox.invocation_outcome is InvocationOutcome.COMPLETED
+    assert cloud.backend_name == "codex-exec-cloud"
     assert len(route.prompts) == 1
+    for job in (cloud, sandbox):
+        trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=job.target_number)
+        (handoff,) = [event for event in trace.events if event.stage_id == "issue.dispatch.local-job"]
+        assert (handoff.facts["backend_name"], handoff.facts["backend_type"]) == (job.backend_name, OPENSANDBOX_PROVIDER if job == sandbox else "codex-exec-cloud")
+        assert set(json.loads(route.jobs.get_result_artifact(job.result_reference).output)["changed_files"]) == {"job.txt"}
+
+
+@pytest.mark.parametrize("difficult,explicit", [(False, False), (True, False), (True, True)])
+def test_admitted_opensandbox_job_executes_after_default_changes(configured_route, monkeypatch, difficult, explicit):
+    from dataclasses import replace
+
+    from auto_coder.automation_engine import Candidate
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.local_job_handoff import LocalJobKind, LocalJobState
+    from auto_coder.opensandbox_ci_repair import original_publication
+
+    route, _ = configured_route
+    if difficult:
+        route.snapshots[1]["labels"].append({"name": "difficult"})
+        route.backend_file.write_text('[backend]\norder = ["codex"]\n[backend_with_high_score_cloud]\norder = ["isolated"]\n' '[backends.isolated]\nbackend_type = "codex-opensandbox"\n')
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True))
+    result = route.engine._process_single_candidate_unified(REPO, Candidate("issue", dict(route.snapshots[1]), 0), route.engine.config, explicit_only=explicit, origin="worker")
+    assert result.dispatch_result and result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED, result.actions
+    job_id = result.dispatch_result.provider_reference
+    accepted = route.jobs.get(job_id)
+    assert accepted.backend_name == "isolated"
+    route.backend_file.write_text('[backend]\norder = ["codex-exec-cloud"]\n')
+    route.reopen()
+
+    def execute(_broker, request, workspace, identity, pack, _seconds, **_kwargs):
+        assert request["job_id"] == job_id
+        assert request["source_commit"] == identity["source_commit"] == route.release
+        assert pack.read(4) == b"PACK"
+        (workspace / "job.txt").write_text("implemented " + request["work_branch"] + "\n")
+        if start := _kwargs.get("on_started"):
+            start("fixture-model")
+        return OpenSandboxResult("ACTION_SUMMARY: Implemented fixture", True)
+
+    monkeypatch.setattr(_Broker, "execute", execute)
+    job = route.run(job_id)
+    assert (job.backend_name, job.upstream_incarnation) == ("isolated", accepted.upstream_incarnation)
+    assert job.invocation_outcome is InvocationOutcome.COMPLETED
+    assert route.prompts == []
+    manifest = json.loads(route.jobs.get_result_artifact(job.result_reference).output)
+    assert (manifest["output"], manifest["opensandbox_durable_session"]) == ("ACTION_SUMMARY: Implemented fixture", True)
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=1)
+    assert any(event.stage_id == "llm.local-execution" and event.outcome == "completed" and event.facts["backend_type"] == OPENSANDBOX_PROVIDER for event in trace.events)
+    publications = []
+    monkeypatch.setattr(_Broker, "bind_session", lambda _broker, publication: publications.append(publication))
+    published = route.finalize(job_id)
+    assert published.disposition == "published", published
+    assert route.jobs.get(job_id).state is LocalJobState.SETTLED
+    repair = replace(job, kind=LocalJobKind.PR_CI_FAILURE, backend_name=OPENSANDBOX_PROVIDER, target_number=published.pr_number)
+    assert publications == [original_publication(route.jobs, repair, REPO, job.work_branch)]
+
+
+@pytest.mark.parametrize("difficult,hosted", [(False, False), (True, False), (True, True)])
+def test_operator_retry_uses_the_configured_backend_within_its_policy(tmp_path, monkeypatch, configured_broker_socket, difficult, hosted):
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.opensandbox_issue import _Broker
+    from tests.test_ordinary_cloud_read_deferral import PRODUCT, _operator_scenario
+
+    scenario, _, old, operations, roles, reservation = _operator_scenario(tmp_path, monkeypatch, difficult)
+    pool = '[backend]\norder = ["isolated"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n'
+    if difficult:
+        order = ["isolated", "hosted"] if hosted else ["isolated"]
+        pool += "[backend_with_high_score_cloud]\norder = " + json.dumps(order) + "\n"
+    if hosted:
+        pool += '[backends.hosted]\nbackend_type = "codex-exec-cloud"\nenvironment_id = "fixture-env"\n'
+    (Path.home() / ".auto-coder" / PRODUCT / "llm_config.toml").write_text(pool)
+
+    with patch.object(_Broker, "issue_eligible", return_value=BrokerIssueScope(True)) as probe:
+        result = scenario.engine_dispatch(explicit_only=True, force=True, retry=True, retry_request_id="implementation-retry-operator")
+    if difficult:
+        probe.assert_not_called()
+    else:
+        probe.assert_called_once_with(PRODUCT, 17)
+    dispatch = result.dispatch_result
+    if difficult and not hosted:
+        assert dispatch and dispatch.outcome is DispatchOutcome.FAILED, result
+        assert dispatch.diagnostic == "provider_unavailable"
+        assert scenario.jobs.issue_job_evidence(PRODUCT, 17) == ()
+    else:
+        assert dispatch and dispatch.outcome is DispatchOutcome.LOCAL_ACCEPTED, result
+        assert (dispatch.backend_name, dispatch.provider) == (("hosted", "codex-exec-cloud") if hosted else ("isolated", OPENSANDBOX_PROVIDER))
+        job = scenario.jobs.get(dispatch.provider_reference)
+        (retry,) = scenario.routing.retry_requests(PRODUCT, 17)
+        assert (job.upstream_attempt, job.implementation_execution_id) == (retry.attempt_id, retry.ownership_reference)
+    assert roles.pending_implementation_bindings() == (reservation,)
+    assert scenario.operations() == operations
+    from auto_coder.cloud_run import CloudRunRepository
+
+    assert CloudRunRepository(PRODUCT).list_for_issue(17) == [old]
+
+
+@pytest.mark.parametrize("eligibility", [False, None], ids=["excluded", "unknown"])
+def test_ordinary_operator_retry_uses_hosted_after_confirmed_fixture_exclusion(tmp_path, monkeypatch, eligibility):
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.opensandbox_issue import OpenSandboxIssueError
+    from tests.test_ordinary_cloud_read_deferral import PRODUCT, _operator_scenario
+
+    get_trace_collector().clear()
+    scenario, *_ = _operator_scenario(tmp_path, monkeypatch, False)
+    (Path.home() / ".auto-coder" / PRODUCT / "llm_config.toml").write_text('[backend]\norder = ["isolated", "hosted"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n' '[backends.hosted]\nbackend_type = "codex-exec-cloud"\nenvironment_id = "fixture-env"\n')
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(tmp_path / "synthetic.sock"))
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_BROKER_UID", str(os.getuid()))
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_IMAGE", IMAGE)
+    checked = []
+
+    def probe(_broker, repository, number):
+        checked.append((repository, number))
+        if eligibility is None:
+            raise OpenSandboxIssueError("fixture scope read unavailable")
+        return BrokerIssueScope(eligibility)
+
+    monkeypatch.setattr(_Broker, "issue_eligible", probe)
+    result = scenario.engine_dispatch(explicit_only=True, force=True, retry=True, retry_request_id="implementation-retry-scope")
+    assert checked == [(PRODUCT, 17)]
+    dispatch = result.dispatch_result
+    assert dispatch
+    if eligibility is None:
+        assert dispatch.outcome is DispatchOutcome.DEFERRED and dispatch.diagnostic == "OpenSandbox broker scope unavailable"
+        assert scenario.jobs.issue_job_evidence(PRODUCT, 17) == ()
+    else:
+        assert (dispatch.outcome, dispatch.provider, dispatch.backend_name) == (DispatchOutcome.LOCAL_ACCEPTED, "codex-exec-cloud", "hosted"), result
+    trace = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=17)
+    exclusions = [event for event in trace.events if event.stage_id == "issue.dispatch.opensandbox-scope"]
+    if eligibility is False:
+        (exclusion,) = exclusions
+        assert exclusion.outcome == "skipped" and exclusion.facts["provider_started"] is False
+    else:
+        assert not exclusions
+        return
+    (offered,) = scenario.jobs.issue_job_evidence(PRODUCT, 17)
+    (retry,) = scenario.routing.retry_requests(PRODUCT, 17)
+    assert (offered.job.upstream_attempt, offered.job.implementation_execution_id) == (retry.attempt_id, retry.ownership_reference)
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_conflict_admission_requires_positive_provider_evidence_for_published_alias(configured_route, monkeypatch, isolated):
+    from auto_coder.opensandbox_issue import _Broker
+    from auto_coder.pr_processor import _conflict_ownership_deferral
+    from auto_coder.pr_repair_dispatch import RepairDisposition
+
+    route, _ = configured_route
+    if not isolated:
+        route.backend_file.write_text('[backend]\norder = ["local-alias"]\n[backends.local-alias]\nbackend_type = "codex"\n')
+
+    def execute(_broker, request, workspace, *_, **_kwargs):
+        (workspace / "job.txt").write_text("implementation\n")
+        if start := _kwargs.get("on_started"):
+            start("fixture-model")
+        return OpenSandboxResult("ACTION_SUMMARY: Implemented fixture", True)
+
+    monkeypatch.setattr(_Broker, "execute", execute)
+    job = route.run(route.admit())
+    with patch.object(_Broker, "bind_session"):
+        published = route.finalize(job.job_id)
+    assert published.disposition == "published", published
+    assert (_conflict_ownership_deferral(REPO, published.pr_number, route.jobs) is not None) is isolated
+    if isolated:
+        route.backend_file.write_text('[backend]\norder = ["isolated"]\n[backends.isolated]\nbackend_type = "codex-exec-cloud"\n')
+        with patch.object(IssueDispatchGuard, "inspect_local_job_authority", return_value=None):
+            blocked = _conflict_ownership_deferral(REPO, published.pr_number, route.jobs)
+        assert blocked and blocked.disposition is RepairDisposition.DEFERRED
+
+
+def test_dispatch_read_loss_after_checkpoint_never_starts_reassigned_alias(configured_route, monkeypatch):
+    from auto_coder.issue_local_job import IssueLocalJobAdapter
+
+    route, _ = configured_route
+    job_id = route.admit()
+    route.backend_file.write_text('[backend]\norder = ["isolated"]\n[backends.isolated]\nbackend_type = "codex-exec-cloud"\n')
+    read = IssueLocalJobAdapter._dispatch_authority
+    observed = []
+
+    def dispatch(job):
+        observed.append(job.provider_entered)
+        return None if job.provider_entered else read(job)
+
+    monkeypatch.setattr(IssueLocalJobAdapter, "_dispatch_authority", staticmethod(dispatch))
+    with patch.object(_Broker, "execute") as send:
+        job = route.run(job_id)
+        send.assert_not_called()
+    assert observed[-1] is True and False in observed
+    assert not route.prompts
+    assert job.provider_entered and job.invocation_outcome is InvocationOutcome.FAILED
+
+
+def test_empty_ordinary_pool_recovers_retained_opensandbox_job(configured_route, monkeypatch):
+    from auto_coder.opensandbox_issue import retained_issue_handoff
+
+    route, _ = configured_route
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True, continuous=True))
+    job_id = route.admit()
+    queued = route.jobs.get(job_id)
+    assert queued.opensandbox_route == _Broker.configured().route(REPO)
+
+    route.backend_file.write_text('[backend]\norder = []\n[backend_for_noedit]\norder = ["codex"]\n')
+    route.reopen()
+    route.github.get_branch_tip_sha_strict.side_effect = lambda _, branch: git(route.remote, "rev-parse", f"refs/heads/{branch}")
+
+    def execute(request, workspace, _identity, _pack, _seconds, *, on_started):
+        assert request["job_id"] == job_id and request["issue_number"] == queued.target_number
+        assert request["admission"]["upstream_incarnation"] == queued.upstream_incarnation
+        on_started("fixture-model")
+        (workspace / "job.txt").write_text("recovered implementation\n")
+        return OpenSandboxResult("ACTION_SUMMARY: Recovered implementation", True)
+
+    with patch.object(_Broker, "execute", side_effect=execute) as send:
+        job = route.run(job_id)
+
+    send.assert_called_once()
+    assert job.invocation_outcome is InvocationOutcome.COMPLETED
+    assert (job.backend_name, job.upstream_incarnation, job.opensandbox_route) == ("isolated", queued.upstream_incarnation, queued.opensandbox_route)
+    assert retained_issue_handoff(job).provider == OPENSANDBOX_PROVIDER
+    assert route.prompts == []
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=job.target_number)
+    (opened,) = [event for event in trace.events if event.stage_id == "issue.opensandbox" and event.kind == EventKind.EXECUTION_STARTED.value]
+    assert opened.facts["job_id"] == job_id
+    (finished,) = [event for event in trace.events if event.execution_id == opened.execution_id and event.kind == EventKind.EXECUTION_FINISHED.value]
+    assert finished.outcome == "completed"
+
+
+def test_dispatch_read_loss_at_association_leaves_durable_result_pending(configured_route, monkeypatch):
+    from auto_coder.implementation_slots import ImplementationSlotRepository
+    from auto_coder.local_job_handoff import LocalJobState
+
+    route, _ = configured_route
+    job_id = route.admit()
+
+    def execute(_broker, request, workspace, *_, **_kwargs):
+        (workspace / "job.txt").write_text("implemented " + request["work_branch"] + "\n")
+        if start := _kwargs.get("on_started"):
+            start("fixture-model")
+        return OpenSandboxResult("ACTION_SUMMARY: Implemented fixture", True)
+
+    monkeypatch.setattr(_Broker, "execute", execute)
+    job = route.run(job_id)
+    assert job.invocation_outcome is InvocationOutcome.COMPLETED
+    associate = ImplementationSlotRepository.record_implementation_pr_if_current
+
+    def lose_authority(self, *args):
+        result = associate(self, *args)
+        assert result
+        fault.setattr(IssueDispatchGuard, "inspect_local_job_authority", lambda *_: None)
+        return result
+
+    with patch.object(_Broker, "bind_session") as bind:
+        with monkeypatch.context() as fault:
+            fault.setattr(ImplementationSlotRepository, "record_implementation_pr_if_current", lose_authority)
+            pending = route.finalize(job_id)
+        bind.assert_not_called()
+        assert pending.disposition == "pending", pending
+        assert route.jobs.get(job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
+        assert route.jobs.get_effect(job_id, job.execution_incarnation, "opensandbox_session").state != "completed"
+        published = route.finalize(job_id)
+        assert published.disposition == "published", published
+        bind.assert_called_once()
+    assert len(route.creates) == 1
+    assert route.jobs.get_effect(job_id, job.execution_incarnation, "opensandbox_session").state == "completed"
+    assert route.jobs.get(job_id).state is LocalJobState.SETTLED
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_fixture_scope_rejection_precedes_local_job_transfer(configured_route, monkeypatch, fallback):
+    from auto_coder.automation_engine import Candidate
+    from auto_coder.issue_dispatch import DispatchOutcome
+
+    route, _ = configured_route
+    if fallback:
+        route.backend_file.write_text('[backend]\norder = ["isolated", "codex-exec-cloud"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n')
+    probed = []
+
+    def issue_eligible(_broker, repository, issue):
+        probed.append((repository, issue))
+        return BrokerIssueScope(issue == 1)
+
+    monkeypatch.setattr(_Broker, "issue_eligible", issue_eligible, raising=False)
+    first = route.jobs.get(route.admit(1))
+    result = route.engine._process_single_candidate_unified(REPO, Candidate("issue", dict(route.snapshots[2]), 0), route.engine.config, origin="worker")
+    dispatch = result.dispatch_result
+    assert probed == [(REPO, 1), (REPO, 2)]
+    assert route.jobs.get(first.job_id) == first
+    assert dispatch
+    if fallback:
+        assert (dispatch.outcome, dispatch.provider) == (DispatchOutcome.LOCAL_ACCEPTED, "codex-exec-cloud")
+        assert route.jobs.get(dispatch.provider_reference).backend_name == "codex-exec-cloud"
+    else:
+        assert dispatch.outcome is DispatchOutcome.DEFERRED
+        assert route.jobs.issue_job_evidence(REPO, 2) == ()
+        assert IssueDispatchGuard().inspect(dispatch.identity, import_legacy=False) is None
+    assert first.backend_name == "isolated" and not route.prompts
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=2)
+    (refusal,) = [event for event in trace.events if event.stage_id == "issue.dispatch.opensandbox-scope"]
+    assert refusal.outcome == "skipped" and refusal.facts["provider_started"] is False
+
+
+def test_uncertain_execution_delivery_does_not_advance_the_candidate_pool(configured_route, monkeypatch):
+    from auto_coder.opensandbox_issue import OpenSandboxIssueError
+
+    route, _ = configured_route
+    route.backend_file.write_text('[backend]\norder = ["isolated", "codex-exec-cloud"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n')
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True))
+    job_id = route.admit()
+
+    def disconnect(_broker, request, *_):
+        assert request["job_id"] == job_id
+        raise OpenSandboxIssueError("Broker delivery outcome unavailable")
+
+    monkeypatch.setattr(_Broker, "execute", disconnect)
+    job = route.run(job_id)
+    assert job.provider_entered and job.invocation_outcome is InvocationOutcome.FAILED
+    route.finalize(job_id)
+    (retained,) = route.jobs.issue_job_evidence(REPO, 1)
+    assert retained.job.job_id == job_id and retained.job.backend_name == "isolated"
+    assert not route.prompts and not route.creates
 
 
 @pytest.mark.parametrize("fault", ["short-header", "short-body", "missing-end", "extra-data", "duplicate", "wrong-digest"])
@@ -1017,43 +1394,18 @@ def test_exact_pinned_source_pack_can_exceed_previous_wire_limit(tmp_path):
         assert hashlib.file_digest(imported, "sha256").hexdigest() == digest.hexdigest()
 
 
-def test_difficult_opt_in_rejects_deployment_channel(monkeypatch):
-    from auto_coder.opensandbox_issue import opensandbox_difficult_issue_selected
-
-    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_DIFFICULT_ISSUE", "owner/repo#101")
-    monkeypatch.setenv("AUTO_CODER_CHANNEL", "beta")
-    assert not opensandbox_difficult_issue_selected("owner/repo", 101)
-
-
-@pytest.mark.parametrize(
-    "duration,selector,channel,expected",
-    [
-        (None, None, None, 7260),
-        ("2100", "owner/repo#1", None, 2160),
-        ("7200", "owner/repo#1", None, 7260),
-        ("7201", "owner/repo#1", None, None),
-        ("180", "owner/repo#1", None, 240),
-        ("59", "owner/repo#1", None, None),
-        ("2100", "owner/repo#2", None, None),
-        ("2100", "owner/repo#1", "beta", None),
-    ],
-)
-def test_worker_extended_handoff_is_bounded_and_exact(monkeypatch, duration, selector, channel, expected):
+@pytest.mark.parametrize("duration,expected", [(None, 7260), ("2100", 2160), ("7200", 7260), ("7201", None), ("180", 240), ("59", None)])
+def test_worker_extended_handoff_is_bounded(monkeypatch, duration, expected):
     from auto_coder.opensandbox_issue import OpenSandboxIssueError, _worker_handoff_seconds
 
-    for key, value in {
-        "AUTO_CODER_OPENSANDBOX_JOB_SECONDS": duration,
-        "AUTO_CODER_OPENSANDBOX_ISSUE": selector,
-        "AUTO_CODER_CHANNEL": channel,
-    }.items():
-        monkeypatch.delenv(key, raising=False)
-        if value is not None:
-            monkeypatch.setenv(key, value)
+    monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_JOB_SECONDS", raising=False)
+    if duration is not None:
+        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_JOB_SECONDS", duration)
     if expected is None:
-        with pytest.raises(OpenSandboxIssueError, match="exact development Issue"):
-            _worker_handoff_seconds("owner/repo", 1)
+        with pytest.raises(OpenSandboxIssueError, match="bounded job seconds"):
+            _worker_handoff_seconds()
     else:
-        assert _worker_handoff_seconds("owner/repo", 1) == expected
+        assert _worker_handoff_seconds() == expected
 
 
 @pytest.mark.parametrize("fault", ["parent", "tree", "merge"])
@@ -1080,3 +1432,306 @@ def test_successor_checkout_checks_raw_commit_before_materialization(tmp_path, f
     with pytest.raises(RuntimeError, match="contradicts the native successor"):
         _prepare(tmp_path, revision, frozenset(), parent="e" * 40 if fault == "parent" else original, successor_tree="f" * 40 if fault == "tree" else tree)
     assert not (tmp_path / "checkout/value.txt").exists()
+
+
+def exchange_broker_control(service, frame):
+    """Run the broker's control handler over an in-memory framed connection."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    wire = json.dumps(frame).encode()
+    peer = SimpleNamespace(getsockopt=lambda *_: struct.pack("iII", 1, service.settings.worker_uid, 1001))
+    writer = SimpleNamespace(get_extra_info=lambda _: peer, write=Mock(), drain=AsyncMock(), close=Mock())
+
+    async def exchange():
+        reader = asyncio.StreamReader()
+        reader.feed_data(struct.pack("!I", len(wire)) + wire)
+        reader.feed_eof()
+        await service.connection(reader, writer)
+
+    asyncio.run(exchange())
+    writer.close.assert_called_once()
+    writer.write.assert_called_once()
+    response = writer.write.call_args.args[0]
+    assert struct.unpack("!I", response[:4]) == (len(response) - 4,)
+    return json.loads(response[4:])
+
+
+def test_generated_ordinary_retry_reaches_broker_and_publication(configured_route, monkeypatch, tmp_path):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from auto_coder.automation_engine import Candidate
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.opensandbox_broker import Broker, BrokerError, FixtureRequest, LeaseJournal
+    from auto_coder.opensandbox_issue import _Broker
+    from auto_coder.opensandbox_native_session import Evidence
+    from auto_coder.opensandbox_session_binding import RepairPublication, SessionPublication
+
+    route, _ = configured_route
+    route.backend_file.write_text('[backend]\norder = ["isolated"]\n[backends.isolated]\nbackend_type = "nested"\n' '[backends.nested]\nbackend_type = "codex-opensandbox"\n')
+    resources = resource_profile(tmp_path, monkeypatch)
+    settings = SimpleNamespace(repository=REPO, issue=1, revision=route.release, image=IMAGE, job_seconds=7200, worker_uid=os.getuid(), retain_codex_session=True, continuous=False)
+    journal = LeaseJournal(route.source.parent / "retry-broker.sqlite", "fixture", resources)
+    headers = []
+    frames = []
+    publications = []
+
+    def execute(_broker, request, workspace, _identity, pack, _seconds, **_kwargs):
+        assert pack.read(4) == b"PACK"
+        parsed = FixtureRequest.parse(request, settings)
+        lease = journal.claim(parsed, settings.job_seconds)
+        journal.prepare_create(lease, resources)
+        journal.begin_create(lease, parsed, resources, durable=True)
+        lease = journal.bind(lease, "fixture-sandbox")
+        journal.complete_session(parsed, lease, Evidence(lease.sandbox_id, "fixture-thread", "fixture-turn"))
+        journal.authorize_retention(lease, "fixture-ack")
+        journal.retire_paused(lease, resources, expected="retain-authorized")
+        headers.append(request)
+        frames.append(parsed)
+        (workspace / "job.txt").write_text("ordinary retry\n")
+        return OpenSandboxResult("ACTION_SUMMARY: Implemented retry", True)
+
+    def control(_broker, frame):
+        response = exchange_broker_control(Broker(settings, None, None, journal), frame)
+        publications.append(SessionPublication.parse(response["bind_session"]))
+        return response
+
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True))
+    monkeypatch.setattr(_Broker, "execute", execute)
+    monkeypatch.setattr(_Broker, "_control", control)
+    result = route.engine._process_single_candidate_unified(
+        REPO,
+        Candidate("issue", dict(route.snapshots[1]), 0),
+        route.engine.config,
+        explicit_only=True,
+        force=True,
+        retry=True,
+        retry_request_id="implementation-retry-generated",
+    )
+    dispatch = result.dispatch_result
+    assert dispatch and (dispatch.outcome, dispatch.backend_name, dispatch.provider) == (DispatchOutcome.LOCAL_ACCEPTED, "isolated", OPENSANDBOX_PROVIDER), result
+    job = route.run(dispatch.provider_reference)
+    assert len(job.upstream_attempt) == 32
+    (request,) = frames
+    assert (request.job_id, request.incarnation, request.branch) == (job.job_id, job.execution_incarnation, f"issue-1-attempt-{job.upstream_attempt}")
+    final = route.finalize(job.job_id)
+    assert final.disposition == "published", final
+    (publication,) = publications
+    assert asdict(publication) == {
+        "repository": REPO,
+        "issue": 1,
+        "job": job.job_id,
+        "incarnation": job.execution_incarnation,
+        "source": route.release,
+        "pr": 101,
+        "ref": request.branch,
+        "head": git(route.remote, "rev-parse", request.branch),
+    }
+    correction = RepairPublication(REPO, 101, request.branch, "d" * 64, job.execution_incarnation, publication.head, "e" * 40)
+    assert RepairPublication.parse(asdict(correction)) == correction
+
+    (header,) = headers
+    for bad in (request.branch[:-1], "issue-1-attempt-" + "A" * 32, "issue-1-attempt-01"):
+        with pytest.raises(BrokerError, match="Invalid fixture work branch"):
+            FixtureRequest.parse({**header, "work_branch": bad}, settings)
+        with pytest.raises(ValueError, match="Invalid OpenSandbox publication work branch"):
+            SessionPublication.parse({**asdict(publication), "ref": bad})
+        with pytest.raises(ValueError, match="Invalid repair publication target"):
+            RepairPublication.parse({**asdict(correction), "ref": bad})
+    with pytest.raises(ValueError, match="Invalid OpenSandbox publication work branch"):
+        SessionPublication.parse({**asdict(publication), "ref": request.branch.replace("issue-1-", "issue-2-")})
+
+
+def test_difficult_retry_rechecks_cloud_provider_after_alias_reload(tmp_path, monkeypatch):
+    from auto_coder import issue_processor
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.opensandbox_issue import _Broker
+    from tests.test_ordinary_cloud_read_deferral import PRODUCT, _operator_scenario
+
+    scenario, *_ = _operator_scenario(tmp_path, monkeypatch, True)
+    config = Path.home() / ".auto-coder" / PRODUCT / "llm_config.toml"
+    policy = '[backend]\norder = ["hosted"]\n[backend_with_high_score_cloud]\norder = ["hosted"]\n[backends.hosted]\n'
+    config.write_text(policy + 'backend_type = "codex-exec-cloud"\nenvironment_id = "fixture-env"\n')
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(tmp_path / "synthetic.sock"))
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_BROKER_UID", str(os.getuid()))
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_IMAGE", IMAGE)
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True))
+    select = issue_processor.operator_issue_candidates
+
+    def reassign_after_selection(*args, **kwargs):
+        selected = select(*args, **kwargs)
+        assert selected == ["hosted"]
+        config.write_text(policy + 'backend_type = "codex-opensandbox"\n')
+        return selected
+
+    monkeypatch.setattr(issue_processor, "operator_issue_candidates", reassign_after_selection)
+    result = scenario.engine_dispatch(explicit_only=True, force=True, retry=True, retry_request_id="implementation-retry-alias")
+    assert result.dispatch_result and result.dispatch_result.outcome is DispatchOutcome.DEFERRED, result
+    assert scenario.jobs.issue_job_evidence(PRODUCT, 17) == ()
+
+
+@pytest.mark.parametrize("change", ["local", "local-at-factory", "removed", "isolated-chain"])
+def test_queued_difficult_retry_defers_after_alias_reload(tmp_path, monkeypatch, change):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from auto_coder import llm_backend_config
+    from auto_coder.backend_manager import BackendManager
+    from auto_coder.cli_helpers import _ClientFactories
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.local_job_handoff import LocalJobState
+    from tests.test_ordinary_cloud_read_deferral import PRODUCT, _operator_scenario, _poll_issue
+
+    scenario, *_ = _operator_scenario(tmp_path, monkeypatch, True)
+    config = Path.home() / ".auto-coder" / PRODUCT / "llm_config.toml"
+    policy = '[backend]\norder = ["hosted"]\n[backend_with_high_score_cloud]\norder = ["hosted"]\n[backends.hosted]\n'
+    hosted = policy + 'backend_type = "codex-exec-cloud"\nenvironment_id = "fixture-env"\n'
+    config.write_text(hosted)
+    cloud = Mock(return_value=SimpleNamespace())
+    local = Mock(return_value=SimpleNamespace())
+    invoke = Mock(return_value="CANNOT_FIX")
+    monkeypatch.setattr(_ClientFactories, "codex_exec_cloud", cloud)
+    monkeypatch.setattr(_ClientFactories, "codex", local)
+    monkeypatch.setattr(BackendManager, "_run_llm_cli", invoke)
+    result = scenario.engine_dispatch(explicit_only=True, force=True, retry=True, retry_request_id="implementation-retry-queued-alias")
+    dispatch = result.dispatch_result
+    assert dispatch and (dispatch.outcome, dispatch.provider) == (DispatchOutcome.LOCAL_ACCEPTED, "codex-exec-cloud"), result
+    queued = scenario.jobs.get(dispatch.provider_reference)
+    replacement = {
+        "local": policy + 'backend_type = "codex"\n',
+        "local-at-factory": policy + 'backend_type = "codex"\n',
+        "removed": '[backend]\norder = ["codex"]\n',
+        "isolated-chain": policy + 'backend_type = "isolated"\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n',
+    }[change]
+    read_factory_config = llm_backend_config.get_llm_config
+
+    def reassign_on_factory_read(*, repo_name):
+        config.write_text(replacement)
+        return read_factory_config(repo_name=repo_name)
+
+    with monkeypatch.context() as factory_patch:
+        if change == "local-at-factory":
+            factory_read = Mock(side_effect=reassign_on_factory_read)
+            factory_patch.setattr(llm_backend_config, "get_llm_config", factory_read)
+        else:
+            config.write_text(replacement)
+        _poll_issue(scenario)
+        if change == "local-at-factory":
+            factory_read.assert_called_once_with(repo_name=PRODUCT)
+            assert config.read_text() == replacement
+
+    local.assert_not_called()
+    invoke.assert_not_called()
+    pending = scenario.jobs.get(queued.job_id)
+    assert pending.state is LocalJobState.PENDING and not pending.provider_entered
+    assert (pending.backend_name, pending.upstream_incarnation, pending.implementation_execution_id) == (queued.backend_name, queued.upstream_incarnation, queued.implementation_execution_id)
+
+    assert not pending.workspace_path
+    config.write_text(hosted)
+    _poll_issue(scenario)
+    local.assert_not_called()
+    finished = scenario.jobs.get(queued.job_id)
+    assert finished.provider_entered and finished.invocation_outcome is InvocationOutcome.CANNOT_FIX, finished
+    invoke.assert_called_once()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_ineligible_worker_releases_opensandbox_claim_before_transfer(configured_route, monkeypatch, fallback):
+    from auto_coder.automation_engine import Candidate
+    from auto_coder.issue_dispatch import DispatchOutcome
+
+    route, _ = configured_route
+    if fallback:
+        route.backend_file.write_text('[backend]\norder = ["isolated", "codex-exec-cloud"]\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n')
+    worker = route.source.parent
+    assignments = worker / "fixture-assignments.json"
+    assignments.write_text(json.dumps({REPO: "release"}))
+    monkeypatch.setenv("AUTO_CODER_CHANNEL", "release")
+    monkeypatch.setenv("AUTO_CODER_ARTIFACT_DIGEST", "fixture-artifact")
+    monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(Path.home() / ".auto-coder" / "runtime"))
+    monkeypatch.setenv("AUTO_CODER_OWNERSHIP_FILE", str(assignments))
+    with patch.object(_Broker, "issue_eligible") as probe:
+        result = route.engine._process_single_candidate_unified(REPO, Candidate("issue", dict(route.snapshots[1]), 0), route.engine.config, origin="worker")
+    probe.assert_not_called()
+    dispatch = result.dispatch_result
+    assert dispatch
+    evidence = route.jobs.issue_job_evidence(REPO, 1)
+    if fallback:
+        assert (dispatch.outcome, dispatch.provider) == (DispatchOutcome.LOCAL_ACCEPTED, "codex-exec-cloud")
+        (accepted,) = evidence
+        assert accepted.job.backend_name == "codex-exec-cloud" and not accepted.job.provider_entered
+    else:
+        assert dispatch.outcome is DispatchOutcome.DEFERRED and evidence == ()
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=1)
+    (refusal,) = [event for event in trace.events if event.stage_id == "issue.dispatch.opensandbox-scope"]
+    assert refusal.outcome == "skipped"
+    assert refusal.facts["provider_started"] is False
+    assert refusal.facts["reason"] == "OpenSandbox requires a development worker"
+
+
+@pytest.mark.parametrize(
+    "setting,value,reason",
+    [
+        ("AUTO_CODER_OPENSANDBOX_SOCKET", None, "OpenSandbox requires an absolute broker socket and an explicit broker UID"),
+        ("AUTO_CODER_OPENSANDBOX_BROKER_UID", "invalid", "OpenSandbox requires an absolute broker socket and an explicit broker UID"),
+        ("AUTO_CODER_OPENSANDBOX_IMAGE", "untagged", "OpenSandbox requires a digest-pinned job image"),
+        ("AUTO_CODER_OPENSANDBOX_JOB_SECONDS", "7201", "Custom OpenSandbox lease requires bounded job seconds"),
+    ],
+)
+def test_invalid_broker_settings_allow_ordinary_fallback(configured_route, monkeypatch, setting, value, reason):
+    from auto_coder.automation_engine import Candidate
+    from auto_coder.issue_dispatch import DispatchOutcome
+
+    route, _ = configured_route
+    route.backend_file.write_text('[backend]\norder = ["codex-opensandbox", "codex"]\n')
+    if value is None:
+        monkeypatch.delenv(setting)
+    else:
+        monkeypatch.setenv(setting, value)
+
+    with patch.object(_Broker, "issue_eligible", return_value=BrokerIssueScope(True)) as probe:
+        result = route.engine._process_single_candidate_unified(REPO, Candidate("issue", dict(route.snapshots[1]), 0), route.engine.config, origin="worker")
+    probe.assert_not_called()
+    dispatch = result.dispatch_result
+    assert dispatch and (dispatch.outcome, dispatch.provider, dispatch.backend_name) == (DispatchOutcome.LOCAL_ACCEPTED, "codex", "codex"), result
+    (offered,) = route.jobs.issue_job_evidence(REPO, 1)
+    assert offered.job.job_id == dispatch.provider_reference and offered.job.backend_name == "codex" and not offered.job.provider_entered
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=1)
+    (refusal,) = [event for event in trace.events if event.stage_id == "issue.dispatch.opensandbox-scope"]
+    assert refusal.outcome == "skipped" and refusal.facts["provider_started"] is False and refusal.facts["reason"] == reason
+
+
+@pytest.mark.parametrize("change", ["disabled", "removed-from-order"])
+def test_ranked_opensandbox_alias_rechecks_ordinary_eligibility_before_transfer(configured_route, monkeypatch, change):
+    from auto_coder import issue_processor
+    from auto_coder.automation_engine import Candidate
+    from auto_coder.issue_dispatch import DispatchOutcome
+
+    route, _ = configured_route
+    declaration = '[backends.isolated]\nbackend_type = "codex-opensandbox"\n'
+    order = '[backend]\norder = ["isolated", "codex"]\n'
+    route.backend_file.write_text(order + declaration)
+    rank = issue_processor._ordinary_issue_candidates
+
+    def change_after_ranking(*args, **kwargs):
+        ranked = rank(*args, **kwargs)
+        assert ranked == ["isolated", "codex"]
+        replacement = order + declaration + "enabled = false\n" if change == "disabled" else '[backend]\norder = ["codex"]\n' + declaration
+        route.backend_file.write_text(replacement)
+        return ranked
+
+    monkeypatch.setattr(issue_processor, "_ordinary_issue_candidates", change_after_ranking)
+    with patch.object(_Broker, "issue_eligible", return_value=BrokerIssueScope(True)) as probe:
+        result = route.engine._process_single_candidate_unified(REPO, Candidate("issue", dict(route.snapshots[1]), 0), route.engine.config, origin="worker")
+
+    dispatch = result.dispatch_result
+    assert dispatch and (dispatch.outcome, dispatch.provider, dispatch.backend_name) == (DispatchOutcome.LOCAL_ACCEPTED, "codex", "codex"), result
+    probe.assert_not_called()
+    (offered,) = route.jobs.issue_job_evidence(REPO, 1)
+    assert offered.job.job_id == dispatch.provider_reference and not offered.job.provider_entered
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=1)
+    (refusal,) = [event for event in trace.events if event.stage_id == "issue.dispatch.opensandbox-scope"]
+    assert refusal.outcome == "skipped" and refusal.facts["provider_started"] is False
+    assert refusal.facts["reason"] == "OpenSandbox alias is no longer selected by the ordinary backend pool"

@@ -39,17 +39,18 @@ def _number(value: object) -> int | None:
     return int(value) if isinstance(value, str) and re.fullmatch(_ISSUE, value) else None
 
 
-def _read(path: Path, query: str, repo: str, issue: int) -> list[sqlite3.Row]:
+def _read(path: Path, query: str, *parameters: str | int) -> list[sqlite3.Row]:
     # Store constructors can migrate schema. Keep WAL visibility without creating
     # a missing database or treating a live controller store as immutable.
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
-        return db.execute(query, (repo, issue)).fetchall()
+        return db.execute(query, parameters).fetchall()
 
 
 def _inspect(repo: str, issue: int) -> dict[str, object]:
+    from .issue_dispatch import default_issue_dispatch_db_path
     from .local_job_handoff import InvocationOutcome, LocalJobState, default_local_job_db_path
     from .opensandbox_issue import OPENSANDBOX_PROVIDER
 
@@ -74,7 +75,7 @@ def _inspect(repo: str, issue: int) -> dict[str, object]:
     try:
         rows = _read(
             default_local_job_db_path(),
-            """SELECT j.job_id, j.execution_incarnation, j.upstream_attempt AS attempt, j.backend_name AS backend,
+            """SELECT j.job_id, j.execution_incarnation, j.upstream_attempt AS attempt, j.upstream_incarnation, j.backend_name AS backend,
                       j.state, j.invocation_outcome, p.evidence AS pushed_head,
                       a.evidence AS pr, d.state AS pr_dispatch
                FROM local_jobs j
@@ -89,14 +90,33 @@ def _inspect(repo: str, issue: int) -> dict[str, object]:
             repo,
             issue,
         )
+        dispatch_db = default_issue_dispatch_db_path()
+        sandbox_handoffs = {}
+        if rows and dispatch_db.is_file():
+            owner, name = repo.split("/", 1)
+            sandbox_handoffs = {
+                (row["attempt_id"], row["incarnation"], row["backend_name"]): row["provider_reference"]
+                for row in _read(
+                    dispatch_db,
+                    """SELECT attempt_id, incarnation, backend_name, provider_reference
+                       FROM issue_dispatch_handoffs
+                       WHERE repository_owner=? AND repository_name=? AND issue_number=?
+                         AND state='local_job_handoff' AND provider=?""",
+                    owner,
+                    name,
+                    issue,
+                    OPENSANDBOX_PROVIDER,
+                )
+            }
         jobs = []
         for row in rows:
+            sandbox = row["backend"] == OPENSANDBOX_PROVIDER or sandbox_handoffs.get((row["attempt"], row["upstream_incarnation"], row["backend"])) in {"", row["job_id"]}
             jobs.append(
                 dict(
                     job_id=_identifier(row["job_id"], r"[0-9a-f]{64}"),
                     execution_incarnation=_identifier(row["execution_incarnation"], r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
-                    attempt=_identifier(row["attempt"], r"[0-9]{1,19}|opensandbox-[0-9a-f]{64}"),
-                    backend=OPENSANDBOX_PROVIDER if row["backend"] == OPENSANDBOX_PROVIDER else "other",
+                    attempt=_identifier(row["attempt"], r"[0-9]{1,19}|[0-9a-f]{32}|opensandbox-[0-9a-f]{64}"),
+                    backend=OPENSANDBOX_PROVIDER if sandbox else "other",
                     state=row["state"] if row["state"] in LocalJobState else None,
                     invocation_outcome=row["invocation_outcome"] if row["invocation_outcome"] in InvocationOutcome else None,
                     pushed_head=_identifier(row["pushed_head"], _HEAD),
@@ -126,12 +146,12 @@ def _invoke(args: list[str], token: str) -> None:
 
 def _submit(repo: str, issue: int) -> str:
     from .github_controller_auth import select_controller_auth
-    from .opensandbox_issue import _Broker, _worker_handoff_seconds, opensandbox_development_worker, opensandbox_issue_selected
+    from .opensandbox_issue import _Broker, _worker_handoff_seconds, opensandbox_development_worker
 
-    if not opensandbox_development_worker() or not opensandbox_issue_selected(repo, issue):
+    if not opensandbox_development_worker():
         return "route_unavailable"
     _Broker.configured()
-    _worker_handoff_seconds(repo, issue)
+    _worker_handoff_seconds()
     provider = select_controller_auth(repo, require_app=True)
     credential = provider.credential_for(repo, {"contents": "read", "issues": "read", "pull_requests": "read"})
     if credential.mode != "app" or not credential.token:

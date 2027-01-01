@@ -304,7 +304,7 @@ def _run_ci_adapter(job, prepared, scenario, github, config, fault):
 
     from auto_coder.local_ci_repair_execution import LocalCIRepairResult
     from auto_coder.local_ci_repair_job import LocalCIRepairJobAdapter, LocalCIRepairJobPorts
-    from auto_coder.local_job_handoff import InvocationOutcome
+    from auto_coder.local_job_handoff import InvocationOutcome, default_local_job_db_path
     from auto_coder.pr_processor import build_durable_ci_correction
 
     job.job_id, job.execution_incarnation, job.runner_owner = "ci-31", "attempt-1", "runner"
@@ -312,6 +312,7 @@ def _run_ci_adapter(job, prepared, scenario, github, config, fault):
     pr["state"] = "open"
     pr["base"]["sha"] = "b" * 40
     store = MagicMock()
+    store.path = default_local_job_db_path()
     store.get.return_value = job
     store.get_pr_repair_claim.return_value = SimpleNamespace(head_repository=PRODUCT, head_ref="product-17", head_sha=scenario.product_sha, base_repository=PRODUCT, base_ref="main", base_identity=pr["base"]["sha"], failed_check_identities=("unit",))
     workspace = MagicMock()

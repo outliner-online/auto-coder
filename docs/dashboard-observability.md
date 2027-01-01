@@ -6615,41 +6615,66 @@ merge diagnostic available to operators.
 ## Development OpenSandbox Issue execution (#3499)
 
 The Issue detail shows `issue.dispatch-route` with
-`route=codex-opensandbox` and `issue.dispatch.local-job` with the durable job
-ID after acceptance. The independent runner emits a scoped
-`issue.opensandbox` execution keyed by job ID and verified source commit.
-An authenticated native turn start opens the shared `llm.local-execution`
-stage with the Codex-reported model. Its result shows completion of the broker
-call and validated import, or failure after the turn started. A broker refusal
-before the native start appears as a failed `issue.opensandbox` execution.
-An ID-only start reply leaves the shared stage absent. The
-`issue.opensandbox` stage still records the verified handoff outcome.
-A verified handoff can carry a completed `CANNOT_FIX` turn with or without
-verified tentative edits. The
-ordinary Issue parser records `cannot_fix` or rejects an invalid final response
-after the handoff. A verified summary with an empty delta records a completed
-execution handoff after acceptance. The ordinary Issue finalizer records
-`no_change` after independent product verification without publishing a PR.
-The trace carries no broker socket, raw job response, or credential.
+the common dispatch route (`ordinary`, `operator` or `high-score-cloud`) and
+`issue.dispatch.local-job` with the selected backend alias, backend type and
+durable job ID. Its runner emits `issue.opensandbox` execution keyed by job ID and verified source commit.
+An authenticated in-progress native start opens the shared
+`llm.local-execution` stage with the verified model and drives the Issue
+start notification. An ID-only response leaves the shared stage absent.
+The `issue.opensandbox` result records validated import or failure.
+The ordinary Issue parser records `cannot_fix` for a verified `CANNOT_FIX`
+turn. A verified summary without changes reaches the existing independent
+no-change finalization. A completion here records the execution
+handoff. Publication still belongs to the existing completion stages. The
+trace carries no broker socket, raw job response, or credential.
 
-A fresh difficult Issue explicitly targeted by a development worker with
-both matching selectors emits the same OpenSandbox route and handoff events.
+The notification uses the configured backend alias. The invocation stage
+records that alias alongside its backend type and provider. A queued local
+Issue whose alias now resolves to OpenSandbox remains pending before provider
+entry and emits no OpenSandbox invocation. The original handoff can run when
+the alias is restored. If the local client factory fails after the entry
+checkpoint, the failed invocation result is retained and no Issue start
+notification is generated.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_issue.py::test_verified_codex_start_reaches_the_issue_runner_and_github tests/test_local_issue_destination.py::test_queued_local_issue_defers_until_its_alias_returns_from_opensandbox tests/test_local_issue_start_notification.py::test_production_runner_posts_at_real_adapter_manager_boundary_after_false_start`.
+
+The existing high-score Cloud pool selects the backend for a fresh difficult
+Issue. `test_admitted_opensandbox_job_executes_after_default_changes` exercises
+a high-score-only OpenSandbox alias and verifies its retained handoff and
+publication after the settings change.
+`tests/test_opensandbox_issue.py` changes the effective configuration in
+both directions and observes the common job handoff and the retained
+provider after restart. Obsolete trial variables have no effect on routing.
+An authenticated fixture scope exclusion emits
+`issue.dispatch.opensandbox-scope` with outcome `skipped` and
+`provider_started=false` before any job transfer. The same test module
+checks the subsequent handoff to a configured alternate and deferral when
+the pool offers no alternate.
+A worker with `AUTO_CODER_CHANNEL` set emits the same event with the local
+development-worker refusal reason before any job transfer.
+`test_ineligible_worker_releases_opensandbox_claim_before_transfer` covers
+that refusal with and without a configured fallback.
+`test_invalid_broker_settings_allow_ordinary_fallback` verifies the same
+pre-handoff event and the resulting Codex handoff for invalid local socket,
+UID, image and lease settings.
+`test_ranked_opensandbox_alias_rechecks_ordinary_eligibility_before_transfer`
+verifies the same skip before broker contact when the alias was disabled or
+removed from the effective ordinary pool after ranking.
+`tests/test_unified_ordinary_backend_selector.py::test_ranked_opensandbox_alias_rechecks_high_score_eligibility_before_transfer`
+verifies the same skip and Codex handoff when a difficult Issue's alias is
+disabled or removed after ranking in the independent high-score pool.
+The same scope event precedes the alternate handoff for an ordinary
+operator retry. `test_ordinary_operator_retry_uses_hosted_after_confirmed_fixture_exclusion`
+exercises the effective pool and verifies that an unavailable scope read
+defers the same attempt without transferring work or emitting a skip.
+
 The [development controller](client-features/development-controller.md)
-requires the assigned OpenSandbox route. If dispatch would select another
-provider, Issue detail shows a deferred dispatch route labeled
-`OpenSandbox assignment unavailable` with `reason=provider_unavailable`
-in the trace. The corresponding `issue.implementation-not-started` event
-records the generation and `provider_started=false`. A later ordinary
-submission can use that generation once the assignment matches.
-An absent host selector stops submit before processing starts.
-The paired PR retry reports `issue.local-publication-finalization` under
-`explicit-single-target`, completed only for confirmed publication and
-otherwise deferred after finalizer entry. Inspection emits no execution.
-Run `bash scripts/test.sh --ci-tests-only tests/test_development_controller.py::test_native_product_entry -q`
-for native processing, the route event and mounted detail.
-
-Outside this controller other difficult targets retain the high-score Cloud route. The
-routing cases are exercised in `tests/test_high_score_cloud_backend.py`.
+uses the common explicit dispatch route with its OpenSandbox-only admission
+boundary. If no provider can enter, the existing
+`issue.implementation-not-started` stage supports resubmission on the same
+generation. Its PR retry continues to report
+`issue.local-publication-finalization` under `explicit-single-target`.
+Inspection emits no execution.
 
 The broker's host budget and cgroup checks run inside the same authenticated
 execution for initial work and retained repair. Resource refusal produces
@@ -6709,7 +6734,7 @@ for the admission and failure boundaries.
 
 ### Continuous development assignments (#3514)
 
-The repository opt-in reuses the Issue dispatch, handoff and isolated
+The configured OpenSandbox backend reuses the Issue dispatch, handoff and isolated
 execution stages above. Inspect each Issue detail separately. Match the
 durable job and pinned source in `issue.opensandbox` to the corresponding
 `issue.dispatch.local-job`. A failed final source or adoption check cannot
@@ -6761,6 +6786,11 @@ A refused source cannot report successful publication. The original head,
 native comparison and private lease association require no new dashboard fields. See the
 [operator trial](client-features/opensandbox-issue-implementation.md#integrated-development-ci-continuation)
 for independent live verification.
+
+The queued CI runner uses its existing provider-entry refusal and leaves the
+job pending when a confirmed product role has missing or mismatched provider
+evidence. This refusal happens before workspace preparation and produces no
+provider invocation event. Run `bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py::test_controller_ci_route_checks_exact_product_role_before_preparation`.
 
 The Cloud and OpenSandbox #6338 replays assert the shared diagnostic packet
 at the simulated provider command and broker request. The runner assembles the
@@ -6815,6 +6845,23 @@ The continuous replay in tests/test_opensandbox_continuous.py exercises
 the same stages with two persisted assignments, the broker socket and
 cleanup after restart. The event schema and dashboard projection are shared.
 Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_conflict_repair.py tests/test_opensandbox_continuous.py::test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up`.
+
+A queued local merge-conflict repair whose alias is reassigned to OpenSandbox
+uses the existing runner authorization deferral. The job remains pending
+without an LLM execution stage. Restoring the alias lets the original job
+reach its local editor.
+Run `bash scripts/test.sh --ci-tests-only tests/test_local_conflict_repair_job.py::test_queued_conflict_repair_waits_for_alias_to_return_from_opensandbox`.
+
+With an empty ordinary pool, `serve` starts the same retained job runner.
+Recovered work uses its existing execution identity and provider events.
+The socket-free `tests/test_opensandbox_issue.py::test_empty_ordinary_pool_recovers_retained_opensandbox_job`
+checks the original broker route, admission incarnation and `issue.opensandbox`
+completion after reopening the stores.
+For difficult Issues, the existing `issue.dispatch-route` stage selects the
+high-score route. When that route needs the general prompt manager, a mixed
+pool supplies only its synchronous aliases. If there is no synchronous
+fallback, the worker records `issue.implementation-not-started` with
+`provider_started=false`. Run `bash scripts/test.sh --ci-tests-only tests/test_unified_ordinary_backend_selector.py::test_serve_separates_the_ordinary_pool_from_synchronous_managers tests/test_ordinary_cloud_read_deferral.py::test_unavailable_ordinary_pool_does_not_start_fresh_implementation`.
 
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py tests/test_opensandbox_session_publication.py tests/test_opensandbox_broker.py tests/test_specification_product_merge.py::test_retained_delivery_requires_exact_current_native_merge_after_restart

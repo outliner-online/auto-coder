@@ -659,6 +659,33 @@ def test_difficult_configured_pool(tmp_path, monkeypatch, case):
         build.assert_not_called()
 
 
+@pytest.mark.parametrize("order, difficult", [([], False), ([], True), (["codex-cloud"], True)])
+def test_unavailable_ordinary_pool_does_not_start_fresh_implementation(tmp_path, monkeypatch, order, difficult):
+    from unittest.mock import patch
+
+    from auto_coder.local_job_handoff import LocalJobStore
+
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.jobs = LocalJobStore()
+    if difficult:
+        s.env.github.family.issues[17]["labels"] = ["difficult"]
+    configuration = LLMBackendConfiguration.load_from_dict({"backend": {"default": "codex", "order": order}, "backends": {"codex-cloud": {"backend_type": "codex-cloud"}}})
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_: configuration)
+    with (
+        patch("auto_coder.cli_helpers.create_high_score_cloud_backend_manager", return_value=None),
+        patch("auto_coder.cli_helpers.create_high_score_backend_manager", return_value=None),
+        patch.object(issue_processor, "_take_issue_actions") as inline,
+    ):
+        result = s.engine_dispatch()
+
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+    if difficult:
+        assert result.error == "No synchronous ordinary backend is configured for difficult Issue fallback"
+    inline.assert_not_called()
+    assert s.provider.calls == [] and s.retained() is None
+    assert s.jobs.issue_job_evidence(PRODUCT, 17) == ()
+
+
 @pytest.mark.parametrize("scoped", [False, True])
 def test_registered_hosted_adapter(tmp_path, monkeypatch, scoped):
     from pathlib import Path
@@ -948,7 +975,8 @@ environment_id = "new"
     base.write_text('[backend]\norder = ["codex"]\n')
     monkeypatch.setenv("AUTO_CODER_CONFIG_PATH", str(base))
     monkeypatch.setattr(llm_backend_config, "_llm_config", None)
-    cached = get_config()
+    with active_repo_context(None):
+        cached = get_config()
     assert cached.get_backend_config("hosted") is None
     monkeypatch.delenv("AUTOCODER_CODEX_CLI", raising=False)
 
@@ -978,7 +1006,8 @@ environment_id = "new"
     monkeypatch.setattr(CommandExecutor, "run_command", staticmethod(intercept))
     result = s.engine_dispatch()
     receipt = result.dispatch_result
-    assert get_config() is cached and cached.get_backend_config("hosted") is None
+    with active_repo_context(None):
+        assert get_config() is cached and cached.get_backend_config("hosted") is None
     assert calls[0] == ["codex", "cloud", "exec", "--help"]
     assert receipt, result
     (retry,) = s.routing.retry_requests(PRODUCT, 17)

@@ -661,12 +661,20 @@ def test_original_thread(published, monkeypatch, kind):
 
 @pytest.mark.parametrize("fault", ["foreign", "missing", "conflict", "stale", "orphan", "unowned", "dispatch", "executor"])
 def test_no_marker_fallback(published, monkeypatch, fault):
+    from auto_coder.cloud_pr_followup import has_unbound_publication
+    from auto_coder.workflow_pr_binding import WorkflowBindingDisposition
+
     fixture = published
     pr = fixture.native.pr
     pr["body"] += f" https://chatgpt.com/codex/tasks/{THREAD_ID}"
     with fixture.store._connect() as db:
         if fault == "orphan":
-            pr_processor.WorkflowPrBindingRepository("owner/repo").path.unlink()
+            ledger = pr_processor.WorkflowPrBindingRepository("owner/repo")
+            role = ledger.get_by_pr(pr["number"])
+            assert role.disposition is WorkflowBindingDisposition.CONFIRMED
+            assert role.binding is not None and role.binding.publication_attempt == fixture.case.record.job_id
+            ledger.path.unlink()
+            assert ledger.get_by_pr(pr["number"]).disposition is WorkflowBindingDisposition.NOT_FOUND
         elif fault == "unowned":
             old = pr["head"]["sha"]
             pr["head"]["sha"] = git(fixture.case.remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit-tree", git(fixture.case.remote, "rev-parse", old + "^{tree}"), "-p", old, "-m", "unowned advance")
@@ -682,6 +690,8 @@ def test_no_marker_fallback(published, monkeypatch, fault):
             db.execute("UPDATE codex_cloud_starts SET requested_thread=thread_id")
         else:
             pr["head"]["sha"] = "a" * 40
+    if fault == "orphan":
+        assert has_unbound_publication("owner/repo", pr["number"])
     decision = pr_processor._select_review_repair_route("owner/repo", pr, fixture.native)
     assert decision.disposition == pr_processor.ReviewRepairRouteDisposition.UNAVAILABLE
     if fault == "unowned":

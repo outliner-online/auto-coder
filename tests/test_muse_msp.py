@@ -733,15 +733,17 @@ def test_issue_adapter_runner_delivers_gate_controlled_muse_background_result(tm
     if late_activity:
         monkeypatch.setenv("MSP_LATE_BACKGROUND_ACTIVITY", "1")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    guard = IssueDispatchGuard()
     identity = IssueAttemptIdentity("owner", "repo", 73, "attempt-production")
-    reserved = guard.reserve(identity, CandidateHandoff("muse", "local"))
+    reserved = guard.reserve(identity, CandidateHandoff("muse", "muse"))
     assert reserved.admitted
     offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 73, "attempt-production", "muse", "implement")
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted is not None
     config = LLMBackendConfiguration(backends={"muse": BackendConfig(name="muse", backend_type="muse", model="muse-spark-1.3", timeout=10)})
     manager = _manager(config)
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_kwargs: config)
     monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_kwargs: manager)
     ports = IssueJobAuthorizationPorts(
         github=SimpleNamespace(),

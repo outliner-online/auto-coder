@@ -8,8 +8,18 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .llm_backend_config import OPENSANDBOX_PROVIDER
+
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord
+
+from typing import TypeGuard
+
+
+def valid_issue_work_branch(branch: object, issue: int | None = None) -> TypeGuard[str]:
+    """Accept existing numbered attempts and generated ordinary retry IDs."""
+    number = r"[1-9][0-9]*" if issue is None else str(issue)
+    return isinstance(branch, str) and re.fullmatch(rf"issue-{number}-attempt-(?:0|[1-9][0-9]{{0,8}}|[0-9a-f]{{32}})", branch) is not None
 
 
 @dataclass(frozen=True)
@@ -36,10 +46,11 @@ class SessionPublication:
             (result.incarnation, r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
             (result.source, r"[0-9a-f]{40}"),
             (result.head, r"[0-9a-f]{40}"),
-            (result.ref, rf"issue-{result.issue}-attempt-(?:0|[1-9][0-9]{{0,8}})"),
         ):
             if not isinstance(field, str) or not re.fullmatch(pattern, field):
                 raise ValueError("Invalid OpenSandbox publication identity field")
+        if not valid_issue_work_branch(result.ref, result.issue):
+            raise ValueError("Invalid OpenSandbox publication work branch")
         if result.head == result.source:
             raise ValueError("OpenSandbox publication must change the source head")
         return result
@@ -92,11 +103,10 @@ class RepairPublication:
         if not isinstance(value, dict) or set(value) != set(cls.__dataclass_fields__):
             raise ValueError("Invalid repair publication identity")
         result = cls(**value)
-        if type(result.pr) is not int or result.pr < 1 or (result.no_change and not allow_no_change):
+        if not valid_issue_work_branch(result.ref) or type(result.pr) is not int or result.pr < 1 or (result.no_change and not allow_no_change):
             raise ValueError("Invalid repair publication target")
         for field, pattern in (
             (result.repository, r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+"),
-            (result.ref, r"issue-[1-9][0-9]*-attempt-(?:0|[1-9][0-9]{0,8})"),
             (result.job, r"[0-9a-f]{64}"),
             (result.incarnation, r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
             (result.admitted_head, r"[0-9a-f]{40}"),
@@ -125,12 +135,13 @@ class Admission:
     pair: str
     destination: str
     explicit: bool
+    backend: str = OPENSANDBOX_PROVIDER
 
     @classmethod
     def from_job(cls, job: LocalJobRecord, repair: RepairSource | None) -> Admission:
         from .local_job_handoff import LocalJobState
 
-        result = cls(job.kind.value, job.backend_name, job.adopted_specification_id, job.upstream_attempt, job.upstream_incarnation, job.implementation_execution_id, job.input_identity, job.specification_pair_identity, job.implementation_target_branch, job.explicit_destination)
+        result = cls(job.kind.value, OPENSANDBOX_PROVIDER, job.adopted_specification_id, job.upstream_attempt, job.upstream_incarnation, job.implementation_execution_id, job.input_identity, job.specification_pair_identity, job.implementation_target_branch, job.explicit_destination, job.backend_name)
         if not job.provider_entered or job.state != LocalJobState.RUNNING or not job.runner_owner or job.cloud_predecessor or job.input_identity != hashlib.sha256(job.invocation_input.encode()).hexdigest() or (not repair and job.source_ref != f"refs/remotes/origin/{result.destination}"):
             raise ValueError("Missing exact running OpenSandbox assignment")
         result.validate(job.repository, job.target_number, job.job_id, repair, repair.publication.ref if repair else job.work_branch, staged_conflict=job.kind.value == "pr_merge_conflict")
@@ -138,13 +149,12 @@ class Admission:
 
     def validate(self, repository: str, number: int, job_id: str, repair: RepairSource | None, branch: str, *, staged_conflict: bool = False) -> None:
         from .local_job_handoff import LocalJobKind, LocalJobOffer
-        from .opensandbox_issue import OPENSANDBOX_PROVIDER
 
         kind = LocalJobKind(self.kind)
         if (
             self.provider != OPENSANDBOX_PROVIDER
             or type(self.explicit) is not bool
-            or any(not isinstance(field, str) or not field.strip() for field in (self.adoption, self.attempt, self.upstream_incarnation, self.input_identity))
+            or any(not isinstance(field, str) or not field.strip() for field in (self.adoption, self.attempt, self.upstream_incarnation, self.input_identity, self.backend))
             or not re.fullmatch("[0-9a-f]{64}", self.input_identity)
             or not all(isinstance(field, str) for field in (self.execution, self.pair, self.destination))
             or (kind != LocalJobKind.PR_REVIEW_CORRECTION and not self.execution)
@@ -177,7 +187,7 @@ class Admission:
                 or (not self.explicit and target != self.destination)
             ):
                 raise ValueError("Contradictory repository pair")
-        offer = LocalJobOffer(kind, repository, number, self.attempt, self.provider, "", self.execution, spec_repo, spec_branch, self.destination, self.pair, self.adoption, explicit_destination=self.explicit)
+        offer = LocalJobOffer(kind, repository, number, self.attempt, self.backend, "", self.execution, spec_repo, spec_branch, self.destination, self.pair, self.adoption, explicit_destination=self.explicit)
         if offer.job_id_for_input(self.input_identity) != job_id:
             raise ValueError("OpenSandbox assignment does not match the admitted job")
 

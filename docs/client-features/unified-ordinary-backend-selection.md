@@ -39,43 +39,39 @@ adding `backend.priority_groups` is invalid; the base policy must remove the
 conflicting selector. Dedicated high-score, no-edit, and adversarial-validation
 policies remain independent of this ordinary pool.
 
+The `create-feature-issues` and `fix-to-pass-tests` commands consider the
+ordinary priority groups in configured order when building their synchronous
+backend lists. These lists omit OpenSandbox and task-only providers such as
+Codex Cloud and Claude Routine, including aliases that resolve to those providers.
+
 When no dedicated no-edit policy is present, synchronous message generation
-inherits only synchronous-capable aliases from the ordinary pool; task-only
-cloud aliases are filtered without changing the remaining order. An all-cloud
-inherited pool reports that no synchronous backend is available and does not
-launch a task. Startup likewise checks only the first candidate's required
-capabilities, so an earlier remote handoff is not blocked by an unused local
-fallback executable or test script.
+inherits only synchronous-capable aliases from the ordinary pool. Filtering
+task-only cloud aliases preserves the order of the remaining candidates.
+An all-cloud inherited pool reports that no synchronous backend is available.
 
-`process-issues` startup applies the same synchronous-only projection to the
-general LLM manager it bootstraps for ad hoc synchronous prompts (conflict
-resolution, generic fallback prompts, and similar call sites reached through
-`get_llm_backend_manager()`), independently of the message/no-edit manager
-above. This manager, like the message manager, is never the ordinary
-per-Issue dispatcher: that dispatcher re-reads the full ordinary pool from
-configuration on every Issue and routes a task-only remote candidate (Codex
-Cloud or Claude Routine) straight to its own asynchronous provider
-adapter, never through a synchronous client. Building the general manager
-from the *full* ordinary pool would therefore both be unnecessary and, for a
-task-only remote type, fail outright at startup. When the
-ordinary pool has no synchronous candidate at all (for example, an
-all-cloud policy), both the general and message/no-edit manager singletons
-are simply left uninitialized rather than resurrecting an unlisted default
-backend; ordinary Issue dispatch is unaffected and proceeds normally to the
-selected remote candidate's provider adapter.
+At startup, `process-issues` and `serve` with an OpenSandbox or task-only
+candidate check the first candidate's required capabilities. The general LLM
+manager uses the synchronous candidates in configured order for ad hoc prompts,
+including the default difficult-Issue fallback. The message/no-edit manager
+uses its own policy. When all selected aliases support synchronous execution,
+`serve` checks every selected alias and requires both prompt managers to
+initialize. A default outside the selected pool does not participate in startup.
 
-Both manager singletons are process-lifetime state, so a long-lived daemon
-process that serves more than one repository (or is reconfigured between
-runs) must never let a manager bound to an earlier repository or an
-obsolete effective configuration answer a later synchronous call. Startup
-therefore always rebinds a present synchronous manager with
-`force_reinitialize=True` rather than silently keeping whatever the
-singleton already held, and explicitly clears (`LLMBackendManager.
-reset_singleton()` / `reset_noedit_singleton()`) any singleton left over
-from a previous bootstrap when the current pool's synchronous projection is
-empty. A later `get_llm_backend_manager()`/`get_noedit_backend_manager()`
-call in that state raises rather than silently running with the wrong
-repository's settings.
+The ordinary Issue dispatcher re-reads the full pool from configuration for
+each Issue and sends task-only remote candidates to their asynchronous
+adapters. When projected startup finds no synchronous candidate, it leaves the
+general manager uninitialized and can still initialize a dedicated synchronous
+no-edit manager. With an empty ordinary pool, `serve` skips ordinary backend
+startup checks and starts the retained work runner. An admitted job continues
+under its recorded provider and route. Fresh ordinary implementation remains
+deferred, including a difficult Issue that lacks a dedicated backend and has
+no synchronous ordinary fallback.
+
+Projected startup rebinds both process-lifetime prompt managers to the
+effective configuration with `force_reinitialize=True`. It clears the
+corresponding singleton if a projection is empty. Later calls to
+`get_llm_backend_manager()` or `get_noedit_backend_manager()` in that state
+raise instead of using an earlier repository's settings.
 
 Building either manager also eagerly constructs its selected candidate's
 client (for example an `OpenCodeClient`, which probes its CLI executable at
@@ -86,3 +82,16 @@ any stale one), and continues. An earlier ordinary candidate that the
 policy would actually select (for example Codex Cloud, first in the pool) is
 therefore never blocked merely because a later, unused local fallback's own
 prerequisites (missing executable, model, or similar) are not met.
+
+`codex-opensandbox` participates in the configured pool as a durable Issue
+job backend. Its alias and provider are recorded with the common local-job
+handoff. Synchronous managers omit it from their candidate projection. The
+[OpenSandbox setup](opensandbox-issue-implementation.md) covers broker
+provisioning, difficult Issues and continuation of a retained publication.
+
+For a queued local Issue, the runner checks the factory's configured provider
+against the admitted provider before recording entry. The client is constructed
+after that checkpoint. On a provider mismatch, the original job remains pending
+and can run once the alias resolves to the admitted provider again. A queued
+local conflict repair stays pending if its alias is reassigned to OpenSandbox.
+Its local editor can run once the alias is restored.

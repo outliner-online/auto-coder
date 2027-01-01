@@ -16,7 +16,7 @@ import click
 
 from .automation_config import AutomationConfig
 from .backend_manager import BackendManager
-from .llm_backend_config import BACKEND_DEFINITIONS, LLMBackendConfiguration, get_llm_config
+from .llm_backend_config import BACKEND_DEFINITIONS, OPENSANDBOX_PROVIDER, LLMBackendConfiguration, get_llm_config
 
 # Backend client modules are imported lazily inside their factory functions.
 # Importing them eagerly pulls in heavy optional dependencies (e.g. aider and
@@ -294,7 +294,7 @@ def check_backend_prerequisites(backends: list[str]) -> None:
             check_opencode_cli_or_fail()
         elif backend_name == "codex-cloud":
             check_codex_cli_or_fail()
-        elif backend_name == "claude-routine":
+        elif backend_name in ("claude-routine", OPENSANDBOX_PROVIDER):
             pass  # Cloud/API based, no local CLI binary needed
         else:
             # Check if it's a custom backend with backend_type
@@ -416,6 +416,16 @@ class _ClientFactories:
         return CodexCloudClient(backend_name=backend_name)
 
 
+def backend_factory_type(config: LLMBackendConfiguration, backend_name: str) -> str | None:
+    """Resolve the type used by the client factory without constructing a client."""
+    if backend_name == "gemini":
+        return "antigravity"
+    if backend_name in BACKEND_DEFINITIONS:
+        return backend_name
+    backend_config = config.get_backend_config(backend_name)
+    return backend_config.backend_type if backend_config else None
+
+
 def build_backend_manager(
     selected_backends: list[str],
     primary_backend: str,
@@ -423,6 +433,9 @@ def build_backend_manager(
     use_noedit_options: bool = False,
     capture_codex_final_message: bool = False,
     automatic_session_resume: bool = True,
+    *,
+    required_provider: str | None = None,
+    config: LLMBackendConfiguration | None = None,
 ) -> BackendManager:
     """Construct BackendManager with per-backend model selection.
 
@@ -432,28 +445,34 @@ def build_backend_manager(
         structured review responses in either execution mode.
     automatic_session_resume: Continue the last implementation session when the
         same backend is used consecutively.
+    required_provider: Verify the factory type against the admitted provider before construction.
+    config: Reuse a snapshot when the caller has already checked factory routing.
     """
     # Handle legacy "gemini" backend name translation
     selected_backends = ["antigravity" if b == "gemini" else b for b in selected_backends]
     if primary_backend == "gemini":
         primary_backend = "antigravity"
 
-    config = get_llm_config()
+    if config is None:
+        config = get_llm_config()
 
     clients = _ClientFactories(config, use_noedit_options, capture_codex_final_message)
     selected_factories: Dict[str, Callable[[], Any]] = {}
     for backend_name in selected_backends:
-        definition = BACKEND_DEFINITIONS.get(backend_name)
+        backend_type = backend_factory_type(config, backend_name)
+        if required_provider is not None and backend_type != required_provider:
+            from .worktree_utils import LocalPreparationNotStartedError
+
+            raise LocalPreparationNotStartedError(f"Backend '{backend_name}' no longer resolves to {required_provider}")
+        definition = BACKEND_DEFINITIONS.get(backend_type or "")
         if definition is None:
-            backend_config = config.get_backend_config(backend_name)
-            if not backend_config:
+            if not config.get_backend_config(backend_name):
                 raise click.ClickException(f"Backend '{backend_name}' not found in configuration")
-            backend_type = backend_config.backend_type
             if not backend_type:
                 raise click.ClickException(f"Backend '{backend_name}' does not have a 'backend_type' specified in configuration")
-            definition = BACKEND_DEFINITIONS.get(backend_type)
-            if definition is None:
-                raise click.ClickException(f"Backend type '{backend_type}' (for alias '{backend_name}') is not supported")
+            raise click.ClickException(f"Backend type '{backend_type}' (for alias '{backend_name}') is not supported")
+        if definition.factory is None:
+            raise click.ClickException(f"Backend '{backend_name}' requires a durable Issue or retained repair job")
         selected_factories[backend_name] = partial(definition.factory, clients, backend_name)
 
     # Create default client

@@ -8,15 +8,15 @@ from auto_coder.automation_config import AutomationConfig
 from auto_coder.cli_commands_main import fix_to_pass_tests_command
 from auto_coder.cli_helpers import ensure_test_script_or_fail
 from auto_coder.fix_to_pass_tests_runner import WorkspaceFixResult, fix_to_pass_tests, run_local_tests
+from auto_coder.llm_backend_config import LLMBackendConfiguration
 
 
 def test_required_script_failure_does_not_enable_legacy_mode(monkeypatch):
     monkeypatch.setenv("AUTOCODER_JULES_ONLY_MODE", "true")
 
     runner = CliRunner()
-    with runner.isolated_filesystem(), patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"), patch("auto_coder.cli_commands_main.get_llm_config") as llm_config:
-        llm_config.return_value.get_active_backends.return_value = ["codex"]
-        llm_config.return_value.backend_order = ["codex"]
+    config = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex"]}})
+    with runner.isolated_filesystem(), patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"), patch("auto_coder.cli_commands_main.get_llm_config", return_value=config):
         result = runner.invoke(fix_to_pass_tests_command)
 
     assert result.exit_code != 0

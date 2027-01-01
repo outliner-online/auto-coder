@@ -7,7 +7,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxIssueError, opensandbox_session_issue, opensandbox_session_pr, require_job_route
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxIssueError, opensandbox_issue_owner, require_job_route
 from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 
 if TYPE_CHECKING:
@@ -142,26 +142,29 @@ def original_publication(store: LocalJobStore, job: LocalJobRecord, head_reposit
     if job.backend_name != OPENSANDBOX_PROVIDER:
         raise OpenSandboxIssueError("OpenSandbox repair target is not selected")
     require_job_route(job)
-    return find_session_publication(store, job.repository, job.target_number, head_repository, head_ref, job.adopted_specification_id)
+    return find_session_publication(store, job.repository, job.target_number, head_repository, head_ref, job.adopted_specification_id, route=job.opensandbox_route)
 
 
-def find_session_publication(store: LocalJobStore, repository: str, number: int, head_repository: str, head_ref: str, adoption_id: str) -> SessionPublication:
+def find_session_publication(store: LocalJobStore, repository: str, number: int, head_repository: str, head_ref: str, adoption_id: str, *, route: str | None = None) -> SessionPublication:
     from .local_job_workspace_cleanup import authenticated_successful_disposition
 
-    if not opensandbox_session_pr(repository, number) or head_repository != repository:
+    if head_repository != repository:
         raise OpenSandboxIssueError("OpenSandbox repair target is not selected")
     owners = store.issue_publications(repository, number)
-    if len(owners) != 1 or not opensandbox_session_issue(repository, owners[0].target_number):
+    if len(owners) != 1 or not opensandbox_issue_owner(owners[0]):
         raise OpenSandboxIssueError("OpenSandbox source Issue is not selected")
-    publication = verified_publication(store, owners[0], number, adoption_id, head_ref)
-    if authenticated_successful_disposition(store, owners[0]) != (owners[0].result_reference, f"published:{number}:{publication.head}"):
+    owner = owners[0]
+    require_job_route(owner)
+    if route is not None and owner.opensandbox_route != route:
+        raise OpenSandboxIssueError("OpenSandbox repair broker route changed")
+    publication = verified_publication(store, owner, number, adoption_id, head_ref)
+    if authenticated_successful_disposition(store, owner) != (owner.result_reference, f"published:{number}:{publication.head}"):
         raise OpenSandboxIssueError("Original OpenSandbox result is unverified")
     return publication
 
 
 def verified_publication(store: LocalJobStore, record: LocalJobRecord, pr: int, adoption: str, head_ref: str) -> SessionPublication:
     """Require the settled owner and all effects for its exact incarnation."""
-    require_job_route(record)
     if not adoption or record.adopted_specification_id != adoption or record.work_branch != head_ref or not record.provider_entered or record.state is not LocalJobState.SETTLED or record.invocation_outcome is not InvocationOutcome.COMPLETED or record.diagnostic != f"pr:{pr}":
         raise OpenSandboxIssueError("Missing or stale initial OpenSandbox publication")
     effects = {}

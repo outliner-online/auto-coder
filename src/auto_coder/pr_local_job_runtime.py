@@ -127,6 +127,8 @@ def build_pr_local_job_adapters(
         origin = json.loads(job.invocation_input).get("recovered_origin", "")
         if publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE) or publication.recovered_origin != origin or (origin and publication.backend_name != job.backend_name):
             return False
+        if (publication.backend_name == OPENSANDBOX_PROVIDER) != (job.backend_name == OPENSANDBOX_PROVIDER):
+            return False
         if explicit_local_checkout(job):
             return True
 
