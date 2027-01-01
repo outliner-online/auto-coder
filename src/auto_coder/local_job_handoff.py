@@ -53,6 +53,10 @@ class LocalJobStoreUnavailable(RuntimeError):
     """Authoritative local-job recovery could not be completed."""
 
 
+class LocalPRRepairEvidenceConsumed(RuntimeError):
+    """An existing repair already used the ordinary CI evidence."""
+
+
 START_NOTIFICATION_RECONCILE_INTERVAL_SECONDS = 60.0
 
 
@@ -987,12 +991,39 @@ class LocalJobStore:
         kind_valid = admission.ci_complete_failure and bool(admission.failed_check_identities) if expected_kind is LocalJobKind.PR_CI_FAILURE else admission.conflict_eligible
         if not common_valid or not kind_valid:
             return None
+        from .opensandbox_issue import OPENSANDBOX_PROVIDER
+        from .operator_followup import ci_followup_input
+
         try:
+            ordinary_session_ci = offer.kind is LocalJobKind.PR_CI_FAILURE and offer.backend_name == OPENSANDBOX_PROVIDER and ci_followup_input(offer) is None
             repair_store = repair_store or LocalReviewRepairStore(local_review_repair_db_path(offer.repository))
             with self._operation_connection() as connection:
                 self._attach(connection, repair_store.path, "review_repair")
                 self._pr_repair_cas_checkpoint()
                 connection.execute("BEGIN IMMEDIATE")
+                if ordinary_session_ci:
+                    # Operator attempts use the predecessor's job ID to derive their attempt key.
+                    consumed = connection.execute(
+                        """SELECT j.job_id FROM local_jobs j JOIN local_pr_repair_claims c ON c.job_id=j.job_id
+                           WHERE j.repository=? AND j.target_number=? AND j.backend_name=? AND j.kind=?
+                           AND j.state=? AND j.invocation_outcome=? AND j.provider_entered=1
+                           AND (c.source_evidence_identity=? OR EXISTS (
+                               SELECT 1 FROM json_each(c.failed_check_identities_json) AS retained_check
+                               JOIN json_each(?) AS offered_check ON offered_check.value=retained_check.value
+                           )) ORDER BY j.rowid DESC LIMIT 1""",
+                        (
+                            offer.repository,
+                            offer.target_number,
+                            offer.backend_name,
+                            offer.kind.value,
+                            LocalJobState.SETTLED.value,
+                            InvocationOutcome.CANNOT_FIX.value,
+                            admission.source_evidence_identity,
+                            json.dumps(admission.failed_check_identities, separators=(",", ":")),
+                        ),
+                    ).fetchone()
+                    if consumed is not None:
+                        raise LocalPRRepairEvidenceConsumed(f"OpenSandbox CI repair job {consumed['job_id']} already settled for the current failure evidence")
                 existing = self._existing(connection, offer, admission.upstream_incarnation)
                 if existing is not None:
                     retained_claim = connection.execute(
@@ -1080,17 +1111,29 @@ class LocalJobStore:
         except (OSError, sqlite3.Error, ValueError):
             return None
 
-    def published_correction_candidates(self, job: LocalJobRecord) -> tuple[LocalJobRecord, ...]:
+    def retained_correction_candidates(self, job: LocalJobRecord, *, include_current: bool = False) -> tuple[LocalJobRecord, ...]:
         """Read the worker's proposed history. Only the broker can confirm its order and completeness."""
         with self._operation_connection() as db:
             rows = db.execute(
                 """SELECT * FROM local_jobs WHERE repository=? AND target_number=? AND backend_name=?
                    AND (kind IN (?,?) OR (kind=? AND opensandbox_route<>'' AND provider_entered=1))
-                   AND job_id<>? AND (invocation_outcome=? OR EXISTS (
+                   AND job_id<>? AND (invocation_outcome=? OR
+                       (kind=? AND invocation_outcome=? AND provider_entered=1) OR EXISTS (
                        SELECT 1 FROM local_job_effects e WHERE e.job_id=local_jobs.job_id
                        AND e.execution_incarnation=local_jobs.execution_incarnation AND e.name='opensandbox_review_recovery'))
                    ORDER BY rowid""",
-                (job.repository, job.target_number, job.backend_name, LocalJobKind.PR_CI_FAILURE.value, LocalJobKind.PR_REVIEW_CORRECTION.value, LocalJobKind.PR_MERGE_CONFLICT.value, job.job_id, InvocationOutcome.COMPLETED.value),
+                (
+                    job.repository,
+                    job.target_number,
+                    job.backend_name,
+                    LocalJobKind.PR_CI_FAILURE.value,
+                    LocalJobKind.PR_REVIEW_CORRECTION.value,
+                    LocalJobKind.PR_MERGE_CONFLICT.value,
+                    "" if include_current else job.job_id,
+                    InvocationOutcome.COMPLETED.value,
+                    LocalJobKind.PR_CI_FAILURE.value,
+                    InvocationOutcome.CANNOT_FIX.value,
+                ),
             ).fetchall()
         return tuple(self._record(row) for row in rows)
 

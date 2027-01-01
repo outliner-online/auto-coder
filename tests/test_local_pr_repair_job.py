@@ -1,4 +1,6 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 from time import sleep
@@ -17,9 +19,11 @@ from auto_coder.ci_observation import (
 )
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.durable_repair_allowance import RepairAllowanceLedger
-from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
-from auto_coder.local_pr_repair_job import LocalPRRepairOffer, offer_local_pr_repair_job
+from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore
+from auto_coder.local_pr_repair_job import LocalPRRepairAdmissionDiagnostic, LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
 from auto_coder.local_review_repair import LocalReviewRepairRequest, LocalReviewRepairStore, admit_local_repair_allowance
+from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER
+from auto_coder.operator_followup import ci_followup_attempt
 from auto_coder.pr_correction_job import offer_pr_correction_job
 from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
 
@@ -418,14 +422,66 @@ def test_ci_first_blocks_review_transfer_until_ci_settles(tmp_path: Path) -> Non
     assert len(LocalJobStore(jobs.path).discover_unsettled()) == 1
 
 
-def _settle_cannot_fix(jobs: LocalJobStore, job_id: str) -> None:
+def _settle_cannot_fix(jobs: LocalJobStore, job_id: str, *, provider_entered: bool = False) -> None:
     claim = jobs.claim(job_id, "controller")
     assert claim is not None and claim.acquired
+    if provider_entered:
+        assert jobs.mark_provider_entered(claim)
     artifact = jobs.persist_result_artifact(claim, InvocationOutcome.CANNOT_FIX, "cannot fix selected failure")
     assert artifact is not None
     assert jobs.record_result(claim, InvocationOutcome.CANNOT_FIX, artifact.artifact_id)
     assert jobs.mark_downstream_pending(claim)
     assert jobs.settle(claim, "local PR repair cannot fix the selected failure")
+
+
+def test_opensandbox_partial_failure_overlap_defers_without_blocking_operator_followup(tmp_path: Path) -> None:
+    jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
+    repair_store = LocalReviewRepairStore(tmp_path / "repairs.sqlite3")
+    github = client()
+    diagnostic = LocalPRRepairAdmissionDiagnostic()
+    observed = snapshot()
+    unchanged = WorkflowObservation(WorkflowExecutionIdentity("102", "203", 1), CIConclusion.FAILURE)
+    original = replace(observed, facts=(*observed.facts, unchanged))
+    passing_rerun = WorkflowObservation(WorkflowExecutionIdentity("101", "202", 2), CIConclusion.SUCCESS)
+    partial = replace(original, cycle_id="cycle-2", facts=(passing_rerun, unchanged))
+
+    def admit(observation: CIObservationSnapshot, *, predecessor: str = "") -> LocalJobRecord | None:
+        authority = CIRepairAuthority(True, "current exact-head CI failure", "H1", observation)
+        failed = authority.failure_identities
+        evidence = local_pr_repair_evidence_identity("", "H1", "B1", RepairKind.CI_FAILURE, failed)
+        payload: dict[str, tuple[str, ...] | str] = {"failed_check_identities": failed}
+        if predecessor:
+            payload.update(ci_followup_job=predecessor, ci_followup_instruction="Fix the remaining workflow")
+        item = request(
+            backend_name=OPENSANDBOX_PROVIDER,
+            source_evidence_identity=evidence,
+            upstream_incarnation=evidence,
+            upstream_attempt=ci_followup_attempt(predecessor) if predecessor else evidence,
+            invocation_input=json.dumps(payload),
+        )
+        return offer_local_pr_repair_job(item, github, owner_admission=lambda _request, _metadata: True, ci_authority=authority, store=jobs, repair_store=repair_store, diagnostic=diagnostic)
+
+    first = admit(original)
+    assert first is not None
+    replay = admit(original)
+    assert replay is not None and replay.job_id == first.job_id
+    _settle_cannot_fix(jobs, first.job_id, provider_entered=True)
+
+    assert admit(partial) is None
+    assert diagnostic.reason == f"OpenSandbox CI repair job {first.job_id} already settled for the current failure evidence"
+    assert jobs.discover_unsettled() == ()
+
+    followup = admit(partial, predecessor=first.job_id)
+    assert followup is not None and followup.state is LocalJobState.PENDING
+    assert followup.upstream_incarnation != first.upstream_incarnation
+    assert followup.job_id != first.job_id
+    assert [job.job_id for job in jobs.discover_unsettled()] == [followup.job_id]
+
+    _settle_cannot_fix(jobs, followup.job_id, provider_entered=True)
+    failing_rerun = WorkflowObservation(WorkflowExecutionIdentity("102", "203", 2), CIConclusion.FAILURE)
+    fresh = admit(replace(partial, cycle_id="cycle-3", facts=(passing_rerun, failing_rerun)))
+    assert fresh is not None and fresh.state is LocalJobState.PENDING
+    assert [job.job_id for job in jobs.discover_unsettled()] == [fresh.job_id]
 
 
 def test_settled_same_evidence_is_refused_unless_forced_and_force_admits_successor(tmp_path: Path) -> None:

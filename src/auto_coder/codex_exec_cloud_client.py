@@ -282,7 +282,7 @@ class CodexExecCloudClient(LLMClientBase):
         if correction:
             assert delivery and managed
             if ci_correction:
-                from .cloud_pr_followup import ci_followup_input
+                from .operator_followup import ci_followup_input
 
                 captured = json.loads(json.loads(managed.job.invocation_input)["invocation_input"])
                 payload += "\n\n" + render_prompt(

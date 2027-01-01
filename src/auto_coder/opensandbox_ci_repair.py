@@ -15,37 +15,39 @@ if TYPE_CHECKING:
 
 
 def resolve_session_publication(store: LocalJobStore, job: LocalJobRecord, *, github: object, head_repository: str, head_ref: str, head_sha: str, base_sha: str, conflict: bool = False) -> RepairSource:
+    from .operator_followup import ci_followup_input
+
     publication = original_publication(store, job, head_repository, head_ref)
     history = repair_history(store, job, publication)
     RepairSource.validate_head(publication, head_sha, history)
     parent = history[-1].resulting_head if history else publication.head
     tree = "" if parent == head_sha else github.get_direct_successor_tree_strict(job.repository, parent, head_sha)  # type: ignore[attr-defined]
-    source = RepairSource(publication, head_sha, tree, history)
+    followup = ci_followup_input(job)
+    source = RepairSource(publication, head_sha, tree, history, followup[0] if followup else "")
     require_session_target(github, job, publication, head_sha, base_sha, conflict_store=store if conflict else None)
     return source
 
 
-def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: SessionPublication) -> tuple[RepairPublication, ...]:
-    """Reconstruct only durable controller publications, including pre-upgrade CI jobs."""
+def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: SessionPublication, *, include_current: bool = False) -> tuple[RepairPublication, ...]:
+    """Reconstruct verified CI, review, and conflict publications and settled empty CI turns in order."""
     from .local_job_workspace_cleanup import authenticated_successful_disposition
+    from .operator_followup import ci_followup_input, verify_empty_ci_result
 
     history: list[RepairPublication] = []
-    current = store.get_pr_repair_claim(job.job_id) if job.kind is LocalJobKind.PR_CI_FAILURE else None
-    for prior in store.published_correction_candidates(job):
+    current = store.get_pr_repair_claim(job.job_id) if job.kind is LocalJobKind.PR_CI_FAILURE and not include_current else None
+    followup = ci_followup_input(job) if current else None
+    for prior in store.retained_correction_candidates(job, include_current=include_current):
         require_job_route(prior)
         offer = LocalJobOffer(prior.kind, prior.repository, prior.target_number, prior.upstream_attempt, prior.backend_name, prior.invocation_input, adopted_specification_id=prior.adopted_specification_id)
         if not prior.provider_entered or prior.adopted_specification_id != job.adopted_specification_id or prior.state is not LocalJobState.SETTLED or (prior.job_id, prior.input_identity) != (offer.job_id, offer.input_identity):
             raise OpenSandboxIssueError("Unsettled or conflicting previous repair")
         if prior.kind in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT}:
             claim = store.get_pr_repair_claim(prior.job_id)
-            result = authenticated_successful_disposition(store, prior)
             if (
                 not claim
                 or (claim.repository, claim.pr_number, claim.head_repository, claim.head_ref, claim.head_sha) != (publication.repository, publication.pr, publication.repository, publication.ref, prior.source_commit)
                 or claim.upstream_incarnation != prior.upstream_incarnation
                 or claim.workspace_source_ref != prior.source_ref
-                or not result
-                or not result[1].startswith("published:")
             ):
                 raise OpenSandboxIssueError("Unverified previous PR repair")
             captured = json.loads(prior.invocation_input)
@@ -54,15 +56,54 @@ def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: Sessi
             if prior.kind is LocalJobKind.PR_CI_FAILURE:
                 if not claim.failed_check_identities or json.loads(captured["invocation_input"])["failed_check_identities"] != list(claim.failed_check_identities):
                     raise OpenSandboxIssueError("Prior CI evidence changed")
-                if current and set(current.failed_check_identities).intersection(claim.failed_check_identities):
+                if current and set(current.failed_check_identities).intersection(claim.failed_check_identities) and not (prior.invocation_outcome is InvocationOutcome.CANNOT_FIX and followup):
                     raise OpenSandboxIssueError("Previously consumed CI evidence")
             elif captured["base_identity"] != claim.base_identity:
                 raise OpenSandboxIssueError("Prior conflict base changed")
-            candidate = result[1].split(":", 1)[1]
+            if prior.kind is LocalJobKind.PR_CI_FAILURE and prior.invocation_outcome is InvocationOutcome.CANNOT_FIX:
+                verify_empty_ci_result(store, prior, claim)
+                candidate = prior.source_commit
+            else:
+                result = authenticated_successful_disposition(store, prior)
+                if not result or not result[1].startswith("published:"):
+                    raise OpenSandboxIssueError("Unverified previous PR repair")
+                candidate = result[1].split(":", 1)[1]
         else:
             candidate = _review_publication(store, prior, publication)
-        history.append(RepairPublication.parse(dict(repository=publication.repository, pr=publication.pr, ref=publication.ref, job=prior.job_id, incarnation=prior.execution_incarnation, admitted_head=prior.source_commit, resulting_head=candidate)))
+        history.append(
+            RepairPublication.parse(
+                dict(repository=publication.repository, pr=publication.pr, ref=publication.ref, job=prior.job_id, incarnation=prior.execution_incarnation, admitted_head=prior.source_commit, resulting_head=candidate),
+                allow_no_change=prior.kind is LocalJobKind.PR_CI_FAILURE and prior.invocation_outcome is InvocationOutcome.CANNOT_FIX,
+            )
+        )
     return tuple(history)
+
+
+def followup_coordinates(store: LocalJobStore, stopped: LocalJobRecord) -> tuple[str, str, str, str, str, str]:
+    """Bind the latest settled OpenSandbox turn to the exact current PR revision."""
+    if stopped.kind is LocalJobKind.PR_CI_FAILURE:
+        claim = store.get_pr_repair_claim(stopped.job_id)
+        if claim is None:
+            raise OpenSandboxIssueError("Missing OpenSandbox CI repair claim")
+        head_repository, head_ref = claim.head_repository, claim.head_ref
+        base_repository, base_ref, base_sha = claim.base_repository, claim.base_ref, claim.base_identity
+    else:
+        from .pr_correction_job import PRCorrectionJobAdapter
+
+        request = PRCorrectionJobAdapter._request(stopped)
+        head_repository, head_ref = request.head_repository, request.head_ref
+        base_repository, base_sha = request.repository, request.scoped_base_sha
+    publication = original_publication(store, stopped, head_repository, head_ref)
+    if stopped.kind is LocalJobKind.PR_REVIEW_CORRECTION:
+        # Native reviews pin the base SHA in their scope. The Issue owner pins the destination branch.
+        owner = store.get(publication.job)
+        if owner is None or not owner.implementation_target_branch:
+            raise OpenSandboxIssueError("Missing OpenSandbox publication destination")
+        base_ref = owner.implementation_target_branch
+    history = repair_history(store, stopped, publication, include_current=True)
+    if not history or history[-1].job != stopped.job_id:
+        raise OpenSandboxIssueError("Selected OpenSandbox repair is not the latest verified settled turn")
+    return head_repository, head_ref, history[-1].resulting_head, base_repository, base_ref, base_sha
 
 
 def _review_publication(store: LocalJobStore, prior: LocalJobRecord, publication: SessionPublication) -> str:

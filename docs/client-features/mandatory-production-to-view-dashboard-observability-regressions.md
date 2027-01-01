@@ -230,6 +230,14 @@ uses the existing Issue finalization stage with `pr_creation_retry=true`.
 the mounted detail view for confirmed publication and a second lost response.
 The latter remains deferred across restart.
 
+The [OpenSandbox PR follow-up CLI](opensandbox-issue-implementation.md#operator-follow-up-in-the-retained-pr-session)
+uses the existing repair delegation and local execution stages. The
+`operator_followup-True` and `operator_repeat-True` cases in
+`tests/test_opensandbox_session_publication.py` check that admission and the
+provider continuation appear in one execution in the mounted PR detail.
+The repeated follow-up case also checks that ordinary admission defers after
+an empty operator turn and that the next manual turn joins the same session.
+
 Dashboard observability is protected by deterministic tests in the ordinary PR
 shards and by a documented `scripts/test.sh` invocation. The maintained coverage
 inventory maps processing, validation, resumption, CI, merge, and asynchronous

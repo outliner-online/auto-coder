@@ -66,8 +66,8 @@ class OpenSandboxResult:
     durable_session: bool
 
 
-def _allows_empty_delta(output: str, *, is_repair: bool) -> bool:
-    return output.strip() == "CANNOT_FIX" or (not is_repair and is_action_summary(output))
+def _allows_empty_delta(output: str, *, is_repair: bool, allow_empty_repair: bool = False) -> bool:
+    return allow_empty_repair or output.strip() == "CANNOT_FIX" or (not is_repair and is_action_summary(output))
 
 
 def continuous_repository(repository: str) -> bool:
@@ -255,7 +255,8 @@ class _Broker:
                     elif "repair" in request:
                         _require_clean_source(workspace, str(identity["source_commit"]))
 
-                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=_allows_empty_delta(output, is_repair="repair" in request))
+                allow_empty = _allows_empty_delta(output, is_repair="repair" in request, allow_empty_repair=request.get("allow_empty_repair") is True)
+                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=allow_empty)
                 client.settimeout(max(deadline - time.monotonic(), 0))
                 client.sendall(receipt_token)
                 (length,) = struct.unpack("!I", _receive(client, 4, deadline))
@@ -457,6 +458,8 @@ def _validate_result(result: object, identity: dict[str, object]) -> str:
 
 def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: RepairSource | None = None, authorize_repair: Callable[[], bool] | None = None, authorize_issue: Callable[[], bool] | None = None, on_started: Callable[[str], None] | None = None) -> OpenSandboxResult:
     """Submit one isolated turn and import a cleaned-up, exact-source result."""
+    from .local_job_handoff import LocalJobKind
+
     require_job_route(job)
     broker = _Broker.configured()
     if len(prompt.encode()) > _PROMPT_LIMIT or not re.fullmatch("[0-9a-f]{40}", job.source_commit):
@@ -480,8 +483,12 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         if (job.repository, job.target_number, job.source_commit) != (repair.publication.repository, repair.publication.pr, repair.head):
             raise OpenSandboxIssueError("OpenSandbox repair assignment changed")
         session["repair"] = asdict(repair.publication)
+        if job.kind is LocalJobKind.PR_CI_FAILURE:
+            session["allow_empty_repair"] = True
         if repair.history:
             session["repair_history"] = [asdict(item) for item in repair.history]
+        if repair.followup_job:
+            session["repair_followup_job"] = repair.followup_job
         if repair.successor_tree:
             session["successor_tree"] = repair.successor_tree
             session["successor_paths"] = _successor_paths(workspace, repair)

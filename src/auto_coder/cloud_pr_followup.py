@@ -15,6 +15,7 @@ from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressSto
 from .codex_exec_cloud_push import CloudDelivery, staging_ref
 from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore, RetainedPRRepairClaim, default_local_job_db_path
 from .muse_background_observation import MuseJobObservationContext
+from .operator_followup import ci_followup_input, verify_empty_ci_result
 
 
 def has_unbound_publication(repository: str, number: int) -> bool:
@@ -152,30 +153,6 @@ def follows_pr_head(job: LocalJobRecord) -> bool:
     return job.kind is LocalJobKind.PR_CI_FAILURE and bool(correction_origin(job))
 
 
-def ci_followup_attempt(job_id: str) -> str:
-    return hashlib.sha256(f"cloud-pr-ci-followup:{job_id}".encode()).hexdigest()
-
-
-def ci_followup_input(job: LocalJobRecord) -> tuple[str, str] | None:
-    if not follows_pr_head(job):
-        return None
-    captured = json.loads(json.loads(job.invocation_input)["invocation_input"])
-    if "ci_followup_job" not in captured:
-        return None
-    predecessor, instruction = captured["ci_followup_job"], captured.get("ci_followup_instruction")
-    if (
-        not isinstance(predecessor, str)
-        or not re.fullmatch("[0-9a-f]{64}", predecessor)
-        or not isinstance(instruction, str)
-        or not instruction.strip()
-        or "\0" in instruction
-        or job.upstream_attempt != ci_followup_attempt(predecessor)
-        or hashlib.sha256(job.invocation_input.encode()).hexdigest() != job.input_identity
-    ):
-        raise ValueError("Cloud PR CI follow-up input changed")
-    return predecessor, instruction
-
-
 def stopped_ci_repair(store: LocalJobStore, repository: str, number: int, job_id: str) -> tuple[LocalJobRecord, RetainedPRRepairClaim]:
     job = store.get(job_id)
     if not job or (job.repository, job.target_number, job.kind) != (repository, number, LocalJobKind.PR_CI_FAILURE):
@@ -192,30 +169,7 @@ def stopped_ci_repair(store: LocalJobStore, repository: str, number: int, job_id
         or job.source_ref != claim.workspace_source_ref
     ):
         raise ValueError("Stopped Cloud PR CI repair lacks exact admitted source authority")
-    artifact = store.get_execution_result_artifact(job_id, job.execution_incarnation)
-    if not artifact or artifact.artifact_id != job.result_reference or artifact.outcome is not job.invocation_outcome:
-        raise ValueError("Stopped Cloud PR CI repair lacks its execution result")
-    manifest = json.loads(artifact.output)
-    expected = {
-        "schema_version": 1,
-        "job_id": job_id,
-        "execution_incarnation": job.execution_incarnation,
-        "outcome": artifact.outcome.value,
-        "repository": repository,
-        "pr_number": number,
-        "kind": job.kind.value,
-        "head_repository": claim.head_repository,
-        "head_ref": claim.head_ref,
-        "head_sha": claim.head_sha,
-        "actual_head": claim.head_sha,
-        "base_repository": claim.base_repository,
-        "base_ref": claim.base_ref,
-        "base_sha": claim.base_identity,
-        "changed_files": [],
-    }
-    seal = hashlib.sha256(json.dumps([job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":")).encode()).hexdigest()
-    if not isinstance(manifest, dict) or seal != artifact.artifact_id or any(manifest.get(k) != v for k, v in expected.items()):
-        raise ValueError("Stopped Cloud PR CI repair lacks a verified no-edit result")
+    verify_empty_ci_result(store, job, claim)
     return job, claim
 
 

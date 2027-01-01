@@ -94,6 +94,7 @@ class ExecutionProgress:
     stage: str = "lifecycle"
     native: Evidence | None = None
     prior: Evidence | None = None
+    no_change: bool = False
     output: str = ""
 
 
@@ -136,6 +137,7 @@ class FixtureRequest:
     admission: Admission | None = None
     digest: str = ""
     repository: str = ""
+    allow_empty_repair: bool = False
     merge_tree: str = ""
 
     def execution_revision(self, settings: Settings) -> str:
@@ -153,8 +155,16 @@ class FixtureRequest:
             expected.add("durable_session")
         repair = None
         merge_tree = ""
+        allow_empty_repair = publication is not None and value.get("allow_empty_repair") is True
+        if allow_empty_repair:
+            expected.add("allow_empty_repair")
         if publication:
             expected.add("repair")
+            followup_job = value.get("repair_followup_job", "")
+            if "repair_followup_job" in value:
+                expected.add("repair_followup_job")
+                if not isinstance(followup_job, str) or not re.fullmatch("[0-9a-f]{64}", followup_job):
+                    raise BrokerError("Invalid repair follow-up identity")
             if "merge_tree" in value:
                 expected.add("merge_tree")
                 tree = value["merge_tree"]
@@ -167,16 +177,16 @@ class FixtureRequest:
                 items = value["repair_history"]
                 if not isinstance(items, list) or not items:
                     raise BrokerError("Missing repair history")
-                history = tuple(RepairPublication.parse(item) for item in items)
+                history = tuple(RepairPublication.parse(item, allow_no_change=True) for item in items)
             if "successor_tree" in value:
                 expected.update(("successor_tree", "successor_paths"))
-                repair = RepairSource(publication, cast(str, value.get("source_commit")), cast(str, value["successor_tree"]), history)
+                repair = RepairSource(publication, cast(str, value.get("source_commit")), cast(str, value["successor_tree"]), history, cast(str, followup_job))
                 paths = value.get("successor_paths")
                 protected = {settings.test_script or "scripts/test.sh", settings.test_case, settings.repair_test_case, *settings.test_args, *settings.test_protect}
                 if not repair.successor_tree or not isinstance(paths, list) or not paths or any(not isinstance(path, str) or not valid_path(path) or path in protected for path in paths):
                     raise BrokerError("Missing or protected successor changes")
             else:
-                repair = RepairSource(publication, history[-1].resulting_head if history else publication.head, history=history)
+                repair = RepairSource(publication, history[-1].resulting_head if history else publication.head, history=history, followup_job=cast(str, followup_job))
         admission = None
         digest = ""
         if settings.continuous:
@@ -215,7 +225,9 @@ class FixtureRequest:
             raise BrokerError("Invalid pinned source size")
         if admission:
             admission.validate(settings.repository, publication.pr if publication else issue, job_id, repair, branch, staged_conflict=bool(merge_tree))
-        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, merge_tree)
+            if allow_empty_repair and admission.kind != "pr_ci_failure":
+                raise BrokerError("Empty repair results require CI repair admission")
+        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, allow_empty_repair=allow_empty_repair, merge_tree=merge_tree)
 
 
 @dataclass(frozen=True)
@@ -502,7 +514,7 @@ class LeaseJournal:
             if generation != len(history) + 1 or not turn or turn in turns or not payload or state != ("reattached" if generation < used or attached else "accepted-retained"):
                 raise BrokerError("Unverified or consumed repair generation")
             try:
-                receipt = RepairPublication.parse(json.loads(payload, object_pairs_hook=_unique_object))
+                receipt = RepairPublication.parse(json.loads(payload, object_pairs_hook=_unique_object), allow_no_change=True)
             except (ValueError, TypeError, RecursionError, OpenSandboxIssueError) as exc:
                 raise BrokerError("Malformed repair publication receipt") from exc
             # Only the legacy first lease predates explicit predecessor and tree storage.
@@ -517,7 +529,7 @@ class LeaseJournal:
                 or job in jobs
                 or incarnation in incarnations
                 or (admitted != head and admitted in seen)
-                or receipt.resulting_head in seen
+                or (not receipt.no_change and receipt.resulting_head in seen)
                 or "0" * 40 in (receipt.admitted_head, receipt.resulting_head)
             ):
                 raise BrokerError("Repair publication contradicts its lease")
@@ -575,7 +587,7 @@ class LeaseJournal:
             db.execute("UPDATE codex_session SET used=used+1 WHERE lease_label=?", (chain.lifecycle,))
             return chain.evidence
 
-    def complete_repair(self, publication: SessionPublication, evidence: Evidence, lease: Lease) -> None:
+    def complete_repair(self, publication: SessionPublication, evidence: Evidence, lease: Lease, *, no_change: bool = False) -> None:
         with sqlite3.connect(self.path) as db:
             if (
                 not evidence.turn
@@ -589,6 +601,10 @@ class LeaseJournal:
                 != 1
             ):
                 raise BrokerError("Native repair completion could not be recorded")
+            if no_change:
+                job, incarnation, head = db.execute("SELECT job,incarnation,repair_head FROM leases WHERE label=?", (lease.label,)).fetchone()
+                receipt = RepairPublication(publication.repository, publication.pr, publication.ref, job, incarnation, head, head)
+                db.execute("UPDATE leases SET publication_receipt=? WHERE label=?", (json.dumps(asdict(receipt), sort_keys=True), lease.label))
 
     def claim(self, job: FixtureRequest, ttl: int) -> Lease:
         lease = Lease(secrets.token_hex(16), time.time() + ttl + 60, issue=job.issue if self.continuous else 0)
@@ -627,6 +643,8 @@ class LeaseJournal:
         return lease
 
     def record_repair_publication(self, receipt: RepairPublication) -> None:
+        if receipt.no_change:
+            raise BrokerError("Empty repair evidence must come from collection")
         payload = json.dumps(asdict(receipt), sort_keys=True)
         with sqlite3.connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1233,10 +1251,10 @@ class Broker:
                     raise BrokerError("Native session did not supply completed history")
                 if progress.native is not None:
                     if request.repair:
-                        self.journal.complete_repair(request.repair.publication, progress.native, lease)
+                        self.journal.complete_repair(request.repair.publication, progress.native, lease, no_change=progress.no_change)
                     else:
                         self.journal.complete_session(request, lease, progress.native)
-                terminal_outcome = "cannot_fix" if progress.output.strip() == "CANNOT_FIX" else "verified"
+                terminal_outcome = "cannot_fix" if progress.no_change or progress.output.strip() == "CANNOT_FIX" else "verified"
                 _append_evidence(evidence, {"type": "terminal", "outcome": terminal_outcome, "stage": progress.stage, "deleted": False})
                 ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True, "output": progress.output})
                 self.journal.authorize_retention(lease, ack)
@@ -1572,8 +1590,9 @@ class Broker:
         if affected:
             raise ProtectedHarnessChanged(affected)
         cannot_fix = progress.output.strip() == "CANNOT_FIX"
-        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None))
-        if not cannot_fix:
+        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None, allow_empty_repair=request.allow_empty_repair))
+        progress.no_change = request.allow_empty_repair and not delta
+        if not cannot_fix and not progress.no_change:
             progress.stage = "acceptance"
             await setup(changed)
             if (await run_test()).strip() != "0":
