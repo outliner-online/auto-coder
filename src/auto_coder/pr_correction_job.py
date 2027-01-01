@@ -212,7 +212,7 @@ class PRCorrectionJobAdapter:
                         return current == request and self.job_store.get(job.job_id) == execution and original_publication(self.job_store, job, request.head_repository, request.head_ref) == source.publication and self._authority_is_current(job, prepared_provider=True)
 
                     with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
-                        return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=source, authorize_repair=authorize_repair)
+                        return invoke_opensandbox_issue(execution, Path(worktree), current.prompt, repair=source, authorize_repair=authorize_repair).output
 
                 executor: Callable[[LocalReviewRepairRequest, str], str] = native_executor
             else:

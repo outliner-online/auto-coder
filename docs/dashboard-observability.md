@@ -6617,10 +6617,19 @@ The Issue detail shows `issue.dispatch-route` with
 `route=codex-opensandbox` and `issue.dispatch.local-job` with the durable job
 ID after acceptance. The independent runner emits a scoped
 `issue.opensandbox` execution keyed by job ID and verified source commit.
-Its `llm.local-execution` result shows completion of the broker call and
-validated import, or failure. A completion here records the execution
-handoff. Publication still belongs to the existing completion stages. The
-trace carries no broker socket, raw job response, or credential.
+An authenticated native turn start opens the shared `llm.local-execution`
+stage with the Codex-reported model. Its result shows completion of the broker
+call and validated import, or failure after the turn started. A broker refusal
+before the native start appears as a failed `issue.opensandbox` execution.
+An ID-only start reply leaves the shared stage absent. The
+`issue.opensandbox` stage still records the verified handoff outcome.
+A verified handoff can carry a completed `CANNOT_FIX` turn with or without
+verified tentative edits. The
+ordinary Issue parser records `cannot_fix` or rejects an invalid final response
+after the handoff. A verified summary with an empty delta records a completed
+execution handoff after acceptance. The ordinary Issue finalizer records
+`no_change` after independent product verification without publishing a PR.
+The trace carries no broker socket, raw job response, or credential.
 
 A fresh difficult Issue explicitly targeted by a development worker with
 both matching selectors emits the same OpenSandbox route and handoff events.
@@ -6641,7 +6650,19 @@ Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_broker.py tests
 for the broker's package checks, authenticated pause, restart reconciliation
 and accepted versus diagnostic retention, plus the
 production dispatch, runner, and mounted Issue detail with a synthetic socket
-peer. Broker readiness failures reach the existing failed execution stage.
+peer. `test_verified_codex_start_reaches_the_issue_runner_and_github` replays
+the production Issue runner and broker with fake external transports. It
+checks that the shared GitHub notice arrives before the turn completes and
+that both execution events show the same verified model and invocation ID.
+It also covers an ID-only start that completes without the notice or the shared
+stage.
+The replay `tests/test_opensandbox_issue.py::test_terminal_outcome_from_app_server_through_issue_job`
+runs the app-server stdio and authenticated broker protocol against the
+production Issue runner. It checks exact terminal success, refusal with or
+without tentative edits, multiline output with and without credential redaction,
+a blank final after a phase-less summary, no-change settlement without
+publication, failed acceptance on unchanged files, a required failing baseline
+that passes, missing output, failed turn and transport loss.
 The live verification procedure is in the
 [development OpenSandbox feature](client-features/opensandbox-issue-implementation.md).
 
@@ -6689,8 +6710,14 @@ For the selected development PR, the ordinary scoped review correction also
 uses `codex-opensandbox` and emits `llm.local-execution` in continuation mode.
 The existing review publication and independent validation own subsequent
 review outcomes. CI and review share the same private broker continuation
-claim. `tests/test_opensandbox_session_publication.py` covers the review
-executor's refusal of a missing publication and disabled selector.
+claim and verified terminal response. Their existing local refusal handling
+consumes `CANNOT_FIX` without publication even when the broker verifies and
+hands off tentative edits. The broker records `cannot_fix` in its private
+terminal evidence and skips post-edit acceptance for these refusals.
+`tests/test_opensandbox_session_publication.py` exercises both repair consumers
+with tentative edits and verifies that neither advances the PR branch or records
+a repair publication receipt. It also covers the review executor's refusal of
+a missing publication and disabled selector.
 
 The broker journals accepted retention after the final acknowledgment
 and authenticated pause. An uncertain reactivation leaves the lease active.

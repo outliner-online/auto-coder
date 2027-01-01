@@ -15,6 +15,11 @@ such as "already implemented", "invalid", or "closed" never closes an Issue or
 produces a fabricated close/comment action. The PR's closing directive remains
 the normal completion mechanism when the implementation is merged.
 
+When ordinary PR creation falls back to the implementation summary, it renders
+the summary as literal text. References in the summary, such as a mention of
+another PR by number, remain prose. Reference validation still applies to the
+outgoing body and its Issue directive. The same rendering applies on retry.
+
 The existing `issue.local-commit-push` stage reports `COMPLETED` after existing
 changes are pushed, `FAILED` on publication preparation errors, and `SKIPPED`
 for an empty diff. An empty diff also emits `issue.pr-publication` as `BLOCKED`

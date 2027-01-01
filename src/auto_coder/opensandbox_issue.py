@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING, BinaryIO, Callable
 
+from .cli_event_stream import is_action_summary
 from .opensandbox_broker_payload import GIT_ENV, _git, _git_records, tree_entries, valid_path, verify_successor
 from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
@@ -25,11 +26,14 @@ if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord, LocalJobStore
 
 OPENSANDBOX_PROVIDER = "codex-opensandbox"
+# Only used to interpret manifests checkpointed before terminal output was retained.
 OPENSANDBOX_DURABLE_OUTPUT = "ACTION_SUMMARY: Validated durable OpenSandbox implementation changes"
-_PROTOCOL = 5
+_PROTOCOL = 6
 _PROMPT_LIMIT = 256 * 1024
 _REQUEST_LIMIT = 6 * _PROMPT_LIMIT + 32 * 1024
 _RESULT_HEADER_LIMIT = 32 * 1024
+# An app-server event can be up to 1 MiB before public-output redaction.
+_PROVISIONAL_HEADER_LIMIT = 3 * 1024 * 1024 + _RESULT_HEADER_LIMIT
 _DEFAULT_JOB_SECONDS = 7200
 _MIN_JOB_SECONDS = 60
 _MAX_JOB_SECONDS = 7200
@@ -54,6 +58,16 @@ _CLEANUP_SECONDS = 30
 
 class OpenSandboxIssueError(RuntimeError):
     """A bounded diagnostic safe to retain in the Issue job result."""
+
+
+@dataclass(frozen=True)
+class OpenSandboxResult:
+    output: str
+    durable_session: bool
+
+
+def _allows_empty_delta(output: str, *, is_repair: bool) -> bool:
+    return output.strip() == "CANNOT_FIX" or (not is_repair and is_action_summary(output))
 
 
 def opensandbox_issue_selected(repository: str, number: int) -> bool:
@@ -157,14 +171,14 @@ class _Broker:
             raise OpenSandboxIssueError("OpenSandbox requires a digest-pinned job image")
         return cls(path, int(uid), image)
 
-    def execute(self, request: dict[str, object], workspace: Path, identity: dict[str, object], pack: BinaryIO, handoff_seconds: int) -> None:
+    def execute(self, request: dict[str, object], workspace: Path, identity: dict[str, object], pack: BinaryIO, handoff_seconds: int, *, on_started: Callable[[str], None] | None = None) -> OpenSandboxResult:
         if not hasattr(socket, "SO_PEERCRED"):
             raise OpenSandboxIssueError("OpenSandbox requires Linux Unix-socket peer authentication")
         wire = json.dumps(request, separators=(",", ":")).encode()
         if len(wire) > _REQUEST_LIMIT:
             raise OpenSandboxIssueError("OpenSandbox invocation exceeds the allowed frame size")
         deadline = time.monotonic() + handoff_seconds + _CLEANUP_SECONDS
-        verified = False
+        confirmed = None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(5)
@@ -177,12 +191,22 @@ class _Broker:
                 while chunk := pack.read(256 * 1024):
                     client.settimeout(max(deadline - time.monotonic(), 0))
                     client.sendall(chunk)
-                (length,) = struct.unpack("!I", _receive(client, 4, deadline))
-                if not 0 < length <= _RESULT_HEADER_LIMIT:
-                    raise OpenSandboxIssueError("OpenSandbox result header exceeds its frame limit")
-                result = json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
-                _validate_result(result, identity)
 
+                def read_header(limit: int) -> object:
+                    (length,) = struct.unpack("!I", _receive(client, 4, deadline))
+                    if not 0 < length <= limit:
+                        raise OpenSandboxIssueError("OpenSandbox result header exceeds its frame limit")
+                    return json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
+
+                result = read_header(_PROVISIONAL_HEADER_LIMIT)
+                if isinstance(result, dict) and result.get("status") == "started":
+                    model = result.get("model")
+                    if type(result.get("protocol")) is not int or not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", model) or result != {**identity, "status": "started", "model": model}:
+                        raise OpenSandboxIssueError("Invalid OpenSandbox start evidence")
+                    if on_started is not None:
+                        on_started(model)
+                    result = read_header(_PROVISIONAL_HEADER_LIMIT)
+                output = _validate_result(result, identity)
                 receipt_token = b""
 
                 def finish() -> None:
@@ -191,7 +215,7 @@ class _Broker:
                     if "repair" in request:
                         _require_clean_source(workspace, str(identity["source_commit"]))
 
-                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish)
+                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=_allows_empty_delta(output, is_repair="repair" in request))
                 client.settimeout(max(deadline - time.monotonic(), 0))
                 client.sendall(receipt_token)
                 (length,) = struct.unpack("!I", _receive(client, 4, deadline))
@@ -201,7 +225,7 @@ class _Broker:
                 confirmation = receipt.pop("confirm", None) if isinstance(receipt, dict) else None
                 if not isinstance(confirmation, str) or not re.fullmatch("[0-9a-f]{64}", confirmation) or receipt != {**identity, "status": "completed", "ack": receipt_token.hex()}:
                     raise OpenSandboxIssueError("OpenSandbox broker did not confirm validated completion")
-                verified = True
+                confirmed = OpenSandboxResult(output, request.get("durable_session") is True)
                 # Completion is already verified. A lost confirmation conservatively retains the sandbox.
                 try:
                     client.settimeout(max(deadline - time.monotonic(), 0))
@@ -210,9 +234,9 @@ class _Broker:
                 except OSError:
                     pass
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
-            if verified:
-                return
-            raise OpenSandboxIssueError("OpenSandbox broker unavailable or returned an unreadable result") from exc
+            if confirmed is None:
+                raise OpenSandboxIssueError("OpenSandbox broker unavailable or returned an unreadable result") from exc
+        return confirmed
 
 
 def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -299,7 +323,7 @@ def _result_path(workspace: Path, name: str) -> Path:
     return path
 
 
-def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], finish: Callable[[], None]) -> None:
+def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], finish: Callable[[], None], *, allow_empty: bool = False) -> None:
     with TemporaryDirectory(dir=workspace.parent) as staging, TemporaryFile(dir=staging) as additions:
         indexed: dict[Path, tuple[Path | None, bool]] = {}
         while length := struct.unpack("!I", read(4))[0]:
@@ -342,7 +366,7 @@ def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], f
                         raise OpenSandboxIssueError("OpenSandbox returned a file edit without changes")
             indexed[path] = (stage, executable)
         finish()
-        if not indexed or any(parent in indexed for path in indexed for parent in path.parents):
+        if (not indexed and not allow_empty) or any(parent in indexed for path in indexed for parent in path.parents):
             raise OpenSandboxIssueError("OpenSandbox result is empty or contains conflicting paths")
         for path, (staged_file, executable) in indexed.items():
             if staged_file is None:
@@ -366,9 +390,11 @@ def _import_changes(workspace: Path, read: Callable[[int], bytes | bytearray], f
                 raise OpenSandboxIssueError("OpenSandbox result adds ignored or unverifiable files")
 
 
-def _validate_result(result: object, identity: dict[str, object]) -> None:
+def _validate_result(result: object, identity: dict[str, object]) -> str:
     if not isinstance(result, dict) or type(result.get("protocol")) is not int or any(result.get(key) != value for key, value in identity.items()):
         raise OpenSandboxIssueError("OpenSandbox result does not match the admitted job, source and image")
+    if result.get("status") == "failed":
+        raise OpenSandboxIssueError("OpenSandbox broker reported a failed job")
     if result.get("cleanup_confirmed") is not False:
         raise OpenSandboxIssueError("Invalid provisional OpenSandbox cleanup status")
     uid = result.get("uid")
@@ -376,9 +402,12 @@ def _validate_result(result: object, identity: dict[str, object]) -> None:
         raise OpenSandboxIssueError("OpenSandbox job did not complete as a non-root user")
     if result.get("turn_completed") is not True:
         raise OpenSandboxIssueError("OpenSandbox returned no verified turn completion")
+    if not isinstance(output := result.get("output"), str) or not output.strip():
+        raise OpenSandboxIssueError("OpenSandbox returned no terminal agent message")
+    return output
 
 
-def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: RepairSource | None = None, authorize_repair: Callable[[], bool] | None = None) -> str:
+def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: RepairSource | None = None, authorize_repair: Callable[[], bool] | None = None, on_started: Callable[[str], None] | None = None) -> OpenSandboxResult:
     """Submit one isolated turn and import a cleaned-up, exact-source result."""
     broker = _Broker.configured()
     if len(prompt.encode()) > _PROMPT_LIMIT or not re.fullmatch("[0-9a-f]{40}", job.source_commit):
@@ -416,7 +445,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
             if not authorized or not opensandbox_session_issue(job.repository, issue) or not opensandbox_session_pr(job.repository, job.target_number):
                 raise OpenSandboxIssueError("OpenSandbox repair authority changed during export")
             _require_clean_source(workspace, repair.head)
-        broker.execute(
+        return broker.execute(
             {
                 **identity,
                 **session,
@@ -431,10 +460,8 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
             identity,
             pack,
             handoff_seconds,
+            on_started=on_started,
         )
-    if session and not repair:
-        return OPENSANDBOX_DURABLE_OUTPUT
-    return "ACTION_SUMMARY: Validated OpenSandbox changes" if repair else "ACTION_SUMMARY: Validated OpenSandbox implementation changes"
 
 
 def record_session_repair_publication(job: LocalJobRecord, *, ref: str, admitted_head: str, resulting_head: str) -> None:

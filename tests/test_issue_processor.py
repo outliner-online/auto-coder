@@ -2,6 +2,7 @@
 
 import json
 from contextlib import contextmanager
+from html import unescape
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -228,7 +229,7 @@ class TestIssueActionPromptIgnoresLegacyAutoCoderLabel:
 class TestPRMessageGeneration:
     """Tests for PR message generation with various response formats."""
 
-    def _create_pr_with_message_response(self, repo_name, issue_data, work_branch, base_branch, message_response, github_client, config):
+    def _create_pr_with_message_response(self, repo_name, issue_data, work_branch, base_branch, message_response, github_client, config, *, summary="Test response"):
         """Helper to create PR with a specific message backend response."""
 
         # Mock the parse function to handle various JSON formats
@@ -280,12 +281,32 @@ class TestPRMessageGeneration:
                 issue_data=issue_data,
                 work_branch=work_branch,
                 base_branch=base_branch,
-                llm_response="Test response",
+                llm_response=summary,
                 github_client=github_client,
                 config=config,
             )
 
         return result
+
+    def test_ordinary_fallback_keeps_terminal_pr_reference_literal(self):
+        repo = "owner/repo"
+        summary = "ACTION_SUMMARY: Updated review related to #42. Printed </pre> & **done**."
+        github = Mock()
+        github.get_issue.side_effect = lambda _repo, number: {"number": 42, "pull_request": {}} if number == 42 else {"number": 41, "title": "Owning Issue"}
+        github.find_pr_by_head_branch.return_value = None
+        github.get_pr_closing_issues.return_value = [41]
+
+        with patch("src.auto_coder.issue_processor.get_ghapi_client") as get_api:
+            create = get_api.return_value.pulls.create
+            create.return_value = {"number": 456, "html_url": f"https://github.com/{repo}/pull/456"}
+            result = self._create_pr_with_message_response(repo, {"number": 41, "title": "Owning Issue", "labels": []}, "issue-41", "main", "", github, AutomationConfig(), summary=summary)
+
+        assert "Successfully created PR" in result
+        create.assert_called_once()
+        body = create.call_args.kwargs["body"]
+        assert unescape(body.split("<pre>", 1)[1].split("</pre>", 1)[0]) == summary
+        assert "#42" not in body
+        assert extract_lifecycle_directive_issue_references(body) == [(None, 41)]
 
     @pytest.mark.parametrize(
         ("generated_body", "expected_non_closing"),
