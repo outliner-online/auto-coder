@@ -191,9 +191,12 @@ request. The worker has no fallback provider.
 
 The original binding and first continuation have a 24-hour admission
 window. Once a repair has a verified publication, further independently
-admitted corrections can resume the same assignment until merge.
-An uncertain resume stays spent. Unscoped review and merge-conflict
-repair defer while the exact PR selector is active.
+admitted CI or review corrections can resume the same assignment until merge.
+An uncertain resume stays spent. Unscoped review defers while the exact PR
+selector is active. Ordinary [merge conflict handling](merge-conflict-handling.md)
+can use the original retained session when its publication is verified.
+[Continuous assignments](opensandbox-continuous.md) use the same conflict
+job with the existing broker admission and native history.
 
 1. Root prepares a **separate synthetic development repository and adopted
    test Issue** with an ordinary CI check and two tracked acceptance cases.
@@ -368,8 +371,12 @@ queued local execution check durable ownership. A local publication role
 whose job evidence is missing also blocks fallback pending reconciliation.
 Ownership evidence alone never authorizes resumption.
 
-CI and review share the broker's atomic continuation claim. Both lanes
-require the same [publication and repair source](#first-repair-after-a-direct-branch-advance).
+CI, review, and merge-conflict editing share the broker's atomic continuation
+claim and the same [publication and repair source](#first-repair-after-a-direct-branch-advance).
+For merge conflicts the controller exports the staged merge tree and
+revalidates the current base branch tip after export. The broker takes its
+before-edit snapshot from that tree. The shared PR repair publisher records
+the exact resulting head for any completed continuation it publishes.
 
 The first ordinary OpenSandbox review derives a fresh scope from still-open
 canonical blockers and a fresh native discussion read. It binds the exact

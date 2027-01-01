@@ -133,10 +133,10 @@ class Admission:
         result = cls(job.kind.value, job.backend_name, job.adopted_specification_id, job.upstream_attempt, job.upstream_incarnation, job.implementation_execution_id, job.input_identity, job.specification_pair_identity, job.implementation_target_branch, job.explicit_destination)
         if not job.provider_entered or job.state != LocalJobState.RUNNING or not job.runner_owner or job.cloud_predecessor or job.input_identity != hashlib.sha256(job.invocation_input.encode()).hexdigest() or (not repair and job.source_ref != f"refs/remotes/origin/{result.destination}"):
             raise ValueError("Missing exact running OpenSandbox assignment")
-        result.validate(job.repository, job.target_number, job.job_id, repair, repair.publication.ref if repair else job.work_branch)
+        result.validate(job.repository, job.target_number, job.job_id, repair, repair.publication.ref if repair else job.work_branch, staged_conflict=job.kind.value == "pr_merge_conflict")
         return result
 
-    def validate(self, repository: str, number: int, job_id: str, repair: RepairSource | None, branch: str) -> None:
+    def validate(self, repository: str, number: int, job_id: str, repair: RepairSource | None, branch: str, *, staged_conflict: bool = False) -> None:
         from .local_job_handoff import LocalJobKind, LocalJobOffer
         from .opensandbox_issue import OPENSANDBOX_PROVIDER
 
@@ -152,7 +152,8 @@ class Admission:
             raise ValueError("Incomplete OpenSandbox admission")
         spec_repo = spec_branch = ""
         if repair:
-            if kind not in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION) or self.pair or self.explicit or number != repair.publication.pr:
+            allowed_kinds = (LocalJobKind.PR_MERGE_CONFLICT,) if staged_conflict else (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION)
+            if kind not in allowed_kinds or self.pair or self.explicit or number != repair.publication.pr:
                 raise ValueError("Invalid repair admission")
         else:
             if kind != LocalJobKind.ISSUE_IMPLEMENTATION or not self.destination or branch != f"issue-{number}-attempt-{self.attempt}":

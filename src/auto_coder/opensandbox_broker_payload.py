@@ -123,7 +123,7 @@ def verify_successor(workspace: Path, commit: str, parent: str, tree: str) -> No
         raise RuntimeError("Pinned repair source contradicts the native successor")
 
 
-def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool = False, parent: str = "", successor_tree: str = "", stock: tuple[str, dict[str, str]] | None = None) -> None:
+def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool = False, parent: str = "", successor_tree: str = "", stock: tuple[str, dict[str, str]] | None = None, merge_tree: str = "") -> None:
     workspace = root / "checkout"
     pack = root / "source.pack"
     workspace.mkdir()
@@ -138,16 +138,22 @@ def _prepare(root: Path, commit: str, disposable: frozenset[str], *, wire: bool 
     if parent:
         verify_successor(workspace, commit, parent, successor_tree)
     expected = {commit, _git(workspace, "rev-parse", f"{commit}^{{tree}}")} | {oid for mode, oid in entries.values() if mode != "160000"}
+    if merge_tree:
+        entries = tree_entries(workspace, merge_tree)
+        expected.update(oid for mode, oid in entries.values() if mode != "160000")
+        expected.add(merge_tree)
     present = {record.decode("ascii") for record in _git_records(workspace, b"\n", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)")}
     if present != expected:
         raise RuntimeError("Source pack object inventory differs from the pinned commit and tree")
-    _git(workspace, "fsck", "--strict", "--no-reflogs", commit)
+    _git(workspace, "fsck", "--strict", "--no-reflogs", commit, *([merge_tree] if merge_tree else []))
     if stock is not None:
         verify_dependency_inventory(workspace, entries, *stock)
     tracked = {name: mode for name, (mode, _) in entries.items() if mode != "040000"}
     _git(workspace, "checkout", "--quiet", "--detach", commit)
     if _git(workspace, "rev-parse", "HEAD") != commit or _git(workspace, "remote") or _git(workspace, "status", "--porcelain"):
         raise RuntimeError("Pinned checkout verification failed")
+    if merge_tree:
+        _git(workspace, "read-tree", "--reset", "-u", merge_tree)
     retained = {name for name in tracked if disposable.intersection(Path(name).parts)}
     gitlinks = {name for name, mode in tracked.items() if mode == "160000"}
     snapshot = _snapshot(workspace, commit, disposable, retained, gitlinks)
@@ -502,6 +508,9 @@ def main() -> None:
     elif mode == "prepare-successor":
         disposable, parent, successor_tree = json.loads(argument)
         _prepare(root, commit, frozenset(disposable), wire=True, parent=parent, successor_tree=successor_tree)
+    elif mode == "prepare-conflict":
+        disposable, parent, successor_tree, stock, merge_tree = json.loads(argument)
+        _prepare(root, commit, frozenset(disposable), wire=True, parent=parent, successor_tree=successor_tree, stock=stock, merge_tree=merge_tree)
     elif mode == "prepare":
         _prepare(root, commit, frozenset(json.loads(argument)), wire=True)
     elif mode == "test":

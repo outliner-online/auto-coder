@@ -407,6 +407,68 @@ def test_private_clone_has_copied_objects_without_hardlinks_or_alternates(tmp_pa
         subprocess.run(["git", "cat-file", "-e", object_id], cwd=workspace, check=True)
 
 
+def test_private_clone_allows_file_transport_only_for_seeding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _init_repo(tmp_path)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "https")
+    monkeypatch.setenv("LC_ALL", "C")
+
+    def assert_file_transport_denied(cwd: Path, source: str) -> None:
+        assert os.environ["GIT_ALLOW_PROTOCOL"] == "https"
+        result = subprocess.run(["git", "ls-remote", "--", source, "HEAD"], cwd=cwd, capture_output=True)
+        assert result.returncode == 128
+        assert result.stderr.strip() == b"fatal: transport 'file' not allowed"
+
+    assert_file_transport_denied(repo, str(repo))
+    with isolated_local_llm_worktree(repo, is_noedit=True) as workspace_text:
+        workspace = Path(workspace_text)
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace) == commit
+        assert (workspace / "tracked.txt").read_bytes() == b"initial content\n"
+        assert_file_transport_denied(workspace, "origin")
+    assert_file_transport_denied(repo, str(repo))
+
+
+@pytest.mark.parametrize("config_source", ["system", "global", "count", "parameters", "template"])
+def test_private_clone_ignores_inherited_url_rewrites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_source: str) -> None:
+    repo = _init_repo(tmp_path / "source")
+    source_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    decoy = _init_repo(tmp_path / "decoy")
+    (decoy / "tracked.txt").write_text("decoy content\n")
+    subprocess.run(["git", "commit", "-am", "decoy commit"], cwd=decoy, check=True, capture_output=True)
+    rewrite_key = f"url.{decoy}.insteadOf"
+    probe = repo
+    if config_source in {"system", "global"}:
+        config_file = tmp_path / "rewrite.gitconfig"
+        subprocess.run(["git", "config", "--file", str(config_file), rewrite_key, str(repo)], check=True)
+        if config_source == "system":
+            monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+        monkeypatch.setenv(f"GIT_CONFIG_{config_source.upper()}", str(config_file))
+    elif config_source == "count":
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", rewrite_key)
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(repo))
+    elif config_source == "parameters":
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'{rewrite_key}'='{repo}'")
+    else:
+        template = tmp_path / "template"
+        template.mkdir()
+        subprocess.run(["git", "config", "--file", str(template / "config"), rewrite_key, str(repo)], check=True)
+        monkeypatch.setenv("GIT_TEMPLATE_DIR", str(template))
+        probe = _init_repo(tmp_path / "probe")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    decoy_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=decoy).strip()
+    rewritten_head = decoy_head + b"\tHEAD\n"
+    probe_command = ["git", "ls-remote", "--", str(repo), "HEAD"]
+    assert subprocess.check_output(probe_command, cwd=probe) == rewritten_head
+
+    with isolated_local_llm_worktree(repo, is_noedit=True) as workspace_text:
+        workspace = Path(workspace_text)
+        assert subprocess.check_output(["git", "rev-parse", "refs/remotes/origin/main"], cwd=workspace) == source_head
+        assert subprocess.check_output(["git", "config", "--local", "--get", "remote.origin.url"], cwd=workspace) == os.fsencode(repo) + b"\n"
+        assert (workspace / "tracked.txt").read_bytes() == b"initial content\n"
+        assert subprocess.check_output(probe_command, cwd=probe) == rewritten_head
+
+
 @pytest.mark.parametrize("mutation", ["tracked-file", "index-only", "symbolic-head"])
 def test_preparation_refuses_source_changes_during_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str) -> None:
     repo = _init_repo(tmp_path)

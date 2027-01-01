@@ -107,7 +107,7 @@ class PRRepairJobFinalizer:
         evidence = self._decode(push.evidence)
         if not candidate or (evidence.get("candidate_sha"), evidence.get("artifact_id"), evidence.get("head_ref")) != (candidate, record.result_reference, manifest.head_ref) or (push.state != "completed" and evidence.get("expected_head") != manifest.head_sha):
             raise PRRepairWorkspaceError("OpenSandbox push evidence changed")
-        with development_repair_observation(record, manifest.head_ref, candidate):
+        with development_repair_observation(record, manifest.head_ref, candidate, controller_verified_merge=manifest.completion_source == "controller_verified_merge"):
             return self._session_target(record, manifest, candidate)
 
     def _finalize_current_conflict_head(self, record: LocalJobRecord) -> PRRepairPublicationResult:
@@ -363,7 +363,7 @@ class PRRepairJobFinalizer:
         claim = LocalJobClaim(record, True)
         if record.backend_name == OPENSANDBOX_PROVIDER:
             try:
-                record_session_repair_publication(record, ref=manifest.head_ref, admitted_head=manifest.head_sha, resulting_head=candidate)
+                record_session_repair_publication(record, ref=manifest.head_ref, admitted_head=manifest.head_sha, resulting_head=candidate, controller_verified_merge=manifest.completion_source == "controller_verified_merge")
             except (RuntimeError, ValueError, OSError):
                 return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "broker repair publication receipt is unconfirmed")
         wake = self._store.get_effect_strict(job_id, record.execution_incarnation, "ci_wake")

@@ -107,7 +107,7 @@ def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters
     }
     github = Mock()
     config = SimpleNamespace(CI_CANCELLATION_RECOVERY=(), ENABLE_MERGEABILITY_REMEDIATION=True)
-    job = SimpleNamespace(repository="owner/repo", target_number=42, invocation_input="{}")
+    job = SimpleNamespace(repository="owner/repo", target_number=42, backend_name="codex", invocation_input="{}")
 
     with patch("auto_coder.pr_local_job_runtime.assess_pr_automation", return_value=SimpleNamespace(allowed=True)):
         adapters = build_pr_local_job_adapters(github, config, store, repository_path=tmp_path)

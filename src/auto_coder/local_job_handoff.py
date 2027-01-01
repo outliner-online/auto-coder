@@ -1116,12 +1116,24 @@ class LocalJobStore:
         with self._operation_connection() as db:
             rows = db.execute(
                 """SELECT * FROM local_jobs WHERE repository=? AND target_number=? AND backend_name=?
-                   AND kind IN (?,?) AND job_id<>? AND (invocation_outcome=? OR
+                   AND (kind IN (?,?) OR (kind=? AND opensandbox_route<>'' AND provider_entered=1))
+                   AND job_id<>? AND (invocation_outcome=? OR
                        (kind=? AND invocation_outcome=? AND provider_entered=1) OR EXISTS (
                        SELECT 1 FROM local_job_effects e WHERE e.job_id=local_jobs.job_id
                        AND e.execution_incarnation=local_jobs.execution_incarnation AND e.name='opensandbox_review_recovery'))
                    ORDER BY rowid""",
-                (job.repository, job.target_number, job.backend_name, LocalJobKind.PR_CI_FAILURE.value, LocalJobKind.PR_REVIEW_CORRECTION.value, "" if include_current else job.job_id, InvocationOutcome.COMPLETED.value, LocalJobKind.PR_CI_FAILURE.value, InvocationOutcome.CANNOT_FIX.value),
+                (
+                    job.repository,
+                    job.target_number,
+                    job.backend_name,
+                    LocalJobKind.PR_CI_FAILURE.value,
+                    LocalJobKind.PR_REVIEW_CORRECTION.value,
+                    LocalJobKind.PR_MERGE_CONFLICT.value,
+                    "" if include_current else job.job_id,
+                    InvocationOutcome.COMPLETED.value,
+                    LocalJobKind.PR_CI_FAILURE.value,
+                    InvocationOutcome.CANNOT_FIX.value,
+                ),
             ).fetchall()
         return tuple(self._record(row) for row in rows)
 

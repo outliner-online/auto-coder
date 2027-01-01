@@ -11,6 +11,7 @@ import pytest
 from src.auto_coder.direct_codex import DirectCodexError, DirectCodexRequest, DirectCodexResult, claim_prepared_home, codex_arguments, private_environment, result_document, run_direct_codex, selected_credentials
 from src.auto_coder.invocation_process_supervisor import InvocationOutcome, SupervisedInvocationResult, WriterState
 from src.auto_coder.local_execution_boundary import BackendOutcome, EvidenceStatus, LocalBoundaryEvidence
+from src.auto_coder.worktree_utils import isolated_local_llm_worktree
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
@@ -59,13 +60,44 @@ def test_operator_receipt_separates_direct_child_from_descendants(tmp_path):
 
 def test_private_environment_does_not_inherit_ambient_config(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", "/ambient-secret")
+    monkeypatch.setenv("CODEX_API_KEY", "ambient-synthetic")
     monkeypatch.setenv("GIT_DIR", "/other-repo")
     env = private_environment(tmp_path / "home", tmp_path / "tmp", {"OPENAI_API_KEY": "synthetic"})
     assert env["CODEX_HOME"] == str(tmp_path / "home/.codex")
     assert env["OPENAI_API_KEY"] == "synthetic"
+    assert "CODEX_API_KEY" not in env
     assert "GIT_DIR" not in env
     with pytest.raises(DirectCodexError):
         private_environment(tmp_path, tmp_path, {"HOME": "/ambient-secret"})
+    with pytest.raises(DirectCodexError, match="unsupported environment keys: GIT_ALLOW_PROTOCOL"):
+        private_environment(tmp_path, tmp_path, {"GIT_ALLOW_PROTOCOL": "file"})
+
+
+@pytest.mark.parametrize("transport_policy", ["https", "https:ssh", "", None], ids=["https", "multiple", "empty", "unset"])
+def test_private_environment_preserves_git_transport_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport_policy: str | None) -> None:
+    repo, home, temporary = (tmp_path / name for name in ("repo", "home", "tmp"))
+    for directory in (repo, home, temporary):
+        directory.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial", "--allow-empty"], cwd=repo, check=True, capture_output=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).strip()
+
+    if transport_policy is None:
+        monkeypatch.delenv("GIT_ALLOW_PROTOCOL", raising=False)
+    else:
+        monkeypatch.setenv("GIT_ALLOW_PROTOCOL", transport_policy)
+    environment = private_environment(home, temporary, {})
+    with isolated_local_llm_worktree(repo, is_noedit=True) as workspace:
+        result = subprocess.run(["git", "ls-remote", "--", "origin", "HEAD"], cwd=workspace, env=environment, capture_output=True)
+
+    if transport_policy is None:
+        assert result.returncode == 0
+        assert result.stdout == head + b"\tHEAD\n"
+        assert "GIT_ALLOW_PROTOCOL" not in environment
+    else:
+        assert result.returncode == 128
+        assert result.stderr.strip() == b"fatal: transport 'file' not allowed"
+        assert environment["GIT_ALLOW_PROTOCOL"] == transport_policy
 
 
 @pytest.mark.parametrize("prepared", [False, True])

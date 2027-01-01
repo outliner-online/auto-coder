@@ -48,11 +48,11 @@ acceptance profile, sparse import and two acknowledgments still apply.
 The PR locator reads only local publication records for the exact repository
 and PR. Execution requires a unique settled implementation, matching commit,
 push, PR, association and session effects, current managed role and adoption,
-matching dispatch, open native target, and ordinary failing CI or actionable
-review evidence. The original publication is immutable. The
+matching dispatch, an open native target, and current evidence of failing CI,
+an actionable review correction, or a merge conflict. The original publication is immutable. The
 [first correction rules](opensandbox-issue-implementation.md#first-repair-after-a-direct-branch-advance)
-apply, including the verified direct-child exception. CI and review
-corrections compete for one exclusive lease per assignment. The first
+apply, including the verified direct-child exception. Native CI, review and
+merge-conflict corrections compete for one exclusive lease per assignment. The first
 continuation retains the original 24-hour admission window.
 [Subsequent corrections](opensandbox-issue-implementation.md#subsequent-ci-and-review-corrections)
 require a settled publication chain and the complete ordered native history.
@@ -63,13 +63,15 @@ An empty CI turn contributes a receipt with identical admitted and resulting
 heads. The [operator follow-up command](opensandbox-issue-implementation.md#operator-follow-up-in-the-retained-pr-session)
 can use that settled turn at the exact current PR head.
 
-Merge conflicts cannot use the retained CI or review continuation. Before
-Cloud routing, a local offer or a queued editor's entry, the worker checks
-the durable PR publication independently of the current repository selector.
-A missing or changed selector cannot relinquish an OpenSandbox PR. A
-confirmed local implementation role without its corresponding job evidence
-also defers conflict repair. Restoring the correct route does not authorize
-a conflict editor.
+Ordinary [merge-conflict repair](merge-conflict-handling.md) uses the same
+durable PR ownership, broker assignment and ordered native history. The
+controller pins the current base branch tip and PR head before admitting the
+job. A dirty merge sends the staged tree with conflict-specific admission
+and resumes the retained native session. A clean merge uses the controller
+publisher and a cleanup-only receipt without entering the native session.
+Before Cloud routing, local admission and queued editor entry, the worker
+checks the durable owner. Missing, changed or conflicting ownership or broker
+routing defers the repair and cannot transfer it to a replacement editor.
 
 ## Broker and host integration
 

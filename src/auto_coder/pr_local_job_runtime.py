@@ -45,7 +45,8 @@ def build_pr_repair_finalizer(
 
         publication = original_publication(store, job, manifest.head_repository, manifest.head_ref)
         ManagedImplementationContracts(github_client).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
-        metadata = require_session_target(github_client, job, publication, expected, manifest.base_sha)
+        conflict = job.kind is LocalJobKind.PR_MERGE_CONFLICT
+        metadata = require_session_target(github_client, job, publication, expected, None if conflict else manifest.base_sha, conflict_store=store if conflict else None)
         return target(job.repository, job.target_number, metadata)
 
     def target(repository: str, number: int, metadata: dict) -> PRRepairTargetObservation:
@@ -93,7 +94,8 @@ def build_pr_local_job_adapters(
     from .cloud_manager import CloudManager
     from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
     from .local_ci_repair_job import LocalCIRepairJobPorts, build_local_ci_repair_job_adapter
-    from .opensandbox_issue import opensandbox_conflict_blocked
+    from .opensandbox_ci_repair import original_publication, require_session_ownership
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_conflict_blocked
     from .pr_processor import (
         ReviewRepairRouteDisposition,
         _has_local_implementation_origin,
@@ -156,7 +158,11 @@ def build_pr_local_job_adapters(
         return _is_local_llm_pr(metadata, identity)
 
     def conflict_route(job: Any, metadata: dict[str, Any]) -> bool:
-        if opensandbox_conflict_blocked(job.repository, job.target_number, store):
+        if job.backend_name == OPENSANDBOX_PROVIDER:
+            head = metadata["head"]
+            publication = original_publication(store, job, head["repo"]["full_name"], head["ref"])
+            require_session_ownership(github_client, publication, job.adopted_specification_id, metadata, conflict_store=store)
+        elif opensandbox_conflict_blocked(job.repository, job.target_number, store):
             return False
         participating = participating_dependabot(job, metadata)
         return participating or not (_is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
