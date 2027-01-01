@@ -27,7 +27,7 @@ OpenSandbox service, and broker-owned Codex authentication. The socket is
 private to the configured worker and broker principals, who verify kernel
 peer credentials before exchanging the fixture request.
 
-## Broker protocol v5
+## Broker protocol v6
 
 Each Linux Unix stream connection carries one request and, on the normal
 path, a provisional result, acknowledgment, completion receipt and final
@@ -37,7 +37,7 @@ The broker authenticates the worker UID and accepts at most one execution per
 `(job_id, execution_incarnation)`. It enforces the lease independently of the
 client connection. The worker does not retry ambiguous delivery.
 
-- The request header carries `protocol` (integer 5), `job_id`,
+- The request header carries `protocol` (integer 6), `job_id`,
   `execution_incarnation`, `repository`, `issue_number`, `source_commit`,
   `work_branch`, `image`, `lease_seconds` (7260 by default), `prompt` (up to 256 KiB) and
   `source_size` (positive integer). Exactly that many raw pack bytes follow.
@@ -65,6 +65,14 @@ client connection. The worker does not retry ambiguous delivery.
   exec-server and authenticate with a fresh job-scoped bearer. Keep lifecycle,
   GitHub and model authentication on the trusted side. No host command proxy or
   ambient command fallback is part of this protocol.
+- For an initial Issue implementation, the broker can send a `status: "started"`
+  header before the result. It echoes the job, execution incarnation, source and
+  image and carries the model confirmed by the native Codex thread. The broker
+  sends it after the matching `turn/start` reply identifies an in-progress turn.
+  The worker uses this evidence for the shared Issue start comment and execution
+  trace. When the reply supplies a valid turn ID without in-progress evidence,
+  the broker proceeds with completion checks and omits the start header.
+  This frame contains no thread transcript or credentials.
 - The trusted broker checks model completion, source identity at return, and
   the end of all command writers before collecting the sparse set of changes.
   It revokes the job transport and preserves redacted public Codex output
@@ -75,9 +83,18 @@ client connection. The worker does not retry ambiguous delivery.
 - The response echoes `protocol`, `job_id`, `execution_incarnation`,
   `source_commit` and `image` from the verified execution. Acceptance requires
   a provisional header with a non-root Linux `uid` and verified turn completion,
-  followed by a matching `status: "completed"` receipt. The broker requires
-  completion of the admitted Codex turn, a nonempty verified file delta and
-  the operator-selected acceptance test to pass. Socket I/O is bounded by
+  followed by a matching `status: "completed"` receipt. The provisional header
+  carries the redacted final agent message from the admitted thread and
+  completed turn. An explicit final answer takes precedence over phase-less
+  messages. An empty final answer fails the handoff. Redaction masks credentials
+  across line breaks and preserves those breaks for terminal validation.
+  An exact terminal `CANNOT_FIX` can return an empty delta
+  after the same verified collection and receipt exchange. For Issue
+  implementation, CI repair, and review correction refusals, the broker checks
+  protected paths and verifies any tentative edits before handing off the
+  refusal without post-edit acceptance.
+  Other changed results require the configured acceptance test to pass.
+  Other empty deltas fail the broker handoff. Socket I/O is bounded by
   the worker lease plus a 30-second allowance. The broker bounds upload
   intake, execution, authenticated pause, and result delivery.
 - The broker compares path, Git mode, size and digest metadata and retrieves
@@ -98,11 +115,22 @@ client connection. The worker does not retry ambiguous delivery.
   Failed and unconfirmed handoffs stay `retained` for investigation after
   pause. Only the bound first repair can resume the accepted sibling.
   [Verified merge](opensandbox-retained-merge-evidence.md) governs deletion.
-- The result enters the existing filesystem-derived manifest, source,
-  incarnation, ownership and publication checks. Raw job diagnostics and prose
-  do not enter publication. A generic controller summary accompanies the
-  validated changes. A missing broker, failed job, missing completion receipt or
-  invalid or empty result never starts a second provider.
+- The ordinary Issue result parser receives the terminal text. It records a
+  genuine `CANNOT_FIX` as a refusal without producing a publication manifest.
+  A valid `ACTION_SUMMARY:` and verified changes enter the existing
+  filesystem-derived manifest, source, incarnation, ownership and publication
+  checks. The manifest records durable session selection separately from the
+  summary. An invalid summary fails the ordinary parser. Partial agent output,
+  commentary, tool output and broker diagnostics stay outside the terminal
+  response. A failed invocation or handoff never starts a second provider.
+- CI and review continuation share the same verified terminal response.
+  Both consumers settle `CANNOT_FIX` without publication, even when the handoff
+  includes verified tentative edits.
+  Successful correction still depends on their existing change and
+  publication checks.
+
+Deploy matching v6 worker and broker code together. Existing checkpointed v5
+Issue manifests retain their session selection for publication recovery.
 
 ## Remaining capacity boundaries
 
@@ -274,7 +302,7 @@ required for every live step below.
    Confirm the fixture remote has no new ref or PR and the shared checkout
    and channel configuration still match their pre-trial state.
 5. Use independent fixture Issues for negative cases. Run one with an
-   unavailable broker or failed sandbox and another with an empty result or
+   unavailable broker or failed sandbox and another with an ambiguous no-change result or
    an intentionally invalid synthetic response. Require a failed job and no
    completed result, no worker-local model call, and no publication. For a
    started sibling confirm pause, diagnostic retention and availability of

@@ -9,6 +9,7 @@ import re
 import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, TypedDict, Union, cast
 
@@ -70,6 +71,7 @@ _CLOSING_REFERENCE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)" r"(?=(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+\b)",
     re.IGNORECASE,
 )
+_LITERAL_REFERENCE_PUNCTUATION = str.maketrans({"#": "&#35;", "-": "&#45;", ":": "&#58;"})
 
 
 def _implementation_pr_body(generated_body: str, issue_number: int) -> str:
@@ -1652,9 +1654,10 @@ def _create_pr_for_issue(
 
         if not pr_body:
             pr_body_parts: List[str] = [f"This PR addresses issue #{issue_number}."]
-            llm_summary = (llm_response or "").strip()
+            llm_summary = (llm_response or "").strip()[:1000]
             if llm_summary:
-                pr_body_parts.append(llm_summary[:1000])
+                # Keep terminal prose literal to GitHub and the raw reference scanners.
+                pr_body_parts.append(f"<pre>{escape(llm_summary, quote=False).translate(_LITERAL_REFERENCE_PUNCTUATION)}</pre>")
             pr_body = "\n\n".join(pr_body_parts)
 
         local_marker = "<!-- auto-coder:local-llm -->"

@@ -198,7 +198,9 @@ class LocalCIRepairJobAdapter:
                     return fresh.allowed and fresh.head_sha == retained.head_sha and fresh.failure_identities == retained.failed_check_identities and fresh.snapshot is not None and fresh.snapshot.subject == subject
 
                 with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
-                    output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair)
+                    output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair).output
+                if output.strip() == "CANNOT_FIX":
+                    return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX", "OpenSandbox repair returned CANNOT_FIX")
                 manifest = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=observed_invocations())
                 if not manifest.changed_files:
                     return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "", "OpenSandbox repair produced no changed files")

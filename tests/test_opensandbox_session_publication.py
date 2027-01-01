@@ -21,7 +21,7 @@ from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJ
 from auto_coder.local_review_repair import LocalReviewRepairStore
 from auto_coder.opensandbox_broker import FixtureRequest, LeaseJournal
 from auto_coder.opensandbox_broker_transport import BrokerError
-from auto_coder.opensandbox_issue import OPENSANDBOX_DURABLE_OUTPUT, OPENSANDBOX_PROVIDER, _Broker
+from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxResult, _Broker
 from auto_coder.opensandbox_native_session import Evidence
 from auto_coder.opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
@@ -85,7 +85,7 @@ FORMAT_PATH = "client/e2e/core/clm-caret-line-alignment-ef69c14b.spec.ts"
 FORMATTED = 'if (!(node instanceof Text)) {\n    throw new Error("Expected plain editable text");\n}\n'
 
 
-def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first):
+def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, *, refusal=False):
     """Exercise the broker with only lifecycle, executor transport and model offline."""
     import asyncio
     import json
@@ -205,17 +205,21 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         assert turn.current.sandbox == first.sandbox_id
         turn.before_resume()
         events.append("turn")
-        (checkout / "counter.txt").write_text("2\n")
+        (checkout / "counter.txt").write_text("partial\n" if refusal else "2\n")
         turn.current.thread, turn.current.turn = turn.prior.thread, "turn-2"
+        return "CANNOT_FIX" if refusal else "ACTION_SUMMARY: Repaired counter"
 
     monkeypatch.setattr(broker, "Execd", Executor)
     monkeypatch.setattr(broker, "executor_relay", relay)
     monkeypatch.setattr(broker, "require_executor_auth", offline)
     monkeypatch.setattr(broker, "run_codex", model)
     spool = BytesIO()
+    output = ""
 
     async def handoff(result):
+        nonlocal output
         assert result["source_commit"] == head and result["turn_completed"] is True
+        output = result["output"]
         spool.seek(0)
         _import_changes(workspace, spool.read, lambda: None)
         return "repair-ack"
@@ -233,14 +237,16 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
     service = broker.Broker(settings, None, Lifecycle(), reopened)
     result = asyncio.run(service._run(parsed, spool, pack, handoff))
     assert result["status"] == "completed" and result["source_commit"] == head
-    assert events == ["resume", "checkout", "turn", "acceptance", "pause"]
+    assert events == ["resume", "checkout", "turn", *([] if refusal else ["acceptance"]), "pause"]
+    assert output == ("CANNOT_FIX" if refusal else "ACTION_SUMMARY: Repaired counter")
+    assert (workspace / "counter.txt").read_text() == ("partial\n" if refusal else "2\n")
     with pytest.raises(BrokerError, match="consumed"):
         reopened.available_session(publication)
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT publication FROM codex_session").fetchone() == (json.dumps(vars(publication), sort_keys=True),)
         assert db.execute("SELECT sandbox,thread,turn,repair_sandbox,repair_turn,used FROM codex_session").fetchone() == (first.sandbox_id, "thread-1", "turn-1", first.sandbox_id, "turn-2", 1)
         assert db.execute("SELECT repair_head FROM leases WHERE job=?", (request["job_id"],)).fetchone() == (head,)
-    return Evidence(first.sandbox_id, "thread-1", "turn-1")
+    return Evidence(first.sandbox_id, "thread-1", "turn-1"), OpenSandboxResult(output, durable_session=True)
 
 
 def _assert_conflict_refused_after_selector_drift(case, store, published, github, source, remote, monkeypatch):
@@ -328,8 +334,8 @@ _EXPORT_DRIFT = (
 
 @pytest.mark.parametrize(
     "case,advanced",
-    [(case, False) for case in ("success", "retry", "stale_publication", "moved_head", "unknown_execution", "review", "conflict_removed", "conflict_changed", *_EXPORT_DRIFT)]
-    + [(case, True) for case in ("formatter", "review_formatter", "review_hook_rewrite", "stale_result", "foreign", "concurrent", "wrong_tree", "merge", "wrong_parent", "multiple", "unavailable", *_EXPORT_DRIFT)],
+    [(case, False) for case in ("success", "retry", "stale_publication", "moved_head", "unknown_execution", "ci_refusal", "review", "review_refusal", "conflict_removed", "conflict_changed", *_EXPORT_DRIFT)]
+    + [(case, True) for case in ("formatter", "ci_refusal", "review_formatter", "review_refusal", "review_hook_rewrite", "stale_result", "foreign", "concurrent", "wrong_tree", "merge", "wrong_parent", "multiple", "unavailable", *_EXPORT_DRIFT)],
 )
 def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case, advanced):
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
@@ -352,7 +358,7 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             (workspace / FORMAT_PATH).write_text('if (!(node instanceof Text)) throw new Error("Expected plain editable text");\n')
             (workspace / "scripts").mkdir()
             (workspace / "scripts/test.sh").write_text('test "$(cat counter.txt)" = 2 && test "$(cat "$1")" = original\n')
-        return OPENSANDBOX_DURABLE_OUTPUT
+        return OpenSandboxResult("ACTION_SUMMARY: Implemented counter", durable_session=True)
 
     branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-2" if case == "retry" else "issue-41-attempt-1"
     source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=case == "retry", attempt="2" if case == "retry" else None)
@@ -581,15 +587,18 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
 
         review_calls = []
 
-        def review_execute(_self, request, workspace, identity, pack, _seconds):
+        def review_execute(_self, request, workspace, identity, pack, _seconds, *, on_started):
             review_calls.append(request)
             assert git(workspace, "rev-parse", "HEAD") == head == identity["source_commit"]
             if advanced:
-                _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease)
-                return
+                _, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, refusal=case == "review_refusal")
+                return result
             assert pack.read(4) == b"PACK"
             assert accept_repair(request, SessionPublication.parse(request["repair"])).thread == "thread-1"
+            if case == "review_refusal":
+                return OpenSandboxResult("CANNOT_FIX", durable_session=True)
             (workspace / "counter.txt").write_text("2\n")
+            return OpenSandboxResult("ACTION_SUMMARY: Repaired counter", durable_session=True)
 
         monkeypatch.setattr(_Broker, "execute", review_execute)
         outcome = pr_processor._delegate_cloud_review_thread_repair("owner/repo", published, github_client=github, unresolved_threads=(discussion,), config=AutomationConfig())
@@ -614,6 +623,13 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             assert failed.invocation_outcome is InvocationOutcome.FAILED
             assert "differs from the staged tree" in failed.diagnostic
             return
+        if case == "review_refusal":
+            finished = store.get(jobs[0].job_id)
+            assert finished.invocation_outcome is InvocationOutcome.CANNOT_FIX
+            assert len(review_calls) == 1 and not receipts
+            assert git(remote, "rev-parse", branch) == head
+            assert git(remote, "show", f"{branch}:counter.txt") == "1"
+            return
         assert git(remote, "rev-parse", f"{branch}^") == head, store.get(jobs[0].job_id)
         assert git(remote, "show", f"{branch}:counter.txt") == "2"
         assert len(receipts) == 1
@@ -635,11 +651,12 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     broker_calls = []
     broker_entries = []
 
-    def execute(_self, request, workspace, identity, pack, _seconds):
+    def execute(_self, request, workspace, identity, pack, _seconds, *, on_started):
         broker_entries.append(tuple(active))
         if advanced:
-            broker_calls.append(_offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease))
-            return
+            prior, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, refusal=case == "ci_refusal")
+            broker_calls.append(prior)
+            return result
         assert pack.read(4) == b"PACK"
         assert request["durable_session"] is True and request["source_commit"] == identity["source_commit"] == head
         assert git(workspace, "rev-parse", "HEAD") == head and workspace != source
@@ -648,7 +665,10 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         broker_calls.append(accept_repair(request, binding))
         if case == "unknown_execution":
             raise BrokerError("synthetic lost response")
+        if case == "ci_refusal":
+            return OpenSandboxResult("CANNOT_FIX", durable_session=True)
         (workspace / "counter.txt").write_text("2\n")
+        return OpenSandboxResult("ACTION_SUMMARY: Repaired counter", durable_session=True)
 
     monkeypatch.setattr(_Broker, "execute", execute)
 
@@ -685,6 +705,12 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     completed = store.get(admitted.receipt)
     assert completed is not None and completed.backend_name == OPENSANDBOX_PROVIDER
     assert git(remote, "rev-parse", branch) == head
+    if case == "ci_refusal":
+        assert completed.invocation_outcome is InvocationOutcome.CANNOT_FIX
+        assert store.get_result_artifact(completed.result_reference).output == "CANNOT_FIX"
+        assert broker_calls == [Evidence("sandbox-1", "thread-1", "turn-1")] and not receipts
+        assert git(remote, "show", f"{branch}:counter.txt") == "1"
+        return
     if case not in ("success", "formatter", "stale_result"):
         assert completed.invocation_outcome is not InvocationOutcome.COMPLETED
         if "_export_" in case:

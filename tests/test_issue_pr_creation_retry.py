@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from functools import partial
+from html import unescape
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from auto_coder.automation_config import AutomationConfig
 from auto_coder.cli import main
 from auto_coder.execution_trace import EventKind, get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from auto_coder.issue_context import extract_linked_issues_from_pr_body, merge_closing_issue_references
 from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationEvidence, publication_attempt_marker
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobState, LocalJobStore
 from auto_coder.local_job_workspace_cleanup import authenticated_successful_disposition
@@ -116,6 +118,8 @@ def invoke_retry(monkeypatch, record, head, visible, posts, case, *, operator_cl
                 return httpx.Response(200, json={"ref": "refs/heads/" + record.work_branch, "object": {"type": "commit", "sha": "f" * 40 if (case == "last_head" and branch_reads) or (case == "rest_race" and posts) else head}})
             if path in {prefix + "/pulls/17", prefix + "/pulls/18"}:
                 return httpx.Response(200, json=visible)
+            if case == "summary_pr_reference" and path == prefix + "/issues/42":
+                return httpx.Response(200, json={"number": 42, "pull_request": {}})
             assert path == prefix + f"/issues/{record.target_number}", path
             return httpx.Response(200, json={"number": record.target_number, "title": "Retained implementation"})
         assert (request.method, path) == ("POST", prefix + "/pulls")
@@ -173,6 +177,26 @@ def publication(record, head):
         "head": {"repo": {"full_name": record.repository}, "ref": record.work_branch, "sha": head},
         "base": {"repo": {"full_name": record.repository}, "ref": record.implementation_target_branch, "sha": record.source_commit},
     }
+
+
+def test_retry_renders_retained_summary_as_literal_text(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    output = f"ACTION_SUMMARY: Updated review related to #42. Fixed GH-42 and closed https://github.com/{REPO}/issues/42. Printed </pre> & **done**."
+    store, slots, claim = _retained_publication(tmp_path, monkeypatch, REPO, head=HEAD, output=output)
+    record = store.get(claim.record.job_id)
+    initial = IssueJobFinalizer(store, slots, lambda *_: None, lambda *_: PrCreationEvidence("unknown", LEGACY), github=admitted_job(REPO, record.target_number).github)
+    assert initial.finalize(record.job_id).disposition == "pending"
+
+    posts = []
+    result = invoke_retry(monkeypatch, record, HEAD, {}, posts, "summary_pr_reference")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["pr_number"] == 17
+    assert len(posts) == 1
+    body = posts[0]["body"]
+    assert unescape(body.split("<pre>", 1)[1].split("</pre>", 1)[0]) == output
+    assert extract_linked_issues_from_pr_body(body) == [record.target_number]
+    assert merge_closing_issue_references(body, REPO) == {(REPO, record.target_number)}
 
 
 @pytest.mark.parametrize(

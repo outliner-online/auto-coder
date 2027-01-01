@@ -1,6 +1,6 @@
 # OpenSandbox operator broker for a development fixture
 
-The broker accepts worker protocol v5 on a Linux Unix socket for development
+The broker accepts worker protocol v6 on a Linux Unix socket for development
 verification. It authorizes one worker UID and one fixture repository, Issue number, source SHA
 and image digest. With durable sessions enabled it also accepts the bound first
 correction, publication receipts and verified merge cleanup requests.
@@ -133,13 +133,18 @@ sandbox with a discovery ID. It closes the relay and stops app-server
 before collection. Collection stops remaining workload processes before
 reading paths, modes and digests without executing job-local Git hooks or
 config. The broker fetches only changed regular files and verifies their
-size and digest against that metadata. Its acceptance authority is the
-completed Codex turn, the verified sparse delta and the configured test
-result. Model prose is not used as an acceptance signal.
+size and digest against that metadata. A publishable changed result requires
+a completed Codex turn, a verified sparse delta and a passing configured test.
+The worker interprets the completed turn's final agent message through its
+ordinary result handling. An exact `CANNOT_FIX` from Issue implementation,
+CI repair, or review correction can hand off verified tentative edits or an
+empty delta without post-edit acceptance. Protected harness checks and delta
+verification still apply, and the worker settles the refusal without publishing.
 
 The acceptance driver runs the pinned repository's `bash scripts/test.sh <case>`
-with the operator-selected relative regular file. It requires exit 0
-after editing and refuses changes to the selected test file or test runner.
+with the operator-selected relative regular file. Successful changed results
+require exit 0 after editing. Changes to the selected test file or test runner
+are refused for every result.
 The test process must leave the captured result unchanged. Untracked output
 in the usual disposable directories is excluded, while every tracked path in
 those directories is still inspected. The image must already provide the
@@ -149,7 +154,9 @@ outside this route. `--require-failing-baseline` is for deterministic canaries.
 It additionally requires a pre-edit exit 1 and a clean post-baseline scan.
 The worker still validates the sparse delta independently before publication.
 
-Protocol v5 sends a provisional result after broker verification. The worker
+Protocol v6 can report a verified start and the actual model before it
+sends the redacted terminal message in the provisional result
+after broker verification. The worker
 must fully validate and import it, including ignored-file checks, before
 echoing the first challenge. The broker flushes essential evidence before
 handoff and issues an authenticated, identity-bound completion receipt only
@@ -246,6 +253,11 @@ Confirm the fixture reference and
 PR set remain unchanged. Use separately authorized synthetic fixture Issues
 for missing endpoint, invalid result, and disconnect/lease cleanup checks.
 
+A completed implementation or repair `CANNOT_FIX` appears as
+`cannot_fix` in the broker's private terminal and cleanup records. It still
+uses the normal acknowledgment and authenticated pause. The worker records
+the job as a refusal without publication.
+
 Run the offline protocol regressions from the existing project environment.
 
 ```sh
@@ -271,7 +283,7 @@ also recorded 168 passing relevant regression tests. The evidence covers
 the unpublished synthetic fixture in the isolated development environment.
 
 This historical result predates streaming and the current retention policy.
-Repeat the unpublished fixture with worker and broker from the same v5
+Repeat the unpublished fixture with worker and broker from the same protocol
 revision to verify the scoped multipart upload, sparse result stream,
 ordinary manifest, redacted archive and authenticated pause.
 
