@@ -45,6 +45,10 @@ class BackendDefinition:
         return self.execution is BackendExecution.REMOTE_TASK
 
     @property
+    def synchronous(self) -> bool:
+        return self.factory is not None and not self.task_only
+
+    @property
     def cloud(self) -> bool:
         return self.task_only or self.execution is BackendExecution.HOSTED
 
@@ -68,7 +72,6 @@ BACKEND_DEFINITIONS = {
 }
 
 TASK_ONLY_BACKEND_TYPES = frozenset(name for name, definition in BACKEND_DEFINITIONS.items() if definition.task_only)
-NON_SYNCHRONOUS_BACKEND_TYPES = frozenset(name for name, definition in BACKEND_DEFINITIONS.items() if definition.factory is None or definition.task_only)
 # Codex execution policies are validated by mode and never injected as defaults.
 REQUIRED_OPTIONS_BY_BACKEND = {name: list(definition.required_options) for name, definition in BACKEND_DEFINITIONS.items() if name not in TASK_ONLY_BACKEND_TYPES}
 
@@ -1561,7 +1564,7 @@ class LLMBackendConfiguration:
                 backend = self.get_backend_config(name)
                 if backend is None:
                     raise ValueError(f"backend selector references unresolvable backend '{name}'")
-                backend_type = self.resolve_backend_type(name)
+                self.resolve_backend_type(name)
                 seen.add(name)
                 if backend.enabled:
                     retained.append(name)
@@ -1580,16 +1583,19 @@ class LLMBackendConfiguration:
                 raise ValueError(f"backend_for_failed_pr references unresolvable backend '{name}'")
             if not backend.enabled:
                 continue
-            backend_type = self.resolve_backend_type(name)
-            if backend_type in NON_SYNCHRONOUS_BACKEND_TYPES:
+            definition = BACKEND_DEFINITIONS[self.resolve_backend_type(name)]
+            if not definition.synchronous:
                 if explicit:
-                    if backend_type in TASK_ONLY_BACKEND_TYPES:
+                    if definition.task_only:
                         raise ValueError(f"backend_for_failed_pr requires a local backend; '{name}' is task-only")
                     raise ValueError(f"backend_for_failed_pr requires a synchronous backend; '{name}' cannot run a generic PR repair")
                 continue
             if name not in selected:
                 selected.append(name)
         return selected
+
+    def is_synchronous_backend(self, name: str) -> bool:
+        return BACKEND_DEFINITIONS[self.resolve_backend_type(name)].synchronous
 
     def resolve_backend_type(self, backend_name: str) -> str:
         """Resolve an alias to a supported executable implementation type."""
@@ -1615,7 +1621,7 @@ class LLMBackendConfiguration:
             candidates = self.backend_for_noedit_order or ([self.backend_for_noedit_default] if self.backend_for_noedit_default else [])
         else:
             candidates = [name for group in self.get_ordinary_priority_groups() for name in group]
-        return [name for name in candidates if self.backends.get(name, BackendConfig(name=name)).enabled and self.resolve_backend_type(name) not in NON_SYNCHRONOUS_BACKEND_TYPES]
+        return [name for name in candidates if self.backends.get(name, BackendConfig(name=name)).enabled and self.is_synchronous_backend(name)]
 
     # Deprecated alias for backward compatibility
     def get_active_message_backends(self) -> List[str]:

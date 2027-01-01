@@ -390,24 +390,34 @@ def test_cloud_mode_rejects_retired_only_selector(tmp_path, monkeypatch):
         llm_backend_config.is_cloud_mode_enabled("owner/repo")
 
 
-@pytest.mark.parametrize("pool", [["codex", "codex-opensandbox"], ["codex-opensandbox", "codex"], ["codex-opensandbox"], ["codex-cloud"], ["remote-only"]])
+@pytest.mark.parametrize(
+    "pool",
+    [
+        ["codex", "codex-opensandbox"],
+        ["codex-opensandbox", "codex"],
+        ["codex-opensandbox"],
+        ["codex-cloud"],
+        ["remote-only"],
+        ["codex-cloud", "codex"],
+        ["codex", "remote-only"],
+        [],
+    ],
+)
 def test_serve_separates_the_ordinary_pool_from_synchronous_managers(tmp_path, monkeypatch, pool):
     import json
     from types import SimpleNamespace
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
 
     from click.testing import CliRunner
 
     from auto_coder import cli_commands_main as cli
     from auto_coder.backend_manager import LLMBackendManager
 
-    task_only = pool in (["codex-cloud"], ["remote-only"])
-    selector = f"priority_groups = {json.dumps([pool])}" if task_only else f"order = {json.dumps(pool)}"
+    selector = f"priority_groups = {json.dumps([[name] for name in pool])}"
+    noedit_policy = '\n[backend_for_noedit]\norder = ["codex"]\n' if not pool else ""
     _write_config(
         tmp_path,
-        f"[backend]\n{selector}\n"
-        '[backends.codex-cloud]\nbackend_type = "codex-cloud"\nenvironment_id = "fixture-env"\n'
-        '[backends.remote-only]\nbackend_type = "claude-routine"\n',
+        f'[backend]\ndefault = "codex"\n{selector}\n' '[backends.codex-cloud]\nbackend_type = "codex-cloud"\nenvironment_id = "fixture-env"\n' f'[backends.remote-only]\nbackend_type = "claude-routine"\n{noedit_policy}',
         monkeypatch,
     )
     for name in ("setup_logger", "setup_progress_footer_logging", "start_health_monitoring", "ensure_test_script_or_fail", "create_controller_client", "AutomationEngine"):
@@ -429,20 +439,27 @@ def test_serve_separates_the_ordinary_pool_from_synchronous_managers(tmp_path, m
     monkeypatch.setattr(LLMBackendManager, "reset_singleton", Mock())
     monkeypatch.setattr(LLMBackendManager, "reset_noedit_singleton", Mock())
 
-    def run(coro):
-        coro.close()
-
-    with patch("auto_coder.webhook_server.create_app") as app, patch("asyncio.run", side_effect=run), patch("uvicorn.Server"):
+    start = AsyncMock()
+    cli.AutomationEngine.return_value.start_automation = start
+    with patch("auto_coder.webhook_server.create_app") as app, patch("uvicorn.Server") as server:
+        server.return_value.serve = AsyncMock()
         result = CliRunner().invoke(cli.serve, ["--repo", "owner/repo", "--no-auto-merge"])
     assert result.exit_code == 0, result.exception
-    prerequisites.assert_called_once_with(pool[:1])
-    assert general.call_count == noedit.call_count == int("codex" in pool)
+    if pool:
+        prerequisites.assert_called_once_with(pool[:1])
+    else:
+        prerequisites.assert_not_called()
+    assert general.call_count == int("codex" in pool)
+    assert noedit.call_count == int("codex" in pool or not pool)
     if "codex" not in pool:
         LLMBackendManager.reset_singleton.assert_called_once_with()
+    if pool and "codex" not in pool:
         LLMBackendManager.reset_noedit_singleton.assert_called_once_with()
-    if task_only:
+    if not pool or pool[0] in {"codex-cloud", "remote-only"}:
         cli.ensure_test_script_or_fail.assert_not_called()
     app.assert_called_once()
+    start.assert_awaited_once_with("owner/repo")
+    server.return_value.serve.assert_awaited_once_with()
 
 
 @pytest.mark.usefixtures("admitted_specification_repository_pair")

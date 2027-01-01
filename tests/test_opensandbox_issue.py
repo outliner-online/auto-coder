@@ -1193,6 +1193,41 @@ def test_dispatch_read_loss_after_checkpoint_never_starts_reassigned_alias(confi
     assert job.provider_entered and job.invocation_outcome is InvocationOutcome.FAILED
 
 
+def test_empty_ordinary_pool_recovers_retained_opensandbox_job(configured_route, monkeypatch):
+    from auto_coder.opensandbox_issue import retained_issue_handoff
+
+    route, _ = configured_route
+    monkeypatch.setattr(_Broker, "issue_eligible", lambda *_: BrokerIssueScope(True, continuous=True))
+    job_id = route.admit()
+    queued = route.jobs.get(job_id)
+    assert queued.opensandbox_route == _Broker.configured().route(REPO)
+
+    route.backend_file.write_text('[backend]\norder = []\n[backend_for_noedit]\norder = ["codex"]\n')
+    route.reopen()
+    route.github.get_branch_tip_sha_strict.side_effect = lambda _, branch: git(route.remote, "rev-parse", f"refs/heads/{branch}")
+
+    def execute(request, workspace, _identity, _pack, _seconds, *, on_started):
+        assert request["job_id"] == job_id and request["issue_number"] == queued.target_number
+        assert request["admission"]["upstream_incarnation"] == queued.upstream_incarnation
+        on_started("fixture-model")
+        (workspace / "job.txt").write_text("recovered implementation\n")
+        return OpenSandboxResult("ACTION_SUMMARY: Recovered implementation", True)
+
+    with patch.object(_Broker, "execute", side_effect=execute) as send:
+        job = route.run(job_id)
+
+    send.assert_called_once()
+    assert job.invocation_outcome is InvocationOutcome.COMPLETED
+    assert (job.backend_name, job.upstream_incarnation, job.opensandbox_route) == ("isolated", queued.upstream_incarnation, queued.opensandbox_route)
+    assert retained_issue_handoff(job).provider == OPENSANDBOX_PROVIDER
+    assert route.prompts == []
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=job.target_number)
+    (opened,) = [event for event in trace.events if event.stage_id == "issue.opensandbox" and event.kind == EventKind.EXECUTION_STARTED.value]
+    assert opened.facts["job_id"] == job_id
+    (finished,) = [event for event in trace.events if event.execution_id == opened.execution_id and event.kind == EventKind.EXECUTION_FINISHED.value]
+    assert finished.outcome == "completed"
+
+
 def test_dispatch_read_loss_at_association_leaves_durable_result_pending(configured_route, monkeypatch):
     from auto_coder.implementation_slots import ImplementationSlotRepository
     from auto_coder.local_job_handoff import LocalJobState
@@ -1542,7 +1577,7 @@ def test_queued_difficult_retry_defers_after_alias_reload(tmp_path, monkeypatch,
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from auto_coder import cli_helpers
+    from auto_coder import llm_backend_config
     from auto_coder.backend_manager import BackendManager
     from auto_coder.cli_helpers import _ClientFactories
     from auto_coder.issue_dispatch import DispatchOutcome
@@ -1570,18 +1605,23 @@ def test_queued_difficult_retry_defers_after_alias_reload(tmp_path, monkeypatch,
         "removed": '[backend]\norder = ["codex"]\n',
         "isolated-chain": policy + 'backend_type = "isolated"\n[backends.isolated]\nbackend_type = "codex-opensandbox"\n',
     }[change]
-    read_factory_config = cli_helpers.get_llm_config
+    read_factory_config = llm_backend_config.get_llm_config
 
-    def reassign_on_factory_read():
+    def reassign_on_factory_read(*, repo_name):
         config.write_text(replacement)
-        return read_factory_config()
+        return read_factory_config(repo_name=repo_name)
 
-    if change == "local-at-factory":
-        monkeypatch.setattr(cli_helpers, "get_llm_config", reassign_on_factory_read)
-    else:
-        config.write_text(replacement)
+    with monkeypatch.context() as factory_patch:
+        if change == "local-at-factory":
+            factory_read = Mock(side_effect=reassign_on_factory_read)
+            factory_patch.setattr(llm_backend_config, "get_llm_config", factory_read)
+        else:
+            config.write_text(replacement)
+        _poll_issue(scenario)
+        if change == "local-at-factory":
+            factory_read.assert_called_once_with(repo_name=PRODUCT)
+            assert config.read_text() == replacement
 
-    _poll_issue(scenario)
     local.assert_not_called()
     invoke.assert_not_called()
     pending = scenario.jobs.get(queued.job_id)
@@ -1590,7 +1630,6 @@ def test_queued_difficult_retry_defers_after_alias_reload(tmp_path, monkeypatch,
 
     assert not pending.workspace_path
     config.write_text(hosted)
-    monkeypatch.setattr(cli_helpers, "get_llm_config", read_factory_config)
     _poll_issue(scenario)
     local.assert_not_called()
     finished = scenario.jobs.get(queued.job_id)

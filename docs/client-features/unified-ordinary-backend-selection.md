@@ -49,22 +49,23 @@ inherits only synchronous-capable aliases from the ordinary pool. Filtering
 task-only cloud aliases preserves the order of the remaining candidates.
 An all-cloud inherited pool reports that no synchronous backend is available.
 
-At startup, `process-issues` and `serve` with OpenSandbox or an entirely
-task-only pool check the first candidate's required capabilities and apply
-the synchronous-only projection
-to the general LLM manager for ad hoc synchronous prompts (conflict
-resolution, generic fallback prompts, and similar call sites reached through
-`get_llm_backend_manager()`), independently of the message/no-edit manager
-above. Other `serve` pools check all selected aliases and require both prompt
-managers to initialize. An OpenSandbox default outside the selected pool does
-not participate in startup.
+At startup, `process-issues` and `serve` with an OpenSandbox or task-only
+candidate check the first candidate's required capabilities. The general LLM
+manager uses the synchronous candidates in configured order for ad hoc prompts,
+including the default difficult-Issue fallback. The message/no-edit manager
+uses its own policy. When all selected aliases support synchronous execution,
+`serve` checks every selected alias and requires both prompt managers to
+initialize. A default outside the selected pool does not participate in startup.
 
 The ordinary Issue dispatcher re-reads the full pool from configuration for
 each Issue and sends task-only remote candidates to their asynchronous
 adapters. When projected startup finds no synchronous candidate, it leaves the
 general manager uninitialized and can still initialize a dedicated synchronous
-no-edit manager. `serve` can start ordinary dispatch and retained work recovery
-with both managers uninitialized.
+no-edit manager. With an empty ordinary pool, `serve` skips ordinary backend
+startup checks and starts the retained work runner. An admitted job continues
+under its recorded provider and route. Fresh ordinary implementation remains
+deferred, including a difficult Issue that lacks a dedicated backend and has
+no synchronous ordinary fallback.
 
 Projected startup rebinds both process-lifetime prompt managers to the
 effective configuration with `force_reinitialize=True`. It clears the

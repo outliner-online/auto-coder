@@ -1271,6 +1271,8 @@ def _process_issue_high_score_cloud(
 
     backend_manager = create_high_score_cloud_backend_manager() or create_high_score_backend_manager()
     if backend_manager is None:
+        if not any(llm_config.is_synchronous_backend(name) for group in llm_config.get_ordinary_priority_groups() for name in group):
+            raise CloudSubmissionNotStartedError("No synchronous ordinary backend is configured for difficult Issue fallback")
         logger.warning("backend_with_high_score_cloud is not configured; using the default backend")
 
     return _take_issue_actions(

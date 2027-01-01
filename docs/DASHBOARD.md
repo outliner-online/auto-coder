@@ -5,6 +5,11 @@ authority. These exclusions appear in the collector log and create no
 worker execution in the dashboard. If an already queued PR loses authority,
 its worker shows a deferred publication origin check before cleanup.
 
+When `serve` starts with an empty ordinary backend pool, retained jobs still
+appear under their recorded provider as recovery runs. A difficult Issue
+that needs a synchronous fallback and has none shows an implementation
+deferral before provider entry.
+
 Ordinary PR CI waiting remains `DEFERRED`. It retains a durable 300-second
 missed-event fallback from the last reconciliation attempt, including across
 restart. Relevant CI webhooks wake evaluation through the existing two-second

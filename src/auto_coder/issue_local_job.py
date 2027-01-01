@@ -300,7 +300,7 @@ class IssueLocalJobAdapter:
         cloud_config: LLMBackendConfiguration | None = None
 
         def checked_factory_config(required_provider: str) -> LLMBackendConfiguration:
-            config = cli_helpers.get_llm_config()
+            config = get_llm_config(repo_name=job.repository)
             if cli_helpers.backend_factory_type(config, job.backend_name) != required_provider:
                 raise LocalJobProviderEntryRefused(f"Backend '{job.backend_name}' no longer resolves to {required_provider}")
             return config

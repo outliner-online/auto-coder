@@ -18,7 +18,7 @@ from .cli_helpers import build_backend_manager_from_config, build_message_backen
 from .cli_ui import Spinner, create_terminal_link, print_completion_message, print_configuration_summary, sleep_with_countdown
 from .git_utils import extract_number_from_branch, get_current_branch
 from .health_monitor import get_health_monitor, start_health_monitoring
-from .llm_backend_config import NON_SYNCHRONOUS_BACKEND_TYPES, OPENSANDBOX_PROVIDER, TASK_ONLY_BACKEND_TYPES, LLMBackendConfiguration, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
+from .llm_backend_config import BACKEND_DEFINITIONS, TASK_ONLY_BACKEND_TYPES, LLMBackendConfiguration, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
 from .logger_config import get_logger, setup_logger
 from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_independent_review, observed_invocations, redacted_dict
 from .progress_footer import setup_progress_footer_logging
@@ -38,7 +38,7 @@ def _synchronous_command_backends(config: LLMBackendConfiguration) -> list[str]:
     else:
         active_backends = config.get_active_backends()
         ordered_backends = [name for name in (config.backend_order or []) if name in active_backends] or [config.default_backend or "codex"]
-    selected = [name for name in ordered_backends if config.resolve_backend_type(name) not in NON_SYNCHRONOUS_BACKEND_TYPES]
+    selected = [name for name in ordered_backends if config.is_synchronous_backend(name)]
     if not selected:
         raise click.ClickException("Configure a synchronous backend for this command")
     return selected
@@ -69,7 +69,7 @@ def _initialize_prompt_managers(
     # than aborting startup: an earlier remote candidate that the
     # ordinary policy would actually select must not be blocked merely
     # because a later, unused local fallback's prerequisites are missing.
-    synchronous_backends = [] if resume else [name for name in selected_backends if config.resolve_backend_type(name) not in NON_SYNCHRONOUS_BACKEND_TYPES]
+    synchronous_backends = [] if resume else [name for name in selected_backends if config.is_synchronous_backend(name)]
     manager = None
 
     # Initialize LLM backend manager singleton
@@ -1114,11 +1114,8 @@ def serve(
     config = get_llm_config(repo_name=repo_name)
 
     selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
-    if not selected_backends:
-        raise click.ClickException("The ordinary backend candidate pool is empty")
-    backend_types = [config.resolve_backend_type(name) for name in selected_backends]
-    project_prompt_managers = OPENSANDBOX_PROVIDER in backend_types or all(kind in TASK_ONLY_BACKEND_TYPES for kind in backend_types)
-    primary_backend = selected_backends[0]
+    project_prompt_managers = not selected_backends or any(not config.is_synchronous_backend(name) for name in selected_backends)
+    primary_backend = selected_backends[0] if selected_backends else ""
     models = build_models_map()
 
     # Configure verbose flag and setup logger with specified options
@@ -1135,17 +1132,19 @@ def serve(
     # Record resource usage and crash diagnostics for this (long running) daemon
     start_health_monitoring()
 
-    if project_prompt_managers:
+    if project_prompt_managers and primary_backend:
         check_backend_prerequisites([primary_backend])
-        if backend_types[0] not in TASK_ONLY_BACKEND_TYPES:
+        if not BACKEND_DEFINITIONS[config.resolve_backend_type(primary_backend)].task_only:
             ensure_test_script_or_fail()
-    else:
+    elif not project_prompt_managers:
         check_backend_prerequisites(selected_backends)
         ensure_test_script_or_fail()
 
-    backend_list_str = ", ".join(selected_backends)
     logger.info(f"Starting Auto-Coder Daemon for repository: {repo_name}")
-    logger.info(f"Using backends: {backend_list_str} (default: {primary_backend})")
+    if selected_backends:
+        logger.info(f"Using backends: {', '.join(selected_backends)} (default: {primary_backend})")
+    else:
+        logger.info("The ordinary backend candidate pool is empty. Starting retained work recovery.")
 
     # Initialize clients
     github_client = create_controller_client(repo_name, provided_token=github_token, disable_labels=bool(disable_labels))

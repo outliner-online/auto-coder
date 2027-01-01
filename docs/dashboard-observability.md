@@ -6852,6 +6852,17 @@ without an LLM execution stage. Restoring the alias lets the original job
 reach its local editor.
 Run `bash scripts/test.sh --ci-tests-only tests/test_local_conflict_repair_job.py::test_queued_conflict_repair_waits_for_alias_to_return_from_opensandbox`.
 
+With an empty ordinary pool, `serve` starts the same retained job runner.
+Recovered work uses its existing execution identity and provider events.
+The socket-free `tests/test_opensandbox_issue.py::test_empty_ordinary_pool_recovers_retained_opensandbox_job`
+checks the original broker route, admission incarnation and `issue.opensandbox`
+completion after reopening the stores.
+For difficult Issues, the existing `issue.dispatch-route` stage selects the
+high-score route. When that route needs the general prompt manager, a mixed
+pool supplies only its synchronous aliases. If there is no synchronous
+fallback, the worker records `issue.implementation-not-started` with
+`provider_started=false`. Run `bash scripts/test.sh --ci-tests-only tests/test_unified_ordinary_backend_selector.py::test_serve_separates_the_ordinary_pool_from_synchronous_managers tests/test_ordinary_cloud_read_deferral.py::test_unavailable_ordinary_pool_does_not_start_fresh_implementation`.
+
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py tests/test_opensandbox_session_publication.py tests/test_opensandbox_broker.py tests/test_specification_product_merge.py::test_retained_delivery_requires_exact_current_native_merge_after_restart
 ```
