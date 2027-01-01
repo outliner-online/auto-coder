@@ -3498,6 +3498,16 @@ The dispatch receipt retains the POST evidence independently of the trace.
 checks the mounted detail view for missing, zero and nonnumeric PR numbers and inspects the
 reopened store across failed and successful attempts.
 
+The authenticated `pr-safety retry-issue-pr-creation` command emits
+`issue.local-publication-finalization` from `explicit-single-target` with
+`pr_creation_retry=true`, the original job, disposition, PR number and
+redacted diagnostic. The mounted Issue detail shows “Operator Issue PR creation retry”.
+`COMPLETED` requires settlement, including any required OpenSandbox binding.
+`DEFERRED` includes a second unknown create response. No implementation or
+push stage runs. Startup can reconcile a late marked PR without resending.
+Run `bash scripts/test.sh --ci-tests-only tests/test_issue_pr_creation_retry.py`
+for CLI, transport, mounted detail and restart coverage.
+
 # Codex retirement-accounting fence
 
 Initial-PR recovery stops observing after durable queue handoff or verified

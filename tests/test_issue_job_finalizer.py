@@ -102,6 +102,8 @@ def _completed_job(
     destination: str = "main",
     work_branch: str = "",
     provider=None,
+    default_stores=False,
+    attempt=None,
 ):
     source, head = repository(tmp_path)
     if tracked_ignored:
@@ -121,7 +123,7 @@ def _completed_job(
     git(source, "push", "origin", "main")
     if destination != "main":
         git(source, "push", "origin", f"main:refs/heads/{destination}")
-    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    store = LocalJobStore() if default_stores else LocalJobStore(tmp_path / "jobs.sqlite3")
     from tests.issue_execution_support import adopt_issue
 
     pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/repo", 1, "main"), ResolvedRepositoryIdentity("owner/spec", 2, "planning"), "owner/spec")
@@ -133,6 +135,7 @@ def _completed_job(
         specification_repository="owner/spec" if specification_pair else "",
         specification_branch="planning" if specification_pair else "",
         admitted_issue=admitted,
+        attempt=attempt,
         backend_name=backend_name,
         runner_owner="fixture-runner" if provider else "",
         destination=destination,
@@ -140,14 +143,14 @@ def _completed_job(
     if specification_pair:
         SpecificationPairStore().bind(
             number,
-            f"attempt-{number}",
+            attempt or f"attempt-{number}",
             ResolvedSpecificationPair(
                 ResolvedRepositoryIdentity("owner/repo", 1, "main"),
                 ResolvedRepositoryIdentity("owner/spec", 2, "planning"),
                 "owner/spec",
             ),
         )
-    slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
+    slots = ImplementationSlotRepository("owner/repo", 2) if default_stores else ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
     assert slots.reserve_new(ImplementationOwner("issue", number))
 
     def edit(workspace: Path, _prompt: str) -> str:
@@ -688,37 +691,38 @@ def test_restart_after_create_before_publisher_returns_reconciles_marker(tmp_pat
     assert creates == 1
 
 
-def _retained_publication(tmp_path, monkeypatch, repo):
+def _retained_publication(tmp_path, monkeypatch, repo, *, number=41, attempt=None, execution_id="", backend="codex", head="b" * 40, branch="issue-41", output="ACTION_SUMMARY: resolved launch-plan-Z921"):
     """Seed the completed implementation and push without invoking Git or a provider."""
     from auto_coder.specification_repository import specification_pair_identity
 
-    store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    admitted = admitted_job(repo, 41)
-    attempt = "attempt-41"
-    SpecificationPairStore().bind(41, attempt, admitted.pair)
-    admitted.provider(attempt, provider="codex")
+    store = LocalJobStore()
+    admitted = admitted_job(repo, number)
+    attempt = attempt or f"attempt-{number}"
+    SpecificationPairStore().bind(number, attempt, admitted.pair)
+    admitted.provider(attempt, backend=backend, provider=backend)
     offer = LocalJobOffer(
         LocalJobKind.ISSUE_IMPLEMENTATION,
         repo,
-        41,
+        number,
         attempt,
-        "codex",
+        backend,
         "implement",
+        implementation_execution_id=execution_id,
         specification_repository="owner/spec",
         specification_branch="planning",
         specification_pair_identity=specification_pair_identity(admitted.pair),
         implementation_target_branch="main",
         adopted_specification_id=admitted.adoption.adoption_id,
     )
-    assert store.offer_issue(offer, IssueAttemptIdentity(*repo.split("/"), 41, attempt), IssueDispatchGuard())
+    assert store.offer_issue(offer, IssueAttemptIdentity(*repo.split("/"), number, attempt), IssueDispatchGuard())
     claimed = store.claim(offer.job_id)
     assert claimed and store.mark_provider_entered(claimed)
-    owner = ImplementationOwner("issue", 41)
-    slots = ImplementationSlotRepository(repo, 2, tmp_path / "slots.json", tmp_path / "retired.json")
+    owner = ImplementationOwner("issue", number)
+    slots = ImplementationSlotRepository(repo, 2)
     assert slots.reserve_new(owner)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    branch, source, head = "issue-41", "a" * 40, "b" * 40
+    source = "a" * 40
     assert store.bind_workspace(
         claimed,
         workspace_path=workspace,
@@ -729,7 +733,7 @@ def _retained_publication(tmp_path, monkeypatch, repo):
         owner_incarnation=slots.owner_incarnation(owner),
         owner_generation=slots.implementation_generation(owner),
     )
-    manifest = dict(workspace=str(workspace), source_commit=source, work_branch=branch, changed_files={}, workspace_files={}, output="ACTION_SUMMARY: resolved launch-plan-Z921")
+    manifest = dict(workspace=str(workspace), source_commit=source, work_branch=branch, changed_files={}, workspace_files={}, output=output)
     artifact = store.persist_result_artifact(claimed, InvocationOutcome.COMPLETED, json.dumps(manifest))
     assert artifact and store.record_result(claimed, InvocationOutcome.COMPLETED, artifact.artifact_id)
     assert store.mark_downstream_pending(claimed)

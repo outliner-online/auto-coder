@@ -944,8 +944,10 @@ def get_ghapi_client(
             operation_id = str(__import__("uuid").uuid4())
             begin_operation()
             started = time.monotonic()
+            # A 307/308 would send a second POST outside the operator's one-send guard.
+            retry_create = _publication_auth_required.get() and verb.upper() == "POST" and path.endswith("/pulls")
             try:
-                resp = client.request(method=verb, url=url, headers=headers, content=content_data, json=json_data, params=query, follow_redirects=True, timeout=timeout, extensions={"auto_coder_operation_id": operation_id})
+                resp = client.request(method=verb, url=url, headers=headers, content=content_data, json=json_data, params=query, follow_redirects=not retry_create, timeout=timeout, extensions={"auto_coder_operation_id": operation_id})
             except BaseException as exc:
                 _finalize_caching_failure(effective_observation, exc)
                 raise
@@ -969,6 +971,10 @@ def get_ghapi_client(
                 self.recv_hdrs = {}
             if outcome.classification is not GitHubApiOutcome.SUCCESS:
                 raise GitHubRequestError(outcome)
+
+            if retry_create and resp.is_redirect:
+                # The captured POST supplies the diagnostics. A redirect body is not a PR receipt.
+                raise RuntimeError("GitHub redirected the PR creation request")
 
             # ghapi expects parsed JSON or None
             if resp.status_code == 204 or (not resp.text and not resp.content):
@@ -1117,6 +1123,68 @@ def is_implementation_ready(issue_snapshot: Dict[str, Any]) -> bool:
     return any(str(label.get("name", "") if isinstance(label, dict) else label).strip().lower() == IMPLEMENTATION_READY_LABEL for label in labels if isinstance(label, (dict, str)))
 
 
+_publication_auth_required = ContextVar("publication_auth_required", default=False)
+
+
+@contextmanager
+def authenticated_publication() -> Iterator[None]:
+    """Require a credential at every wire selection, including retries and pagination."""
+    token = _publication_auth_required.set(True)
+    try:
+        yield
+    finally:
+        _publication_auth_required.reset(token)
+
+
+def _next_pr_page(response: httpx.Response, resource: str, numeric_resource: str, page: int, last_page: int, query: str = "") -> tuple[str | None, int]:
+    # httpx's permissive Link parser can silently discard malformed entries.
+    # Never follow a supplied URL or lose the original state/head filters.
+    retry = _publication_auth_required.get()
+    if retry and response.status_code != 200:
+        raise RuntimeError("Incomplete GitHub PR response")
+    if retry and not query:
+        query = "per_page=100"
+    filters = dict(parse_qsl(query))
+    links: dict[str, dict[str, str]] = {}
+    for entry in response.headers["link"].split(",") if "link" in response.headers else ():
+        match = re.fullmatch(r'\s*<([^<>\s]+)>;\s*rel="(next|prev|first|last)"\s*', entry)
+        if match is None or match[2] in links:
+            raise RuntimeError("GitHub PR pagination link was invalid")
+        target, relation = match.groups()
+        target_resource = target.split("?", 1)[0]
+        params = parse_qsl(urlsplit(target).query, keep_blank_values=True, strict_parsing=True)
+        values = dict(params)
+        if (
+            (target_resource != resource and re.fullmatch(numeric_resource, target_resource) is None)
+            or "#" in target
+            or not params
+            or len(values) != len(params)
+            or not re.fullmatch(r"[1-9][0-9]*", values.get("page", "1"))
+            or not re.fullmatch(r"[1-9][0-9]*", values.get("per_page", "100"))
+            or (query and values.get("per_page", "100") != filters["per_page"])
+            or any(key not in {"page", "per_page"} and filters.get(key) != value for key, value in params)
+        ):
+            raise RuntimeError("GitHub PR pagination escaped its resource")
+        links[relation] = values
+
+    # CI correlation retains GitHub's validated positive page and per_page controls.
+    following = links.get("next")
+    if retry:
+        if following and following.get("page") != str(page + 1):
+            raise RuntimeError("GitHub PR pagination did not terminate safely")
+        # A previously advertised page must not disappear into a partial negative.
+        if "last" in links:
+            advertised = int(links["last"].get("page", "1"))
+            if advertised < page + int(bool(following)):
+                raise RuntimeError("GitHub PR pagination was inconsistent")
+            last_page = max(last_page, advertised)
+        if not following and page < last_page:
+            raise RuntimeError("GitHub PR pagination was incomplete")
+        if following:
+            following = {**filters, "page": str(page + 1)}
+    return (f"{resource}?{urlencode(following)}" if following else None), last_page
+
+
 def create_controller_client(
     repo_name: str,
     *,
@@ -1211,8 +1279,12 @@ class GitHubClient:
         if auth_provider is not None:
             if auth_repository is None or repo_name.casefold() != auth_repository.casefold():
                 raise RuntimeError("Controller client repository binding mismatch")
-            return auth_provider.credential_for(repo_name, required_permissions)
-        return ControllerCredential(self.token, "personal", repository=repo_name, permissions=tuple(sorted(required_permissions.items())), snapshot_id="legacy")
+            credential = auth_provider.credential_for(repo_name, required_permissions)
+        else:
+            credential = ControllerCredential(self.token, "personal", repository=repo_name, permissions=tuple(sorted(required_permissions.items())), snapshot_id="legacy")
+        if _publication_auth_required.get() and not credential.token.strip():
+            raise RuntimeError("Authenticated publication credential unavailable")
+        return credential
 
     def configured_controller_app_id(self, repo_name: str) -> int | None:
         """Return the configured controller App ID without minting a credential."""
@@ -1614,9 +1686,11 @@ class GitHubClient:
     def _enumerate_pull_requests_strict(self, repo_name: str, query: str) -> list[dict[str, object]]:
         owner, repo = repo_name.split("/")
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-        url: Optional[str] = f"https://api.github.com/repos/{owner}/{repo}/pulls?{query}"
+        resource = f"https://api.github.com/repos/{owner}/{repo}/pulls"
+        url: Optional[str] = f"{resource}?{query}"
         result: list[dict[str, object]] = []
         visited: set[str] = set()
+        last_page = 0
         while url:
             if url in visited or len(visited) >= 1000:
                 raise RuntimeError("GitHub PR pagination did not terminate safely")
@@ -1630,11 +1704,14 @@ class GitHubClient:
             if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
                 raise RuntimeError("GitHub PR response was malformed")
             result.extend(page)
-            link = response.links.get("next", {})
-            next_url = link.get("url") if isinstance(link, Mapping) else None
-            if next_url is not None and not isinstance(next_url, str):
-                raise RuntimeError("GitHub PR pagination link was invalid")
-            url = next_url
+            if _publication_auth_required.get():
+                url, last_page = _next_pr_page(response, resource, r"https://api\.github\.com/repositories/[1-9][0-9]*/pulls", len(visited), last_page, query)
+            else:
+                link = response.links.get("next", {})
+                next_url = link.get("url") if isinstance(link, Mapping) else None
+                if next_url is not None and not isinstance(next_url, str):
+                    raise RuntimeError("GitHub PR pagination link was invalid")
+                url = next_url
         return result
 
     @retry_with_backoff()
@@ -1702,6 +1779,7 @@ class GitHubClient:
         url: Optional[str] = f"{resource}?per_page=100"
         numbers: set[int] = set()
         visited_urls: set[str] = set()
+        last_page = 0
         while url:
             if url in visited_urls or len(visited_urls) >= 1000:
                 raise RuntimeError("GitHub associated-PR pagination did not terminate safely")
@@ -1720,29 +1798,7 @@ class GitHubClient:
                 if type(number) is not int or number <= 0:
                     raise RuntimeError("GitHub associated-PR response contained an invalid PR number")
                 numbers.add(number)
-            # httpx's permissive Link parser can silently discard malformed
-            # entries. Validate every target before selecting another credential.
-            links: dict[str, str] = {}
-            if "link" in response.headers:
-                for entry in response.headers["link"].split(","):
-                    match = re.fullmatch(r'\s*<([^<>\s]+)>;\s*rel="(next|prev|first|last)"\s*', entry)
-                    if match is None or match[2] in links:
-                        raise RuntimeError("GitHub associated-PR pagination link was invalid")
-                    target, relation = match.groups()
-                    parsed = urlsplit(target)
-                    query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
-                    target_resource = target.split("?", 1)[0]
-                    if (
-                        (target_resource != resource and re.fullmatch(numeric_resource, target_resource) is None)
-                        or parsed.fragment
-                        or "#" in target
-                        or not query
-                        or len({key for key, _ in query}) != len(query)
-                        or any(key not in {"page", "per_page"} or re.fullmatch(r"[1-9][0-9]*", value) is None for key, value in query)
-                    ):
-                        raise RuntimeError("GitHub associated-PR pagination escaped its resource")
-                    links[relation] = f"{resource}?{urlencode(query)}"
-            url = links.get("next")
+            url, last_page = _next_pr_page(response, resource, numeric_resource, len(visited_urls), last_page)
         return sorted(numbers)
 
     @retry_with_backoff()

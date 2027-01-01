@@ -224,6 +224,12 @@ production boundaries; see the Local Issue publication admission inventory in
 check that the mounted view shows a failed create and deferred finalization
 when a successful HTTP status supplies no usable PR number.
 
+The operator-only [PR creation retry](local-issue-pr-publication-recovery.md#retry-only-pr-creation-for-an-unresolved-dispatch)
+uses the existing Issue finalization stage with `pr_creation_retry=true`.
+`tests/test_issue_pr_creation_retry.py::test_retained_opensandbox_cli` checks
+the mounted detail view for confirmed publication and a second lost response.
+The latter remains deferred across restart.
+
 Dashboard observability is protected by deterministic tests in the ordinary PR
 shards and by a documented `scripts/test.sh` invocation. The maintained coverage
 inventory maps processing, validation, resumption, CI, merge, and asynchronous

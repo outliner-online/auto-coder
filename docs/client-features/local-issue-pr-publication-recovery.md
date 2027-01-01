@@ -108,3 +108,83 @@ it with the existing `reconciled:<number>` receipt.
 
 Regression coverage is in
 `tests/test_issue_job_finalizer.py::test_controller_create_evidence_survives_restart`.
+
+## Retry only PR creation for an unresolved dispatch
+
+Use the original worker's state, checkout, deployment and OpenSandbox settings.
+With personal operator authentication and current repository push permission,
+run one of these equivalent commands. The second form selects a job only when
+exactly one retained Issue job has that completed push.
+
+```sh
+auto-coder pr-safety retry-issue-pr-creation --repo owner/product \
+  --job JOB_ID --expected-head FULL_PUSHED_SHA
+auto-coder pr-safety retry-issue-pr-creation --repo owner/product \
+  --issue ISSUE_NUMBER --expected-head FULL_PUSHED_SHA
+```
+
+On a paired worker with a trusted host decision, use the public finalizer
+directly. Load the current retained job from the worker's store. The host
+adapter's `operator_client.issue_publication_operator_strict(repo)` authenticates
+the fresh root-protected decision for that job, execution incarnation and
+expected head and returns `host-operator:<digest>`. The worker needs no
+personal token. Keep the worker's existing controller App client for GitHub
+reads and publication. A recorded digest cannot authorize another send.
+
+```python
+from functools import partial
+
+from auto_coder.issue_job_finalizer import IssueJobFinalizer
+from auto_coder.issue_processor import publish_issue_job_pr
+
+publisher = partial(publish_issue_job_pr, github=gh, config=config, store=store)
+finalizer = IssueJobFinalizer(
+    store, slots, gh.find_pr_by_head_branch_strict, publisher, github=gh
+)
+result = finalizer.retry_pr_creation(job, expected_head, operator_client)
+```
+
+Each invocation authorizes at most one create. The controller requires the
+original completed result pending publication, unresolved PR and dispatch
+checkpoints, identical completed commit and push SHAs, current implementation
+owner, dispatch, reserved role, adoption, repository pair and retained workspace.
+It verifies the remote work branch and checks all PR states for the branch
+and PRs associated with the commit. It repeats discovery at the send boundary
+and verifies GitHub's branch tip. A single open PR with the exact repositories,
+refs, SHA, Issue closure and original attempt marker can reconcile without a
+POST. Each page must be authenticated and preserve the original repository,
+filters and page sequence. Conflicting, stale or unreadable evidence defers
+publication. GitHub cannot check the expected SHA atomically with creation.
+The finalizer repeats discovery and verifies the remote head before association.
+
+The retry create request never follows redirects. A redirect leaves the POST
+diagnostic available for reconciliation. If a matching PR appears during
+preparation, the send guard saves `reconciled:<number>` before returning.
+A failed lookup, a different PR number or a conflicting closing target in the
+title or body leaves publication pending. The saved number prevents another
+create even if the PR temporarily disappears from the listings.
+
+The controller uses its configured GitHub identity, normal publication marker,
+retained summary and fallback PR title. There is no model call, commit, push,
+new implementation attempt or manual PR adoption. The job's `pr_create_retry`
+effect records operator requests and prior dispatch evidence, including older
+text diagnostics. A completed request record says nothing about delivery.
+Preparation failure before the send guard leaves `pr_dispatch` intact.
+Only the current `pr_dispatch` records the latest provider disposition.
+Another lost response remains unresolved unless a marked PR is verified.
+Restart never replays the request. A further send requires another invocation.
+
+Exit code zero and JSON disposition `published` indicate the original job
+settled with the confirmed PR and owner association. A durable OpenSandbox
+implementation also requires the broker's exact session binding. Retain the
+original configuration for [same-session repair](opensandbox-issue-implementation.md).
+On nonzero exit inspect publication and dispatch evidence before deciding
+whether to retry. An accepted PR awaiting association or session binding
+continues through ordinary finalization. Never infer non-delivery from absence.
+
+Run the offline CLI and same-session repair fixtures with
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_issue_pr_creation_retry.py \
+  'tests/test_opensandbox_session_publication.py::test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher[retry-False]'
+```
