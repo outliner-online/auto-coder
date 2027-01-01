@@ -229,6 +229,65 @@ def test_ordinary_dispatch_runs_opencode_before_later_codex(monkeypatch, tmp_pat
 
 
 @pytest.mark.usefixtures("admitted_specification_repository_pair")
+@pytest.mark.parametrize("change", ["disabled", "removed-from-order"])
+def test_ranked_opensandbox_alias_rechecks_high_score_eligibility_before_transfer(tmp_path, monkeypatch, change):
+    from unittest.mock import Mock
+
+    from auto_coder import issue_processor, quota_selector
+    from auto_coder.automation_config import AutomationConfig
+    from auto_coder.execution_trace import get_trace_collector
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.local_job_handoff import LocalJobStore
+    from tests.issue_execution_support import invoke_adopted
+
+    repository, number = "owner/repo", 2079
+    ordinary = '[backend]\norder = ["isolated"]\n'
+    high_score = "[backend_with_high_score_cloud]\n"
+    order = 'order = ["isolated", "codex"]\n'
+    declaration = '[backends.isolated]\nbackend_type = "codex-opensandbox"\n'
+    _write_config(tmp_path, ordinary + high_score + order + declaration, monkeypatch)
+    rank = quota_selector.rank_high_score_backends_by_quota
+
+    def change_after_ranking(*args, **kwargs):
+        ranked = rank(*args, **kwargs)
+        assert ranked == ["isolated", "codex"]
+        current = order + declaration + "enabled = false\n" if change == "disabled" else 'order = ["codex"]\n' + declaration
+        (tmp_path / "llm_config.toml").write_text(ordinary + high_score + current, encoding="utf-8")
+        return ranked
+
+    monkeypatch.setattr(quota_selector, "rank_high_score_backends_by_quota", change_after_ranking)
+    monkeypatch.setattr("auto_coder.codex_usage_checker.get_codex_weekly_usage", lambda **_: None)
+    monkeypatch.setattr(issue_processor, "get_current_attempt", lambda *_: 0)
+    monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", Mock())
+    probe = Mock(return_value=True)
+    monkeypatch.setattr("auto_coder.opensandbox_issue.broker_issue_scope", probe)
+    jobs = LocalJobStore()
+    observed = []
+    collector = get_trace_collector()
+    with collector.start_execution(repository=repository, item_type="issue", item_number=number, origin="worker") as handle:
+        invoke_adopted(
+            issue_processor._process_issue_high_score_cloud,
+            repository,
+            {"number": number, "labels": [{"name": "difficult"}]},
+            AutomationConfig(),
+            _ordinary_issue_github(number),
+            local_job_store=jobs,
+            implementation_execution_id="fixture-execution",
+            dispatch_observer=observed.append,
+        )
+
+    (dispatch,) = [execution.result for execution in observed]
+    assert (dispatch.outcome, dispatch.provider, dispatch.backend_name) == (DispatchOutcome.LOCAL_ACCEPTED, "codex", "codex")
+    probe.assert_not_called()
+    (offered,) = jobs.issue_job_evidence(repository, number)
+    assert offered.job.job_id == dispatch.provider_reference and not offered.job.provider_entered
+    trace = collector.get_snapshot(repository=repository, item_type="issue", item_number=number)
+    (refusal,) = [event for event in trace.events if event.execution_id == handle.scope.execution_id and event.stage_id == "issue.dispatch.opensandbox-scope"]
+    assert refusal.outcome == "skipped" and refusal.facts["provider_started"] is False
+    assert refusal.facts["reason"] == "OpenSandbox alias is no longer selected by the high-score backend pool"
+
+
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_ordinary_dispatch_reaches_candidate_when_binding_is_attributed_to_another_attempt(monkeypatch, tmp_path):
     """Issue #2285: a legacy binding already owned by another attempt must not
     refuse an independently authorized ordinary dispatch for this attempt."""
@@ -329,3 +388,177 @@ def test_cloud_mode_rejects_retired_only_selector(tmp_path, monkeypatch):
     _write_config(tmp_path, '[backend]\norder = ["retired"]\n[backends.retired]\nbackend_type = "jules"\n', monkeypatch)
     with pytest.raises(ValueError, match="resolvable|cyclic"):
         llm_backend_config.is_cloud_mode_enabled("owner/repo")
+
+
+@pytest.mark.parametrize("pool", [["codex", "codex-opensandbox"], ["codex-opensandbox", "codex"], ["codex-opensandbox"], ["codex-cloud"], ["remote-only"]])
+def test_serve_separates_the_ordinary_pool_from_synchronous_managers(tmp_path, monkeypatch, pool):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from click.testing import CliRunner
+
+    from auto_coder import cli_commands_main as cli
+    from auto_coder.backend_manager import LLMBackendManager
+
+    task_only = pool in (["codex-cloud"], ["remote-only"])
+    selector = f"priority_groups = {json.dumps([pool])}" if task_only else f"order = {json.dumps(pool)}"
+    _write_config(
+        tmp_path,
+        f"[backend]\n{selector}\n"
+        '[backends.codex-cloud]\nbackend_type = "codex-cloud"\nenvironment_id = "fixture-env"\n'
+        '[backends.remote-only]\nbackend_type = "claude-routine"\n',
+        monkeypatch,
+    )
+    for name in ("setup_logger", "setup_progress_footer_logging", "start_health_monitoring", "ensure_test_script_or_fail", "create_controller_client", "AutomationEngine"):
+        monkeypatch.setattr(cli, name, Mock())
+    monkeypatch.setattr(cli, "get_repo_or_detect", lambda *_: "owner/repo")
+    prerequisites = Mock()
+    monkeypatch.setattr(cli, "check_backend_prerequisites", prerequisites)
+    manager = SimpleNamespace(_default_backend="codex", _all_backends=["codex"], _clients={"codex": object()}, _factories={}, close=Mock())
+
+    def build(**kwargs):
+        assert kwargs["cli_backends"] == ["codex"]
+        return manager
+
+    general = Mock(side_effect=build)
+    noedit = Mock(return_value=manager)
+    monkeypatch.setattr(cli, "build_backend_manager_from_config", general)
+    monkeypatch.setattr(cli, "build_message_backend_manager", noedit)
+    monkeypatch.setattr(LLMBackendManager, "get_llm_instance", Mock())
+    monkeypatch.setattr(LLMBackendManager, "reset_singleton", Mock())
+    monkeypatch.setattr(LLMBackendManager, "reset_noedit_singleton", Mock())
+
+    def run(coro):
+        coro.close()
+
+    with patch("auto_coder.webhook_server.create_app") as app, patch("asyncio.run", side_effect=run), patch("uvicorn.Server"):
+        result = CliRunner().invoke(cli.serve, ["--repo", "owner/repo", "--no-auto-merge"])
+    assert result.exit_code == 0, result.exception
+    prerequisites.assert_called_once_with(pool[:1])
+    assert general.call_count == noedit.call_count == int("codex" in pool)
+    if "codex" not in pool:
+        LLMBackendManager.reset_singleton.assert_called_once_with()
+        LLMBackendManager.reset_noedit_singleton.assert_called_once_with()
+    if task_only:
+        cli.ensure_test_script_or_fail.assert_not_called()
+    app.assert_called_once()
+
+
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
+def test_unsupported_synchronous_alias_chain_releases_ordinary_claim(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from auto_coder.automation_config import AutomationConfig
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.issue_processor import _dispatch_issue_candidates, _ordinary_issue_candidates
+    from tests.issue_execution_support import invoke_adopted
+
+    _write_config(tmp_path, '[backend]\norder = ["outer", "codex"]\n[backends.outer]\nbackend_type = "inner"\n[backends.inner]\nbackend_type = "codex"\n', monkeypatch)
+    build = MagicMock(return_value=object())
+    monkeypatch.setattr("auto_coder.cli_helpers._ClientFactories.codex", build)
+    monkeypatch.setattr("auto_coder.issue_processor._take_issue_actions", lambda *_args, **_kwargs: ["done"])
+    execution = invoke_adopted(
+        _dispatch_issue_candidates,
+        "owner/repo",
+        {"number": 2081},
+        AutomationConfig(),
+        MagicMock(),
+        _ordinary_issue_candidates("owner/repo"),
+    )
+    assert (execution.result.outcome, execution.result.backend_name) == (DispatchOutcome.LOCAL_COMPLETED, "codex")
+    build.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["prerequisite", "general", "message", None], ids=["prerequisite", "general", "message", "ready"])
+@pytest.mark.parametrize(
+    "selector, backends",
+    [
+        ('order = ["codex", "qwen"]', ["codex", "qwen"]),
+        ('default = "codex-opensandbox"\npriority_groups = [["codex"], ["qwen"]]', ["codex", "qwen"]),
+    ],
+    ids=["order", "groups-after-opensandbox"],
+)
+def test_serve_keeps_strict_startup_for_existing_synchronous_pool(tmp_path, monkeypatch, failure, selector, backends):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import click
+    from click.testing import CliRunner
+
+    from auto_coder import cli_commands_main as cli
+    from auto_coder.backend_manager import LLMBackendManager
+
+    _write_config(tmp_path, f"[backend]\n{selector}\n", monkeypatch)
+    for name in ("setup_logger", "setup_progress_footer_logging", "start_health_monitoring", "ensure_test_script_or_fail", "create_controller_client", "AutomationEngine"):
+        monkeypatch.setattr(cli, name, Mock())
+    monkeypatch.setattr(cli, "get_repo_or_detect", lambda *_: "owner/repo")
+    models = {"codex": "fixture-codex", "qwen": "fixture-qwen"}
+    monkeypatch.setattr(cli, "build_models_map", lambda: models)
+    manager = SimpleNamespace(_default_backend="codex", _all_backends=backends, _clients={"codex": object()}, _factories={}, close=Mock())
+
+    def check(backends):
+        if failure == "prerequisite" and "qwen" in backends:
+            raise click.ClickException("fixture startup prerequisite")
+
+    prerequisites = Mock(side_effect=check)
+    monkeypatch.setattr(cli, "check_backend_prerequisites", prerequisites)
+    monkeypatch.setattr(cli, "build_backend_manager_from_config", Mock(return_value=manager, side_effect=RuntimeError("fixture startup general") if failure == "general" else None))
+    monkeypatch.setattr(cli, "build_message_backend_manager", Mock(return_value=manager, side_effect=RuntimeError("fixture startup message") if failure == "message" else None))
+    monkeypatch.setattr(LLMBackendManager, "get_llm_instance", Mock())
+    monkeypatch.setattr(LLMBackendManager, "reset_singleton", Mock())
+    monkeypatch.setattr(LLMBackendManager, "reset_noedit_singleton", Mock())
+    with patch("auto_coder.webhook_server.create_app") as app, patch("asyncio.run", side_effect=lambda coro: coro.close()), patch("uvicorn.Server"):
+        result = CliRunner().invoke(cli.serve, ["--repo", "owner/repo"])
+    prerequisites.assert_called_once_with(backends)
+    if failure:
+        assert result.exit_code == 1
+        assert f"fixture startup {failure}" in (str(result.exception) + result.output)
+        app.assert_not_called()
+    else:
+        assert result.exit_code == 0, result.exception
+        cli.build_backend_manager_from_config.assert_called_once_with(cli_models=models, cli_backends=backends)
+        app.assert_called_once()
+
+
+@pytest.mark.parametrize("command,action", [("create_feature_issues", "create_feature_issues"), ("fix_to_pass_tests_command", "fix_to_pass_tests")])
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'order = ["codex", "codex-opensandbox"]',
+        'order = ["codex", "sandbox-alias"]',
+        'order = ["codex"]',
+        'priority_groups = [["codex-opensandbox", "codex"]]\ndefault = "codex-opensandbox"',
+        'priority_groups = [["sandbox-alias", "remote", "routine"], ["codex"]]',
+    ],
+)
+def test_synchronous_commands_keep_codex_with_opensandbox_in_ordinary_pool(tmp_path, monkeypatch, command, action, selector):
+    from unittest.mock import Mock
+
+    from click.testing import CliRunner
+
+    from auto_coder import cli_commands_main as cli
+    from auto_coder.backend_manager import LLMBackendManager
+    from auto_coder.cli_helpers import _ClientFactories
+
+    declarations = '\n[backends.sandbox-alias]\nbackend_type = "codex-opensandbox"\n[backends.remote]\nbackend_type = "codex-cloud"\n[backends.routine]\nbackend_type = "claude-routine"\n'
+    _write_config(tmp_path, "[backend]\n" + selector + declarations, monkeypatch)
+    for name in ("setup_logger", "start_health_monitoring", "check_github_sub_issue_or_setup", "ensure_test_script_or_fail", "create_controller_client"):
+        monkeypatch.setattr(cli, name, Mock())
+    monkeypatch.setattr("auto_coder.util.gh_cache.GitHubClient", Mock())
+    monkeypatch.setattr(cli, "get_repo_or_detect", lambda *_: "owner/repo")
+    prerequisites = Mock()
+    monkeypatch.setattr(cli, "check_backend_prerequisites", prerequisites)
+    codex = Mock()
+    monkeypatch.setattr(_ClientFactories, "codex", codex)
+    monkeypatch.setattr(LLMBackendManager, "get_llm_instance", Mock())
+    engine = Mock()
+    engine.create_feature_issues.return_value = []
+    engine.fix_to_pass_tests.return_value = {"success": True, "attempts": 1}
+    monkeypatch.setattr(cli, "AutomationEngine", Mock(return_value=engine))
+
+    result = CliRunner().invoke(getattr(cli, command), [])
+    assert result.exit_code == 0, (result.exception, result.output)
+    prerequisites.assert_called_once_with(["codex"])
+    assert codex.call_count >= 1 and all(call.args == ("codex",) for call in codex.call_args_list)
+    getattr(engine, action).assert_called_once()

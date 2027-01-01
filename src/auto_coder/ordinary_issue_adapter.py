@@ -1,6 +1,9 @@
 """Bounded provider-adapter composition for ordinary Issue dispatch."""
 
+import os
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional
 
 from .automation_config import AutomationConfig
@@ -9,8 +12,7 @@ from .issue_destination import IssueDestination, Selection
 from .issue_dispatch import AdapterOutcome, CandidateHandoff, DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 from .issue_stage_routing import ImplementationRetryRequest
 from .label_manager import LabelManagerContext
-from .llm_backend_config import BACKEND_DEFINITIONS, TASK_ONLY_BACKEND_TYPES, BackendExecution
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_development_worker, opensandbox_issue_selected
+from .llm_backend_config import BACKEND_DEFINITIONS, OPENSANDBOX_PROVIDER, TASK_ONLY_BACKEND_TYPES, BackendExecution
 from .util.gh_cache import GitHubClient
 
 if TYPE_CHECKING:
@@ -56,14 +58,14 @@ class OrdinaryIssueAdapterInput:
     implementation_execution_id: str = ""
     specification_pair: Optional["ResolvedSpecificationPair"] = None
     require_supervised: bool = False
-    opensandbox: bool = False
+    difficult_operator_retry: bool = False
+    high_score_pool: bool = False
 
 
 class OrdinaryIssueAdapterComposition:
     """Resolve candidates and invoke the existing provider effect owners."""
 
-    _LOCAL_TYPES = BACKEND_DEFINITIONS.keys() - TASK_ONLY_BACKEND_TYPES
-    LOCAL_JOB_PROVIDERS = _LOCAL_TYPES | {OPENSANDBOX_PROVIDER}
+    LOCAL_JOB_PROVIDERS = BACKEND_DEFINITIONS.keys() - TASK_ONLY_BACKEND_TYPES
 
     def __init__(self, dispatch_guard: Optional[IssueDispatchGuard] = None) -> None:
         self._dispatch_guard = dispatch_guard or IssueDispatchGuard()
@@ -107,7 +109,7 @@ class OrdinaryIssueAdapterComposition:
         destination = None
         # Existing effects retain their original owner. A released read deferral
         # can lead to a new effect, so it still needs destination admission.
-        if (request.candidate_names or request.opensandbox) and (retained is None or retained.read_deferral is not None):
+        if request.candidate_names and (retained is None or retained.read_deferral is not None):
             from .local_job_handoff import LocalJobStore
 
             # A missing binding cannot turn an explicitly targeted retry into
@@ -133,12 +135,7 @@ class OrdinaryIssueAdapterComposition:
         candidates: List[CandidateHandoff] = []
         followup = request.config.cloud_followup
         retry = request.retry_authority
-        if request.opensandbox:
-            if retry or followup or request.require_supervised or not opensandbox_development_worker() or not opensandbox_issue_selected(request.repo_name, issue_number) or request.local_job_store is None or not request.implementation_execution_id:
-                reason = "OpenSandbox requires an ordinary Issue on a development worker with durable execution ownership"
-                return IssueDispatchExecution(DispatchResult(request.identity, DispatchOutcome.FAILED, diagnostic=reason), [reason])
-            candidates.append(CandidateHandoff(OPENSANDBOX_PROVIDER, OPENSANDBOX_PROVIDER, True))
-        llm_config = None if request.opensandbox else get_llm_config(repo_name=request.repo_name)
+        llm_config = get_llm_config(repo_name=request.repo_name)
         names = request.candidate_names
         if request.retry_authority and request.retry_authority.request_id.startswith("cloud-followup-") and not followup:
             raise ValueError("Refusing ordinary replay of Cloud follow-up authority")
@@ -146,19 +143,29 @@ class OrdinaryIssueAdapterComposition:
             if not request.local_job_store or not request.retry_authority or request.retry_authority.request_id != followup.request_id or request.retry_authority.ownership_reference != request.implementation_execution_id:
                 raise ValueError("Missing Cloud follow-up retry ownership")
             old = followup.stopped(request.local_job_store, request.repo_name, issue_number)
-            assert llm_config is not None
             if old.owner_generation != request.retry_authority.generation or old.adopted_specification_id != baseline.adoption_id or old.backend_name not in names or llm_config.resolve_backend_type(old.backend_name) != "codex-exec-cloud":
                 raise ValueError("Cloud follow-up contract or backend has changed")
             names = [old.backend_name]
         supervised = request.require_supervised or is_operator_dispatch(retry)
-        for name in names if not request.opensandbox else []:
-            assert llm_config is not None
+        for name in names:
             backend_config = llm_config.get_backend_config(name)
             provider = (backend_config.backend_type if backend_config is not None else None) or name
+            if backend_config and backend_config.enabled and provider.lower() not in BACKEND_DEFINITIONS:
+                # Keep the existing NOT_STARTED fallback for unsupported
+                # types in legacy pools.
+                with suppress(ValueError):
+                    if llm_config.resolve_backend_type(name) == OPENSANDBOX_PROVIDER:
+                        provider = OPENSANDBOX_PROVIDER
             backend_type = provider.lower()
+            if request.difficult_operator_retry and backend_type != "codex-exec-cloud":
+                continue
+            if os.environ.get("AUTO_CODER_DEVELOPMENT_CONTROLLER") == "1" and backend_type != OPENSANDBOX_PROVIDER:
+                continue
             definition = BACKEND_DEFINITIONS.get(backend_type)
             task_only = definition is not None and definition.task_only
             transfer = request.local_job_store is not None and definition is not None and not task_only
+            if definition is not None and definition.execution is BackendExecution.ISOLATED_JOB and (not transfer or not request.implementation_execution_id):
+                break
             if supervised and not task_only:
                 # Both automatic successors and operator jobs need a live scoped lease.
                 if definition is None or not transfer or not request.implementation_execution_id:
@@ -186,7 +193,7 @@ class OrdinaryIssueAdapterComposition:
 
         # Legacy remote submission needs exclusive publication ownership up
         # front. A supervised job can execute privately before publication.
-        private_fallback = bool(is_operator_dispatch(retry) and request.local_job_store and any(item.provider.lower() in self._LOCAL_TYPES for item in candidates))
+        private_fallback = bool(is_operator_dispatch(retry) and request.local_job_store and any(item.provider.lower() in self.LOCAL_JOB_PROVIDERS for item in candidates))
 
         def invoke(candidate: CandidateHandoff) -> AdapterOutcome:
             nonlocal actions, publication_reason
@@ -203,7 +210,6 @@ class OrdinaryIssueAdapterComposition:
             except ManagedContractUnavailable as exc:
                 return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"Adopted implementation contract unavailable: {exc}")
             backend_type = candidate.provider.lower()
-            sibling = request.opensandbox and backend_type == OPENSANDBOX_PROVIDER
             definition = BACKEND_DEFINITIONS.get(backend_type)
             task_only = definition is not None and definition.task_only
             observed_acceptance: List[AdapterOutcome] = []
@@ -321,11 +327,43 @@ class OrdinaryIssueAdapterComposition:
                         implementation_incarnation=active.claim_incarnation if active else "",
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
-                elif sibling or (definition is not None and not task_only):
-                    if not sibling:
-                        assert llm_config is not None
+                elif definition is not None and not task_only:
+                    from .opensandbox_issue import OpenSandboxIssueError, broker_issue_scope
+
+                    reason = route = ""
+                    if definition.execution is BackendExecution.ISOLATED_JOB:
+                        if request.high_score_pool:
+                            backend = llm_config.get_backend_config(candidate.backend_name)
+                            if backend is None or not backend.enabled or candidate.backend_name not in llm_config.get_high_score_cloud_candidates():
+                                reason = "OpenSandbox alias is no longer selected by the high-score backend pool"
+                        elif not any(candidate.backend_name in group for group in llm_config.get_ordinary_priority_groups()):
+                            reason = "OpenSandbox alias is no longer selected by the ordinary backend pool"
+                        if not reason:
+                            try:
+                                scope, route = broker_issue_scope(request.repo_name, issue_number)
+                                if scope is None:
+                                    reason = "OpenSandbox broker scope unavailable"
+                                    actions = [reason]
+                                    return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=reason, stop_after_release=True)
+                                if not scope.eligible:
+                                    reason = "OpenSandbox broker scope excludes this Issue"
+                            except OpenSandboxIssueError as exc:
+                                reason = str(exc)
+                    if reason:
+                        actions = [reason]
+                        request.effects.record_dispatch_stage(
+                            issue_number,
+                            "issue.dispatch.opensandbox-scope",
+                            f"issue#{issue_number} OpenSandbox broker scope",
+                            Outcome.SKIPPED,
+                            {"backend_name": candidate.backend_name, "backend_type": backend_type, "reason": reason, "provider_started": False},
+                        )
+                        return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=reason)
+                    manager = None
+                    if definition.factory is not None:
                         model = llm_config.get_model_for_backend(candidate.backend_name) or ""
-                        manager = build_backend_manager(
+                        build_manager = partial(build_backend_manager, required_provider="codex-exec-cloud") if request.difficult_operator_retry else build_backend_manager
+                        manager = build_manager(
                             selected_backends=[candidate.backend_name],
                             primary_backend=candidate.backend_name,
                             models={candidate.backend_name: model},
@@ -356,6 +394,7 @@ class OrdinaryIssueAdapterComposition:
                                 cloud_predecessor=followup.job_id if followup else "",
                                 cloud_hosted_check=followup.hosted_check if followup and followup.hosted_check else "",
                                 explicit_destination=bool(destination and destination.explicit),
+                                opensandbox_route=route,
                             ),
                             request.identity,
                             self._dispatch_guard,
@@ -370,10 +409,10 @@ class OrdinaryIssueAdapterComposition:
                             "issue.dispatch.local-job",
                             f"issue#{issue_number} local implementation handoff",
                             Outcome.ACCEPTED_HANDOFF,
-                            {"backend_name": candidate.backend_name, "job_id": accepted.job_id, "state": accepted.state.value, **({"cloud_predecessor": accepted.cloud_predecessor, "hosted_check_pending": bool(accepted.cloud_hosted_check)} if followup else {})},
+                            {"backend_name": candidate.backend_name, "backend_type": backend_type, "job_id": accepted.job_id, "state": accepted.state.value, **({"cloud_predecessor": accepted.cloud_predecessor, "hosted_check_pending": bool(accepted.cloud_hosted_check)} if followup else {})},
                         )
                         return AdapterOutcome(DispatchOutcome.LOCAL_ACCEPTED, accepted.job_id)
-                    assert not sibling
+                    assert manager is not None
                     actions = request.effects.take_local_actions(
                         request.repo_name,
                         request.issue_data,

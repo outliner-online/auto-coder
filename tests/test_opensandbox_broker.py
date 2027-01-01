@@ -161,10 +161,9 @@ def test_native_session_frames_require_broker_opt_in_and_exact_source(settings, 
     durable = replace(settings, retain_codex_session=True, repair_test_case="tests/repair.py")
     initial = {**frame, "durable_session": True}
     assert FixtureRequest.parse(initial, durable).repair is None
+    assert FixtureRequest.parse(frame, durable) == FixtureRequest.parse(initial, durable)
     with pytest.raises(BrokerError, match="Unsupported"):
         FixtureRequest.parse(initial, settings)
-    with pytest.raises(BrokerError, match="Unsupported"):
-        FixtureRequest.parse(frame, durable)
     head = "e" * 40
     publication = dict(
         repository=settings.repository,
@@ -178,6 +177,8 @@ def test_native_session_frames_require_broker_opt_in_and_exact_source(settings, 
     )
     repair = {**initial, "job_id": "d" * 64, "source_commit": head, "repair": publication}
     assert FixtureRequest.parse(repair, durable).repair.head == head
+    with pytest.raises(BrokerError, match="Unsupported"):
+        FixtureRequest.parse({key: value for key, value in repair.items() if key != "durable_session"}, durable)
     with pytest.raises(BrokerError, match="permitted fixture publication"):
         FixtureRequest.parse({**repair, "repair": {**publication, "repository": "synthetic/foreign"}}, durable)
     with pytest.raises(BrokerError, match="permitted fixture"):
@@ -2820,3 +2821,61 @@ def test_unwritable_cgroup_marker_cannot_replace_cancellation(settings, frame):
             assert task.cancelled()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize("authorized,number_delta", [(True, 0), (True, 1), (False, 1)])
+def test_issue_scope_read_uses_peer_and_fixture_pins_even_during_an_active_job(settings, authorized, number_delta, continuous):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    request = {"protocol": 6, "issue_scope": {"repository": settings.repository, "issue_number": settings.issue + number_delta, "image": settings.image}}
+    settings = replace(settings, continuous=continuous, issue=0 if continuous else settings.issue)
+    wire = json.dumps(request).encode()
+    uid = settings.worker_uid if authorized else settings.worker_uid + 1
+    peer = SimpleNamespace(getsockopt=lambda *_: struct.pack("iII", 15, uid, 1001))
+    writer = SimpleNamespace(get_extra_info=lambda _: peer, write=Mock(), drain=AsyncMock(), close=Mock())
+    journal = Mock(continuous=continuous)
+    broker = Broker(settings, None, Mock(), journal)
+    broker.busy = True
+
+    async def exchange():
+        reader = asyncio.StreamReader()
+        reader.feed_data(struct.pack("!I", len(wire)) + wire)
+        reader.feed_eof()
+        await broker.connection(reader, writer)
+
+    asyncio.run(exchange())
+
+    if authorized:
+        writer.write.assert_called_once()
+        response = writer.write.call_args.args[0]
+        assert struct.unpack("!I", response[:4]) == (len(response) - 4,)
+        assert json.loads(response[4:]) == {**request, "eligible": continuous or number_delta == 0, "continuous": continuous}
+    else:
+        writer.write.assert_not_called()
+    writer.close.assert_called_once()
+    assert broker.busy and not journal.mock_calls
+
+
+def test_issue_scope_client_requires_a_matching_boolean_response(settings, monkeypatch):
+    from auto_coder.opensandbox_issue import BrokerIssueScope, _Broker
+
+    worker = _Broker(str(settings.socket_path), settings.worker_uid, settings.image)
+    request = {"protocol": 6, "issue_scope": {"repository": settings.repository, "issue_number": settings.issue, "image": settings.image}}
+    replies = iter(
+        (
+            {**request, "eligible": False, "continuous": False},
+            {**request, "eligible": 0, "continuous": False},
+            {**request, "issue_scope": {**request["issue_scope"], "issue_number": settings.issue + 1}, "eligible": False, "continuous": False},
+        )
+    )
+
+    def control(_self, actual, timeout):
+        assert actual == request and timeout == 2
+        return next(replies)
+
+    monkeypatch.setattr(_Broker, "_control", control)
+    assert worker.issue_eligible(settings.repository, settings.issue) == BrokerIssueScope(False)
+    assert worker.issue_eligible(settings.repository, settings.issue) is None
+    assert worker.issue_eligible(settings.repository, settings.issue) is None

@@ -29,7 +29,7 @@ Real Git/private-clone regressions are in `tests/test_local_conflict_workspace.p
 single-execution and production outcome coverage are in
 `tests/test_conflict_resolver.py` and `tests/test_cloud_conflict_delegation.py`.
 
-An implementation PR selected for its retained OpenSandbox session enters
+An implementation PR with verified retained OpenSandbox ownership enters
 the same durable local merge-conflict job. The job reads the current tip of
 the PR's base branch and prepares the merge in its private Git workspace.
 For a conflict, the broker materializes the controller's staged merge tree
@@ -38,8 +38,8 @@ original native Codex session and returns the edited files to the existing
 conflict inspection and PR repair publisher. The controller retains both
 merge parents and rechecks the live base before broker entry and publication.
 Clean merges and bases already contained in the PR head use the ordinary
-controller-only completion paths. Missing or conflicting ownership and a
-changed selector still defer replacement editors.
+controller-only completion paths. Missing or conflicting ownership or a
+changed broker route defers repair before a replacement editor can enter.
 
 If the PR head advances before finalization, the publisher settles the
 conflict job as stale without publishing, leaving the original Issue owner

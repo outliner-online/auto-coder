@@ -25,7 +25,7 @@ from .execution_trace import EventKind, Outcome, get_trace_collector
 from .git_branch import git_commit_with_retry
 from .git_commit import git_push
 from .git_info import parse_github_repo_from_url
-from .llm_backend_config import TASK_ONLY_BACKEND_TYPES, active_repo_context, get_llm_config
+from .llm_backend_config import NON_SYNCHRONOUS_BACKEND_TYPES, active_repo_context, get_llm_config
 from .logger_config import get_logger
 from .pr_automation_guard import assess_local_pr_automation
 from .process_identity import ProcessIdentity, process_is_dead, read_process_identity
@@ -605,7 +605,7 @@ def select_local_review_repair_candidates(repository: str) -> list[str]:
     """Return quota-ranked synchronous candidates from the ordinary policy."""
     config = get_llm_config(repo_name=repository)
     groups = config.get_ordinary_priority_groups()
-    local_groups = [[name for name in group if config.resolve_backend_type(name) not in TASK_ONLY_BACKEND_TYPES] for group in groups]
+    local_groups = [[name for name in group if config.resolve_backend_type(name) not in NON_SYNCHRONOUS_BACKEND_TYPES] for group in groups]
     local_groups = [group for group in local_groups if group]
     if not local_groups:
         return []

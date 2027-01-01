@@ -8,21 +8,19 @@ separate. No existing fixture journal is imported into continuous operation.
 
 ## Selection and authority
 
-Set `AUTO_CODER_OPENSANDBOX_REPOSITORY` to the exact canonical product
-repository, for example `outliner-online/outliner`. Keep the existing
-`AUTO_CODER_OPENSANDBOX_SOCKET`, `AUTO_CODER_OPENSANDBOX_BROKER_UID` and
-`AUTO_CODER_OPENSANDBOX_IMAGE` settings. Remove the four fixture selectors
-with suffixes `ISSUE`, `SESSION_ISSUE`, `SESSION_PR` and `DIFFICULT_ISSUE`.
-A deployment channel or mixed selectors are invalid. Use normal daemon
-discovery and configured implementation slots. No per-target restart,
-`--only`, global revision or PR list is needed.
+Select `codex-opensandbox` or a named alias in the repository's effective
+`[backend]` policy. Configure the broker socket, UID and digest-pinned image
+as described in the [Issue setup](opensandbox-issue-implementation.md).
+The broker's repository and continuous deployment settings determine which
+assignments it can accept. Use the ordinary daemon and implementation slots.
+There is no worker-side Issue or repository selector.
 
-Only fresh ordinary implementations for that repository enter this route.
-Difficult Issues, Retry, operator dispatch and Cloud follow-up retain their
-own eligibility rules. The Issue stage, family and predecessor gates,
+Ordinary dispatch and ordinary operator Retry use their configured backend
+policy. Difficult Issues and Cloud follow-up keep their independent eligibility
+rules. The Issue stage, family and predecessor gates,
 managed adoption, repository pair, destination, generation, dispatch
 incarnation and active execution remain authoritative. Both repositories
-must have distinct positive native IDs in the resolved pair. A local offer pins
+must have distinct positive native IDs in the resolved pair. The authenticated scope response identifies a continuous broker. A local offer pins
 the broker socket, UID and image with the repository in `opensandbox_route`.
 Unentered work can resume through the same durable job. A missing or changed
 route cannot send it to another provider or turn a fixture into a continuous
@@ -72,6 +70,9 @@ publisher and a cleanup-only receipt without entering the native session.
 Before Cloud routing, local admission and queued editor entry, the worker
 checks the durable owner. Missing, changed or conflicting ownership or broker
 routing defers the repair and cannot transfer it to a replacement editor.
+Changing the ordinary backend policy leaves the retained owner in place.
+A confirmed local implementation role without matching job evidence also
+defers repair.
 
 ## Broker and host integration
 

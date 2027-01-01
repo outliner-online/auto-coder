@@ -138,19 +138,26 @@ class ManagedWorkSettlementService:
 
 
 def _reconcile_retained_sandbox(github: GitHubClient, terminal: TerminalDecision) -> None:
-    from .local_job_handoff import LocalJobKind, LocalJobStore
-    from .opensandbox_issue import OPENSANDBOX_PROVIDER, _Broker, opensandbox_session_issue, opensandbox_session_pr, require_job_route
+    from .local_job_handoff import LocalJobStore, default_local_job_db_path
+    from .opensandbox_issue import _Broker, opensandbox_issue_owner, require_job_route
     from .specification_product_merge import product_merge_policy
 
     target = terminal.target
-    if target is None or target.pr_number is None or not opensandbox_session_pr(terminal.repository, target.pr_number) or not opensandbox_session_issue(terminal.repository, terminal.issue_number):
+    if target is None or target.pr_number is None or not default_local_job_db_path().is_file():
+        return
+    store = LocalJobStore()
+    jobs = {job.job_id: job for job in store.issue_publications(terminal.repository, target.pr_number) if job.target_number == terminal.issue_number and opensandbox_issue_owner(job)}
+    if not jobs:
         return
     policy = product_merge_policy(github)
     role = policy.contracts.product_role(terminal.repository, target.pr_number, require_managed=True)
     if role is None:
         return
-    job = LocalJobStore().get(role.publication_attempt)
-    if job is None or (job.kind, job.backend_name, job.repository, job.target_number) != (LocalJobKind.ISSUE_IMPLEMENTATION, OPENSANDBOX_PROVIDER, terminal.repository, terminal.issue_number):
+    job = jobs.get(role.publication_attempt)
+    if job is None:
+        return
+    session = store.get_effect_strict(job.job_id, job.execution_incarnation, "opensandbox_session")
+    if session is None or session.state != "completed":
         return
     require_job_route(job)
     verified = policy.verified_retained_delivery(terminal.repository, target.pr_number, expected_head=target.sha, publication_attempt=job.job_id)

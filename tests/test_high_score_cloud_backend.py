@@ -329,15 +329,9 @@ class TestDifficultIssueHandling:
         dispatch = IssueDispatchExecution(DispatchResult(IssueAttemptIdentity("owner", "repo", 101, "0"), DispatchOutcome.DEFERRED), [])
         with patch("auto_coder.issue_processor._dispatch_issue_candidates", return_value=dispatch) as sibling:
             result = engine._process_single_candidate_unified("owner/repo", candidate, config, cloud_mode=True, explicit_only=explicit)
-        if explicit and selection == "owner/repo#101":
-            mock_high_score_cloud.assert_not_called()
-            sibling.assert_called_once()
-            assert sibling.call_args.args[4] == ["codex-opensandbox"]
-            assert sibling.call_args.kwargs["opensandbox"] is True
-        else:
-            sibling.assert_not_called()
-            mock_high_score_cloud.assert_called_once()
-            assert result.success is True
+        sibling.assert_not_called()
+        mock_high_score_cloud.assert_called_once()
+        assert result.success is True
 
     @patch("auto_coder.automation_engine.LabelManager")
     def test_difficult_issue_production_route_defers_before_unconfigured_local_fallback(self, mock_label_manager, tmp_path, monkeypatch):

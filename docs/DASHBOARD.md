@@ -270,11 +270,16 @@ in-progress remote work (e.g. a cloud handoff) has finished.
 
 #### Sections
 
+For OpenSandbox Issue execution, the local LLM stage displays the configured
+backend alias. Its facts also record the backend type and provider.
+
 For fixture and continuous OpenSandbox merge-conflict repairs,
 `pr.repair-delegation` shows the admitted repair job and backend. The worker's `llm.local-execution`
 continuation reports the broker handoff. The PR repair publisher separately
 confirms the updated head. A controller-verified clean merge records the new
 head for retained sandbox cleanup without an LLM execution.
+If a queued local conflict repair's alias is reassigned to OpenSandbox, the
+job remains pending without an LLM execution stage until the alias is restored.
 
 For two-tier PR review, `pr.two-tier-review-effect` confirms publication of the
 authenticated review and its separate finding threads, not implementation or

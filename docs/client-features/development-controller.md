@@ -113,12 +113,10 @@ development controller host. No container management access is needed.
    token to Click in memory for submit startup. Keep personal tokens, GitHub
    CLI logins and operator credential files out of the controller entirely.
    The socket carries only the action, Issue and optional head in the request.
-5. Preserve the broker's socket, UID and digest-pinned image. Main uses the
-   [exact OpenSandbox selectors](opensandbox-issue-implementation.md). The
-   continuous trial requires its paired build and the original
-   `AUTO_CODER_OPENSANDBOX_REPOSITORY` alone in place of exact Issue, difficult
-   and session selectors. Use the same repository as the service. Keep the
-   existing broker, workload isolation, Git write enablement, network controls
+5. Preserve the broker socket, UID and digest-pinned image. Select
+   `codex-opensandbox` in the service repository's protected backend
+   configuration. The broker enforces its provisioned scope. Keep the
+   existing workload isolation, Git write enablement, network controls
    and retained sessions. Jobs receive no controller files, operator socket,
    Docker socket or privileged capabilities. The broker bounds job time to
    60–7200 seconds with a further 60 seconds for handoff. The example allows

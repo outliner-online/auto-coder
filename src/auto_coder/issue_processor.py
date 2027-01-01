@@ -1176,14 +1176,7 @@ def _process_issue_high_score_cloud(
         return [f"Deferred cloud retry for issue #{issue_data['number']}: durable retry authority is required"]
 
     llm_config = get_llm_config(repo_name=repo_name)
-    high_score_cloud_order = llm_config.backend_with_high_score_cloud_order
-    high_score_cloud_config = llm_config.get_backend_with_high_score_cloud()
-
-    candidates: List[str] = []
-    if high_score_cloud_order:
-        candidates = list(high_score_cloud_order)
-    elif high_score_cloud_config:
-        candidates = [high_score_cloud_config.name]
+    candidates = llm_config.get_high_score_cloud_candidates()
 
     if candidates:
         from .quota_selector import rank_high_score_backends_by_quota
@@ -1204,6 +1197,7 @@ def _process_issue_high_score_cloud(
             local_job_store=local_job_store,
             implementation_execution_id=implementation_execution_id,
             require_supervised=True,
+            high_score_pool=True,
             retry_authority=retry_authority,
         )
         if dispatch_observer is not None:
@@ -1270,6 +1264,9 @@ def _process_issue_high_score_cloud(
             dispatch_observer(dispatch)
         return dispatch.actions
 
+    if os.environ.get("AUTO_CODER_DEVELOPMENT_CONTROLLER") == "1":
+        raise CloudSubmissionNotStartedError("Development controller requires an eligible OpenSandbox backend")
+
     from .cli_helpers import create_high_score_backend_manager, create_high_score_cloud_backend_manager
 
     backend_manager = create_high_score_cloud_backend_manager() or create_high_score_backend_manager()
@@ -1292,8 +1289,8 @@ def _process_issue_high_score_cloud(
 
 
 def operator_issue_candidates(repo_name: str, issue_number: int, *, difficult: bool) -> List[str]:
-    """Use only configured capacity. A difficult retry needs a scoped Cloud worker."""
-    from .llm_backend_config import get_llm_config
+    """Use only configured capacity. A difficult retry needs a scoped worker."""
+    from .llm_backend_config import OPENSANDBOX_PROVIDER, get_llm_config
     from .quota_selector import rank_high_score_backends_by_quota
 
     config = get_llm_config(repo_name=repo_name)
@@ -1318,10 +1315,17 @@ def operator_issue_candidates(repo_name: str, issue_number: int, *, difficult: b
             # missing thread receipt cannot prove it is safe to switch.
             if backend.supports_cloud_exec_options() and backend.environment_repository == repo_name and isinstance(backend.environment_id, str) and backend.environment_id and backend.environment_id.strip() == backend.environment_id:
                 private.append(name)
-        elif not difficult and provider in OrdinaryIssueAdapterComposition._LOCAL_TYPES:
+        elif not difficult and provider in OrdinaryIssueAdapterComposition.LOCAL_JOB_PROVIDERS:
             private.append(name)
-    if difficult or has_hosted:
+    if difficult:
         return private[:1]
+    if has_hosted:
+        # An isolated candidate can decline scope before any transfer.
+        # Preserve the first otherwise eligible supervised choice.
+        for index, name in enumerate(private):
+            if config.resolve_backend_type(name) != OPENSANDBOX_PROVIDER:
+                return private[: index + 1]
+        return private
 
     # Legacy remote senders require the exclusive role before invocation.
     role = WorkflowPrBindingRepository(repo_name).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repo_name)
@@ -1383,7 +1387,8 @@ def _dispatch_issue_candidates(
     local_job_store: Optional["LocalJobStore"] = None,
     implementation_execution_id: str = "",
     require_supervised: bool = False,
-    opensandbox: bool = False,
+    difficult_operator_retry: bool = False,
+    high_score_pool: bool = False,
 ) -> IssueDispatchExecution:
     """Dispatch one ranked ordinary sequence through the adapter composition."""
     from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
@@ -1464,8 +1469,9 @@ def _dispatch_issue_candidates(
             local_job_store=local_job_store,
             implementation_execution_id=implementation_execution_id,
             require_supervised=require_supervised,
+            difficult_operator_retry=difficult_operator_retry,
+            high_score_pool=high_score_pool,
             specification_pair=specification_pair,
-            opensandbox=opensandbox,
         )
     )
 

@@ -142,6 +142,7 @@ def send(replay, tmp_path, monkeypatch, *, refusal=None, attempt=1, authority=cu
     ids = (f"workflow:101:run:{replay.run_id}:attempt:{attempt}", *(f"check:15368:{key}" for key in replay.check_data))
     claim = RetainedPRRepairClaim(job.job_id, replay.repository, replay.pr_number, replay.repository, publication.ref, replay.head, replay.repository, "main", publication.source, "ci", "source", "generation", ids)
     store = Mock()
+    store.path = tmp_path / "jobs.sqlite3"
     store.get.return_value = job
     store.get_pr_repair_claim.return_value = claim
     workspace = Mock()
@@ -165,7 +166,8 @@ def send(replay, tmp_path, monkeypatch, *, refusal=None, attempt=1, authority=cu
     store.retained_correction_candidates.return_value = ()
     effects = {"publication": str(replay.pr_number), "pr": str(replay.pr_number), "association": str(replay.pr_number), "commit": replay.head, "push": replay.head, "opensandbox_session": f"{replay.pr_number}:{replay.head}"}
     store.issue_publications.side_effect = lambda repository, pr: (initial,) if (repository, pr) == (replay.repository, replay.pr_number) else ()
-    store.get_effect_strict.side_effect = lambda job_id, incarnation, name: LocalJobEffect(job_id, incarnation, name, "completed", effects[name]) if (job_id, incarnation) == (publication.job, publication.incarnation) else None
+    store.get_effect_strict.side_effect = lambda job_id, incarnation, name: LocalJobEffect(job_id, incarnation, name, "completed", effects[name]) if (job_id, incarnation) == (publication.job, publication.incarnation) and name in effects else None
+    monkeypatch.setattr(worker, "retained_issue_handoff", lambda record: SimpleNamespace(provider=worker.OPENSANDBOX_PROVIDER) if record == initial else None)
     role = SimpleNamespace(publication_attempt=publication.job, members=(publication.issue,), implementation_adoption=job.adopted_specification_id, target_branch="main")
     route = pr_processor.ReviewRepairRouteDecision(pr_processor.ReviewRepairRouteDisposition.LOCAL_REQUIRED, "fixture", backend_name=job.backend_name, source_role=role)
     monkeypatch.setattr(pr_processor, "_select_recovered_review_repair_route", lambda *a, **kw: route)

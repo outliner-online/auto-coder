@@ -250,17 +250,26 @@ class LocalConflictRepairJobAdapter:
 
 def build_conflict_editor(backend_name: str, job: LocalJobRecord) -> ConflictEditor:
     """Capture the admitted backend without enabling automatic session resume."""
-    from .cli_helpers import build_backend_manager
-    from .llm_backend_config import active_repo_context, get_llm_config
+    from .cli_helpers import build_backend_manager, get_llm_config
+    from .llm_backend_config import active_repo_context
     from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
     with active_repo_context(job.repository):
-        config = get_llm_config(repo_name=job.repository)
+        config = get_llm_config()
+        provider: str | None
+        try:
+            provider = config.resolve_backend_type(backend_name)
+        except ValueError:
+            # Let the existing factory report an invalid local configuration.
+            provider = None
+        if provider == OPENSANDBOX_PROVIDER:
+            raise LocalJobProviderEntryRefused(f"Local conflict backend '{backend_name}' now resolves to OpenSandbox")
         manager = build_backend_manager(
             selected_backends=[backend_name],
             primary_backend=backend_name,
             models={backend_name: config.get_model_for_backend(backend_name) or backend_name},
             automatic_session_resume=False,
+            config=config,
         )
 
     def edit(prompt: str, root: Path) -> str:

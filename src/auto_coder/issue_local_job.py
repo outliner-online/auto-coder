@@ -97,7 +97,7 @@ class IssueLocalJobAdapter:
         return authority
 
     def _authorize_job(self, job: LocalJobRecord, *, for_start: bool) -> bool:
-        if job.backend_name == OPENSANDBOX_PROVIDER:
+        if job.opensandbox_route:
             require_job_route(job)
         if job.repository != self._repository:
             return False
@@ -283,6 +283,9 @@ class IssueLocalJobAdapter:
         job: LocalJobRecord,
         mark_provider_entered: Callable[[], bool],
     ) -> LocalJobExecutionResult:
+        from . import cli_helpers
+        from .llm_backend_config import BACKEND_DEFINITIONS, LLMBackendConfiguration, active_repo_context, get_llm_config
+
         # LocalJobRunner already owns this exact incarnation; the workspace
         # producer only needs the fenced identity for its durable writes.
         claim = LocalJobClaim(job, True)
@@ -294,11 +297,16 @@ class IssueLocalJobAdapter:
         )
         producer = IssueJobWorkspaceProducer(self._store, implementation_slots=self._slots)
         entered = False
+        cloud_config: LLMBackendConfiguration | None = None
+
+        def checked_factory_config(required_provider: str) -> LLMBackendConfiguration:
+            config = cli_helpers.get_llm_config()
+            if cli_helpers.backend_factory_type(config, job.backend_name) != required_provider:
+                raise LocalJobProviderEntryRefused(f"Backend '{job.backend_name}' no longer resolves to {required_provider}")
+            return config
 
         def run(workspace: Path, prompt: str) -> str | OpenSandboxResult:
             nonlocal entered
-            from .cli_helpers import build_backend_manager
-            from .llm_backend_config import get_llm_config
 
             observed_job = self._store.get(job.job_id)
             if not observed_job or observed_job.execution_incarnation != job.execution_incarnation or observed_job.invocation_input != prompt:
@@ -310,6 +318,9 @@ class IssueLocalJobAdapter:
             if not authorized:
                 raise LocalJobProviderEntryRefused("authoritative provider-entry permission denied after preparation")
             prompt = self._workspace_prompt(observed_job)
+            factory_config = cloud_config
+            if factory_config is None and provider != OPENSANDBOX_PROVIDER and provider in BACKEND_DEFINITIONS:
+                factory_config = checked_factory_config(provider)
             if not mark_provider_entered():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
             entered = True
@@ -318,14 +329,12 @@ class IssueLocalJobAdapter:
             entered_job = self._store.get(job.job_id)
             if entered_job is None or entered_job != replace(observed_job, provider_entered=True):
                 raise RuntimeError("Issue job authority changed during provider entry")
+            authority = self._dispatch_authority(entered_job)
+            if authority != observed_authority or authority is None:
+                raise RuntimeError("Issue job lost its admitted provider")
             notification_token = bind_local_llm_start_callback(lambda start: self._start_notifier.observe_and_publish(entered_job, backend=start.backend, model=start.model, cloud_thread=start.cloud_thread))
             try:
-                if job.backend_name == OPENSANDBOX_PROVIDER:
-                    authority = self._dispatch_authority(entered_job)
-                    if authority is None or authority.backend_name != job.backend_name or authority.admitted or authority.provider_reference not in {"", job.job_id}:
-                        raise RuntimeError("OpenSandbox job lost its durable provider handoff")
-                    if authority.provider != OPENSANDBOX_PROVIDER:
-                        raise RuntimeError("OpenSandbox job has no matching isolated provider authority")
+                if authority.provider == OPENSANDBOX_PROVIDER:
 
                     def authorize_issue() -> bool:
                         if not self.authorize_provider_entry(entered_job):
@@ -342,9 +351,9 @@ class IssueLocalJobAdapter:
                         output = invoke_opensandbox_issue(entered_job, workspace, prompt, authorize_issue=authorize_issue, on_started=started)
                         trace.set_outcome(Outcome.COMPLETED)
                         return output
-                config = get_llm_config(repo_name=job.repository)
-                model = config.get_model_for_backend(job.backend_name) or ""
-                manager = build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model})
+                model_config = factory_config if factory_config is not None else get_llm_config(repo_name=job.repository)
+                model = model_config.get_model_for_backend(job.backend_name) or ""
+                manager = cli_helpers.build_backend_manager(selected_backends=[job.backend_name], primary_backend=job.backend_name, models={job.backend_name: model}, config=factory_config)
                 # Independent runner threads use separate private roots.
                 token = bind_command_execution_cwd(str(workspace))
                 try:
@@ -359,10 +368,18 @@ class IssueLocalJobAdapter:
 
         # The runner thread does not inherit the dispatcher's repository context.
         # Keep the manager and client on the same repository as the selected alias.
-        from .llm_backend_config import active_repo_context
-
         try:
             with active_repo_context(job.repository):
+                observed_authority = self._dispatch_authority(job)
+                if observed_authority is None:
+                    raise LocalJobProviderEntryRefused("Issue job lost its admitted provider")
+                provider = observed_authority.provider
+                if provider == OPENSANDBOX_PROVIDER:
+                    if observed_authority.admitted or observed_authority.backend_name != job.backend_name or observed_authority.provider_reference not in {"", job.job_id}:
+                        raise LocalJobProviderEntryRefused("OpenSandbox job lost its durable provider handoff")
+                    require_job_route(job)
+                if provider == "codex-exec-cloud":
+                    cloud_config = checked_factory_config(provider)
                 checkpoint = producer.execute(claim, source, run, checkpoint_result=False)
         except IssueJobCannotFix:
             return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")

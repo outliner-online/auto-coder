@@ -482,7 +482,8 @@ before the image test environment change below.
 
 Use the reviewed #3500 checkout and a dedicated development repository worker
 with its own persistent job store, workspace, and repository-pair settings.
-Set both OpenSandbox Issue selectors to `outliner-online/outliner#6224`.
+Configure `codex-opensandbox` in the applicable backend pool and pin the
+broker fixture to `outliner-online/outliner#6224`.
 Enable the existing label-disable option and disable auto-merge. Scope the
 worker to the explicit canonical Issue URL and use one execution slot. Keep
 GitHub publication credentials on the trusted publisher and model
@@ -612,13 +613,13 @@ fresh admission.
 
 ### Two-hour development Issue profile
 
-The opt-in OpenSandbox worker and dedicated broker both default to a
+The OpenSandbox worker transport and dedicated broker both default to a
 7,200-second execution budget, including preparation and acceptance. For
 Outliner #6224 either use both defaults or set `--job-seconds 7200` on the
 broker and `AUTO_CODER_OPENSANDBOX_JOB_SECONDS=7200` on the exact-target
-development worker. Keep both exact Issue selectors for this difficult
-Issue. Use matching settings, such as 180 on both sides, for a short
-fixture. The worker duration override requires the exact development Issue.
+development worker. Select the backend through the existing high-score
+Cloud pool for this difficult Issue. Use matching durations, such as 180
+seconds on both sides, for a short fixture.
 The broker rejects a mismatched handoff before accepting the pack or
 creating the sibling.
 
