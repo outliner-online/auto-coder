@@ -39,7 +39,7 @@ class ArchiveStream(httpx.SyncByteStream):
         self.closed = True
 
 
-def _transport(monkeypatch, stream, *, location=SIGNED, native_status=302, foreign_status=200, headers=None, clock=None, path=PATH):
+def _transport(monkeypatch, stream, *, location=SIGNED, native_status=302, foreign_status=200, headers=None, clock=None, path=PATH, storage_error=None):
     sent, admitted, observed = [], [], []
     eager = MagicMock()
     monkeypatch.setattr(gh_cache, "get_caching_client", lambda *args, **kwargs: eager)
@@ -53,6 +53,8 @@ def _transport(monkeypatch, stream, *, location=SIGNED, native_status=302, forei
                 native_headers["location"] = location
             return httpx.Response(native_status, headers=native_headers, request=request)
         assert str(request.url) == location
+        if storage_error is not None:
+            raise storage_error
         return httpx.Response(foreign_status, stream=stream, headers=headers or {}, request=request)
 
     wire = httpx.MockTransport(handler)
@@ -301,3 +303,25 @@ def test_budgeted_job_log_uses_credential_free_storage(monkeypatch, case):
             api(path, verb="GET", max_response_bytes=13)
     _assert_one_governed_send(sent, admitted, observed, eager, foreign=case != "foreign")
     assert stream.reads == (0 if case == "foreign" else 2)
+
+
+@pytest.mark.parametrize("error,reason", [(httpx.ConnectError, gh_cache.JobLogFailure.CONNECTION), (httpx.ReadTimeout, gh_cache.JobLogFailure.TIMEOUT)])
+def test_job_log_storage_failure_is_distinct_from_transfer_budget(monkeypatch, caplog, error, reason):
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    path = "/repos/owner/repo/actions/jobs/11/logs"
+    stream = ArchiveStream([])
+    api, sent, admitted, observed, eager = _transport(monkeypatch, stream, path=path, storage_error=error(f"storage request failed: {SIGNED}"))
+    with pytest.raises(gh_cache.JobLogTransferUnavailable) as failed:
+        gh_cache.official_job_log(api, "owner/repo", 11, max_download_seconds=20.0)
+    assert failed.value.reason is reason and str(failed.value) == reason.value
+    assert failed.value.__cause__ is None and failed.value.__suppress_context__
+    assert stream.reads == 0 and "private-capability" not in caplog.text
+    _assert_one_governed_send(sent, admitted, observed, eager)
+
+
+def test_empty_job_log_is_a_successful_empty_transfer(monkeypatch):
+    stream = ArchiveStream([])
+    api, sent, admitted, observed, eager = _transport(monkeypatch, stream, path="/repos/owner/repo/actions/jobs/11/logs", headers={"content-length": "0"})
+    assert gh_cache.official_job_log(api, "owner/repo", 11, max_download_seconds=20.0) == ""
+    assert stream.closed
+    _assert_one_governed_send(sent, admitted, observed, eager)
