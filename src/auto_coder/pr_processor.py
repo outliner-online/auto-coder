@@ -17079,9 +17079,14 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
             pr_data["_dependency_update_diff"] = diff.stdout[: config.MAX_PR_DIFF_SIZE]
         with active_repo_context(job.repository):
             backend_config = get_llm_config(repo_name=job.repository)
+            try:
+                cloud_backend = backend_config.resolve_backend_type(job.backend_name) == "codex-exec-cloud"
+            except ValueError:
+                # The manager owns legacy alias translation and errors.
+                cloud_backend = False
             if cloud_ci_resolution is not None:
                 backend = backend_config.get_backend_config(job.backend_name)
-                if job.cloud_edit_transport != "push" or not backend or not backend.enabled or backend_config.resolve_backend_type(job.backend_name) != "codex-exec-cloud":
+                if job.cloud_edit_transport != "push" or not backend or not backend.enabled or not cloud_backend:
                     return None
             manager = build_backend_manager(
                 selected_backends=[job.backend_name],
@@ -17089,8 +17094,8 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
                 models={job.backend_name: backend_config.get_model_for_backend(job.backend_name) or job.backend_name},
                 automatic_session_resume=False,
             )
-        diagnostics = _get_github_actions_logs(job.repository, config, failed_checks, pr_data, github_client=github_client) if failed_checks else ""
-        failed_tests = extract_all_failed_tests(diagnostics)
+        diagnostics = _get_github_actions_logs(job.repository, config, failed_checks, pr_data, github_client=github_client) if failed_checks and not cloud_backend else ""
+        failed_tests = None if cloud_backend else extract_all_failed_tests(diagnostics)
     except Exception:
         return None
 
@@ -17106,7 +17111,7 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
     request = LocalCIRepairRequest(job.repository, job.target_number, prepared.authority.head_sha, prepared.authority.head_ref, True, tuple(failed_checks), config, github_client)
     initial_reads = contextlib.ExitStack()
     ports = _local_ci_correction_ports(job.repository, pr_data, config, github_client=github_client, adopted_specification_id=job.adopted_specification_id, initial_reads=initial_reads, cloud_ci_resolution=cloud_ci_resolution, captured_manager=manager, workspace_root=prepared.workspace)
-    return DurableCICorrection(request, diagnostics, failed_tests, ports, extract_all_failed_tests, execution_context, initial_reads, controller_ci_authority)
+    return DurableCICorrection(request, diagnostics, failed_tests, ports, extract_all_failed_tests, execution_context, initial_reads, controller_ci_authority, cloud_metadata=pr_data if cloud_backend else None)
 
 
 def _native_cloud_ci_actor_type(metadata: Mapping[str, object]) -> str | None:

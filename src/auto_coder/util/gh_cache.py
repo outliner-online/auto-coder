@@ -15,6 +15,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
@@ -72,6 +73,42 @@ class AttemptArchiveBudgetExceeded(ValueError):
     """The exact-attempt stream exceeded its byte or elapsed limit."""
 
 
+MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
+
+
+class JobLogFailure(Enum):
+    NATIVE = "native job log request failed"
+    REDIRECT = "job log redirect rejected"
+    CONNECTION = "job log storage connection failed"
+    TIMEOUT = "job log storage transport timed out"
+    STORAGE = "job log storage response unavailable or invalid"
+
+
+class JobLogTransferUnavailable(ValueError):
+    def __init__(self, reason: JobLogFailure):
+        super().__init__(reason.value)
+        self.reason = reason
+
+
+class InvalidJobLog(ValueError):
+    """The official response is neither valid UTF-8 nor usable log text."""
+
+
+def official_job_log(api: Callable, repository: str, job_id: int, *, max_download_seconds: float | None = None) -> str:
+    """Read an official job log, optionally via the bounded storage transport."""
+    options = {} if max_download_seconds is None else {"max_response_bytes": MAX_JOB_LOG_BYTES, "max_download_seconds": max_download_seconds}
+    raw = api(f"/repos/{repository}/actions/jobs/{job_id}/logs", verb="GET", **options)
+    if not isinstance(raw, (str, bytes)):
+        raise InvalidJobLog("Official job log unavailable")
+    try:
+        payload = raw.encode() if isinstance(raw, str) else raw
+        if len(payload) > MAX_JOB_LOG_BYTES:
+            raise AttemptArchiveBudgetExceeded("Official job log exceeds its byte limit")
+        return payload.decode("utf-8", errors="strict")
+    except UnicodeError:
+        raise InvalidJobLog("Official job log is not UTF-8") from None
+
+
 @contextmanager
 def _attempt_download_diagnostics() -> Iterator[None]:
     """Redact this transfer's third-party HTTP logs, without changing levels."""
@@ -118,6 +155,7 @@ def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes
     # Match CachedGhApi's operation boundary. The native response hook consumes
     # this operation's receipt before any foreign response can reach that hook.
     begin_operation()
+    failure = JobLogFailure.NATIVE
     try:
         with github_http_client(subsystem=subsystem, follow_redirects=False, timeout=remaining(), admission_hook=admission_hook, observation_hook=observation_hook) as native:
             response = native.get(url, headers={key.lower(): value for key, value in headers.items()}, follow_redirects=False)
@@ -125,6 +163,7 @@ def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes
                 remaining()
                 if response.status_code != 302:
                     raise ValueError("Native attempt archive did not supply the expected redirect")
+                failure = JobLogFailure.REDIRECT
                 location = response.headers.get("location", "")
                 if not location or any(ord(char) <= 32 or ord(char) == 127 for char in location):
                     raise ValueError("Invalid attempt archive redirect")
@@ -140,6 +179,7 @@ def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes
         # A fresh client has no native headers, auth, cookies or redirect state.
         # DiagnosticTransport excludes this foreign origin from GitHub receipts;
         # its response hook consequently leaves the body available for streaming.
+        failure = JobLogFailure.STORAGE
         with github_http_client(subsystem=subsystem, follow_redirects=False, timeout=remaining(), admission_hook=admission_hook, observation_hook=observation_hook) as storage:
             with storage.stream("GET", target, headers={"Accept-Encoding": "identity"}, follow_redirects=False, timeout=remaining()) as archive:
                 remaining()
@@ -151,7 +191,7 @@ def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes
                 if length is not None and int(length) > max_bytes:
                     raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: declared byte limit")
                 accepted_bytes = min(max_bytes, int(length)) if length is not None else max_bytes
-                if accepted_bytes == 0:
+                if not job_log and accepted_bytes == 0:
                     raise ValueError("Empty attempt archive")
                 result = bytearray()
                 chunks = iter(archive.iter_raw())
@@ -175,15 +215,21 @@ def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes
                             raise ValueError("Malformed attempt archive header")
                     result.extend(chunk)
                 remaining()
-                if len(result) < (1 if job_log else 4) or (length is not None and len(result) != int(length)):
+                if (not job_log and len(result) < 4) or (length is not None and len(result) != int(length)):
                     raise ValueError("Empty or incomplete attempt archive")
                 return bytes(result)
     except (AttemptArchiveBudgetExceeded, GitHubReadCancelled, GitHubRequestError):
         # Retain native governor refusal/throttling semantics and typed receipts.
         raise
-    except Exception:
+    except Exception as exc:
         # Foreign exceptions may embed signed capabilities. Never expose their
         # text, request, response, or exception chain to diagnostics/history.
+        if job_log:
+            if failure is JobLogFailure.STORAGE and isinstance(exc, httpx.ConnectError):
+                failure = JobLogFailure.CONNECTION
+            elif failure is JobLogFailure.STORAGE and isinstance(exc, httpx.TimeoutException):
+                failure = JobLogFailure.TIMEOUT
+            raise JobLogTransferUnavailable(failure) from None
         raise ValueError("Attempt archive transfer unavailable or rejected") from None
 
 

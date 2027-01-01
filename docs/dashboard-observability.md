@@ -6678,6 +6678,13 @@ native comparison and private lease association require no new dashboard fields.
 [operator trial](client-features/opensandbox-issue-implementation.md#integrated-development-ci-continuation)
 for independent live verification.
 
+The Cloud and OpenSandbox #6338 replays assert the shared diagnostic packet
+at the simulated provider command and broker request. The runner assembles the
+packet for prompt delivery. The dashboard's repair fields come from admission
+and provider invocation events. Run
+`bash scripts/test.sh --ci-tests-only tests/test_opensandbox_ci_diagnostics.py tests/test_cloud_pr_followup.py tests/test_gh_cache_attempt_logs.py`
+for these provider and transport boundaries.
+
 For the selected development PR, the ordinary scoped review correction also
 uses `codex-opensandbox` and emits `llm.local-execution` in continuation mode.
 The existing review publication and independent validation own subsequent

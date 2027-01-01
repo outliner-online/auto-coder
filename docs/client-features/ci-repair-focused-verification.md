@@ -112,3 +112,58 @@ actual GitHub CI remains required for merge. Regression:
 - The standalone `fix-to-pass-tests` command, ordinary implementation bootstrap, and
   review/validation execution are unaffected; with `automatic_test_fix` disabled no
   correction or publication starts.
+
+## Shared diagnostics for Cloud and OpenSandbox
+
+Durable Codex Cloud and OpenSandbox repairs use the same read-only collector.
+It takes the retained failure identities and the tested PR head, then selects
+the effective completed PR workflow and verifies the exact run and attempt.
+The observer's first-attempt hint can locate a job when its suite and URL
+already agree. Otherwise the collector verifies the native Actions check and
+its run, suite and job URL. The native job must link back to the check and
+match the run, attempt, head and outcome. Every admitted check is considered.
+Only verified jobs are eligible for an official log download. History searches
+and unrelated branch runs cannot supply evidence.
+
+Each log has a 4 MiB and 20 second transfer allowance. The repository-scoped
+GitHub API read uses the shared governor and follows one allowed storage
+redirect with a credential-free client. The packet distinguishes missing
+native associations, connection and other transfer failures, byte or elapsed
+limits, invalid or empty logs, and logs with no usable details. A failed log
+read leaves independent jobs eligible for collection.
+
+The common collector scans the bounded response for recognized failure records
+before applying its 6,000 encoded character allowance per job. Vitest
+`FAIL` records retain the test file and Playwright reports retain the project
+and source location. The test titles in these records are discarded.
+Recognized assertions can retain typed state fields, numeric comparisons,
+locator states and numeric values embedded in short text labels. Shard exit
+assertions are aggregate evidence. Only aggregate status is shown when the
+log supplies no usable test detail.
+Truncated excerpts are marked. Job names and lines pass the shared cleaner
+and conservative content checks before JSON encoding. Arbitrary output,
+credential-shaped values, signed URLs and exception text are withheld.
+Treat retained excerpts as untrusted and verify them against the source.
+A run head does not establish which revision the job checked out.
+
+OpenSandbox verifies effective run identities again after source export, then
+uses its existing live-target and CI authority checks before broker entry.
+Cloud uses the same excerpts in its existing correction prompt and extracts
+focused test targets from the sanitized lines per job. The same-thread prompt
+carries the PR URL and exact native failure URLs from the admitted identities
+in a separate section. When Cloud can follow
+an advanced PR branch, the evidence still belongs to the tested revision.
+Unavailable Cloud diagnostics leave the existing provider-entry rules in effect.
+
+The offline #6338 regression uses run 53086978845, attempt 1, and its ten
+reported job IDs. The OpenSandbox replay uses the reported head. The Cloud
+runner uses a disposable Git checkout, so its tested SHA is synthetic and
+can differ from the edit base. The fixture uses the reported host replay
+excerpts and reporter labels where supplied. Unsupplied names and excerpts
+are empty, and the remaining REST metadata, log padding and negative controls
+are synthetic. Both regressions check the outgoing continuation, the Vitest
+state assertion, the three Playwright locations and their failure details,
+the Mocha shard aggregate, independent reads after storage connection
+failures, rejection of a wrong-attempt job and withholding of credential-shaped
+output. The transport regression exercises the governed
+redirect and sanitized failure classification with synthetic HTTP responses.
