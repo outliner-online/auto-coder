@@ -136,6 +136,7 @@ class FixtureRequest:
     admission: Admission | None = None
     digest: str = ""
     repository: str = ""
+    merge_tree: str = ""
 
     def execution_revision(self, settings: Settings) -> str:
         """Use the same admitted source for the handoff identity and stock preflight."""
@@ -151,8 +152,15 @@ class FixtureRequest:
         if durable:
             expected.add("durable_session")
         repair = None
+        merge_tree = ""
         if publication:
             expected.add("repair")
+            if "merge_tree" in value:
+                expected.add("merge_tree")
+                tree = value["merge_tree"]
+                if not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}", tree):
+                    raise BrokerError("Invalid staged conflict tree")
+                merge_tree = tree
             history: tuple[RepairPublication, ...] = ()
             if "repair_history" in value:
                 expected.add("repair_history")
@@ -206,8 +214,8 @@ class FixtureRequest:
         if type(size) is not int or size <= 0:
             raise BrokerError("Invalid pinned source size")
         if admission:
-            admission.validate(settings.repository, publication.pr if publication else issue, job_id, repair, branch)
-        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository)
+            admission.validate(settings.repository, publication.pr if publication else issue, job_id, repair, branch, staged_conflict=bool(merge_tree))
+        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, merge_tree)
 
 
 @dataclass(frozen=True)
@@ -293,6 +301,7 @@ class LeaseJournal:
                        FROM codex_session s WHERE s.used=1 AND s.repair_lease=leases.label AND s.repair_turn<>''
                        AND s.repair_sandbox=s.sandbox AND s.sandbox=leases.sandbox_id AND s.lease_label=leases.lifecycle_label""")
             db.execute("CREATE TABLE IF NOT EXISTS merge_cleanup (slot INTEGER PRIMARY KEY, proof TEXT NOT NULL, " "sandbox TEXT NOT NULL, label TEXT NOT NULL, state TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS clean_merge_publications (sequence INTEGER PRIMARY KEY, slot INTEGER NOT NULL, generation INTEGER NOT NULL, " "job TEXT NOT NULL, incarnation TEXT NOT NULL, receipt TEXT NOT NULL, UNIQUE(job, incarnation))")
 
             if continuous:
                 db.execute("CREATE UNIQUE INDEX IF NOT EXISTS original_job ON codex_session(job)")
@@ -349,7 +358,12 @@ class LeaseJournal:
             if (proof["repository"], proof["pr"], proof["publication_attempt"]) != (original.repository, original.pr, original.job):
                 raise BrokerError("Merge cleanup contradicts the original publication")
             chain = self._chain(db, original, cleanup=True)
-            if proof["head"] != chain.head:
+            clean = db.execute(
+                "SELECT receipt FROM clean_merge_publications WHERE slot=? AND generation=? ORDER BY sequence DESC LIMIT 1",
+                (row[1], len(chain.history)),
+            ).fetchone()
+            head = RepairPublication.parse(json.loads(clean[0])).resulting_head if clean else chain.head
+            if proof["head"] != head:
                 raise BrokerError("Merge cleanup does not match the accepted lease and observed head")
             if self.continuous and db.execute("SELECT 1 FROM leases WHERE active=1 AND issue=?", (original.issue,)).fetchone():
                 raise BrokerError("Merge cleanup cannot overlap an active assignment")
@@ -631,6 +645,40 @@ class LeaseJournal:
             db.execute("UPDATE codex_session SET repair_publication=? WHERE repair_lease=? AND repair_publication=''", (payload, row[2]))
             # Validate the entire proposed chain before committing any receipt.
             self._chain(db, original)
+
+    @staticmethod
+    def _clean_merge_session(db: sqlite3.Connection, receipt: RepairPublication) -> tuple[int, SessionPublication]:
+        row = db.execute("SELECT slot,publication FROM codex_session WHERE ref=? AND publication<>''", (receipt.ref,)).fetchone()
+        if row is None:
+            raise BrokerError("No retained session for clean merge publication")
+        original = SessionPublication.parse(json.loads(row[1]))
+        if (receipt.repository, receipt.pr, receipt.ref) != (original.repository, original.pr, original.ref) or receipt.resulting_head in {original.head, original.source}:
+            raise BrokerError("Clean merge publication contradicts the original session binding")
+        return int(row[0]), original
+
+    def clean_merge_issue(self, receipt: RepairPublication) -> int:
+        if not self.continuous:
+            return 0
+        with sqlite3.connect(self.path) as db:
+            _, original = self._clean_merge_session(db, receipt)
+            return original.issue
+
+    def record_clean_merge_publication(self, receipt: RepairPublication) -> None:
+        """Retain a verified controller publication solely for merge cleanup."""
+        payload = json.dumps(asdict(receipt), sort_keys=True)
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT receipt FROM clean_merge_publications WHERE job=? AND incarnation=?", (receipt.job, receipt.incarnation)).fetchone()
+            if prior is not None:
+                if prior != (payload,):
+                    raise BrokerError("Clean merge publication conflicts with its durable receipt")
+                return
+            slot, original = self._clean_merge_session(db, receipt)
+            chain = self._chain(db, original, cleanup=True)
+            db.execute(
+                "INSERT INTO clean_merge_publications(slot,generation,job,incarnation,receipt) VALUES(?,?,?,?,?)",
+                (slot, len(chain.history), receipt.job, receipt.incarnation, payload),
+            )
 
     def retain_execd_token(self, lease: Lease, token: str) -> None:
         with sqlite3.connect(self.path) as db:
@@ -1328,7 +1376,10 @@ class Broker:
         stock = await self._verify_dependency_stock(execd, [*clean, *python, "dependency-stock", root, revision, ""])
         mode, argument = "prepare", disposable
         successor = request.repair if request.repair and request.repair.successor_tree else None
-        if stock is not None:
+        if request.merge_tree:
+            mode = "prepare-conflict"
+            argument = json.dumps([json.loads(disposable), successor.parent if successor else "", successor.successor_tree if successor else "", stock, request.merge_tree])
+        elif stock is not None:
             mode = "prepare-stock"
             argument = json.dumps([json.loads(disposable), *stock, successor.parent if successor else "", successor.successor_tree if successor else ""])
         elif successor:
@@ -1552,9 +1603,11 @@ class Broker:
                 if not 0 < length <= _REQUEST_LIMIT:
                     return
                 header = object_response(json.loads((await reader.readexactly(length)).decode("utf-8"), object_pairs_hook=_unique_object))
-                control_kind = next((name for name in ("bind_session", "repair_publication", "merge_cleanup") if set(header) == {"protocol", name}), None)
+                control_kind = next((name for name in ("bind_session", "repair_publication", "clean_merge_publication", "merge_cleanup") if set(header) == {"protocol", name}), None)
                 if control_kind is not None and type(header["protocol"]) is int and header["protocol"] == _PROTOCOL and self.settings.retain_codex_session:
-                    async with self.operations[self.journal.control_issue(header[control_kind])]:
+                    clean_receipt = RepairPublication.parse(header[control_kind]) if control_kind == "clean_merge_publication" else None
+                    issue = self.journal.clean_merge_issue(clean_receipt) if clean_receipt else self.journal.control_issue(header[control_kind])
+                    async with self.operations[issue]:
                         if control_kind == "bind_session":
                             publication = SessionPublication.parse(header[control_kind])
                             if publication.repository != self.settings.repository or (not self.settings.continuous and (publication.issue, publication.source) != (self.settings.issue, self.settings.revision)):
@@ -1567,6 +1620,8 @@ class Broker:
                             if any(not isinstance(proof[key], str) or not re.fullmatch(pattern, str(proof[key])) for key, pattern in (("publication_attempt", r"[0-9a-f]{64}"), ("head", r"[0-9a-f]{40}"), ("merge", r"[0-9a-f]{40}"))):
                                 raise BrokerError("Invalid merge cleanup identity")
                             self.journal.authorize_merge_cleanup(proof)
+                        elif clean_receipt is not None:
+                            self.journal.record_clean_merge_publication(clean_receipt)
                         else:
                             self.journal.record_repair_publication(RepairPublication.parse(header[control_kind]))
                     payload = json.dumps(header, separators=(",", ":")).encode()

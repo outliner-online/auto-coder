@@ -29,6 +29,33 @@ Real Git/private-clone regressions are in `tests/test_local_conflict_workspace.p
 single-execution and production outcome coverage are in
 `tests/test_conflict_resolver.py` and `tests/test_cloud_conflict_delegation.py`.
 
+An implementation PR selected for its retained OpenSandbox session enters
+the same durable local merge-conflict job. The job reads the current tip of
+the PR's base branch and prepares the merge in its private Git workspace.
+For a conflict, the broker materializes the controller's staged merge tree
+while keeping the admitted PR head as the source revision. It resumes the
+original native Codex session and returns the edited files to the existing
+conflict inspection and PR repair publisher. The controller retains both
+merge parents and rechecks the live base before broker entry and publication.
+Clean merges and bases already contained in the PR head use the ordinary
+controller-only completion paths. Missing or conflicting ownership and a
+changed selector still defer replacement editors.
+
+If the PR head advances before finalization, the publisher settles the
+conflict job as stale without publishing, leaving the original Issue owner
+in place. If the base tip advances after a successful push but before
+readback, the shared publisher reports pending and settles the job as stale
+on the next finalization while the base differs. It sends no second push or
+new-head wake.
+
+The offline production replay in `tests/test_opensandbox_conflict_repair.py`
+starts at `process_pull_request` and uses disposable Git repositories, an
+advanced base ref and synthetic GitHub readback. The continuous replay in
+tests/test_opensandbox_continuous.py also directs two retained assignments
+through the real broker socket. It checks stale base rejection, exact
+native continuation for a dirty merge, controller-only clean publication
+and cleanup of each original sandbox after restart.
+
 Cloud conflict repair serializes its journal and provider send under a shared
 repository lock. A concurrent sender causes an immediate deferral rather than
 waiting while holding an implementation-owner lock. Codex repairs persist a

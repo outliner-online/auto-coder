@@ -14,14 +14,14 @@ if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord, LocalJobStore
 
 
-def resolve_session_publication(store: LocalJobStore, job: LocalJobRecord, *, github: object, head_repository: str, head_ref: str, head_sha: str, base_sha: str) -> RepairSource:
+def resolve_session_publication(store: LocalJobStore, job: LocalJobRecord, *, github: object, head_repository: str, head_ref: str, head_sha: str, base_sha: str, conflict: bool = False) -> RepairSource:
     publication = original_publication(store, job, head_repository, head_ref)
     history = repair_history(store, job, publication)
     RepairSource.validate_head(publication, head_sha, history)
     parent = history[-1].resulting_head if history else publication.head
     tree = "" if parent == head_sha else github.get_direct_successor_tree_strict(job.repository, parent, head_sha)  # type: ignore[attr-defined]
     source = RepairSource(publication, head_sha, tree, history)
-    require_session_target(github, job, publication, head_sha, base_sha)
+    require_session_target(github, job, publication, head_sha, base_sha, conflict_store=store if conflict else None)
     return source
 
 
@@ -36,7 +36,7 @@ def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: Sessi
         offer = LocalJobOffer(prior.kind, prior.repository, prior.target_number, prior.upstream_attempt, prior.backend_name, prior.invocation_input, adopted_specification_id=prior.adopted_specification_id)
         if not prior.provider_entered or prior.adopted_specification_id != job.adopted_specification_id or prior.state is not LocalJobState.SETTLED or (prior.job_id, prior.input_identity) != (offer.job_id, offer.input_identity):
             raise OpenSandboxIssueError("Unsettled or conflicting previous repair")
-        if prior.kind is LocalJobKind.PR_CI_FAILURE:
+        if prior.kind in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT}:
             claim = store.get_pr_repair_claim(prior.job_id)
             result = authenticated_successful_disposition(store, prior)
             if (
@@ -44,16 +44,20 @@ def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: Sessi
                 or (claim.repository, claim.pr_number, claim.head_repository, claim.head_ref, claim.head_sha) != (publication.repository, publication.pr, publication.repository, publication.ref, prior.source_commit)
                 or claim.upstream_incarnation != prior.upstream_incarnation
                 or claim.workspace_source_ref != prior.source_ref
-                or not claim.failed_check_identities
                 or not result
                 or not result[1].startswith("published:")
             ):
-                raise OpenSandboxIssueError("Unverified previous CI repair")
+                raise OpenSandboxIssueError("Unverified previous PR repair")
             captured = json.loads(prior.invocation_input)
-            if json.loads(captured["invocation_input"])["failed_check_identities"] != list(claim.failed_check_identities) or captured["head_sha"] != claim.head_sha:
-                raise OpenSandboxIssueError("Prior CI evidence changed")
-            if current and set(current.failed_check_identities).intersection(claim.failed_check_identities):
-                raise OpenSandboxIssueError("Previously consumed CI evidence")
+            if captured["head_sha"] != claim.head_sha:
+                raise OpenSandboxIssueError("Prior repair head changed")
+            if prior.kind is LocalJobKind.PR_CI_FAILURE:
+                if not claim.failed_check_identities or json.loads(captured["invocation_input"])["failed_check_identities"] != list(claim.failed_check_identities):
+                    raise OpenSandboxIssueError("Prior CI evidence changed")
+                if current and set(current.failed_check_identities).intersection(claim.failed_check_identities):
+                    raise OpenSandboxIssueError("Previously consumed CI evidence")
+            elif captured["base_identity"] != claim.base_identity:
+                raise OpenSandboxIssueError("Prior conflict base changed")
             candidate = result[1].split(":", 1)[1]
         else:
             candidate = _review_publication(store, prior, publication)
@@ -94,16 +98,22 @@ def _review_publication(store: LocalJobStore, prior: LocalJobRecord, publication
 
 
 def original_publication(store: LocalJobStore, job: LocalJobRecord, head_repository: str, head_ref: str) -> SessionPublication:
-    from .local_job_workspace_cleanup import authenticated_successful_disposition
-
-    if job.backend_name != OPENSANDBOX_PROVIDER or not opensandbox_session_pr(job.repository, job.target_number) or head_repository != job.repository:
+    if job.backend_name != OPENSANDBOX_PROVIDER:
         raise OpenSandboxIssueError("OpenSandbox repair target is not selected")
     require_job_route(job)
-    owners = store.issue_publications(job.repository, job.target_number)
-    if len(owners) != 1 or not opensandbox_session_issue(job.repository, owners[0].target_number):
+    return find_session_publication(store, job.repository, job.target_number, head_repository, head_ref, job.adopted_specification_id)
+
+
+def find_session_publication(store: LocalJobStore, repository: str, number: int, head_repository: str, head_ref: str, adoption_id: str) -> SessionPublication:
+    from .local_job_workspace_cleanup import authenticated_successful_disposition
+
+    if not opensandbox_session_pr(repository, number) or head_repository != repository:
+        raise OpenSandboxIssueError("OpenSandbox repair target is not selected")
+    owners = store.issue_publications(repository, number)
+    if len(owners) != 1 or not opensandbox_session_issue(repository, owners[0].target_number):
         raise OpenSandboxIssueError("OpenSandbox source Issue is not selected")
-    publication = verified_publication(store, owners[0], job.target_number, job.adopted_specification_id, head_ref)
-    if authenticated_successful_disposition(store, owners[0]) != (owners[0].result_reference, f"published:{job.target_number}:{publication.head}"):
+    publication = verified_publication(store, owners[0], number, adoption_id, head_ref)
+    if authenticated_successful_disposition(store, owners[0]) != (owners[0].result_reference, f"published:{number}:{publication.head}"):
         raise OpenSandboxIssueError("Original OpenSandbox result is unverified")
     return publication
 
@@ -125,29 +135,42 @@ def verified_publication(store: LocalJobStore, record: LocalJobRecord, pr: int, 
     return SessionPublication.parse(dict(repository=record.repository, issue=record.target_number, job=record.job_id, incarnation=record.execution_incarnation, source=record.source_commit, pr=pr, ref=record.work_branch, head=original))
 
 
-def require_session_target(github: object, job: LocalJobRecord, publication: SessionPublication, head_sha: str, base_sha: str) -> dict:
-    """Rejoin the selected Issue effects to the current product role and live PR."""
+def require_session_target(github: object, job: LocalJobRecord, publication: SessionPublication, head_sha: str, base_sha: str | None, *, conflict_store: LocalJobStore | None = None) -> dict:
+    """Rejoin the selected Issue effects to the current product role and live PR.
+
+    Conflict publication passes None so the finalizer compares the live revisions.
+    """
+    if conflict_store is not None:
+        from .pr_local_job_runtime import read_conflict_repair_metadata
+
+        live = read_conflict_repair_metadata(github, job.repository, job.target_number)
+    else:
+        live = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
+    head, base = live["head"], live["base"]
+    if base_sha is None and conflict_store is not None:
+        observed_head = head["sha"]
+        # The shared publisher compares both revisions and reconciles any push intent.
+        valid_revisions = isinstance(observed_head, str) and re.fullmatch(r"[0-9a-f]{40}", observed_head) is not None and observed_head != "0" * 40
+    else:
+        valid_revisions = (head["sha"], base["sha"]) == (head_sha, base_sha)
+    if (live["number"], live["state"], head["repo"]["full_name"], head["ref"]) != (publication.pr, "open", publication.repository, publication.ref) or not valid_revisions or live.get("merged") or live.get("merged_at") or base["repo"]["full_name"] != publication.repository:
+        raise OpenSandboxIssueError("OpenSandbox repair PR changed")
+    require_session_ownership(github, publication, job.adopted_specification_id, live, conflict_store=conflict_store)
+    return live
+
+
+def require_session_ownership(github: object, publication: SessionPublication, adoption_id: str, live: dict, *, conflict_store: LocalJobStore | None = None) -> None:
     from .pr_processor import ReviewRepairRouteDisposition, _is_codex_or_claude_pr, _select_recovered_review_repair_route
 
-    live = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
-    head, base = live["head"], live["base"]
-    if (
-        (live["number"], live["state"], head["repo"]["full_name"], head["ref"], head["sha"]) != (publication.pr, "open", publication.repository, publication.ref, head_sha)
-        or live.get("merged")
-        or live.get("merged_at")
-        or live.get("draft")
-        or _is_codex_or_claude_pr(live)
-        or (base["repo"]["full_name"], base["sha"]) != (publication.repository, base_sha)
-    ):
+    if live.get("draft") or _is_codex_or_claude_pr(live):
         raise OpenSandboxIssueError("OpenSandbox repair PR changed")
-    route = _select_recovered_review_repair_route(job.repository, live, github, None, ci=True)
+    route = _select_recovered_review_repair_route(publication.repository, live, github, None, ci=conflict_store is None, conflict_store=conflict_store)
     role = route.source_role
     if (
         route.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE)
         or route.backend_name != OPENSANDBOX_PROVIDER
         or route.recovered_origin
         or role is None
-        or (role.publication_attempt, role.members, role.implementation_adoption, role.target_branch) != (publication.job, (publication.issue,), job.adopted_specification_id, base["ref"])
+        or (role.publication_attempt, role.members, role.implementation_adoption, role.target_branch) != (publication.job, (publication.issue,), adoption_id, live["base"]["ref"])
     ):
         raise OpenSandboxIssueError("OpenSandbox repair ownership changed")
-    return live

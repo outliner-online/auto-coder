@@ -135,7 +135,7 @@ _repair_observation: ContextVar[tuple[DevelopmentPRAdmission, str, str] | None] 
 
 
 @contextmanager
-def development_repair_observation(job: LocalJobRecord, branch: str, candidate: str) -> Iterator[None]:
+def development_repair_observation(job: LocalJobRecord, branch: str, candidate: str, *, controller_verified_merge: bool = False) -> Iterator[None]:
     """Scope post-send readback to a controller-verified candidate, never a new edit."""
     admission = _admission.get()
     if admission is None:
@@ -146,9 +146,9 @@ def development_repair_observation(job: LocalJobRecord, branch: str, candidate: 
 
     if (
         not admitted_pr_read(job.repository, job.target_number)
-        or job.kind not in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION)
+        or job.kind not in (LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_MERGE_CONFLICT)
         or job.backend_name != OPENSANDBOX_PROVIDER
-        or not job.provider_entered
+        or not (job.provider_entered or (job.kind is LocalJobKind.PR_MERGE_CONFLICT and controller_verified_merge))
         or not opensandbox_session_pr(job.repository, job.target_number)
         or admission.head != job.source_commit
         or not branch

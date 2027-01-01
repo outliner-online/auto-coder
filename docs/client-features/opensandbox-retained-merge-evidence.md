@@ -22,6 +22,14 @@ merged delivery. A later spent resume without a publication blocks cleanup
 even when the preceding head matches. A failed receipt leaves downstream reconciliation pending or
 unconfirmed, depending on the repair lane.
 
+For a controller-verified clean conflict merge, the same publisher sends a
+separate cleanup association after exact candidate readback. The broker
+retains the exact new head for the original assignment and its current
+native repair generation. This receipt neither
+consumes the native continuation nor changes which source revisions qualify
+for editing. After restart, identical receipt replay confirms the association
+without changing the selected cleanup head.
+
 ## Merge-authorized destruction
 
 In [continuous development mode](opensandbox-continuous.md), each cleanup
@@ -31,8 +39,9 @@ receipts and capabilities. Restart reconciles every pending intent by its
 original lifecycle label.
 
 Ordinary managed delivery settlement rechecks canonical integration and sends
-a scoped cleanup intent. The broker joins it to the initial publication or to
-its completed repair publication, then resolves that receipt to the exact
+a scoped cleanup intent. The broker joins it to the initial publication,
+completed repair publication, or verified clean conflict merge head, then
+resolves that receipt to the exact
 accepted original sibling. It rejects cleanup during an active lease. The
 same intent can be acknowledged again after restart. A different merge
 revision or source head cannot replace it.
