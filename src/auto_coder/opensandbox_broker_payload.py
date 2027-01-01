@@ -446,10 +446,21 @@ def check_codex_distribution(binary: Path, cwd: Path, home: Path, *, immutable_t
     return native
 
 
+def _resource_sample(cgroup: Path) -> list[int]:
+    quota, period = (cgroup / "cpu.max").read_text().split()
+    events = dict(line.split() for line in (cgroup / "memory.events").read_text().splitlines())
+    return [int(quota), int(period), int((cgroup / "memory.max").read_text()), int(events["oom"]), int(events["oom_kill"])]
+
+
 def main() -> None:
     mode, directory, commit, argument = sys.argv[1:]
     root = Path(directory)
     _verify_mounts()
+    if mode == "resources":
+        if os.geteuid() != 0 or "0::/" not in Path("/proc/self/cgroup").read_text().splitlines():
+            raise RuntimeError("Expected a private cgroup v2 namespace")
+        _emit(_resource_sample(Path("/sys/fs/cgroup")))
+        return
     if mode == "dependency-stock":
         if os.geteuid() != 0:
             raise RuntimeError("Stock attestation requires the control UID")

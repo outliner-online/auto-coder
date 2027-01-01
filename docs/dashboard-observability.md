@@ -6650,6 +6650,25 @@ for native processing, the route event and mounted detail.
 Outside this controller other difficult targets retain the high-score Cloud route. The
 routing cases are exercised in `tests/test_high_score_cloud_backend.py`.
 
+The broker's host budget and cgroup checks run inside the same authenticated
+execution for initial work and retained repair. Resource refusal produces
+the existing failed handoff. Only the broker-private archive contains
+limits, counters and the refusal reason. There is no dashboard reader of
+that archive and no new worker trace field, route or retry. The broker tests
+below exercise concurrent admission, unavailable capacity, effective limit
+mismatch and OOM evidence through the execution entry point. The private
+restart sweep changes only lease and budget state. It does not rerun the
+worker or emit another execution. Run
+`bash scripts/test.sh --ci-tests-only tests/test_opensandbox_broker.py::test_resource_crash_recovery`
+for process exits before and after the reservation and send checkpoints.
+The broker records missing cgroup observations only in its private
+archive. The existing timeout or interruption outcome is unchanged.
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_broker.py::test_interrupted_cgroup_evidence_preserves_lease`
+for real task cancellation and lease expiry during work and final readback.
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_continuous.py::test_continuous_budget_cancellation_and_paused_memory`
+to check per-assignment evidence, budget refusal and paused accounting
+across a continuous journal restart.
+
 The operator broker logs the lease, verified revision, workload UID, passing
 acceptance test, whether a failing baseline was required, and authenticated
 pause of the exact sibling. The pause log includes the lease, sandbox ID
@@ -6686,6 +6705,35 @@ stops before model entry and follows the existing failed execution path.
 The image manifest stays private and no stage or event schema changes.
 Run `bash scripts/test.sh --ci-tests-only tests/test_outliner_stock.py tests/test_opensandbox_issue.py::test_broker_failure_cannot_publish_or_fall_back`
 for the admission and failure boundaries.
+
+### Continuous development assignments (#3514)
+
+The repository opt-in reuses the Issue dispatch, handoff and isolated
+execution stages above. Inspect each Issue detail separately. Match the
+durable job and pinned source in `issue.opensandbox` to the corresponding
+`issue.dispatch.local-job`. A failed final source or adoption check cannot
+produce a successful handoff. The first correction uses the existing PR
+continuation stages below. A broker startup, a pause or an unrelated
+Issue's successful publication cannot establish this Issue's outcome.
+The authenticated assignment digest, operator receipts and native session
+history stay off the dashboard. Continuous network reservation refusal
+prevents creation. A contradictory peer projection prevents data-plane
+entry and follows the existing failed execution and containment paths.
+Neither a host reservation nor a paused topology check indicates a model
+turn. The broker keeps network and peer identities out of the trace.
+
+Losing the worker selector leaves the original PR ownership intact.
+Merge-conflict deferral happens before any local offer or Cloud send.
+Expect no new provider execution or accepted handoff. A controller release
+change leaves the journal readable. Executor mismatch still fails before
+a native turn. The existing outcomes and trace fields are unchanged.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_continuous.py tests/test_opensandbox_session_publication.py`.
+The production worker test mounts both details, forces overlapping turns
+through the Unix listener and checks each assignment's verified model start,
+terminal result and reverse-order publication. These
+offline tests use controlled host and GitHub boundaries. See the
+[development integration procedure](client-features/opensandbox-continuous.md).
 
 ### OpenSandbox exact development CI continuation (#3502)
 
@@ -6764,3 +6812,18 @@ Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_conflict_repair
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_ci_controller_route.py tests/test_opensandbox_session_publication.py tests/test_opensandbox_broker.py tests/test_specification_product_merge.py::test_retained_delivery_requires_exact_current_native_merge_after_restart
 ```
+
+### Subsequent OpenSandbox corrections (#3517)
+
+Each independently admitted CI or scoped review job uses the same
+`pr.repair-delegation` and `llm.local-execution` continuation stages. The
+execution incarnation distinguishes calls. Refusal before entry produces
+no model event. Lost publication receipt recovery observes the existing
+candidate without another invocation. The private lease generation and
+native turn history stay out of dashboard facts.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_session_publication.py`.
+The `second` case checks the scoped production runner and mounted PR detail,
+`later_revoked` and `later_wrong_role` check failed export authorization,
+and `stale_ci`, `reused_ci` and `corrupt_result` check pre-entry refusal.
+The lost-response cases check receipt reconciliation in both lanes.

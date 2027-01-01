@@ -19,7 +19,7 @@ from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobContinu
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
 from .local_llm_observability import bind_local_llm_start_callback, observe_local_llm_call, reset_local_llm_start_callback
 from .muse_background_observation import bind_muse_job_observation
-from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxResult, invoke_opensandbox_issue
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxResult, invoke_opensandbox_issue, require_job_route
 from .prompt_loader import render_prompt
 from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
@@ -27,6 +27,8 @@ from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
 class IssueJobGitHubPort(Protocol):
     """GitHub operations needed before a local provider may be entered."""
+
+    def get_branch_tip_sha_strict(self, repo_name: str, branch: str) -> str: ...
 
     def get_issue_dispatch_snapshot_strict(self, repository: str, number: int) -> Mapping[str, object]: ...
 
@@ -95,6 +97,8 @@ class IssueLocalJobAdapter:
         return authority
 
     def _authorize_job(self, job: LocalJobRecord, *, for_start: bool) -> bool:
+        if job.backend_name == OPENSANDBOX_PROVIDER:
+            require_job_route(job)
         if job.repository != self._repository:
             return False
         if not job.implementation_target_branch:
@@ -322,13 +326,20 @@ class IssueLocalJobAdapter:
                         raise RuntimeError("OpenSandbox job lost its durable provider handoff")
                     if authority.provider != OPENSANDBOX_PROVIDER:
                         raise RuntimeError("OpenSandbox job has no matching isolated provider authority")
+
+                    def authorize_issue() -> bool:
+                        if not self.authorize_provider_entry(entered_job):
+                            return False
+                        tip = self._ports.github.get_branch_tip_sha_strict(job.repository, entered_job.implementation_target_branch)
+                        return tip == entered_job.source_commit and self._store.get(job.job_id) == entered_job and self._dispatch_authority(entered_job) == authority
+
                     trace = get_trace_collector().start_execution(job.repository, "issue", job.target_number, origin="local-backend", stage_id="issue.opensandbox", label="OpenSandbox Issue execution", facts={"job_id": job.job_id, "source_commit": entered_job.source_commit})
                     with trace, ExitStack() as observation:
 
                         def started(model: str) -> None:
                             observation.enter_context(observe_local_llm_call(backend=job.backend_name, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=model, invocation_id=job.execution_incarnation, continuation=False, is_noedit=False))
 
-                        output = invoke_opensandbox_issue(entered_job, workspace, prompt, on_started=started)
+                        output = invoke_opensandbox_issue(entered_job, workspace, prompt, authorize_issue=authorize_issue, on_started=started)
                         trace.set_outcome(Outcome.COMPLETED)
                         return output
                 config = get_llm_config(repo_name=job.repository)

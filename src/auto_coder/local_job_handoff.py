@@ -167,6 +167,9 @@ class LocalJobOffer:
 
     @property
     def job_id(self) -> str:
+        return self.job_id_for_input(self.input_identity)
+
+    def job_id_for_input(self, input_identity: str) -> str:
         material = json.dumps(
             [
                 self.kind.value,
@@ -174,7 +177,7 @@ class LocalJobOffer:
                 self.target_number,
                 self.upstream_attempt,
                 self.backend_name,
-                self.input_identity,
+                input_identity,
                 self.specification_repository,
                 self.specification_branch,
                 self.specification_pair_identity,
@@ -270,6 +273,7 @@ class LocalJobRecord:
     cloud_hosted_check: str = ""
     cloud_edit_transport: str = "patch"
     explicit_destination: bool = False
+    opensandbox_route: str = ""
 
 
 @dataclass(frozen=True)
@@ -399,7 +403,7 @@ class LocalJobStore:
                 if not any(row[1] == "cloud_edit_transport" for row in connection.execute("PRAGMA table_info(local_jobs)")):
                     connection.execute("ALTER TABLE local_jobs ADD COLUMN cloud_edit_transport TEXT NOT NULL DEFAULT 'patch'")
                 connection.commit()
-            for name in ("cloud_predecessor", "cloud_hosted_check"):
+            for name in ("cloud_predecessor", "cloud_hosted_check", "opensandbox_route"):
                 if name not in columns:
                     connection.execute("BEGIN IMMEDIATE")
                     if not any(row[1] == name for row in connection.execute("PRAGMA table_info(local_jobs)")):
@@ -768,6 +772,7 @@ class LocalJobStore:
             cloud_hosted_check=str(row["cloud_hosted_check"]),
             cloud_predecessor=str(row["cloud_predecessor"]),
             cloud_edit_transport=str(row["cloud_edit_transport"]),
+            opensandbox_route=str(row["opensandbox_route"]),
         )
 
     @staticmethod
@@ -789,14 +794,17 @@ class LocalJobStore:
 
     @staticmethod
     def _insert(connection: sqlite3.Connection, offer: LocalJobOffer, upstream_incarnation: str) -> None:
+        from .opensandbox_issue import OPENSANDBOX_PROVIDER, continuous_route
+
+        route = continuous_route(offer.repository) if offer.backend_name == OPENSANDBOX_PROVIDER else ""
         now = time.time()
         connection.execute(
             "INSERT INTO local_jobs "
             "(job_id, kind, repository, target_number, upstream_attempt, upstream_incarnation, "
             "backend_name, input_identity, invocation_input, state, execution_incarnation, "
             "invocation_outcome, result_reference, diagnostic, implementation_execution_id, "
-            "specification_repository, specification_branch, implementation_target_branch, explicit_destination, specification_pair_identity, adopted_specification_id, cloud_edit_transport, cloud_predecessor, cloud_hosted_check, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "specification_repository, specification_branch, implementation_target_branch, explicit_destination, specification_pair_identity, adopted_specification_id, cloud_edit_transport, cloud_predecessor, cloud_hosted_check, opensandbox_route, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 offer.job_id,
                 offer.kind.value,
@@ -818,6 +826,7 @@ class LocalJobStore:
                 "push" if offer.kind in {LocalJobKind.ISSUE_IMPLEMENTATION, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_CI_FAILURE} else "patch",
                 offer.cloud_predecessor,
                 offer.cloud_hosted_check,
+                route,
                 now,
                 now,
             ),
@@ -1070,6 +1079,19 @@ class LocalJobStore:
             return self._record(row) if row is not None else None
         except (OSError, sqlite3.Error, ValueError):
             return None
+
+    def published_correction_candidates(self, job: LocalJobRecord) -> tuple[LocalJobRecord, ...]:
+        """Read the worker's proposed history. Only the broker can confirm its order and completeness."""
+        with self._operation_connection() as db:
+            rows = db.execute(
+                """SELECT * FROM local_jobs WHERE repository=? AND target_number=? AND backend_name=?
+                   AND kind IN (?,?) AND job_id<>? AND (invocation_outcome=? OR EXISTS (
+                       SELECT 1 FROM local_job_effects e WHERE e.job_id=local_jobs.job_id
+                       AND e.execution_incarnation=local_jobs.execution_incarnation AND e.name='opensandbox_review_recovery'))
+                   ORDER BY rowid""",
+                (job.repository, job.target_number, job.backend_name, LocalJobKind.PR_CI_FAILURE.value, LocalJobKind.PR_REVIEW_CORRECTION.value, job.job_id, InvocationOutcome.COMPLETED.value),
+            ).fetchall()
+        return tuple(self._record(row) for row in rows)
 
     def repair_push_attempts(self, repository: str, number: int, limit: int) -> dict[str, LocalJobRecord]:
         """Snapshot attempted publications for one PR, including unresolved and competing pushes."""

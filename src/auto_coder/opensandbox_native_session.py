@@ -14,6 +14,11 @@ class Evidence:
     sandbox: str = ""
     thread: str = ""
     turn: str = ""
+    earlier_turns: tuple[str, ...] = ()
+
+    @property
+    def history(self) -> tuple[str, ...]:
+        return (*self.earlier_turns, self.turn)
 
 
 class PersistentTurn(CodexTurn):
@@ -100,7 +105,7 @@ class PersistentTurn(CodexTurn):
             self.thread_id = sandbox_identity(object_response(metadata.get("thread")).get("id"))
         else:
             self.thread_id = self.prior.thread
-            prior_turns = (self.prior.turn,)
+            prior_turns = self.prior.history
             if self.before_resume is not None:
                 self.before_resume()
             metadata = await self.call("thread/resume", {**params, "threadId": self.thread_id, "excludeTurns": False})
@@ -121,7 +126,9 @@ class PersistentTurn(CodexTurn):
             bound = self.inspect_thread(await self.call("thread/read", {"threadId": self.thread_id, "includeTurns": True}), self.thread_id, prior_turns)
             self.verify_environment(bound.get("environments"), cwd)
         self.audit({"stage": "executor_verified", "thread": self.thread_id, "sandbox": self.current.sandbox})
-        turn = await self.complete_turn(environments, prompt, previous_turn=prior_turns[0] if prior_turns else "")
+        turn = await self.complete_turn(environments, prompt, previous_turn=prior_turns[-1] if prior_turns else "")
+        if turn in prior_turns:
+            raise BrokerError("Codex reused a completed turn identity")
         completed = self.inspect_thread(await self.call("thread/read", {"threadId": self.thread_id, "includeTurns": True}), self.thread_id, (*prior_turns, turn))
         self.verify_environment(completed.get("environments"), cwd)
         self.current.thread, self.current.turn = self.thread_id, turn

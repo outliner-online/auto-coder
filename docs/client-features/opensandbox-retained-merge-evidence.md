@@ -17,18 +17,26 @@ The repair lease records the admitted source independently of the original
 publication. For a verified direct advance, only the repair result on top
 of that source can authorize cleanup. Neither earlier SHA suffices.
 An identical replay is idempotent. A competing resulting head or job has no
-authority. The resulting head is the one to compare with canonical merged
-delivery. A failed receipt leaves downstream reconciliation pending or
+authority. Only the last published head of the complete chain can match canonical
+merged delivery. A later spent resume without a publication blocks cleanup
+even when the preceding head matches. A failed receipt leaves downstream reconciliation pending or
 unconfirmed, depending on the repair lane.
 
 For a controller-verified clean conflict merge, the same publisher sends a
 separate cleanup association after exact candidate readback. The broker
-retains the exact new head for the current session publication. It neither
+retains the exact new head for the original assignment and its current
+native repair generation. This receipt neither
 consumes the native continuation nor changes which source revisions qualify
 for editing. After restart, identical receipt replay confirms the association
 without changing the selected cleanup head.
 
 ## Merge-authorized destruction
+
+In [continuous development mode](opensandbox-continuous.md), each cleanup
+intent belongs to the original publication's session row. An active lease
+on that Issue blocks a new intent. Other Issues retain independent leases,
+receipts and capabilities. Restart reconciles every pending intent by its
+original lifecycle label.
 
 Ordinary managed delivery settlement rechecks canonical integration and sends
 a scoped cleanup intent. The broker joins it to the initial publication,
@@ -55,8 +63,9 @@ ordinary review workspace is unchanged.
 
 A repair that definitively fails before native resume can release its
 exclusive attachment only after authenticated pause verification. The
-journal atomically retires the failed repair and restores the original
-accepted lease when the exact sandbox lineage is still unspent. A restart
+journal atomically retires the failed repair and restores the most recent
+accepted lease when the current resume is still unspent. The initial
+lifecycle label and private executor capability stay on the original lease. A restart
 can reconcile the same active lease through the pause check. Unknown
 lifecycle resume blocks reconciliation, and a spent native resume cannot
 restore the original lease. The failed attempt's journal and redacted

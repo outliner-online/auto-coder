@@ -130,7 +130,7 @@ def test_retained_delivery_requires_exact_current_native_merge_after_restart(tmp
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_ISSUE", f"{PRODUCT}#17")
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SESSION_ISSUE", f"{PRODUCT}#17")
     monkeypatch.setattr("auto_coder.specification_product_merge.product_merge_policy", lambda _: reopened)
-    job = SimpleNamespace(job_id=attempt, kind=LocalJobKind.ISSUE_IMPLEMENTATION, backend_name=OPENSANDBOX_PROVIDER, repository=PRODUCT, target_number=17)
+    job = SimpleNamespace(job_id=attempt, kind=LocalJobKind.ISSUE_IMPLEMENTATION, backend_name=OPENSANDBOX_PROVIDER, repository=PRODUCT, target_number=17, opensandbox_route="")
     monkeypatch.setattr("auto_coder.local_job_handoff.LocalJobStore", lambda: SimpleNamespace(get=lambda _: job))
     rejected = True
 

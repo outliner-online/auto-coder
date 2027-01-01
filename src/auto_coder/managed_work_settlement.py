@@ -139,7 +139,7 @@ class ManagedWorkSettlementService:
 
 def _reconcile_retained_sandbox(github: GitHubClient, terminal: TerminalDecision) -> None:
     from .local_job_handoff import LocalJobKind, LocalJobStore
-    from .opensandbox_issue import OPENSANDBOX_PROVIDER, _Broker, opensandbox_session_issue, opensandbox_session_pr
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER, _Broker, opensandbox_session_issue, opensandbox_session_pr, require_job_route
     from .specification_product_merge import product_merge_policy
 
     target = terminal.target
@@ -152,6 +152,7 @@ def _reconcile_retained_sandbox(github: GitHubClient, terminal: TerminalDecision
     job = LocalJobStore().get(role.publication_attempt)
     if job is None or (job.kind, job.backend_name, job.repository, job.target_number) != (LocalJobKind.ISSUE_IMPLEMENTATION, OPENSANDBOX_PROVIDER, terminal.repository, terminal.issue_number):
         return
+    require_job_route(job)
     verified = policy.verified_retained_delivery(terminal.repository, target.pr_number, expected_head=target.sha, publication_attempt=job.job_id)
     if verified == terminal:
         _Broker.configured().authorize_merge_cleanup(dict(repository=terminal.repository, pr=target.pr_number, publication_attempt=job.job_id, head=target.sha, merge=terminal.result_sha))

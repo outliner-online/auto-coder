@@ -22,6 +22,7 @@ from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_p
 from auto_coder.pr_repair_dispatch import RepairDisposition
 from auto_coder.pr_repair_finalizer import PRRepairPublicationDisposition
 from tests.test_issue_job_finalizer import _completed_job, _finalizer, git
+from tests.test_opensandbox_broker import _created, resource_profile
 from tests.test_z_local_ci_repair_job import metadata
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands", "repair_controller_identity")
@@ -60,15 +61,15 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
     source, remote, store, slots, initial_job = _completed_job(tmp_path, backend_name=OPENSANDBOX_PROVIDER, work_branch=branch, provider=initial, default_stores=True)
     original = store.get(initial_job.job_id)
     old_base = original.source_commit
-    journal = LeaseJournal(tmp_path / "broker.sqlite", "scope")
+    resources = resource_profile(tmp_path, monkeypatch)
+    journal = LeaseJournal(tmp_path / "broker.sqlite", "scope", resources)
     first = FixtureRequest(original.job_id, original.execution_incarnation, "fixture", 1, branch=branch)
-    journal.reserve_session(first)
-    lease = journal.bind(journal.claim(first, 180), "sandbox-1")
+    lease = _created(journal, first, resources, "sandbox-1")
     journal.retain_execd_token(lease, "fixture-capability")
     original_turn = Evidence("sandbox-1", "thread-1", "turn-1")
     journal.complete_session(first, lease, original_turn)
     journal.authorize_retention(lease, "fixture-ack")
-    journal.retire(lease, "accepted-retained")
+    journal.retire_paused(lease, resources, expected="retain-authorized")
 
     bindings = []
     receipts = []
@@ -151,7 +152,7 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
     def execute(_broker, request, workspace, _identity, pack, _seconds, *, on_started):
         assert conflict_resolved
         assert request["protocol"] == 6 and on_started is None
-        settings = Settings(tmp_path / "fixture.sock", 1001, 1001, tmp_path, "", tmp_path / "unused", image, repo, issue, old_base, tmp_path / "codex", tmp_path, "fixture", "issue-case", 40000, 60000, 7200, retain_codex_session=True)
+        settings = Settings(tmp_path / "fixture.sock", 1001, 1001, tmp_path, "", tmp_path / "unused", image, repo, issue, old_base, tmp_path / "codex", tmp_path, "fixture", "issue-case", 40000, 60000, 7200, resources, retain_codex_session=True)
         parsed = FixtureRequest.parse(request, settings)
         assert parsed.repair == RepairSource(publication, head)
         assert f"merge main branch into PR #{number}" in parsed.prompt
@@ -167,13 +168,14 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
         assert "<<<<<<< HEAD\nimplementation\n=======\nadvanced base\n>>>>>>>" in contents
         assert (executor / "checkout/base-only.txt").read_text() == "preserve the live base change\n"
         waiting = journal.claim(parsed, 180)
-        active, _token = journal.attach_repair(waiting, publication, journal.available_session(publication))
+        active, _token = journal.attach_repair(waiting, publication, journal.available_session(publication), resources)
+        journal.begin_resume(active, resources)
         journal.confirm_reactivation(active)
-        prior = journal.consume_session(publication)
+        prior = journal.consume_session(publication, active)
         broker_calls.append(prior)
         journal.complete_repair(publication, Evidence(prior.sandbox, prior.thread, "turn-2"), active)
         journal.authorize_retention(active, "repair-ack")
-        journal.retire(active, "accepted-retained")
+        journal.retire_paused(active, resources, expected="retain-authorized")
         resolved = b"implementation and advanced base\n"
         header = json.dumps(dict(path="counter.txt", size=len(resolved), digest=hashlib.sha256(resolved).hexdigest(), executable=False)).encode()
         changes = BytesIO(struct.pack("!I", len(header)) + header + resolved + b"\0" * 4)
@@ -297,7 +299,7 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
             assert repaired.disposition is PRRepairPublicationDisposition.PENDING
             assert repaired.diagnostic == "broker repair publication receipt is unconfirmed"
             assert wakes == []
-            journal = LeaseJournal(journal.path, "scope")
+            journal = LeaseJournal(journal.path, "scope", resources)
             publisher = build_pr_repair_finalizer(github, store, lambda *args: wakes.append(args) or True)
             replay = publisher.finalize(job_id)
             assert replay.candidate_sha == repaired.candidate_sha
@@ -322,7 +324,7 @@ def test_ordinary_pr_conflict_resumes_retained_owner_against_live_base(tmp_path,
                 journal.authorize_merge_cleanup({**proof, "head": bad_head})
             assert journal.merge_cleanup() is None
         journal.authorize_merge_cleanup(proof)
-        restarted = LeaseJournal(journal.path, "scope")
+        restarted = LeaseJournal(journal.path, "scope", resources)
         restarted.authorize_merge_cleanup(proof)
         assert restarted.merge_cleanup() == (original_turn.sandbox, lease.label, "pending")
         with pytest.raises(BrokerError, match="durable intent"):

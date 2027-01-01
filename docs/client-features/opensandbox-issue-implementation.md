@@ -1,5 +1,8 @@
 # Development OpenSandbox Issue implementation
 
+For continuous development, see [per-admission OpenSandbox operation](opensandbox-continuous.md).
+The exact-target procedure below remains available for dedicated fixtures.
+
 A development worker can select one exact Issue for the
 `codex-opensandbox` route. The worker retains the normal adopted specification,
 repository and destination checks, implementation slot, dispatch claim, private
@@ -115,7 +118,7 @@ client connection. The worker does not retry ambiguous delivery.
   accepted handoff. Essential evidence is already durable at that point.
   The broker records `accepted-retained` only after confirming pause.
   Failed and unconfirmed handoffs stay `retained` for investigation after
-  pause. Only the bound first repair can resume the accepted sibling.
+  pause. Only the currently admitted repair can resume the accepted sibling.
   [Verified merge](opensandbox-retained-merge-evidence.md) governs deletion.
 - The ordinary Issue result parser receives the terminal text. It records a
   genuine `CANNOT_FIX` as a refusal without producing a publication manifest.
@@ -137,6 +140,12 @@ Deploy matching v6 worker and broker code together. Existing checkpointed v5
 Issue manifests retain their session selection for publication recovery.
 
 ## Remaining capacity boundaries
+
+The operator must supply a [workload profile and shared host budget](opensandbox-operator-broker.md#workload-resources-and-host-capacity)
+for creation and retained repair. An unavailable reservation or inconsistent
+effective limits fail the existing handoff. Worker job counts alone cannot
+establish host capacity. Resource settings and cgroup evidence stay private
+to the broker.
 
 The protocol has no aggregate source-pack, expanded-content, or changed-file
 payload limit. Private staging needs disk on the worker and broker, and the
@@ -177,15 +186,13 @@ request. The worker has no fallback provider.
 
 ### Integrated development CI continuation
 
-The integrated trial covers one ordinary CI continuation on the exact initial
-published head or its verified direct successor. The broker reserves one
-native session before launching the first model and permits one
-continuation for that binding within 24 hours.
-A consumed claim remains consumed on failure, timeout or an unknown response.
-An unverified head, an expired binding, a conflicting publication, or a second
-repair request cannot start another model. Unscoped review defers while the
-exact PR selector is active. Ordinary [merge conflict handling](merge-conflict-handling.md)
-can use the same retained session when the original publication is verified.
+The original binding and first continuation have a 24-hour admission
+window. Once a repair has a verified publication, further independently
+admitted CI or review corrections can resume the same assignment until merge.
+An uncertain resume stays spent. Unscoped review defers while the exact PR
+selector is active. Ordinary [merge conflict handling](merge-conflict-handling.md)
+can use the retained fixture session when the original publication is verified.
+[Continuous assignments](opensandbox-continuous.md) defer conflict repair.
 
 1. Root prepares a **separate synthetic development repository and adopted
    test Issue** with an ordinary CI check and two tracked acceptance cases.
@@ -240,7 +247,7 @@ can use the same retained session when the original publication is verified.
 6. Verify the same GitHub PR has a new head whose parent is the admitted
    repair head and whose tree contains the exact repair. Check the
    normal repair artifact, commit, push and wake records. On the broker
-   verify the private `codex_session` row contains one thread, distinct
+   verify the private `codex_session` and `leases` rows identify one thread, distinct
    completed turn IDs, identical sandbox IDs, a consumed repair and a
    matching publication receipt. Check the accepted repair lease and
    authenticated pause. Leave the sibling in place until verified merge.
@@ -429,5 +436,48 @@ push on the admitted head. Only after durable send entry may readback
 observe the exact controller candidate on the same branch within the
 development revision fence. This grants no edit or merge authority. The
 broker matches the admitted head on the accepted repair lease before
-recording the resulting commit. A second repair, a merge commit as input,
+recording the resulting commit. A stale predecessor, a merge commit as input,
 missing evidence or a conflicting receipt cannot advance the session.
+
+## Subsequent CI and review corrections
+
+Each correction requires a new ordinary admission on the open PR. Use the
+same fixture selectors or continuous repository route, broker state directory, Codex home and paused
+sibling. Keep the selected PR revision exact. Wait for complete current CI
+evidence or actionable scoped review findings, then use normal PR processing.
+An earlier failing check or workflow attempt cannot authorize another CI turn.
+The broker never polls CI or schedules a follow-up.
+
+The worker reconstructs ordered `repair_history` from settled jobs for this
+PR and adoption. Each entry carries the existing repair publication fields.
+CI requires the exact claim, result artifact, commit parent, push and wake.
+Review requires the retained attempt, entered send and published result.
+The broker compares every entry with its own journal before attachment.
+The latest result replaces the initial SHA only as the comparison parent.
+A direct advance still needs the native comparison, raw Git object, changed
+paths and protected-input checks. The `repair` binding never changes.
+
+Each lease records the predecessor, admitted head, any successor tree,
+generation spent at resume, native turn and controller publication receipt.
+The private Codex rollout must contain the entire ordered completed history
+before the turn and exactly one new turn afterward. Missing or additional
+turns stop the assignment. A lost publication acknowledgment can reconcile
+the exact same candidate after fresh authority and PR readback. This cannot
+start a new turn or repeat a push. Independent validation still owns review
+closure and normal CI and merge gates still apply.
+
+On opening a journal with the exact existing resource profile, the broker
+adds generation fields to the existing leases in
+one transaction. A journal without the required profile remains ineligible.
+A consumed first repair with matching lease, sandbox and
+lifecycle label retains its original turn and receipt. Its legacy row remains
+available for comparison. A spent session without complete evidence stays
+blocked. Do not clear `used`, replace the journal, or start a new thread.
+The `used` value counts spent native resumes, including an unresolved last
+one. Deploy matching broker and worker code together.
+
+For live qualification, first verify diagnostics and dependency stock on the
+affected revision with adequate resources. Use only a genuine subsequent
+failure or finding and check the full history, new parent and publication
+against the native PR. The offline fixture exercises this handoff without
+dispatching a model or writing to GitHub.

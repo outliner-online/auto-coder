@@ -34,16 +34,23 @@ from tests.test_dashboard_observability import _mounted_detail
 from tests.test_issue_job_workspace import git
 from tests.test_local_issue_destination import REPO, LocalRoute
 from tests.test_local_issue_start_notification import _wait_for_state
-from tests.test_opensandbox_broker import identity, snapshot_wire
+from tests.test_opensandbox_broker import identity, resource_profile, snapshot_wire
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 IMAGE = "registry.example.test/fixture@sha256:" + "a" * 64
+CGROUP_SAMPLE = json.dumps([200_000, 100_000, 6 << 30, 0, 0])
+
+
+def broker_socket_path(tmp_path, request):
+    # A short Linux path keeps the real Unix socket inside this test's private directory.
+    directory = os.open(tmp_path, os.O_DIRECTORY)
+    request.addfinalizer(lambda: os.close(directory))
+    return Path(f"/proc/self/fd/{directory}/broker.sock")
 
 
 @pytest.fixture
-def configured_route(tmp_path, monkeypatch):
-    # Long pytest directory names can exceed Linux's Unix socket path limit.
-    socket_path = f"/tmp/ac-3499-{os.urandom(8).hex()}.sock"
+def configured_route(tmp_path, monkeypatch, request):
+    socket_path = str(broker_socket_path(tmp_path, request))
     monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_ISSUE", f"{REPO}#1")
     monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", socket_path)
@@ -293,8 +300,29 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
         release.touch()
 
     route.github.add_comment_to_issue.side_effect = comment
+    resources = resource_profile(tmp_path, monkeypatch)
     settings = sandbox.Settings(
-        socket_path, os.getuid(), os.getuid(), tmp_path, "http://fixture.test", tmp_path / "unused", IMAGE, REPO, 1, route.release, app_server, tmp_path, model, "case.txt", 43000, 44000, 7200, retain_codex_session=durable, repair_test_case="repair.txt", controller_version="codex-cli 0.180.0"
+        socket_path,
+        os.getuid(),
+        os.getuid(),
+        tmp_path,
+        "http://fixture.test",
+        tmp_path / "unused",
+        IMAGE,
+        REPO,
+        1,
+        route.release,
+        app_server,
+        tmp_path,
+        model,
+        "case.txt",
+        43000,
+        44000,
+        7200,
+        resources,
+        retain_codex_session=durable,
+        repair_test_case="repair.txt",
+        controller_version="codex-cli 0.180.0",
     )
     before = {name: identity(b"test") for name in ("scripts/test.sh", "case.txt", "repair.txt")}
     delta = b"verified edit\n"
@@ -313,6 +341,7 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
                 payload = json.loads(request.content)
                 label = payload["metadata"]["autocoder-lease"]
                 assert set(payload["env"]) == {"EXECD_ACCESS_TOKEN"}
+                assert payload["resourceLimits"] == resources.limits
                 return httpx.Response(202, json={"id": "fixture-sibling"})
             if path.endswith("/44772"):
                 return httpx.Response(200, json={"endpoint": "127.0.0.1:43000/proxy/44772"})
@@ -341,6 +370,7 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
                 "prepare": snapshot_wire(before),
                 "collect": snapshot_wire({**before, "new.txt": identity(delta)}),
                 "codex-distribution": json.dumps("/fixture/codex"),
+                "resources": CGROUP_SAMPLE,
                 "read-changes": json.dumps(base64.b64encode(delta).decode()),
                 "test": "0",
             }.get(mode, "")
@@ -418,7 +448,7 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
 
         with ThreadPoolExecutor(max_workers=1) as worker:
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http, asyncio.TaskGroup() as tasks:
-                broker = sandbox.Broker(settings, http, sandbox.SandboxAPI(http, settings.api, "fixture-control", 43000, 44000), sandbox.LeaseJournal(tmp_path / "broker.sqlite", REPO))
+                broker = sandbox.Broker(settings, http, sandbox.SandboxAPI(http, settings.api, "fixture-control", 43000, 44000), sandbox.LeaseJournal(tmp_path / "broker.sqlite", REPO, resources))
                 connection = tasks.create_task(broker.connection(reader, BrokerWriter()))
                 result = worker.submit(route.run, job_id)
                 async with asyncio.timeout(20):
@@ -631,6 +661,8 @@ for line in sys.stdin:
             if argv[-1] == "--help":
                 return "--listen <URL>\n--ws-auth <MODE>\n--ws-token-sha256 <HASH>"
             mode, _root, revision, arg = argv[-4:]
+            if mode == "resources":
+                return CGROUP_SAMPLE
             if mode == "codex-distribution":
                 return json.dumps("/usr/local/bin/codex")
             if mode == "test":
@@ -647,6 +679,7 @@ for line in sys.stdin:
     monkeypatch.setattr(sandbox, "Execd", Execd)
     monkeypatch.setattr(sandbox, "executor_relay", relay)
     monkeypatch.setattr(sandbox, "require_executor_auth", offline)
+    resources = resource_profile(tmp_path, monkeypatch)
     settings = sandbox.Settings(
         socket_path,
         os.getuid(),
@@ -665,12 +698,13 @@ for line in sys.stdin:
         40000,
         60000,
         7200,
+        resources,
         retain_codex_session=durable,
         require_failing_baseline=case == "empty-baseline-passes",
         repair_test_case="scripts/test.sh",
         controller_version="codex-cli 0.180.0",
     )
-    journal = sandbox.LeaseJournal(tmp_path / "leases.sqlite", "fixture")
+    journal = sandbox.LeaseJournal(tmp_path / "leases.sqlite", "fixture", resources)
 
     async def run():
         service = sandbox.Broker(settings, None, Lifecycle(), journal)

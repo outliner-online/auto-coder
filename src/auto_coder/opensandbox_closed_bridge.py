@@ -11,6 +11,13 @@ from pathlib import Path
 from .opensandbox_broker_transport import BrokerError, SandboxAPI, object_response
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise BrokerError("Duplicate closed-bridge evidence fields")
+    return result
+
+
 def _read_receipt(directory: Path, name: str) -> tuple[dict[str, object], str]:
     if not directory.is_absolute() or directory.resolve() != directory:
         raise BrokerError("Invalid closed-bridge operator directory")
@@ -25,7 +32,7 @@ def _read_receipt(directory: Path, name: str) -> tuple[dict[str, object], str]:
         raw = stream.read(8193)
     if len(raw) > 8192:
         raise BrokerError("Closed-bridge receipt exceeds its limit")
-    return object_response(json.loads(raw)), hashlib.sha256(raw).hexdigest()
+    return object_response(json.loads(raw, object_pairs_hook=_unique_fields)), hashlib.sha256(raw).hexdigest()
 
 
 def load_attachment(directory: Path, network: str, subnet: str) -> tuple[dict[str, object], str]:

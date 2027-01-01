@@ -167,6 +167,7 @@ def test_ordinary_implementation_preflight_checks_prepared_stock(product, tmp_pa
     from auto_coder.opensandbox_broker_transport import BrokerError
     from auto_coder.opensandbox_issue import _source_pack
     from auto_coder.opensandbox_session_binding import RepairSource, SessionPublication
+    from tests.test_opensandbox_broker import resource_profile
 
     repo, original, _ = product
     context = tmp_path / "context"
@@ -207,6 +208,7 @@ def test_ordinary_implementation_preflight_checks_prepared_stock(product, tmp_pa
         40000,
         60000,
         180,
+        resource_profile(tmp_path, monkeypatch),
         test_script="scripts/test.sh",
         image_test_setup=True,
         retain_codex_session=bool(repair),
@@ -215,7 +217,7 @@ def test_ordinary_implementation_preflight_checks_prepared_stock(product, tmp_pa
         stock_context_digest=key.context_digest,
         controller_version="codex-cli 1.2.3",
     )
-    broker = Broker(settings, None, None, LeaseJournal(tmp_path / "journal.sqlite", "fixture"))
+    broker = Broker(settings, None, None, LeaseJournal(tmp_path / "journal.sqlite", "fixture", settings.resources))
     sibling = tmp_path / "sibling"
     sibling.mkdir()
     checkout = sibling / "checkout"
@@ -250,6 +252,9 @@ def test_ordinary_implementation_preflight_checks_prepared_stock(product, tmp_pa
             mode = argv[-4]
             assert argv[-2] == revision
             calls.append(mode)
+            if mode == "resources":
+                assert uid == 0
+                return "[200000,100000,6442450944,0,0]"
             if mode == "dependency-stock":
                 assert uid == 0
                 return json.dumps({"architecture": "arm64" if case == "architecture" else "x86_64", "attestation": metadata})
@@ -310,7 +315,7 @@ def test_ordinary_implementation_preflight_checks_prepared_stock(product, tmp_pa
             expected.append("collect")
         with pytest.raises(failure, match=reason) as exc:
             asyncio.run(broker._implement(Executor(), 40000, job, lease, BytesIO(), pack, ExecutionProgress()))
-    assert calls == expected
+    assert calls == ["resources", *expected, "resources"]
     if case == "new-lock":
         assert exc.value.paths == ["client/src/package-lock.json"]
     elif case in {"initial", "successor", "materialized"}:
