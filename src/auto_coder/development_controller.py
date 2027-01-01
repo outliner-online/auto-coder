@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 
 _SOCKET = "controller.sock"
 _HEAD = r"[0-9a-f]{40}"
-_ISSUE = r"[1-9][0-9]{0,18}"
-_REQUEST = re.compile(rf"(inspect|submit|retry-pr) ({_ISSUE})(?: ({_HEAD}))?\n")
+_NUMBER = r"[1-9][0-9]{0,18}"
+_REQUEST = re.compile(rf"(inspect|submit|retry-pr|review-pr) ({_NUMBER})(?: ({_HEAD}))?\n")
+_SUCCESS = {"inspect": "inspected", "submit": "success", "retry-pr": "published", "review-pr": "success", "ready": "ready"}
 _PEER = struct.Struct("iII")
 
 
@@ -36,7 +37,24 @@ def _identifier(value: object, pattern: str) -> str | None:
 def _number(value: object) -> int | None:
     if type(value) is int and value > 0:
         return value
-    return int(value) if isinstance(value, str) and re.fullmatch(_ISSUE, value) else None
+    return int(value) if isinstance(value, str) and re.fullmatch(_NUMBER, value) else None
+
+
+def _ready() -> str:
+    """Connect to the exposed broker without sending a protocol frame."""
+    from .opensandbox_issue import OpenSandboxIssueError, _Broker
+
+    if os.geteuid() == 0:
+        return "unavailable"
+    try:
+        broker = _Broker.configured()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(broker.path)
+            broker.require_peer(client)
+    except (OSError, OpenSandboxIssueError):
+        return "unavailable"
+    return "ready"
 
 
 def _read(path: Path, query: str, *parameters: str | int) -> list[sqlite3.Row]:
@@ -145,27 +163,49 @@ def _invoke(args: list[str], token: str) -> None:
 
 
 def _submit(repo: str, issue: int) -> str:
-    from .github_controller_auth import select_controller_auth
     from .opensandbox_issue import _Broker, _worker_handoff_seconds, opensandbox_development_worker
 
     if not opensandbox_development_worker():
         return "route_unavailable"
     _Broker.configured()
     _worker_handoff_seconds()
+    return _process_target(repo, issue, review=False)
+
+
+def _review_pr(repo: str, number: int) -> str:
+    from .local_job_handoff import LocalJobStore, LocalJobStoreUnavailable, default_local_job_db_path
+    from .opensandbox_issue import OpenSandboxIssueError, _Broker, opensandbox_issue_owner, require_job_route
+
+    try:
+        _Broker.configured()
+        if not default_local_job_db_path().is_file():
+            return "route_unavailable"
+        owners = LocalJobStore().issue_publications(repo, number)
+        if len(owners) != 1 or not opensandbox_issue_owner(owners[0]):
+            return "route_unavailable"
+        require_job_route(owners[0])
+    except (LocalJobStoreUnavailable, OpenSandboxIssueError, OSError, sqlite3.Error, ValueError):
+        return "route_unavailable"
+    return _process_target(repo, number, review=True)
+
+
+def _process_target(repo: str, number: int, *, review: bool) -> str:
+    from .github_controller_auth import select_controller_auth
+
     provider = select_controller_auth(repo, require_app=True)
     credential = provider.credential_for(repo, {"contents": "read", "issues": "read", "pull_requests": "read"})
     if credential.mode != "app" or not credential.token:
         return "unconfirmed"
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "result.json"
-        url = f"https://github.com/{repo}/issues/{issue}"
-        _invoke(
-            ["process-issues", "--repo", repo, "--only", url, "--no-auto-merge", "--disable-webhook", "--result-file", str(path)],
-            credential.token,
-        )
+        target_type, segment = ("pr", "pull") if review else ("issue", "issues")
+        args = ["process-issues", "--repo", repo, "--only", f"https://github.com/{repo}/{segment}/{number}"]
+        if review:
+            args.append("--review-without-merge")
+        _invoke([*args, "--no-auto-merge", "--disable-webhook", "--result-file", str(path)], credential.token)
         # Even Deferred and Blocked can exit zero. Never forward native prose.
         result = json.loads(path.read_text(encoding="utf-8"))
-        if type(result["target_number"]) is not int or (result["repository"], result["target_type"], result["target_number"], result["execution_origin"]) != (repo, "issue", issue, "ordinary-explicit-process-issues"):
+        if type(result["target_number"]) is not int or (result["repository"], result["target_type"], result["target_number"], result["execution_origin"]) != (repo, target_type, number, "ordinary-explicit-process-issues"):
             return "unconfirmed"
         outcome = result["target_outcome"]
         return outcome if outcome in {"success", "deferred", "skipped", "blocked", "failed"} else "unconfirmed"
@@ -256,14 +296,16 @@ def _request(conn: socket.socket, repo: str, operators: set[int]) -> dict[str, o
 
 
 def _dispatch(repo: str, uid: int, data: bytes | bytearray) -> dict[str, object]:
+    if data == b"ready\n":
+        return {"action": "ready", "outcome": _ready()}
     match = _REQUEST.fullmatch(data.decode("ascii", errors="replace"))
     if not match or (match[1] == "retry-pr") != bool(match[3]) or int(match[2]) > 2**63 - 1:
         return {"outcome": "invalid_request"}
     action, number, head = match.groups()
-    issue = int(number)
-    result: dict[str, object] = {"repository": repo, "issue": issue, "action": action}
+    target = int(number)
+    result: dict[str, object] = {"repository": repo, "pr" if action == "review-pr" else "issue": target, "action": action}
     if action == "inspect":
-        result.update(_inspect(repo, issue))
+        result.update(_inspect(repo, target))
     else:
         from .llm_backend_config import set_active_repo_name
 
@@ -276,9 +318,11 @@ def _dispatch(repo: str, uid: int, data: bytes | bytearray) -> dict[str, object]
         os.environ["PYTHON_DOTENV_DISABLED"] = "1"
         os.environ["AUTO_CODER_DISABLE_AUTO_UPDATE"] = "1"
         if action == "submit":
-            result["outcome"] = _submit(repo, issue)
+            result["outcome"] = _submit(repo, target)
+        elif action == "review-pr":
+            result["outcome"] = _review_pr(repo, target)
         else:
-            result.update(_retry(repo, issue, head, uid))
+            result.update(_retry(repo, target, head, uid))
     return result
 
 
@@ -311,19 +355,27 @@ def main() -> int:
     service = commands.add_parser("serve", help="Supervisor only, with an accepted Unix stream on stdin")
     service.add_argument("--repo", required=True)
     service.add_argument("--operator-uid", type=int, required=True, action="append", help="Host-enrolled Linux peer UID (repeatable)")
-    for name in ("inspect", "submit", "retry-pr"):
+    commands.add_parser("ready-local", help="Check the broker peer from the nonroot controller environment")
+    commands.add_parser("ready", help="Ask the enrolled controller to check its broker peer")
+    for name in ("inspect", "submit", "retry-pr", "review-pr"):
         command = commands.add_parser(name, allow_abbrev=False)
-        command.add_argument("issue")
+        command.add_argument("number", metavar="pr" if name == "review-pr" else "issue")
         if name == "retry-pr":
             command.add_argument("--expected-head", required=True)
     args = parser.parse_args()
     try:
         if args.action == "serve":
             return _serve(args.repo, set(args.operator_uid))
-        head = getattr(args, "expected_head", None)
-        if not re.fullmatch(_ISSUE, args.issue) or int(args.issue) > 2**63 - 1 or (head is not None and not re.fullmatch(_HEAD, head)):
-            parser.error("Expected a positive Issue number and, for retry-pr, a full lowercase commit SHA")
-        request = f"{args.action} {args.issue}" + (f" {head}" if head else "")
+        if args.action == "ready-local":
+            outcome = _ready()
+            print(json.dumps({"outcome": outcome}))
+            return 0 if outcome == "ready" else 1
+        request = args.action
+        if args.action != "ready":
+            head = getattr(args, "expected_head", None)
+            if not re.fullmatch(_NUMBER, args.number) or int(args.number) > 2**63 - 1 or (head is not None and not re.fullmatch(_HEAD, head)):
+                parser.error("Expected a positive target number and, for retry-pr, a full lowercase commit SHA")
+            request += f" {args.number}" + (f" {head}" if head else "")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5)
             client.connect(_SOCKET)
@@ -334,7 +386,7 @@ def main() -> int:
             with client.makefile("rb") as stream:
                 response = json.load(stream)
         print(json.dumps(response, sort_keys=True))
-        return 0 if response["outcome"] in {"inspected", "success", "published"} else 1
+        return 0 if response["outcome"] == _SUCCESS[args.action] else 1
     except (OSError, ValueError, KeyError, TypeError):
         print("Controller response unavailable. Inspect state before retrying.", file=sys.stderr)
         return 1

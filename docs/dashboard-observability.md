@@ -6159,6 +6159,10 @@ scoped `--review-without-merge` option keeps its `review_without_merge=true` fac
 The target is Deferred at this boundary and repair outcomes and receipts keep
 their existing meanings. The dashboard shows the blocked gate and any recorded
 review stages. Merge completion requires a confirmed merge.
+When a PR closes during scoped review, the command skips the ordinary terminal
+checkout restoration. The review and merge-gate events already emitted remain
+visible. `tests/test_review_without_merge.py::test_pr_closed_after_review_only_restores_ordinary_checkout`
+exercises the scoped and ordinary paths with the same closed-state response.
 
 `tests/test_review_without_merge.py::test_merge_prohibition_reaches_dashboard`
 drives the actual CLI/candidate/coordinator path and mounts the production detail
@@ -6674,7 +6678,17 @@ boundary. If no provider can enter, the existing
 `issue.implementation-not-started` stage supports resubmission on the same
 generation. Its PR retry continues to report
 `issue.local-publication-finalization` under `explicit-single-target`.
-Inspection emits no execution.
+Inspection and both broker readiness commands emit no execution. A
+`review-pr` request without a matching retained OpenSandbox job stops before
+native processing. An admitted request uses the ordinary explicit PR trace.
+A retained Issue job without a confirmed product role records a deferred
+`pr.origin-validation`. A confirmed product role with a missing session receipt
+records a deferred `pr.repair-delegation` with effect `ci-failure-repair`.
+A complete retained publication can reach `pr.repair-delegation` with effect
+`local-pr-repair-admission`, status `admitted` and the exact repair job ID,
+including with an empty ordinary backend pool.
+Run `bash scripts/test.sh --ci-tests-only tests/test_review_without_merge.py::test_controller_failed_ci_requires_retained_publication -q`
+to check all three cases through the controller, native CLI and PR detail view.
 
 The broker's host budget and cgroup checks run inside the same authenticated
 execution for initial work and retained repair. Resource refusal produces

@@ -278,6 +278,14 @@ in-progress remote work (e.g. a cloud handoff) has finished.
 For OpenSandbox Issue execution, the local LLM stage displays the configured
 backend alias. Its facts also record the backend type and provider.
 
+The development controller's broker readiness checks create no item execution.
+Its `review-pr` command uses the ordinary single-target PR view. If failed CI
+reaches CI repair with incomplete retained publication evidence, repair
+delegation appears as `deferred`. A missing product role defers earlier in PR
+publication validation. With complete retained publication evidence, including
+the session receipt, the ordinary local repair admission shows the repair job
+ID. This view also applies when the ordinary backend pool is empty.
+
 For fixture and continuous OpenSandbox merge-conflict repairs,
 `pr.repair-delegation` shows the admitted repair job and backend. The worker's `llm.local-execution`
 continuation reports the broker handoff. The PR repair publisher separately

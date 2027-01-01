@@ -422,7 +422,7 @@ def process_issues(
         if not pr_followup and (stopped.backend_name not in selected_backends or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud"):
             raise click.ClickException("Stopped Cloud backend is no longer in the repository's ordinary pool")
         selected_backends = [stopped.backend_name]
-    if not selected_backends and not resume:
+    if not selected_backends and not (resume or review_without_merge):
         raise click.ClickException("The ordinary backend candidate pool is empty")
     primary_backend = selected_backends[0] if selected_backends else ""
     models = build_models_map()
@@ -448,10 +448,12 @@ def process_issues(
     # Startup validates only the candidate that can be attempted first. Later
     # fallbacks validate their own prerequisites when selected, so an unused
     # local executable or workspace does not block an earlier remote handoff.
-    if not (resume or broker_only_followup):
-        check_backend_prerequisites([primary_backend])
-    if resume or (not broker_only_followup and config.resolve_backend_type(primary_backend) not in TASK_ONLY_BACKEND_TYPES):
+    if resume:
         ensure_test_script_or_fail()
+    elif primary_backend and not broker_only_followup:
+        check_backend_prerequisites([primary_backend])
+        if config.resolve_backend_type(primary_backend) not in TASK_ONLY_BACKEND_TYPES:
+            ensure_test_script_or_fail()
 
     backend_list_str = ", ".join(selected_backends)
     logger.info(f"Processing repository: {repo_name}")

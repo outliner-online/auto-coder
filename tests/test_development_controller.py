@@ -14,7 +14,7 @@ from contextlib import chdir
 from dataclasses import replace
 from pathlib import Path
 from string import Template
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -32,7 +32,7 @@ COMMAND = [sys.executable, "-B", "-P", "-m", "auto_coder.development_controller"
 HEAD = "a" * 40
 
 
-ROUTE = dict(AUTO_CODER_OPENSANDBOX_ISSUE=f"{PRODUCT}#42", AUTO_CODER_OPENSANDBOX_SOCKET="/run/fixture.sock", AUTO_CODER_OPENSANDBOX_BROKER_UID="1001", AUTO_CODER_OPENSANDBOX_IMAGE="fixture@sha256:" + "e" * 64)
+ROUTE = dict(AUTO_CODER_OPENSANDBOX_SOCKET="/run/fixture.sock", AUTO_CODER_OPENSANDBOX_BROKER_UID="1001", AUTO_CODER_OPENSANDBOX_IMAGE="fixture@sha256:" + "e" * 64)
 
 
 @pytest.fixture
@@ -42,10 +42,10 @@ def assigned(monkeypatch):
         monkeypatch.setenv(key, value)
 
 
-def _exchange(tmp_path, *args, packet=None, expected=0, enrolled=None):
+def _exchange(tmp_path, *args, packet=None, expected=0, enrolled=None, route=ROUTE):
     """Emulate Accept=yes with an actual pathname socket, preserving service cwd and HOME."""
     env = {
-        **ROUTE,
+        **route,
         "HOME": str(Path.home()),
         "PATH": "/usr/bin:/bin",
         "PYTHONPATH": os.pathsep.join([str(Path(controller.__file__).resolve().parents[1]), str(ROOT)]),
@@ -85,13 +85,86 @@ def _exchange(tmp_path, *args, packet=None, expected=0, enrolled=None):
             (client_dir / "controller.sock").unlink()
 
 
-def _offer(store, repo, number, attempt, *, backend="codex-opensandbox", provider="local"):
+@pytest.mark.parametrize("operator", [False, True], ids=["local", "operator"])
+@pytest.mark.parametrize("state", ["matching", "mismatch", "absent", "stale"])
+def test_socket_ready_authenticates_without_sending(tmp_path, operator, state):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    route = dict(ROUTE, AUTO_CODER_OPENSANDBOX_SOCKET="/proc/self/cwd/broker.sock", AUTO_CODER_OPENSANDBOX_BROKER_UID=str(os.getuid() + (state == "mismatch")))
+    expected = 0 if state == "matching" else 1
+    outcome = "ready" if state == "matching" else "unavailable"
+    with socket.socket(socket.AF_UNIX) as listener:
+        if state != "absent":
+            with chdir(workspace):
+                listener.bind("broker.sock")
+            if state == "stale":
+                listener.close()
+            else:
+                listener.listen()
+                listener.settimeout(3)
+        if operator:
+            assert _exchange(tmp_path, "ready", route=route, expected=expected) == dict(action="ready", outcome=outcome)
+        else:
+            env = dict(route, HOME=str(workspace), PYTHONPATH=str(Path(controller.__file__).resolve().parents[1]), LLM_LOGGING_DISABLED="1")
+            result = subprocess.run([*COMMAND, "ready-local"], cwd=workspace, env=env, timeout=15, capture_output=True)
+            assert (result.returncode, json.loads(result.stdout)) == (expected, {"outcome": outcome})
+            assert not list(workspace.rglob("*.sqlite*"))
+        if state in ("matching", "mismatch"):
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(3)
+                assert conn.recv(1) == b""
+            listener.setblocking(False)
+            with pytest.raises(BlockingIOError):
+                listener.accept()
+
+
+@pytest.mark.parametrize("args", [("ready",), ("review-pr", "17")])
+def test_socket_requires_enrollment_for_new_actions(tmp_path, args):
+    assert _exchange(tmp_path, *args, enrolled=os.getuid() + 1, expected=1) == {"outcome": "operator_unavailable"}
+
+
+@pytest.mark.parametrize("packet", [b"ready\n", b"review-pr 17\n"])
+def test_unenrolled_peer_cannot_reach_dispatch(monkeypatch, packet):
+    peer = Mock(spec=socket.socket)
+    peer.getsockopt.return_value = struct.pack("iII", 0, 1002, 1001)
+    peer.recv.side_effect = [packet, b""]
+    monkeypatch.setattr(controller, "_dispatch", Mock(side_effect=AssertionError("unexpected dispatch")))
+    assert controller._request(peer, PRODUCT, {1001}) == {"outcome": "operator_unavailable"}
+
+
+def test_socket_review_requires_retained_assignment(tmp_path):
+    assert _exchange(tmp_path, "review-pr", "17", expected=1) == dict(action="review-pr", repository=PRODUCT, pr=17, outcome="route_unavailable")
+
+
+@pytest.mark.parametrize("packet", [b"ready 1\n", b"ready-local\n", b"ready\nsubmit 1\n", b"review-pr 01\n", b"review-pr 17 --retry\n", b"review-pr 17 " + HEAD.encode() + b"\n", b"review-pr 9223372036854775808\n"])
+def test_reject_extended_requests(packet):
+    assert controller._dispatch(PRODUCT, os.getuid(), packet) == {"outcome": "invalid_request"}
+
+
+def _offer(store, repo, number, attempt, *, backend="codex-opensandbox", provider="local", route=""):
     guard = IssueDispatchGuard()
     identity = IssueAttemptIdentity(*repo.split("/"), number, attempt)
     assert guard.reserve(identity, CandidateHandoff(backend, provider)).admitted
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, repo, number, attempt, backend, "private prompt")
+    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, repo, number, attempt, backend, "private prompt", opensandbox_route=route)
     assert store.offer_issue(offer, identity, guard)
     return offer.job_id
+
+
+def _retain_pr(repo, pr, *, provider="codex-opensandbox", attempt="0"):
+    from auto_coder.opensandbox_issue import _Broker
+
+    store = LocalJobStore()
+    route = _Broker.configured().route(repo) if provider == "codex-opensandbox" else ""
+    job = _offer(store, repo, 42, attempt, backend="retained-alias", provider=provider, route=route)
+    claim = store.claim(job)
+    assert claim and store.mark_provider_entered(claim)
+    result = store.persist_result_artifact(claim, InvocationOutcome.COMPLETED, "private output")
+    assert result and store.record_result(claim, InvocationOutcome.COMPLETED, result.artifact_id)
+    assert store.mark_downstream_pending(claim)
+    assert store.record_effect(claim, "pr_dispatch", "completed", f"accepted:{pr}")
+    assert store.settle(claim, f"pr:{pr}")
+    return claim.record
 
 
 @pytest.mark.parametrize("via_socket", [False, True], ids=["direct", "socket"])
@@ -190,9 +263,11 @@ def test_socket_cli_refusals_never_report_success(tmp_path):
     assert _exchange(tmp_path, "retry-pr", "42", "--expected-head", HEAD, expected=1)["outcome"] == expected
 
 
+@pytest.mark.parametrize("review", [False, True], ids=["issue", "pr"])
 @pytest.mark.parametrize("outcome", ["blocked", "success", "deferred", "failed", "skipped", "unexpected"])
-def test_native_submit_arguments_and_outcome(monkeypatch, assigned, outcome):
+def test_native_target_arguments_and_outcome(monkeypatch, assigned, outcome, review):
     calls = []
+    target = ["https://github.com/org/app/pull/17", "--review-without-merge"] if review else ["https://github.com/org/app/issues/42"]
 
     class Provider:
         def credential_for(self, repo, permissions):
@@ -203,15 +278,90 @@ def test_native_submit_arguments_and_outcome(monkeypatch, assigned, outcome):
         calls.append(args)
         assert (prog_name, standalone_mode) == ("auto-coder", False)
         assert sys.argv == ["auto-coder", *args[:-1], "[redacted]"]
-        assert args[:8] == ["process-issues", "--repo", PRODUCT, "--only", "https://github.com/org/app/issues/42", "--no-auto-merge", "--disable-webhook", "--result-file"]
-        assert args[9:] == ["--github-token", "installation"]
-        Path(args[8]).write_text(json.dumps(dict(repository=PRODUCT, target_number=42, target_type="issue", execution_origin="ordinary-explicit-process-issues", target_outcome=outcome, target_reason="sensitive")))
+        assert args[:-3] == ["process-issues", "--repo", PRODUCT, "--only", *target, "--no-auto-merge", "--disable-webhook", "--result-file"]
+        assert args[-2:] == ["--github-token", "installation"]
+        Path(args[-3]).write_text(json.dumps(dict(repository=PRODUCT, target_number=17 if review else 42, target_type="pr" if review else "issue", execution_origin="ordinary-explicit-process-issues", target_outcome=outcome, target_reason="sensitive")))
 
     monkeypatch.setattr("auto_coder.github_controller_auth.select_controller_auth", lambda repo, *, require_app: Provider() if require_app else pytest.fail("App required"))
     monkeypatch.setattr("auto_coder.cli.main", native)
     monkeypatch.setattr(sys, "argv", [])
-    assert controller._submit(PRODUCT, 42) == ("unconfirmed" if outcome == "unexpected" else outcome)
-    assert len(calls) == 1 and not Path(calls[0][8]).exists()
+    expected = "unconfirmed" if outcome == "unexpected" else outcome
+    if review:
+        _retain_pr(PRODUCT, 17)
+        monkeypatch.setenv("AUTO_CODER_DEVELOPMENT_CONTROLLER", "0")
+        monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+        assert controller._dispatch(PRODUCT, os.getuid(), b"review-pr 17\n") == dict(repository=PRODUCT, action="review-pr", pr=17, outcome=expected)
+        assert os.environ["AUTO_CODER_DEVELOPMENT_CONTROLLER"] == "1"
+    else:
+        assert controller._submit(PRODUCT, 42) == expected
+    assert len(calls) == 1 and not Path(calls[0][-3]).exists()
+
+
+@pytest.mark.parametrize("changed", [dict(repository="other/app"), dict(target_number=2), dict(target_number=True), dict(target_type="issue"), dict(execution_origin="worker")])
+def test_review_rejects_foreign_success(monkeypatch, assigned, changed):
+    _retain_pr(PRODUCT, 1)
+    provider = Mock()
+    provider.credential_for.return_value = ControllerCredential("installation", mode="app")
+    monkeypatch.setattr("auto_coder.github_controller_auth.select_controller_auth", Mock(return_value=provider))
+
+    def native(args, token):
+        result = dict(repository=PRODUCT, target_number=1, target_type="pr", execution_origin="ordinary-explicit-process-issues", target_outcome="success")
+        Path(args[-1]).write_text(json.dumps({**result, **changed}))
+
+    monkeypatch.setattr(controller, "_invoke", native)
+    assert controller._review_pr(PRODUCT, 1) == "unconfirmed"
+
+
+@pytest.mark.parametrize("case", ["absent", "foreign", "other-pr", "local-provider", "ambiguous", "invalid-image", "changed-route"])
+def test_review_route_unavailable_before_credentials(monkeypatch, assigned, case):
+    if case != "absent":
+        _retain_pr("other/app" if case == "foreign" else PRODUCT, 18 if case == "other-pr" else 17, provider="local" if case == "local-provider" else "codex-opensandbox")
+    if case == "ambiguous":
+        _retain_pr(PRODUCT, 17, attempt="1")
+    if case == "invalid-image":
+        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_IMAGE", "fixture:latest")
+    if case == "changed-route":
+        monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", "/run/different.sock")
+    monkeypatch.setattr("auto_coder.github_controller_auth.select_controller_auth", Mock(side_effect=AssertionError("credential lookup")))
+    assert controller._review_pr(PRODUCT, 17) == "route_unavailable"
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("peer", [None, 1001, 1002])
+def test_ready_only_connects_and_checks_peer(monkeypatch, capsys, assigned, peer, local):
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    client = MagicMock(spec=socket.socket)
+    client.__enter__.return_value = client
+    if peer is None:
+        client.connect.side_effect = ConnectionRefusedError
+    else:
+        client.getsockopt.return_value = struct.pack("iII", 0, peer, 1000)
+    monkeypatch.setattr(socket, "socket", Mock(return_value=client))
+    monkeypatch.setattr("auto_coder.github_controller_auth.select_controller_auth", Mock(side_effect=AssertionError("credential lookup")))
+    monkeypatch.setattr("sqlite3.connect", Mock(side_effect=AssertionError("database access")))
+    outcome = "ready" if peer == 1001 else "unavailable"
+    if local:
+        monkeypatch.setattr(sys, "argv", ["controller", "ready-local"])
+        assert controller.main() == (0 if peer == 1001 else 1)
+        assert json.loads(capsys.readouterr().out) == {"outcome": outcome}
+    else:
+        assert controller._dispatch(PRODUCT, os.getuid(), b"ready\n") == dict(action="ready", outcome=outcome)
+    expected = [call.settimeout(5), call.connect("/run/fixture.sock")]
+    if peer is not None:
+        expected.append(call.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    assert client.method_calls == expected
+    client.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("invalid", ["root", "channel", "missing_uid"])
+def test_ready_rejects_invalid_environment(monkeypatch, assigned, invalid):
+    monkeypatch.setattr(os, "geteuid", lambda: 0 if invalid == "root" else 1000)
+    if invalid == "channel":
+        monkeypatch.setenv("AUTO_CODER_CHANNEL", "beta")
+    elif invalid == "missing_uid":
+        monkeypatch.delenv("AUTO_CODER_OPENSANDBOX_BROKER_UID")
+    monkeypatch.setattr(socket, "socket", Mock(side_effect=AssertionError("unexpected connection")))
+    assert controller._ready() == "unavailable"
 
 
 def test_retry_without_finalizer_is_unavailable(monkeypatch):

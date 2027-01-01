@@ -53,8 +53,13 @@ blocked, including the supplied #6127 v1 receipt. See
 
 Every merge entry is fenced before durable merge reconciliation, approval,
 merge/auto-merge or post-merge Issue closure. Closed-product settlement and PR
-closure recovery are also held in this mode. A passing review grants no merge
-permission, and neither CI policy nor normal daemon defaults change.
+closure recovery are also held in this mode. If the PR closes during review,
+the scoped command skips the ordinary post-processing checkout and pull.
+
+With an empty ordinary backend pool, the scoped command can still process its
+selected PR and initialize a dedicated no-edit backend. It skips ordinary
+backend prerequisites and uses the existing ownership and publication checks
+to select any eligible retained correction.
 
 Offline regression coverage in `tests/test_review_without_merge.py` joins the
 actual CLI, strict candidate lookup, ownership admission and PR coordinator with

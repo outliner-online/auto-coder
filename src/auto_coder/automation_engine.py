@@ -8902,9 +8902,9 @@ class AutomationEngine:
                             }
                             result.prs_processed.append(processed_item)
 
-                    # After processing, check if the single PR/issue is now closed
+                    # Restore the ordinary checkout after processing a closed item.
                     try:
-                        if admission is None and (result.issues_processed or result.prs_processed):
+                        if admission is None and not self.config.review_without_merge_pr_url and (result.issues_processed or result.prs_processed):
                             # Get the processed item
                             first_processed_item: Dict[str, Any]
                             item_number = None

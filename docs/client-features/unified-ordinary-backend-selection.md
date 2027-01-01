@@ -67,6 +67,12 @@ under its recorded provider and route. Fresh ordinary implementation remains
 deferred, including a difficult Issue that lacks a dedicated backend and has
 no synchronous ordinary fallback.
 
+An explicit `process-issues --review-without-merge` PR also accepts an empty
+ordinary pool. It initializes the configured no-edit projection and leaves
+retained correction selection to the ordinary PR ownership and publication
+checks. Other `process-issues` invocations still require a nonempty pool unless
+they use the existing resume path.
+
 Projected startup rebinds both process-lifetime prompt managers to the
 effective configuration with `force_reinitialize=True`. It clears the
 corresponding singleton if a projection is empty. Later calls to

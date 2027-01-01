@@ -13,8 +13,8 @@ A Python application that automates application development using an AI CLI back
 - **PR Mergeability Handling**: Automated detection and remediation of non-mergeable PRs through base branch updates and intelligent conflict resolution
 - Check [OpenSandbox network capacity](docs/client-features/opensandbox-network-capacity.md) with `python -I -S -B src/auto_coder/opensandbox_capacity.py` on the configured development controller. Extended pools require the paired allocator module on the host. Unavailable readings return `unknown`.
 
-On Linux, an enrolled operator can [inspect an Issue, submit assigned OpenSandbox work
-or retry PR creation through a local controller socket](docs/client-features/development-controller.md).
+On Linux, an enrolled operator can [check broker readiness, inspect or submit
+an Issue, retry PR creation or process a retained PR without merging](docs/client-features/development-controller.md).
 The [systemd examples](examples/development-controller/) use Linux peer identity
 for operator requests and the controller App for publication.
 

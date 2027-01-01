@@ -190,6 +190,176 @@ def test_cli_pass_reviews_exact_target_and_never_merges(cli_review):
     assert {call.args[:2] for call in state.github.get_pull_request_metadata_strict.call_args_list} == {(REPO, NUMBER)}
 
 
+@pytest.mark.parametrize("scoped", [True, False], ids=["review-only", "ordinary"])
+def test_pr_closed_after_review_only_restores_ordinary_checkout(cli_review, scoped):
+    state = cli_review
+
+    def read_pr(repository, number):
+        assert (repository, number) == (REPO, NUMBER)
+        return {**state.data, "state": "closed" if state.publisher.called else "open"}
+
+    state.github.get_pull_request.side_effect = read_pr
+    with patch("auto_coder.git_branch.switch_to_branch", return_value=SimpleNamespace(success=True)) as switch:
+        summary = state.invoke(scoped)
+
+    assert summary["Status"] == "Deferred", summary
+    state.runner.assert_called_once()
+    state.publisher.assert_called_once()
+    state.merge.assert_not_called()
+    if scoped:
+        switch.assert_not_called()
+    else:
+        switch.assert_called_once_with(branch_name="main", pull_after_switch=True)
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.parametrize("publication", ["missing-role", "missing-session", "retained-session"])
+def test_controller_failed_ci_requires_retained_publication(cli_review, monkeypatch, tmp_path, publication):
+    """Retained-only review admits the exact CI continuation with complete evidence."""
+    import os
+    import subprocess
+    import sys
+
+    from auto_coder import cli_commands_main as commands
+    from auto_coder import development_controller, pr_processor
+    from auto_coder.execution_trace import get_trace_collector
+    from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
+    from auto_coder.llm_backend_config import get_llm_config
+    from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+    from auto_coder.opensandbox_ci_repair import resolve_session_publication
+    from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, _Broker
+    from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+    from tests.ci_observation_fakes import _Actions, _Checks
+    from tests.ordinary_issue_test_support import write_config
+    from tests.test_controller_issue_pr_auth import RenewableProvider
+    from tests.test_dashboard_observability import _mounted_detail
+
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
+    monkeypatch.setattr(sys, "argv", [])
+    monkeypatch.delenv("AUTO_CODER_CHANNEL", raising=False)
+    monkeypatch.setenv("AUTO_CODER_DEVELOPMENT_CONTROLLER", "0")
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_SOCKET", str(tmp_path / "unused.sock"))
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_BROKER_UID", "1001")
+    monkeypatch.setenv("AUTO_CODER_OPENSANDBOX_IMAGE", "fixture@sha256:" + "a" * 64)
+    write_config(tmp_path, '[backend]\norder = []\n\n[backend_for_noedit]\norder = ["codex"]\n', monkeypatch)
+    assert get_llm_config(repo_name=REPO).get_ordinary_priority_groups() == []
+    assert get_llm_config(repo_name=REPO).get_active_noedit_backends() == ["codex"]
+
+    data = cli_review.data
+    data["head"]["ref"] = "issue-42-attempt-0"
+    data["base"]["repo"] = {"full_name": REPO}
+    head, base, ref = data["head"]["sha"], data["base"]["sha"], data["head"]["ref"]
+    contract = pr_processor.resolve_issue_oracles(cli_review.github, REPO, data).managed_contract
+    assert contract is not None
+    adoption = contract.adoption.adoption_id
+    # Supply the adopted specification to the independent authority checks.
+    monkeypatch.setattr(ManagedImplementationContracts, "resolve_pr", lambda self, repo, pr, **kw: contract if (repo, pr) == (REPO, NUMBER) else pytest.fail("unexpected PR"))
+
+    store = LocalJobStore()
+    guard = IssueDispatchGuard()
+    identity = IssueAttemptIdentity(*REPO.split("/"), 42, "0")
+    alias = "retained-alias"
+    broker_route = _Broker.configured().route(REPO)
+    assert guard.reserve(identity, CandidateHandoff(alias, OPENSANDBOX_PROVIDER)).admitted
+    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, REPO, 42, "0", alias, "Fixture implementation", adopted_specification_id=adoption, opensandbox_route=broker_route)
+    assert store.offer_issue(offer, identity, guard)
+    claim = store.claim(offer.job_id)
+    assert claim is not None
+    workspace = tmp_path / "retained-workspace"
+    workspace.mkdir()
+    assert store.bind_workspace(claim, workspace_path=workspace, source_commit=base, source_ref="main", work_branch=ref, publication_remote="origin", owner_incarnation=claim.record.upstream_incarnation, owner_generation=None)
+    assert store.mark_provider_entered(claim)
+    artifact = store.persist_result_artifact(claim, InvocationOutcome.COMPLETED, "ACTION_SUMMARY: Fixture implementation")
+    assert artifact and store.record_result(claim, InvocationOutcome.COMPLETED, artifact.artifact_id)
+    assert store.mark_downstream_pending(claim)
+    for effect, evidence in (("commit", head), ("push", head), ("pr_dispatch", f"accepted:{NUMBER}"), ("pr", str(NUMBER)), ("association", str(NUMBER))):
+        assert store.record_effect(claim, effect, "completed", evidence)
+    if publication != "missing-session":
+        assert store.record_effect(claim, "opensandbox_session", "completed", f"{NUMBER}:{head}")
+    assert store.settle(claim, f"pr:{NUMBER}")
+
+    if publication != "missing-role":
+        ledger = WorkflowPrBindingRepository(REPO)
+        reserved = ledger.reserve(
+            target_branch="main",
+            head_repository=REPO,
+            head_ref=ref,
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(offer.target_number,),
+            publication_attempt=offer.job_id,
+            specification_repository="owner/planning",
+            specification_branch="main",
+        )
+        assert reserved.binding is not None
+        confirmed = ledger.confirm(reserved.binding.binding_id, NUMBER, repository=REPO, target_branch="main", head_repository=REPO, head_ref=ref, implementation_adoption=adoption)
+        assert confirmed.disposition is WorkflowBindingDisposition.CONFIRMED
+
+    monkeypatch.setattr("auto_coder.github_controller_auth.select_controller_auth", lambda repo, **kwargs: RenewableProvider())
+    monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", Mock(return_value=SimpleNamespace(failed_checks=[])))
+    cli_review.ci.side_effect = authoritative_ci_status(success=False, ids=[1])
+    api = SimpleNamespace(checks=_Checks("completed", "failure", 1, False), actions=_Actions())
+    monkeypatch.setattr("auto_coder.ci_repair_authority.get_ghapi_client", lambda *_args, **_kwargs: api)
+    collector = get_trace_collector()
+    collector.clear()
+    # Stop at the existing runner boundary after production admission.
+    with (
+        patch.object(AutomationEngine, "_complete_explicit_local_pr_repair", autospec=True) as wake,
+        patch.object(commands, "get_llm_config", get_llm_config),
+        patch.object(commands, "check_backend_prerequisites") as prerequisites,
+        patch.object(commands, "ensure_test_script_or_fail") as test_script,
+        patch.object(commands, "build_backend_manager_from_config") as ordinary_manager,
+        patch.object(commands, "build_message_backend_manager") as noedit_manager,
+        patch.object(pr_processor, "_checkout_pr_branch") as checkout,
+    ):
+        result = development_controller._dispatch(REPO, os.getuid(), b"review-pr 78\n")
+    assert result == dict(repository=REPO, action="review-pr", pr=NUMBER, outcome="deferred")
+    prerequisites.assert_not_called()
+    test_script.assert_not_called()
+    ordinary_manager.assert_not_called()
+    noedit_manager.assert_called_once_with(models={})
+    checkout.assert_not_called()
+    cli_review.runner.assert_not_called()
+    cli_review.merge.assert_not_called()
+    cli_review.github.merge_pull_request.assert_not_called()
+    cli_review.github.close_pr.assert_not_called()
+    cli_review.github.close_issue.assert_not_called()
+    events = collector.get_snapshot(repository=REPO, item_type="pr", item_number=NUMBER).events
+    origin = [event for event in events if event.stage_id == "pr.origin-validation"]
+    delegation = [event for event in events if event.stage_id == "pr.repair-delegation"]
+    repair = store.unsettled_pr_repair(REPO, NUMBER)
+    if publication == "retained-session":
+        assert repair is not None, [(event.stage_id, event.outcome, event.facts) for event in events]
+        assert (repair.kind, repair.state, repair.backend_name, repair.adopted_specification_id, repair.opensandbox_route, repair.provider_entered) == (LocalJobKind.PR_CI_FAILURE, LocalJobState.PENDING, OPENSANDBOX_PROVIDER, adoption, broker_route, False)
+        wake.assert_called_once()
+        assert wake.call_args.args[1] == REPO
+        assert wake.call_args.args[2].repair_result.local_handoff.job_id == repair.job_id
+        admission = store.get_pr_repair_claim(repair.job_id)
+        assert admission is not None
+        assert (admission.head_repository, admission.head_ref, admission.head_sha, admission.base_identity, admission.failed_check_identities) == (REPO, ref, head, base, ("check:1:1",))
+        source = resolve_session_publication(store, repair, github=cli_review.github, head_repository=REPO, head_ref=ref, head_sha=head, base_sha=base)
+        assert (source.publication.job, source.publication.incarnation, source.head) == (offer.job_id, claim.record.execution_incarnation, head)
+        assert origin == []
+        assert [(event.outcome, event.facts["effect"], event.facts["admission_status"], event.facts["job_id"]) for event in delegation] == [("deferred", "local-pr-repair-admission", "admitted", repair.job_id)]
+    elif publication == "missing-session":
+        assert origin == []
+        assert [(event.outcome, event.facts["effect"], event.facts["reason"]) for event in delegation] == [("deferred", "ci-failure-repair", "recovered synchronous authority is unavailable: Missing OpenSandbox publication evidence")]
+    else:
+        assert [(event.outcome, event.facts["reason"]) for event in origin] == [("deferred", "Publication provenance unavailable: Controller publication lacks a confirmed product role")]
+        assert delegation == []
+    if publication != "retained-session":
+        wake.assert_not_called()
+        assert repair is None
+    with patch("auto_coder.dashboard.ui") as ui:
+        diagram = _mounted_detail(ui, "pr", NUMBER, REPO)
+    label = {"missing-role": "publication origin", "missing-session": "repair delegation", "retained-session": "local repair admission"}[publication]
+    (node,) = [line for line in diagram.splitlines() if label in line]
+    assert "outcome: deferred" in node
+    collector.clear()
+
+
 @pytest.mark.parametrize("cli_review", [INCIDENT], indirect=True)
 @pytest.mark.parametrize("retained_inconclusive", [False, True])
 def test_no_auto_merge_incident_runs_exact_head_review(cli_review, monkeypatch, retained_inconclusive):
