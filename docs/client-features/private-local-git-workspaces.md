@@ -36,6 +36,15 @@ invocation. Cleanup removes only that invocation's temporary clone after executi
 and edit handoff have finished; non-Git operations continue to use their original
 working directory.
 
+The controller seeds the clone from the captured absolute local source path.
+Only the seeding `git clone` process receives a `file`-only transport allowlist,
+including when the controller inherits `GIT_ALLOW_PROTOCOL=https`. The clone
+skips inherited system, global, and command-line Git configuration and templates
+so URL rewrites cannot redirect the source. Submodule recursion is disabled.
+The controller and later Git commands continue to use the inherited transport
+policy. This transport change occurs within the existing preparation step and
+leaves its dashboard events and outcome definitions intact.
+
 For accepted durable Muse Issue jobs, the provider clone and source snapshot live
 under the job's execution directory instead of the system temporary directory.
 Failure or interruption preserves this root without registering a process-local
