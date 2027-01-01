@@ -6626,7 +6626,9 @@ An ID-only start reply leaves the shared stage absent. The
 A verified handoff can carry a completed `CANNOT_FIX` turn with or without
 verified tentative edits. The
 ordinary Issue parser records `cannot_fix` or rejects an invalid final response
-after the handoff. Publication belongs to the existing completion stages.
+after the handoff. A verified summary with an empty delta records a completed
+execution handoff after acceptance. The ordinary Issue finalizer records
+`no_change` after independent product verification without publishing a PR.
 The trace carries no broker socket, raw job response, or credential.
 
 A fresh difficult Issue explicitly targeted by a development worker with
@@ -6658,8 +6660,9 @@ The replay `tests/test_opensandbox_issue.py::test_terminal_outcome_from_app_serv
 runs the app-server stdio and authenticated broker protocol against the
 production Issue runner. It checks exact terminal success, refusal with or
 without tentative edits, multiline output with and without credential redaction,
-a blank final after a phase-less summary, ambiguous no-change, missing output,
-failed turn and transport loss.
+a blank final after a phase-less summary, no-change settlement without
+publication, failed acceptance on unchanged files, a required failing baseline
+that passes, missing output, failed turn and transport loss.
 The live verification procedure is in the
 [development OpenSandbox feature](client-features/opensandbox-issue-implementation.md).
 

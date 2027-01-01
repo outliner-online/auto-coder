@@ -140,10 +140,14 @@ ordinary result handling. An exact `CANNOT_FIX` from Issue implementation,
 CI repair, or review correction can hand off verified tentative edits or an
 empty delta without post-edit acceptance. Protected harness checks and delta
 verification still apply, and the worker settles the refusal without publishing.
+An initial Issue turn can return a valid `ACTION_SUMMARY:` with an empty delta.
+After passing the configured acceptance test and snapshot verification, the
+worker uses the ordinary no-change finalizer. That path creates no commit, push
+or product PR.
 
 The acceptance driver runs the pinned repository's `bash scripts/test.sh <case>`
-with the operator-selected relative regular file. Successful changed results
-require exit 0 after editing. Changes to the selected test file or test runner
+with the operator-selected relative regular file. Successful results require
+exit 0 after the turn. Changes to the selected test file or test runner
 are refused for every result.
 The test process must leave the captured result unchanged. Untracked output
 in the usual disposable directories is excluded, while every tracked path in

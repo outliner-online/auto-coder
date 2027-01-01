@@ -19,7 +19,7 @@ from typing import Callable
 from loguru import logger
 
 from .checkout_lock import checkout_lock
-from .cli_event_stream import extract_cli_response
+from .cli_event_stream import extract_cli_response, is_action_summary
 from .git_info import parse_github_repo_from_url
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_destination import retained_destination
@@ -229,8 +229,7 @@ class IssueJobWorkspaceProducer:
             raise IssueJobWorkspaceError("local invocation returned no confirmed result")
         if output.strip() == "CANNOT_FIX":
             raise IssueJobCannotFix("local invocation returned CANNOT_FIX")
-        lines = [line for line in output.strip().splitlines() if line.strip()]
-        if len(lines) != 1 or not lines[0].startswith("ACTION_SUMMARY:") or not lines[0].removeprefix("ACTION_SUMMARY:").strip():
+        if not is_action_summary(output):
             raise IssueJobWorkspaceError("local invocation did not return a confirmed implementation result; response=" + redact_string(output.strip())[:2000])
 
         head = self._git(workspace, "rev-parse", "HEAD")
@@ -279,8 +278,7 @@ class IssueJobWorkspaceProducer:
         workspace = Path(record.workspace_path).resolve()
         if not workspace.is_dir() or not record.source_commit or not record.source_ref:
             raise IssueJobWorkspaceError("retained Issue workspace binding is incomplete")
-        lines = [line for line in output.strip().splitlines() if line.strip()]
-        if len(lines) != 1 or not lines[0].startswith("ACTION_SUMMARY:") or not lines[0].removeprefix("ACTION_SUMMARY:").strip():
+        if not is_action_summary(output):
             raise IssueJobWorkspaceError("recovered invocation did not return a confirmed implementation result")
         if self._git(workspace, "rev-parse", "HEAD") != record.source_commit:
             raise IssueJobWorkspaceError("retained workspace HEAD no longer matches its source")

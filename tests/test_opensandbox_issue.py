@@ -27,7 +27,7 @@ from auto_coder import opensandbox_issue
 from auto_coder.execution_trace import EventKind, get_trace_collector
 from auto_coder.issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.local_issue_start_notification import notification_marker
-from auto_coder.local_job_handoff import InvocationOutcome, StartNotificationState
+from auto_coder.local_job_handoff import InvocationOutcome, LocalJobState, StartNotificationState
 from auto_coder.opensandbox_broker_payload import _prepare
 from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER
 from tests.test_dashboard_observability import _mounted_detail
@@ -461,6 +461,37 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
     assert route.creates == route.pushes == route.prompts == []
 
 
+def _provide_offline_no_change_verification(route, job, monkeypatch):
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+    from auto_coder.specification_product_verification import ProductVerificationService
+
+    def review(role, prompt):
+        evidence = json.loads(prompt.split("Exact verification input:\n", 1)[1])
+        assert role == "pr"
+        assert evidence["product"]["sha"] == job.source_commit
+        assert evidence["product_files"]["value.txt"] == "admitted\n"
+        assert [item["requirement_id"] for item in evidence["requirements"]] == ["REQ-001"]
+        return json.dumps({"requirements": [{"requirement_id": "REQ-001", "disposition": "verified", "observed_behavior": "The product already contains the admitted value.", "anchors": [{"path": "value.txt", "start_line": 1, "end_line": 1}], "test_target": None}]})
+
+    def check_ci(github, target, **_kwargs):
+        assert github is route.github
+        assert (target.repository, target.branch, target.sha, target.pr_number) == (REPO, job.implementation_target_branch, job.source_commit, None)
+
+    fixture_api = route.github.api_for.side_effect
+
+    def api_for(repository, **kwargs):
+        api = fixture_api(repository, **kwargs)
+        if repository == REPO:
+            api.git.get_ref = lambda owner, name, ref: {"ref": "refs/" + ref, "object": {"type": "commit", "sha": git(route.remote, "rev-parse", "refs/" + ref)}}
+        return api
+
+    route.github.api_for.side_effect = api_for
+    monkeypatch.setattr("auto_coder.specification_product_review.parse_github_repo_from_url", lambda url: REPO if url == job.publication_remote else None)
+    monkeypatch.setattr("auto_coder.specification_product_verification.reviewer_policy", lambda: ("fixture", False))
+    monkeypatch.setattr("auto_coder.specification_product_verification.check_product_ci", check_ci)
+    monkeypatch.setattr("auto_coder.managed_no_change.product_verifier", lambda github, checkout: ProductVerificationService(github, ManagedImplementationContracts(github), checkout, reviewer=review))
+
+
 @pytest.mark.parametrize(
     "case,output,changed,durable,expected",
     [
@@ -470,7 +501,10 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
         ("malformed", "ACTION_SUMMARY: Updated value.txt\nExtra summary line", True, False, InvocationOutcome.FAILED),
         ("multiline-redaction", "ACTION_SUMMARY: Updated. Bearer\nCANNOT_FIX", True, False, InvocationOutcome.FAILED),
         ("blank-final", " \t", True, False, InvocationOutcome.FAILED),
-        ("empty-success", "ACTION_SUMMARY: All done", False, False, InvocationOutcome.FAILED),
+        pytest.param("empty-success", "ACTION_SUMMARY: Already implemented", False, False, InvocationOutcome.COMPLETED, id="empty-success"),
+        ("empty-acceptance-fails", "ACTION_SUMMARY: Already implemented", False, False, InvocationOutcome.FAILED),
+        ("empty-baseline-passes", "ACTION_SUMMARY: Already implemented", False, False, InvocationOutcome.FAILED),
+        ("empty-malformed", "ACTION_SUMMARY:", False, False, InvocationOutcome.FAILED),
         ("no-final", None, False, False, InvocationOutcome.FAILED),
         ("failed-turn", "CANNOT_FIX", False, False, InvocationOutcome.FAILED),
         ("lost-turn", "CANNOT_FIX", False, False, InvocationOutcome.FAILED),
@@ -480,8 +514,8 @@ def test_verified_codex_start_reaches_the_issue_runner_and_github(configured_rou
 def test_terminal_outcome_from_app_server_through_issue_job(configured_route, tmp_path, monkeypatch, case, output, changed, durable, expected):
     route, socket_path = configured_route
     (route.writer / "scripts").mkdir()
-    # An unchanged checkout or a partial edit fails the configured acceptance test.
-    (route.writer / "scripts/test.sh").write_text('test "$(cat value.txt)" = implemented\n')
+    accepted_value = "admitted" if case in {"empty-success", "empty-baseline-passes", "empty-malformed"} else "implemented"
+    (route.writer / "scripts/test.sh").write_text(f'test "$(cat value.txt)" = {accepted_value}\n')
     git(route.writer, "add", "scripts/test.sh")
     route.advance("admitted")
     if durable:
@@ -632,6 +666,7 @@ for line in sys.stdin:
         60000,
         7200,
         retain_codex_session=durable,
+        require_failing_baseline=case == "empty-baseline-passes",
         repair_test_case="scripts/test.sh",
         controller_version="codex-cli 0.180.0",
     )
@@ -722,13 +757,21 @@ for line in sys.stdin:
     result = route.jobs.get_result_artifact(job.result_reference)
     assert job.invocation_outcome is result.outcome is expected
     trace = get_trace_collector().get_snapshot(repository=REPO, item_type="issue", item_number=1)
-    (invocation,) = [event for event in trace.events if event.stage_id == "llm.local-execution" and event.outcome is not None]
+    invocations = [event for event in trace.events if event.stage_id == "llm.local-execution" and event.outcome is not None]
     malformed_cases = {"malformed", "multiline-redaction"}
-    assert invocation.outcome == ("completed" if expected is not InvocationOutcome.FAILED or case in malformed_cases else "failed")
+    if case == "empty-baseline-passes":
+        assert invocations == []
+    else:
+        (invocation,) = invocations
+        assert invocation.outcome == ("completed" if expected is not InvocationOutcome.FAILED or case in malformed_cases else "failed")
     assert journal.active() is None
     if case in {"no-final", "blank-final", "failed-turn", "lost-turn"}:
         assert events == ["pause"]
-    elif changed and expected is not InvocationOutcome.CANNOT_FIX:
+    elif case == "empty-baseline-passes":
+        assert events == ["acceptance", "pause"]
+    elif case == "empty-acceptance-fails":
+        assert events == ["collect", "acceptance", "pause"]
+    elif (changed or case == "empty-success") and expected is not InvocationOutcome.CANNOT_FIX:
         assert events == ["collect", "acceptance", "collect", "pause"]
     else:
         assert events == ["collect", "pause"]
@@ -743,6 +786,25 @@ for line in sys.stdin:
             assert subprocess.run(["bash", "scripts/test.sh"], cwd=checkout, check=False).returncode == 1
             assert (codex_home / "rollout-fixture.jsonl").is_file()
         route.finalize(job_id)
+    elif case == "empty-success":
+        manifest = json.loads(result.output)
+        assert manifest["output"] == output
+        assert manifest["changed_files"] == {}
+        assert git(Path(job.workspace_path), "status", "--porcelain") == ""
+        remote_refs = git(route.remote, "show-ref")
+        _provide_offline_no_change_verification(route, job, monkeypatch)
+        finalized = route.finalize(job_id)
+        assert finalized.disposition == "no_change", finalized.diagnostic
+        assert finalized.verification_id and finalized.pr_number is None
+        settled = route.jobs.get(job_id)
+        assert (settled.state, settled.diagnostic) == (LocalJobState.SETTLED, "no_change")
+        for name in ("commit", "publication"):
+            assert route.jobs.get_effect_strict(job_id, job.execution_incarnation, name).state == "skipped"
+        assert route.jobs.get_effect_strict(job_id, job.execution_incarnation, "push") is None
+        trace_events = get_trace_collector().get_snapshot().events
+        (finalization,) = [event for event in trace_events if event.stage_id == "issue.local-publication-finalization" and event.facts["job_id"] == job_id]
+        assert (finalization.outcome, finalization.facts["disposition"], finalization.facts["pr_number"]) == ("completed", "no_change", None)
+        assert git(route.remote, "show-ref") == remote_refs
     elif expected is InvocationOutcome.COMPLETED:
         manifest = json.loads(result.output)
         assert manifest["output"] == output + " [redacted]"
@@ -789,6 +851,7 @@ def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatc
             result["uid"] = 0
         if fault == "empty":
             result["changes"] = []
+            result["output"] = "ACTION_SUMMARY:"
         if fault == "unchanged":
             result["changes"] = [edit("value.txt", b"release\n")]
         if fault == "escape":

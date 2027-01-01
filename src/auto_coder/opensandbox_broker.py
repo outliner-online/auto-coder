@@ -33,7 +33,7 @@ from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, check_co
 from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, CodexTurn, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
 from .opensandbox_closed_bridge import load_attachment, load_repair_attachment, verify_attachment
 from .opensandbox_dependency_stock import OUTLINER, OUTLINER_EXECUTOR_ENV, DependencyStockKey, dependency_stock_policy, prepared_stock_image
-from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _handoff_seconds, _unique_object, opensandbox_development_worker
+from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, _allows_empty_delta, _handoff_seconds, _unique_object, opensandbox_development_worker
 from .opensandbox_native_session import Evidence, PersistentTurn
 from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from .prompt_loader import render_prompt
@@ -1058,7 +1058,7 @@ class Broker:
         if affected:
             raise ProtectedHarnessChanged(affected)
         cannot_fix = progress.output.strip() == "CANNOT_FIX"
-        delta = _changes(before, changed, allow_empty=cannot_fix)
+        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None))
         if not cannot_fix:
             progress.stage = "acceptance"
             await setup(changed)

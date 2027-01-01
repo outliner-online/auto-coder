@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING, BinaryIO, Callable
 
+from .cli_event_stream import is_action_summary
 from .opensandbox_broker_payload import GIT_ENV, _git, _git_records, tree_entries, valid_path, verify_successor
 from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
@@ -63,6 +64,10 @@ class OpenSandboxIssueError(RuntimeError):
 class OpenSandboxResult:
     output: str
     durable_session: bool
+
+
+def _allows_empty_delta(output: str, *, is_repair: bool) -> bool:
+    return output.strip() == "CANNOT_FIX" or (not is_repair and is_action_summary(output))
 
 
 def opensandbox_issue_selected(repository: str, number: int) -> bool:
@@ -210,7 +215,7 @@ class _Broker:
                     if "repair" in request:
                         _require_clean_source(workspace, str(identity["source_commit"]))
 
-                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=output.strip() == "CANNOT_FIX")
+                _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=_allows_empty_delta(output, is_repair="repair" in request))
                 client.settimeout(max(deadline - time.monotonic(), 0))
                 client.sendall(receipt_token)
                 (length,) = struct.unpack("!I", _receive(client, 4, deadline))

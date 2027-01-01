@@ -93,8 +93,10 @@ client connection. The worker does not retry ambiguous delivery.
   implementation, CI repair, and review correction refusals, the broker checks
   protected paths and verifies any tentative edits before handing off the
   refusal without post-edit acceptance.
-  Other changed results require the configured acceptance test to pass.
-  Other empty deltas fail the broker handoff. Socket I/O is bounded by
+  A valid `ACTION_SUMMARY:` for an initial Issue implementation can accompany
+  an empty delta after the configured acceptance test passes and the snapshot
+  still matches. A successful summary with changes also requires passing
+  acceptance. Empty repair results still require an exact `CANNOT_FIX`. Socket I/O is bounded by
   the worker lease plus a 30-second allowance. The broker bounds upload
   intake, execution, authenticated pause, and result delivery.
 - The broker compares path, Git mode, size and digest metadata and retrieves
@@ -117,12 +119,14 @@ client connection. The worker does not retry ambiguous delivery.
   [Verified merge](opensandbox-retained-merge-evidence.md) governs deletion.
 - The ordinary Issue result parser receives the terminal text. It records a
   genuine `CANNOT_FIX` as a refusal without producing a publication manifest.
-  A valid `ACTION_SUMMARY:` and verified changes enter the existing
+  A valid `ACTION_SUMMARY:` and verified delta enter the existing
   filesystem-derived manifest, source, incarnation, ownership and publication
-  checks. The manifest records durable session selection separately from the
-  summary. An invalid summary fails the ordinary parser. Partial agent output,
-  commentary, tool output and broker diagnostics stay outside the terminal
-  response. A failed invocation or handoff never starts a second provider.
+  checks. An empty delta enters ordinary no-change verification and settlement
+  without a commit, push or product PR. The manifest records durable session
+  selection separately from the summary. An invalid summary fails the ordinary
+  parser. Partial agent output, commentary, tool output and broker diagnostics
+  stay outside the terminal response. A failed invocation or handoff never
+  starts a second provider.
 - CI and review continuation share the same verified terminal response.
   Both consumers settle `CANNOT_FIX` without publication, even when the handoff
   includes verified tentative edits.
@@ -302,9 +306,9 @@ required for every live step below.
    Confirm the fixture remote has no new ref or PR and the shared checkout
    and channel configuration still match their pre-trial state.
 5. Use independent fixture Issues for negative cases. Run one with an
-   unavailable broker or failed sandbox and another with an ambiguous no-change result or
-   an intentionally invalid synthetic response. Require a failed job and no
-   completed result, no worker-local model call, and no publication. For a
+   unavailable broker or failed sandbox and another with failing acceptance
+   on unchanged files or an intentionally invalid synthetic response. Require a
+   failed job without a completed result, worker-local model call or publication. For a
    started sibling confirm pause, diagnostic retention and availability of
    any public output. Exercise lease expiry and a rejected handoff separately.
 
