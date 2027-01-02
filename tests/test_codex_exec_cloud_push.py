@@ -268,6 +268,7 @@ def test_managed_delivery(client, repo, tmp_path, monkeypatch, case):  # noqa: F
 def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa: F811
     from auto_coder import pr_processor
     from auto_coder.automation_config import AutomationConfig
+    from auto_coder.local_ci_repair_execution import CICorrectionRefused
     from auto_coder.pr_repair_workspace import PRRepairSource, PRRepairWorkspaceProducer
     from tests.test_z_local_ci_repair_job import Harness
 
@@ -323,8 +324,13 @@ def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa
             return
         if case == "success":
             assert invoke() == [f"Applied GitHub Actions fix: {SUMMARY}..."]
+        elif case == "permission":
+            with pytest.raises(CICorrectionRefused):
+                invoke()
+            assert not _git(harness.remote, "for-each-ref", "refs/heads/auto-coder/staging/").strip()
+            assert _git(harness.remote, "rev-parse", "refs/heads/feature").strip() == harness.head
         else:
-            with pytest.raises(RuntimeError, match="Cloud CI delivery refused" if case == "permission" else "remote refs changed"):
+            with pytest.raises(RuntimeError, match="remote refs changed"):
                 invoke()
         assert (Path(directory) / "feature.txt").read_text() == ("repaired\n" if case == "success" else "broken\n")
         cli.assert_called_once()

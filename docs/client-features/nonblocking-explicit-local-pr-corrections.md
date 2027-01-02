@@ -57,7 +57,10 @@ settled failed job on the same head. The original failure artifact must match
 the repair diagnostic and prove an identity failure before publication.
 The controller checks the job incarnation, allowance generation, current
 feedback, route, repository, head and base. It verifies the confirmed native
-turn against the saved request digest and compares the reserved staging
+turn against the saved request digest. If the sealed failure artifact includes
+the final response, the response must match the native staging receipt's
+summary. Older artifacts without a saved response use the same native receipt,
+identity and workspace checks. The controller compares the reserved staging
 commit's single parent and tree with the detached worktree and index.
 Unstaged changes, conflicting evidence or a possible prior push block retry.
 

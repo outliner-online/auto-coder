@@ -43,6 +43,7 @@ from tests import test_issue_publication_recovery_ingress as ingress_support
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_codex_exec_cloud_client import DONE, START, THREAD, _message, _result
+from tests.test_codex_exec_cloud_push import _assert_bootstrap
 from tests.test_issue_job_workspace import git
 
 recovery_case = recovery_support.recovery_case
@@ -168,8 +169,8 @@ def test_ordinary_recovery_runs_one_distinct_correction_and_publishes(repair_con
             return original_command(command, *args, **kwargs)
         assert command == [executable, "exec", "--cloud", "--json", "--env", "asenvcfg_fixture", "--model", "fixture-model", "-"]
         prompt = kwargs["stdin_text"]
-        assert native_head in prompt and "Correct the retained value regression" in prompt
-        assert "refs/heads/issue-41" in prompt and "<<<PATCH>>>" not in prompt
+        assert "Correct the retained value regression" in prompt
+        _assert_bootstrap(prompt, "refs/heads/issue-41", native_head, review=True)
         ref = prompt.split("Reserved new ref: ")[1].splitlines()[0]
         assert ref.startswith("refs/heads/auto-coder/staging/")
         if result_kind == "published":

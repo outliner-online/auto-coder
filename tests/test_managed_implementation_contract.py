@@ -306,8 +306,8 @@ def _run_ci_adapter(job, prepared, scenario, github, config, fault):
     from auto_coder.local_ci_repair_job import LocalCIRepairJobAdapter, LocalCIRepairJobPorts
     from auto_coder.local_job_handoff import InvocationOutcome, default_local_job_db_path
     from auto_coder.pr_processor import build_durable_ci_correction
+    from auto_coder.pr_repair_workspace import FileIdentity, PRRepairResultManifest, PRRepairWorkspaceProducer
 
-    job.job_id, job.execution_incarnation, job.runner_owner = "ci-31", "attempt-1", "runner"
     pr = scenario.github.product_pr
     pr["state"] = "open"
     pr["base"]["sha"] = "b" * 40
@@ -315,9 +315,40 @@ def _run_ci_adapter(job, prepared, scenario, github, config, fault):
     store.path = default_local_job_db_path()
     store.get.return_value = job
     store.get_pr_repair_claim.return_value = SimpleNamespace(head_repository=PRODUCT, head_ref="product-17", head_sha=scenario.product_sha, base_repository=PRODUCT, base_ref="main", base_identity=pr["base"]["sha"], failed_check_identities=("unit",))
-    workspace = MagicMock()
+    workspace = MagicMock(spec=PRRepairWorkspaceProducer)
     workspace.prepare.return_value = prepared
-    workspace.capture_result.return_value.changed_files = ("product.py",)
+    product_file = ("product.py", FileIdentity("a" * 64, 0o644, False))
+    manifest = PRRepairResultManifest(
+        schema_version=1,
+        job_id=job.job_id,
+        execution_incarnation=job.execution_incarnation,
+        upstream_incarnation=job.upstream_incarnation,
+        kind=job.kind.value,
+        workspace=str(prepared.workspace),
+        repository=PRODUCT,
+        pr_number=job.target_number,
+        head_repository=PRODUCT,
+        head_ref=prepared.authority.head_ref,
+        head_sha=scenario.product_sha,
+        base_repository=PRODUCT,
+        base_ref="main",
+        base_sha=pr["base"]["sha"],
+        remote="origin",
+        outcome=InvocationOutcome.COMPLETED.value,
+        completion_source="model",
+        observed_output="",
+        actual_head=scenario.product_sha,
+        merge_head="",
+        changed_files=(product_file,),
+        workspace_files=(product_file,),
+    )
+
+    def capture(claim, ready, outcome, output, *, editing_invocations):
+        assert claim.record is job and ready is prepared
+        assert outcome is InvocationOutcome.COMPLETED
+        return replace(manifest, observed_output=output, editing_invocations=editing_invocations)
+
+    workspace.capture_result.side_effect = capture
     ports = LocalCIRepairJobPorts(
         source=lambda _: scenario.p,
         github_client=lambda _: github,
@@ -335,10 +366,11 @@ def _run_ci_adapter(job, prepared, scenario, github, config, fault):
     checkpoint = MagicMock(side_effect=enter)
     execution = LocalCIRepairJobAdapter(store, workspace, ports).invoke_at_provider_entry(job, checkpoint)
     checkpoint.assert_called_once_with()
-    captured = workspace.capture_result.call_args
-    assert captured.args[0].record is job
-    result = LocalCIRepairResult(**json.loads(captured.args[3]))
-    purposes = [entry.purpose for entry in captured.kwargs["editing_invocations"]]
+    workspace.capture_result.assert_called_once()
+    evidence = json.loads(execution.output)
+    assert evidence["outcome"] == execution.outcome.value
+    result = LocalCIRepairResult(**json.loads(evidence["observed_output"]))
+    purposes = [entry["purpose"] for entry in evidence["editing_invocations"]]
     if fault in {"none", "unmanaged"}:
         assert execution.outcome is InvocationOutcome.COMPLETED
         assert purposes == ["local-ci-repair", "local-ci-repair-follow-up"]
@@ -357,6 +389,7 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     from auto_coder import pr_processor
     from auto_coder.automation_config import AutomationConfig
     from auto_coder.local_ci_repair_execution import execute_correction_without_publication
+    from auto_coder.local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobState
 
     legacy_backend = fault == "legacy_backend"
     if legacy_backend:
@@ -409,7 +442,21 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     elif fault == "stale":
         scenario.adopt("replacement", 71)
 
-    job = SimpleNamespace(repository=PRODUCT, target_number=31, backend_name="gemini" if legacy_backend else "codex", adopted_specification_id=captured, invocation_input=json.dumps({"invocation_input": json.dumps({"failed_checks": ["unit"]})}))
+    job = LocalJobRecord(
+        job_id="ci-31",
+        kind=LocalJobKind.PR_CI_FAILURE,
+        repository=PRODUCT,
+        target_number=31,
+        upstream_attempt="implementation",
+        upstream_incarnation="implementation-attempt",
+        backend_name="gemini" if legacy_backend else "codex",
+        input_identity="ci-input",
+        invocation_input=json.dumps({"invocation_input": json.dumps({"failed_checks": ["unit"]})}),
+        state=LocalJobState.RUNNING,
+        execution_incarnation="attempt-1",
+        runner_owner="runner",
+        adopted_specification_id=captured,
+    )
     prepared = SimpleNamespace(workspace=scenario.p, authority=SimpleNamespace(head_sha=scenario.product_sha, head_ref="product-17"))
     config = AutomationConfig()
     config.repo_name = PRODUCT
@@ -422,6 +469,7 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     monkeypatch.setattr(pr_processor.GitHubClient, "get_instance", singleton)
     monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **kwargs: manager)
     backend_config = MagicMock()
+    backend_config.resolve_backend_type.return_value = "codex"
     if legacy_backend:
         backend_config.resolve_backend_type.side_effect = ValueError("gemini has no resolvable implementation type")
     monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **kwargs: backend_config)

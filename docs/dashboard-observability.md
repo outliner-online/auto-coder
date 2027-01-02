@@ -3323,7 +3323,10 @@ conflicting candidate evidence, and ambiguous send state leave the settled
 correction awaiting reconciliation. Publication grants no CI or review approval.
 The restart cases assert the existing production stage facts and Git effects,
 including an allowance epoch or job owner change immediately before the send
-latch. A refused latch leaves publication pending.
+latch. A refused latch leaves publication pending. For #3590 the same tests
+cover authenticated failure artifacts with and without a saved final response.
+A contradiction with the native response leaves the failure retained and emits
+no `awaiting_validation` stage detail. The response stays in the private artifact.
 Run `bash scripts/test.sh --ci-tests-only tests/test_review_identity_recovery.py`.
 
 The separately authenticated recovered synchronous route (issue #3219) uses the
