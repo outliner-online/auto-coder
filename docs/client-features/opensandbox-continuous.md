@@ -43,8 +43,8 @@ supply authority. The [dependency stock](opensandbox-dependency-stock.md) checks
 remain mandatory when applicable. The existing pinned source pack, workload checks,
 acceptance profile, sparse import and two acknowledgments still apply.
 
-The PR locator reads only local publication records for the exact repository
-and PR. Execution requires a unique settled implementation, matching commit,
+The retained-session PR locator reads only local publication records for the
+exact repository and PR. A continuation requires a unique settled implementation, matching commit,
 push, PR, association and session effects, current managed role and adoption,
 matching dispatch, an open native target, and current evidence of failing CI,
 an actionable review correction, or a merge conflict. The original publication is immutable. The
@@ -60,6 +60,23 @@ these receipts. Private thread and turn IDs stay in the broker journal.
 An empty CI turn contributes a receipt with identical admitted and resulting
 heads. The [operator follow-up command](opensandbox-issue-implementation.md#operator-follow-up-in-the-retained-pr-session)
 can use that settled turn at the exact current PR head.
+
+An [explicit PR repair resubmission](operator-pr-repair-resubmission.md)
+can use this broker to start a fresh sibling for the admitted PR head.
+It uses the same fresh allocation and network proof path and the pinned
+repair acceptance profile. The authenticated header carries the PR number
+and its current work branch. This lease belongs to the resubmitted PR job
+and cannot bind or resume an Issue session. Ordinary Issue-backed admission
+uses its own settled turns to check for consumed CI failures, regardless of
+which alias the explicit submission selected. Ordinary Issue-backed
+continuation can cross consecutive one-shot publications on the same PR
+and branch, including synchronous repairs. The worker attests the shared
+publisher's settled receipts. The broker also checks receipts for its own
+leases, and the worker and broker verify the final commit and tree before
+native entry. The worker checks protected paths across every verified hop,
+including paths restored to their original content by a later repair.
+The intervening publications contribute branch ancestry.
+Each session retains its own native turn history.
 
 Ordinary [merge-conflict repair](merge-conflict-handling.md) uses the same
 durable PR ownership, broker assignment and ordered native history. The

@@ -96,6 +96,16 @@ class ManagedWorkSettlementService:
                 from .logger_config import get_logger
 
                 get_logger(__name__).warning("Retained OpenSandbox cleanup remains pending ({})", type(exc).__name__)
+            target = terminal.target
+            if target and target.pr_number is not None:
+                from .opensandbox_ci_repair import reconcile_native_pr_cleanup
+
+                try:
+                    reconcile_native_pr_cleanup(None, self.github, repository, target.pr_number)
+                except Exception as exc:
+                    from .logger_config import get_logger
+
+                    get_logger(__name__).warning("Native PR cleanup remains pending ({})", type(exc).__name__)
             try:
                 cleanup = self.cleanup.advance(repository, issue, observation)
             except Exception as exc:
@@ -139,7 +149,8 @@ class ManagedWorkSettlementService:
 
 def _reconcile_retained_sandbox(github: GitHubClient, terminal: TerminalDecision) -> None:
     from .local_job_handoff import LocalJobStore, default_local_job_db_path
-    from .opensandbox_issue import _Broker, opensandbox_issue_owner, require_job_route
+    from .opensandbox_ci_repair import issue_resubmission_cleanup_receipts
+    from .opensandbox_issue import OpenSandboxIssueError, _Broker, opensandbox_issue_owner, require_job_route
     from .specification_product_merge import product_merge_policy
 
     target = terminal.target
@@ -162,7 +173,15 @@ def _reconcile_retained_sandbox(github: GitHubClient, terminal: TerminalDecision
     require_job_route(job)
     verified = policy.verified_retained_delivery(terminal.repository, target.pr_number, expected_head=target.sha, publication_attempt=job.job_id)
     if verified == terminal:
-        _Broker.configured().authorize_merge_cleanup(dict(repository=terminal.repository, pr=target.pr_number, publication_attempt=job.job_id, head=target.sha, merge=terminal.result_sha))
+        client = _Broker.configured()
+        proof = dict(repository=terminal.repository, pr=target.pr_number, publication_attempt=job.job_id, head=target.sha, merge=terminal.result_sha)
+        try:
+            client.authorize_merge_cleanup(proof)
+        except OpenSandboxIssueError:
+            receipts = issue_resubmission_cleanup_receipts(store, job, target.pr_number, role.target_branch, target.sha)
+            if not receipts:
+                raise
+            client.authorize_merge_cleanup({**proof, "publication_lineage": receipts})
 
 
 def reconcile_managed_delivery(github: GitHubClient, terminal: TerminalDecision) -> None:

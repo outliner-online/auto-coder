@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, BinaryIO, Callable
 from .cli_event_stream import is_action_summary
 from .llm_backend_config import OPENSANDBOX_PROVIDER
 from .opensandbox_broker_payload import GIT_ENV, _git, _git_records, tree_entries, valid_path, verify_successor
-from .opensandbox_session_binding import Admission, RepairPublication, RepairSource, SessionPublication, admission_digest
+from .opensandbox_session_binding import Admission, PRSessionPublication, RepairPublication, RepairSource, SessionPublication, admission_digest
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
 if TYPE_CHECKING:
@@ -63,6 +63,21 @@ class OpenSandboxIssueError(RuntimeError):
 
 class _OpenSandboxReadInterrupted(OpenSandboxIssueError):
     """The response stream ended before delivering its next frame."""
+
+
+class OpenSandboxStartRefused(OpenSandboxIssueError):
+    """An authenticated refusal before the turn, with an optional pending pause."""
+
+    def __init__(self, message: str, *, pending_pause_digest: str = "") -> None:
+        super().__init__(message)
+        self.pending_pause_digest = pending_pause_digest
+
+
+START_REFUSAL = "OpenSandbox provider refused thread startup before entering a turn"
+
+
+def start_refusal_frame(identity: dict[str, object], *, paused: bool = True) -> dict[str, object]:
+    return {**identity, "status": "failed", "cleanup_confirmed": paused, "uid": None, "turn_completed": False, "reason": "provider_refused"}
 
 
 @dataclass(frozen=True)
@@ -186,6 +201,19 @@ class _Broker:
     def authorize_merge_cleanup(self, proof: dict[str, object]) -> None:
         self._publication_request("merge_cleanup", proof)
 
+    def confirm_start_refusal(self, job: LocalJobRecord, digest: str) -> bool:
+        identity = {"protocol": _PROTOCOL, "image": self.image, "job_id": job.job_id, "execution_incarnation": job.execution_incarnation, "source_commit": job.source_commit, "admission_digest": digest}
+        return self._read_start_refusal(start_refusal_frame(identity)) is True
+
+    def _read_start_refusal(self, receipt: dict[str, object]) -> bool | None:
+        request = {"protocol": _PROTOCOL, "repair_retention": receipt}
+        response = self._control(request, timeout=_CLEANUP_SECONDS)
+        if response == request:
+            return True
+        if response == {**request, "repair_retention": start_refusal_frame(receipt, paused=False)}:
+            return False
+        return None
+
     def _publication_request(self, operation: str, payload: dict[str, object]) -> None:
         request = {"protocol": _PROTOCOL, operation: payload}
         if self._control(request) != request:
@@ -255,7 +283,24 @@ class _Broker:
                         raise OpenSandboxIssueError("OpenSandbox result header exceeds its frame limit")
                     return json.loads(_receive(client, length, deadline), object_pairs_hook=_unique_object)
 
-                result = read_header(_PROVISIONAL_HEADER_LIMIT)
+                fresh_pr = "pr_number" in request and "repair" not in request
+                refusal = start_refusal_frame(identity)
+                try:
+                    result = read_header(_PROVISIONAL_HEADER_LIMIT)
+                except (OSError, _OpenSandboxReadInterrupted):
+                    paused = None
+                    if fresh_pr:
+                        try:
+                            paused = self._read_start_refusal(refusal)
+                        except OpenSandboxIssueError:
+                            pass
+                    if paused is None:
+                        raise
+                    result = start_refusal_frame(identity, paused=paused)
+                if fresh_pr and result == refusal:
+                    raise OpenSandboxStartRefused(START_REFUSAL)
+                if fresh_pr and "admission_digest" in identity and result == start_refusal_frame(identity, paused=False):
+                    raise OpenSandboxStartRefused(START_REFUSAL, pending_pause_digest=str(identity["admission_digest"]))
                 if isinstance(result, dict) and result.get("status") == "started":
                     model = result.get("model")
                     if type(result.get("protocol")) is not int or not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", model) or result != {**identity, "status": "started", "model": model}:
@@ -263,6 +308,8 @@ class _Broker:
                     if on_started is not None:
                         on_started(model)
                     result = read_header(_PROVISIONAL_HEADER_LIMIT)
+                elif "pr_number" in request:
+                    raise OpenSandboxIssueError("PR repair lacks verified OpenSandbox start evidence")
                 output = _validate_result(result, identity)
                 assert isinstance(result, dict)
                 durable = result.get("durable_session", request.get("durable_session", False))
@@ -275,12 +322,12 @@ class _Broker:
                     receipt_token = bytes(_receive(client, 32, deadline))
                     if "merge_tree" in request:
                         _require_merge_snapshot(workspace, str(identity["source_commit"]), str(request["merge_tree"]))
-                    elif "repair" in request:
+                    elif "repair" in request or "pr_number" in request:
                         _require_clean_source(workspace, str(identity["source_commit"]))
 
                 allow_empty = _allows_empty_delta(
                     output,
-                    is_repair="repair" in request,
+                    is_repair="repair" in request or "pr_number" in request,
                     allow_empty_repair=request.get("allow_empty_repair") is True or request.get("review_correction") is True,
                 )
                 _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=allow_empty)
@@ -350,14 +397,17 @@ def _require_merge_snapshot(workspace: Path, head: str, tree: str) -> None:
 
 
 def _successor_paths(workspace: Path, repair: RepairSource) -> list[str]:
-    parent = repair.parent
-    verify_successor(workspace, repair.head, parent, repair.successor_tree)
-    if _git(workspace, "cat-file", "-t", parent) != "commit":
+    if _git(workspace, "cat-file", "-t", repair.parent) != "commit":
         raise OpenSandboxIssueError("Missing predecessor publication commit")
-    paths = [path.decode() for path in _git_records(workspace, b"\0", "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", parent, repair.head)]
-    if not paths or any(not valid_path(path) for path in paths):
+    edges = [(entry.admitted_head, entry.resulting_head) for entry in repair.lineage] or [(repair.parent, repair.head)]
+    paths: set[str] = set()
+    for parent, head in edges:
+        tree = repair.successor_tree if head == repair.head else _git(workspace, "rev-parse", f"{head}^{{tree}}")
+        verify_successor(workspace, head, parent, tree)
+        paths.update(path.decode() for path in _git_records(workspace, b"\0", "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", parent, head))
+    if (not paths and not repair.lineage) or any(not valid_path(path) for path in paths):
         raise OpenSandboxIssueError("Missing or invalid published-tree changes")
-    return paths
+    return sorted(paths)
 
 
 def _source_pack(job: LocalJobRecord, workspace: Path, pack: BinaryIO, *, detached: bool = False, merge_tree: str = "") -> int:
@@ -494,7 +544,9 @@ def _validate_result(result: object, identity: dict[str, object]) -> str:
     return output
 
 
-def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, *, repair: RepairSource | None = None, authorize_repair: Callable[[], bool] | None = None, authorize_issue: Callable[[], bool] | None = None, on_started: Callable[[str], None] | None = None) -> OpenSandboxResult:
+def invoke_opensandbox_issue(
+    job: LocalJobRecord, workspace: Path, prompt: str, *, repair: RepairSource | None = None, fresh_pr_branch: str = "", authorize_repair: Callable[[], bool] | None = None, authorize_issue: Callable[[], bool] | None = None, on_started: Callable[[str], None] | None = None
+) -> OpenSandboxResult:
     """Submit one isolated turn and import a cleaned-up, exact-source result."""
     from .local_job_handoff import LocalJobKind
 
@@ -509,7 +561,8 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         "source_commit": job.source_commit,
         "image": broker.image,
     }
-    issue = repair.publication.issue if repair else job.target_number
+    if fresh_pr_branch and (repair or not job.opensandbox_route):
+        raise OpenSandboxIssueError("Fresh PR repair requires its admitted continuous broker route")
     handoff_seconds = _worker_handoff_seconds()
     session: dict[str, object] = {}
     merge_tree = ""
@@ -529,20 +582,26 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         if repair.successor_tree:
             session["successor_tree"] = repair.successor_tree
             session["successor_paths"] = _successor_paths(workspace, repair)
+            if repair.lineage:
+                session["publication_lineage"] = [asdict(receipt) for receipt in repair.lineage]
         if job.kind.value == "pr_merge_conflict":
             # The ordinary conflict runner owns MERGE_HEAD. Send its staged
             # content to the editor while retaining H as the source revision.
             merge_tree = _git(workspace, "write-tree")
             session["merge_tree"] = merge_tree
+    if fresh_pr_branch or (repair and isinstance(repair.publication, PRSessionPublication)):
+        session.update(pr_number=job.target_number, allow_empty_repair=True)
+    else:
+        session["issue_number"] = repair.publication.assignment_target if repair else job.target_number
     if job.opensandbox_route:
         session["durable_session"] = True
-        session["admission"] = asdict(Admission.from_job(job, repair))
+        session["admission"] = asdict(Admission.from_job(job, repair, fresh_pr_branch=fresh_pr_branch))
     with TemporaryFile(dir=workspace.parent) as pack:
         if merge_tree:
             size = _source_pack(job, workspace, pack, merge_tree=merge_tree)
         else:
             size = _source_pack(job, workspace, pack, detached=True) if repair and job.kind.value == "pr_review_correction" else _source_pack(job, workspace, pack)
-        if repair:
+        if repair or fresh_pr_branch:
             # The worker has already checkpointed entry. A failed read here
             # must finish this attempt, never release an unentered claim.
             try:
@@ -552,9 +611,9 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
             if not authorized:
                 raise OpenSandboxIssueError("OpenSandbox repair authority changed during export")
             if merge_tree:
-                _require_merge_snapshot(workspace, repair.head, merge_tree)
+                _require_merge_snapshot(workspace, job.source_commit, merge_tree)
             else:
-                _require_clean_source(workspace, repair.head)
+                _require_clean_source(workspace, job.source_commit)
         elif job.opensandbox_route and (authorize_issue is None or not authorize_issue()):
             raise OpenSandboxIssueError("OpenSandbox Issue authority changed during export")
         require_job_route(job)
@@ -562,8 +621,7 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
             **identity,
             **session,
             "repository": job.repository,
-            "issue_number": issue,
-            "work_branch": repair.publication.ref if repair else job.work_branch,
+            "work_branch": fresh_pr_branch or (repair.publication.ref if repair else job.work_branch),
             "lease_seconds": handoff_seconds,
             "prompt": prompt,
             "source_size": size,
@@ -576,6 +634,9 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
 def record_session_repair_publication(job: LocalJobRecord, *, ref: str, admitted_head: str, resulting_head: str, controller_verified_merge: bool = False) -> None:
     """Send the controller's verified publication, never a model assertion."""
     require_job_route(job)
+    from .operator_followup import pr_resubmission_input
+
+    retry = pr_resubmission_input(job)
     receipt = RepairPublication.parse(
         dict(
             repository=job.repository,
@@ -585,7 +646,8 @@ def record_session_repair_publication(job: LocalJobRecord, *, ref: str, admitted
             incarnation=job.execution_incarnation,
             admitted_head=admitted_head,
             resulting_head=resulting_head,
-        )
+        ),
+        pr_session=retry is not None and retry.backend_type == OPENSANDBOX_PROVIDER,
     )
     broker = _Broker.configured()
     if controller_verified_merge:

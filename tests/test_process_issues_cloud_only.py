@@ -512,3 +512,27 @@ def test_retry_requires_both_only_and_force_before_setup(only, force):
     assert result.exit_code == 2
     assert "--retry requires --only and --force" in result.output
     detect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--only", "https://github.com/owner/repo/pull/17"],
+        ["--retry", "--only", "https://github.com/owner/repo/issues/17"],
+        ["--retry", "--only", "https://github.com/another/repo/pull/17"],
+        ["--retry", "--only", "https://github.com/owner/repo/pull/17", "--only", "https://github.com/owner/repo/pull/18"],
+        ["--retry", "--only", "https://github.com/owner/repo/pull/17", "--no-skip-main-update"],
+        ["--retry", "--only", "https://github.com/owner/repo/pull/17", "--force-clean-before-checkout"],
+    ],
+)
+def test_repair_backend_refuses_other_targets_and_checkout_changes_before_backend_setup(options):
+    parent = click.Context(click.Command("auto-coder"))
+    parent.params["force"] = True
+    with (
+        patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
+        patch("auto_coder.cli_commands_main.get_llm_config") as config,
+    ):
+        result = CliRunner().invoke(process_issues, ["--repair-backend", "codex-opensandbox", *options], parent=parent)
+    assert result.exit_code == 2
+    assert "--repair-backend requires --force --retry and one matching canonical PR URL" in result.output
+    config.assert_not_called()

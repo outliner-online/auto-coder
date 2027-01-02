@@ -1879,6 +1879,17 @@ def active_repo_context(repo_name: Optional[str]):
 
 # Global base instance to be used throughout the application
 _llm_config: Optional[LLMBackendConfiguration] = None
+_factory_config: contextvars.ContextVar[LLMBackendConfiguration | None] = contextvars.ContextVar("backend_factory_config", default=None)
+
+
+@contextmanager
+def backend_factory_configuration(config: LLMBackendConfiguration):
+    """Pin the effective configuration for one client construction."""
+    token = _factory_config.set(config)
+    try:
+        yield
+    finally:
+        _factory_config.reset(token)
 
 
 def get_llm_config(
@@ -1898,7 +1909,11 @@ def get_llm_config(
     Returns:
         LLMBackendConfiguration instance with effective configuration
     """
-    effective_repo = repo_name if repo_name is not None else get_active_repo_name()
+    active_repo = get_active_repo_name()
+    pinned = _factory_config.get()
+    if pinned is not None and config_path is None and repo_name in (None, active_repo):
+        return pinned
+    effective_repo = repo_name if repo_name is not None else active_repo
 
     if effective_repo:
         config = LLMBackendConfiguration.load_from_file(config_path=config_path, repo_name=effective_repo)

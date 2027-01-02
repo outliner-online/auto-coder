@@ -321,10 +321,10 @@ def _emit(value: object) -> None:
         print(encoded[offset : offset + 16 * 1024], flush=True)
 
 
-def _emit_snapshot(entries):
+def _emit_snapshot(entries, *, stream=None):
     for name in sorted(entries):
-        print(json.dumps([name, entries[name]], separators=(",", ":")), flush=True)
-    print("null", flush=True)
+        print(json.dumps([name, entries[name]], separators=(",", ":")), file=stream, flush=True)
+    print("null", file=stream, flush=True)
 
 
 def _load_policy(path: Path, expected: str):

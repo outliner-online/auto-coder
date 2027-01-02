@@ -400,7 +400,7 @@ def resolve_merge_conflicts_with_llm(
             response = high_score_backend_manager.run_prompt(prompt)
             from .pr_processing_evidence import record_editing_invocation
 
-            record_editing_invocation(high_score_backend_manager, "local-conflict-repair", repo_name or "")
+            record_editing_invocation(high_score_backend_manager, "local-conflict-repair")
         else:
             response = run_llm_prompt(prompt)
 

@@ -314,6 +314,12 @@ class _ClientFactories:
     use_noedit_options: bool
     capture_codex_final_message: bool
 
+    def create(self, factory: Callable[["_ClientFactories", str], Any], backend_name: str) -> Any:
+        from .llm_backend_config import backend_factory_configuration
+
+        with backend_factory_configuration(self.config):
+            return factory(self, backend_name)
+
     def qwen(self, backend_name: str):
         """Create a QwenClient with options from config."""
         from .qwen_client import QwenClient
@@ -422,10 +428,10 @@ def backend_factory_type(config: LLMBackendConfiguration, backend_name: str) -> 
     """Resolve the type used by the client factory without constructing a client."""
     if backend_name == "gemini":
         return "antigravity"
-    if backend_name in BACKEND_DEFINITIONS:
-        return backend_name
-    backend_config = config.get_backend_config(backend_name)
-    return backend_config.backend_type if backend_config else None
+    try:
+        return config.resolve_backend_type(backend_name)
+    except ValueError:
+        return None
 
 
 def build_backend_manager(
@@ -460,6 +466,7 @@ def build_backend_manager(
 
     clients = _ClientFactories(config, use_noedit_options, capture_codex_final_message)
     selected_factories: Dict[str, Callable[[], Any]] = {}
+    factory_types: dict[str, str] = {}
     for backend_name in selected_backends:
         backend_type = backend_factory_type(config, backend_name)
         if required_provider is not None and backend_type != required_provider:
@@ -475,7 +482,9 @@ def build_backend_manager(
             raise click.ClickException(f"Backend type '{backend_type}' (for alias '{backend_name}') is not supported")
         if definition.factory is None:
             raise click.ClickException(f"Backend '{backend_name}' requires a durable Issue or retained repair job")
-        selected_factories[backend_name] = partial(definition.factory, clients, backend_name)
+        assert backend_type is not None
+        selected_factories[backend_name] = partial(clients.create, definition.factory, backend_name)
+        factory_types[backend_name] = backend_type
 
     # Create default client
     if primary_backend not in selected_factories:
@@ -488,6 +497,7 @@ def build_backend_manager(
         factories=selected_factories,
         order=selected_backends,
         automatic_session_resume=automatic_session_resume,
+        factory_types=factory_types,
     )
 
 

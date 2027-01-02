@@ -20,6 +20,7 @@ from .git_branch import git_commit_with_retry
 from .git_commit import git_push
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore
 from .opensandbox_issue import OPENSANDBOX_PROVIDER, record_session_repair_publication
+from .operator_followup import pr_resubmission_input
 from .pr_automation_guard import PRGuardDecision, assess_local_pr_automation
 from .pr_repair_workspace import PRRepairResultManifest, PRRepairWorkspaceError, PRRepairWorkspaceProducer
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
@@ -93,6 +94,10 @@ class PRRepairJobFinalizer:
         return observer(record.repository, record.target_number)
 
     def _publication_target(self, record: LocalJobRecord, manifest: PRRepairResultManifest, candidate: str) -> PRRepairTargetObservation:
+        if pr_resubmission_input(record) is not None:
+            if self._session_target is None or record.source_commit != manifest.head_sha:
+                raise PRRepairWorkspaceError("Missing resubmitted PR repair publication authority")
+            return self._session_target(record, manifest, candidate or manifest.head_sha)
         if record.backend_name != OPENSANDBOX_PROVIDER:
             return self._observe(record)
         if self._session_target is None or record.source_commit != manifest.head_sha:
@@ -361,11 +366,15 @@ class PRRepairJobFinalizer:
             return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "downstream state was not retained")
         record = self._store.get(job_id) or record
         claim = LocalJobClaim(record, True)
-        if record.backend_name == OPENSANDBOX_PROVIDER:
+        retry = pr_resubmission_input(record)
+        native_pr = retry is not None and retry.backend_type == OPENSANDBOX_PROVIDER
+        if native_pr or (retry is None and record.backend_name == OPENSANDBOX_PROVIDER):
             try:
                 record_session_repair_publication(record, ref=manifest.head_ref, admitted_head=manifest.head_sha, resulting_head=candidate, controller_verified_merge=manifest.completion_source == "controller_verified_merge")
             except (RuntimeError, ValueError, OSError):
                 return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "broker repair publication receipt is unconfirmed")
+        if native_pr and not self._store.record_effect(claim, "opensandbox_pr_publication", "completed", candidate):
+            return self._result(job_id, PRRepairPublicationDisposition.PENDING, candidate, "native PR publication checkpoint is pending")
         wake = self._store.get_effect_strict(job_id, record.execution_incarnation, "ci_wake")
         if wake is None or wake.state != "completed":
             identity = self._evidence(repository=record.repository, pr_number=record.target_number, head_sha=candidate)

@@ -268,6 +268,810 @@ def test_two_worker_admissions_concurrent_socket_handoffs_reverse_publication_an
             restarted.claim(requests[pub.issue], 120)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "published",
+        "published_unix",
+        "published_repair_only",
+        "ordinary_after_two",
+        "ordinary_after_sync",
+        "ordinary_after_revert",
+        "merged_after_two",
+        "lost_final_receipt",
+        "lost_worker_ack",
+        "fresh_no_change",
+        "fresh_cannot_fix",
+        "fresh_contradiction",
+        "stale_after_export",
+        "provider_refused",
+        "lost_start_refusal",
+        "delayed_refusal_pause",
+        "lost_pending_start_refusal",
+    ],
+)
+@pytest.mark.usefixtures("repair_controller_identity", "_use_real_sleep")
+def test_operator_resubmission_starts_fresh_pr_assignment(settings, monkeypatch, tmp_path, case):
+    from contextlib import asynccontextmanager, contextmanager
+    from io import StringIO
+
+    from click.testing import CliRunner
+
+    from auto_coder import cli_commands_main
+    from auto_coder import opensandbox_broker_payload as payload
+    from auto_coder import opensandbox_issue, pr_processor
+    from auto_coder.automation_engine import AutomationEngine
+    from auto_coder.ci_repair_authority import CIRepairAuthority
+    from auto_coder.cli import main
+    from auto_coder.cli_helpers import _ClientFactories, build_backend_manager
+    from auto_coder.llm_backend_config import active_repo_context
+    from auto_coder.local_pr_repair_job import LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+    from auto_coder.opensandbox_ci_repair import native_pr_history, reconcile_native_pr_cleanup
+    from auto_coder.pr_automation_guard import PRCommitHistory
+    from auto_coder.pr_repair_dispatch import RepairKind
+    from auto_coder.util.github_action import DetailedChecksResult
+    from tests.test_z_local_ci_repair_job import snapshot
+
+    repair_only = case == "published_repair_only"
+    ordinary_case = case in {"ordinary_after_two", "ordinary_after_sync", "ordinary_after_revert", "merged_after_two"}
+    synchronous = case == "ordinary_after_sync"
+    delayed_pause = case in {"delayed_refusal_pause", "lost_pending_start_refusal"}
+    refused_start = delayed_pause or case in {"provider_refused", "lost_start_refusal"}
+    terminal = {"fresh_no_change": "NO_CHANGE", "fresh_cannot_fix": "CANNOT_FIX"}.get(case)
+    route = LocalRoute(tmp_path, monkeypatch)
+    # Put the independent acceptance files in the original Issue's base.
+    (route.writer / "tests").mkdir()
+    (route.writer / "scripts").mkdir(exist_ok=True)
+    for name in ("tests/a", "tests/b", "scripts/test.sh"):
+        (route.writer / name).write_text("pinned acceptance\n")
+    git(route.writer, "add", ".")
+    git(route.writer, "commit", "-m", "Add fixture acceptance files")
+    git(route.writer, "push", "origin", "HEAD:refs/heads/main")
+    settings = replace(settings, controller_version="codex-cli 0.180.0")
+    journal = reopen(settings)
+    lifecycle = Lifecycle()
+    service = Broker(settings, None, lifecycle, journal)
+    methods = []
+    tests = []
+    threads = {}
+    resumes = []
+    readbacks = []
+    refusal_readbacks = []
+    successor_headers = []
+    fail_pause_read = False
+    lease_state = lifecycle.lease_state
+
+    async def delayed_lease_state(*args, **kwargs):
+        nonlocal fail_pause_read
+        if fail_pause_read:
+            fail_pause_read = False
+            raise BrokerError("Fixture pause readback unavailable")
+        return await lease_state(*args, **kwargs)
+
+    lifecycle.lease_state = delayed_lease_state
+
+    async def resume(identifier, image, label):
+        assert await lifecycle.lease_state(identifier, image, label) == "Paused"
+        resumes.append(label)
+        lifecycle.states[label] = "Running"
+
+    lifecycle.resume = resume
+
+    async def offline(*_args, **_kw):
+        pass
+
+    run_id = "202"
+
+    async def exercise(action, service):
+        if case == "published_unix":
+            settings.socket_path.unlink(missing_ok=True)
+            async with await asyncio.start_unix_server(service.connection, path=settings.socket_path):
+                return await asyncio.to_thread(action)
+        # Run the same production framing over a byte pipe for offline replay and fault injection.
+        import socket
+        from queue import Empty, Queue
+
+        loop = asyncio.get_running_loop()
+        with monkeypatch.context() as transport, ThreadPoolExecutor(max_workers=1) as worker:
+            async with asyncio.timeout(45), asyncio.TaskGroup() as group:
+                connections = []
+
+                class Pipe:
+                    def __init__(self):
+                        self.reader = asyncio.StreamReader(loop=loop)
+                        self.outbound = Queue()
+                        self.pending = b""
+                        self.confirm = b""
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_):
+                        self.shutdown(socket.SHUT_WR)
+
+                    def settimeout(self, timeout):
+                        self.timeout = timeout
+
+                    def connect(self, path):
+                        assert path == str(settings.socket_path)
+
+                        def accept():
+                            connections.append(group.create_task(service.connection(self.reader, self)))
+
+                        loop.call_soon_threadsafe(accept)
+
+                    def getsockopt(self, level, option, size):
+                        assert (level, option, size) == (socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+                        return struct.pack("iII", os.getpid(), os.getuid(), os.getgid())
+
+                    def sendall(self, data):
+                        if data[4:5] == b"{" and struct.unpack("!I", data[:4])[0] == len(data) - 4:
+                            header = json.loads(data[4:])
+                            if "repair_retention" in header:
+                                readbacks.append(header["repair_retention"])
+                        if data.startswith(b'{"protocol"'):
+                            header = json.loads(data)
+                            if "successor_paths" in header:
+                                successor_headers.append(header)
+                        if case == "lost_worker_ack" and data == self.confirm:
+                            return
+                        loop.call_soon_threadsafe(self.reader.feed_data, bytes(data))
+
+                    def recv(self, size):
+                        if not self.pending:
+                            try:
+                                self.pending = self.outbound.get(timeout=self.timeout)
+                            except Empty as exc:
+                                raise TimeoutError("Broker pipe read timed out") from exc
+                        result, self.pending = self.pending[:size], self.pending[size:]
+                        return result
+
+                    def shutdown(self, how):
+                        assert how == socket.SHUT_WR
+                        loop.call_soon_threadsafe(self.reader.feed_eof)
+
+                    def get_extra_info(self, key):
+                        assert key == "socket"
+                        return self
+
+                    def write(self, data):
+                        if data[4:5] == b"{" and struct.unpack("!I", data[:4])[0] == len(data) - 4:
+                            frame = json.loads(data[4:])
+                            if "confirm" in frame:
+                                self.confirm = bytes.fromhex(frame["confirm"])
+                            if case in {"lost_final_receipt", "lost_worker_ack"} and self.confirm and "cleanup_confirmed" in frame:
+                                return
+                            if case == "lost_start_refusal" and frame.get("reason") == "provider_refused":
+                                return
+                            if case == "lost_pending_start_refusal":
+                                if frame.get("reason") == "provider_refused" and frame["cleanup_confirmed"] is False:
+                                    return
+                                if "repair_retention" in frame:
+                                    refusal_readbacks.append(frame["repair_retention"])
+                        self.outbound.put(bytes(data))
+
+                    def close(self):
+                        self.outbound.put(b"")
+
+                    drain = wait_closed = staticmethod(offline)
+
+                transport.setattr(opensandbox_issue, "socket", SimpleNamespace(socket=lambda *_: Pipe(), **{name: getattr(socket, name) for name in ("AF_UNIX", "SOCK_STREAM", "SOL_SOCKET", "SO_PEERCRED", "SHUT_WR")}))
+                result = worker.submit(action)
+                # The offline sandbox can block asyncio's cross-thread wakeup socket.
+                while not result.done() or any(not task.done() for task in connections):
+                    await asyncio.sleep(0.01)
+                return result.result()
+
+    if ordinary_case:
+        route.llm_config = LLMBackendConfiguration.load_from_dict({"backend": {"order": [OPENSANDBOX_PROVIDER]}})
+        route.github.get_branch_tip_sha_strict.side_effect = lambda _, branch: git(route.remote, "rev-parse", f"refs/heads/{branch}")
+
+        async def implement_issue(_execd, _port, request, lease, spool, pack, progress, **_kwargs):
+            assert request.issue == 2 and not request.repair
+            await progress.on_started(settings.model)
+            progress.native = Evidence(lease.sandbox_id, "issue-thread", "issue-turn")
+            progress.output = "ACTION_SUMMARY: Created the Issue publication"
+            change = edit("job.txt", b"Original Issue publication\n")
+            data = change.pop("data")
+            header = json.dumps(change).encode()
+            spool.write(struct.pack("!I", len(header)) + header + data + bytes(4))
+            spool.seek(0)
+            threads["issue-thread"] = [{"id": "issue-turn", "status": "completed", "error": None}]
+
+        def publish_issue():
+            job_id = route.admit(2)
+            route.run(job_id)
+            assert route.finalize(job_id).disposition == "published"
+            return job_id
+
+        with monkeypatch.context() as scope:
+            scope.setattr(broker.Execd, "require_auth", offline)
+            scope.setattr(service, "_implement", implement_issue)
+            issue_id = asyncio.run(exercise(publish_issue, service))
+        (issue_lease,) = lifecycle.states
+    else:
+        issue_id = route.admit(2)
+        route.run(issue_id)
+        assert route.finalize(issue_id).disposition == "published"
+    original = route.jobs.get(issue_id)
+    ref = original.work_branch
+    number = 102
+    head = git(route.remote, "rev-parse", ref)
+    base = git(route.remote, "rev-parse", "main")
+    exported = []
+
+    def read(repository, pr):
+        live = route.read(repository, pr)
+        live["base"]["repo"]["id"] = 1
+        live.update(user={"login": "controller", "type": "User", "id": 42}, title="Existing PR", labels=[], draft=False, changed_files=1)
+        live["head"]["sha"] = "a" * 40 if case == "stale_after_export" and exported else git(route.remote, "rev-parse", ref)
+        return live
+
+    github = route.github
+    github.get_pull_request_metadata_strict.side_effect = read
+    github.get_pr_details.side_effect = lambda pr: pr
+    github.get_pr_automation_history_strict.side_effect = lambda repo, pr: PRCommitHistory(read(repo, pr)["head"]["sha"], 0, ())
+    github.get_authenticated_user_login.return_value = "controller"
+    github.get_authenticated_controller_identity.return_value = None
+
+    def direct_successor(repository, parent, successor):
+        assert repository == REPO and git(route.remote, "show", "-s", "--format=%P", successor) == parent
+        return git(route.remote, "rev-parse", f"{successor}^{{tree}}")
+
+    github.get_direct_successor_tree_strict.side_effect = direct_successor
+    ci = snapshot(head)
+    authority = CIRepairAuthority(True, "current failure", head, replace(ci, subject=replace(ci.subject, repository=REPO, pr_number=number)))
+    tested_head = head
+    reply = terminal or ("NO_CHANGE" if case in {"lost_worker_ack", "fresh_contradiction"} else "ACTION_SUMMARY: Corrected CI")
+    assert ManagedImplementationContracts(github).resolve_repair(REPO, number, original.adopted_specification_id).adoption.adoption_id == original.adopted_specification_id
+    evidence = local_pr_repair_evidence_identity(original.adopted_specification_id, head, base, RepairKind.CI_FAILURE, authority.failure_identities)
+    prior_offer = LocalPRRepairOffer(REPO, number, REPO, ref, head, REPO, "main", base, RepairKind.CI_FAILURE, "codex-exec-cloud", evidence, evidence, evidence, "{}", adopted_specification_id=original.adopted_specification_id)
+    prior = offer_local_pr_repair_job(prior_offer, github, owner_admission=lambda *_: True, ci_authority=authority, store=route.jobs)
+    claim = route.jobs.claim(prior.job_id, "offline-cloud-startup")
+    assert claim.acquired and route.jobs.mark_provider_entered(claim)
+    failed = route.jobs.persist_result_artifact(claim, InvocationOutcome.FAILED, "Cloud fixture: CODEX_HOME startup failed")
+    assert failed and route.jobs.record_result(claim, InvocationOutcome.FAILED, failed.artifact_id, "Cloud startup failed")
+    assert route.jobs.mark_downstream_pending(claim) and route.jobs.settle(claim, "Cloud startup failed")
+    previous = route.jobs.get(prior.job_id)
+
+    @contextmanager
+    def current_ci(*_args, **_kwargs):
+        yield authority
+
+    monkeypatch.setattr(pr_processor, "current_ci_failure_authority", current_ci)
+    monkeypatch.setattr("auto_coder.ci_repair_authority.current_ci_failure_authority", current_ci)
+    monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", lambda *_a, **_kw: DetailedChecksResult(failed_checks=[{"name": "fixture-test"}]))
+    if synchronous:
+        from auto_coder.local_execution_boundary import get_current_local_execution_boundary
+
+        def synchronous_edit(_prompt, **_kwargs):
+            boundary = get_current_local_execution_boundary()
+            assert boundary is not None
+            (boundary.binding.workspace / "job.txt").write_text(corrected_text())
+            boundary.record_writer_completion(boundary.binding.invocation_id)
+            boundary.record_violation_observation(boundary.binding.invocation_id)
+            return "ACTION_SUMMARY: Synchronous CI repair"
+
+        def qwen_factory(factory, name):
+            from unittest.mock import MagicMock
+
+            client = MagicMock()
+            client.config_backend = factory.config.get_backend_config(name)
+            client.model_name = settings.model
+            client.get_last_session_id.return_value = None
+            client._run_llm_cli.side_effect = synchronous_edit
+            return client
+
+        monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", build_backend_manager)
+        monkeypatch.setattr(_ClientFactories, "qwen", qwen_factory)
+        monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_kw: "")
+    else:
+        monkeypatch.setattr(pr_processor, "build_durable_ci_correction", lambda *_: pytest.fail("PR repair tried a synchronous editor"))
+    monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", lambda *_a, **_kw: None)
+    pack_source = opensandbox_issue._source_pack
+
+    def export(*args, **kwargs):
+        size = pack_source(*args, **kwargs)
+        exported.append(size)
+        return size
+
+    monkeypatch.setattr(opensandbox_issue, "_source_pack", export)
+    ordinary_backend = OPENSANDBOX_PROVIDER if ordinary_case else "codex-exec-cloud"
+    selected_backend_type = "qwen" if synchronous else OPENSANDBOX_PROVIDER
+    route.llm_config = LLMBackendConfiguration.load_from_dict({"backend": {"order": [ordinary_backend]}, "backends": {"isolated-repair": {"backend_type": selected_backend_type, "model": settings.model}}})
+    monkeypatch.setattr(cli_commands_main, "get_llm_config", lambda **_: route.llm_config)
+    monkeypatch.setattr(cli_commands_main, "create_controller_client", lambda *_a, **_kw: github)
+    monkeypatch.setattr(cli_commands_main, "_run_process_issues_daemon", lambda *_a: pytest.fail("Explicit repair started a daemon"))
+    monkeypatch.setattr(pr_processor, "_handle_pr_merge", lambda *_a, **_kw: pytest.fail("Explicit repair entered normal merge processing"))
+    complete_repair = AutomationEngine._complete_explicit_local_pr_repair
+
+    def complete_with_merge_policy(engine, repo, result):
+        assert engine.config.AUTO_MERGE is (not repair_only)
+        assert engine.config.AUTO_MERGE_DEPENDABOT_PRS is True
+        return complete_repair(engine, repo, result)
+
+    monkeypatch.setattr(AutomationEngine, "_complete_explicit_local_pr_repair", complete_with_merge_policy)
+    monkeypatch.setattr("auto_coder.cli.check_for_updates_and_restart", lambda: None)
+    monkeypatch.setattr("auto_coder.cli.record_startup_options", lambda *_: None)
+    monkeypatch.setattr("auto_coder.auth_utils.verify_github_access", lambda *_a, **_kw: True)
+    monkeypatch.setattr("auto_coder.automation_engine.AutomationEngine._get_implementation_slots", lambda *_: route.slots)
+    for name in ("setup_logger", "setup_progress_footer_logging", "start_health_monitoring"):
+        monkeypatch.setattr(cli_commands_main, name, lambda *_a, **_kw: None)
+
+    def local_root(remote_root):
+        return tmp_path / Path(remote_root).name
+
+    def corrected_text():
+        if case == "ordinary_after_revert" and run_id == "203":
+            return "Original Issue publication\n"
+        return f"CI corrected ({run_id})\n"
+
+    class OfflineExecd:
+        def __init__(self, *_args):
+            pass
+
+        require_auth = start_background = staticmethod(offline)
+
+        async def upload_source(self, name, stream):
+            (local_root(Path(name).parent) / Path(name).name).write_bytes(stream.read())
+
+        async def snapshot(self, argv, emit, *, uid):
+            mode, root, revision, argument = argv[-4:]
+            assert revision == tested_head
+            sibling = local_root(root)
+            wire = StringIO()
+            emit_snapshot = payload._emit_snapshot
+            with patch.object(payload, "_emit_snapshot", lambda entries: emit_snapshot(entries, stream=wire)):
+                if mode == "prepare":
+                    assert uid == 1000
+                    payload._prepare(sibling, revision, frozenset(json.loads(argument)), wire=True)
+                elif mode == "prepare-successor":
+                    assert uid == 1000
+                    disposable, predecessor, tree = json.loads(argument)
+                    payload._prepare(sibling, revision, frozenset(disposable), wire=True, parent=predecessor, successor_tree=tree)
+                else:
+                    assert (mode, uid) == ("collect", 0)
+                    payload._emit_snapshot(payload._snapshot(sibling / "checkout", revision, frozenset(), set(), set()))
+            emit(wire.getvalue())
+
+        async def command(self, argv, **_kwargs):
+            if argv[-1] == "--version":
+                return settings.controller_version
+            if argv[-1] == "--help":
+                return "--listen <URL>\n--ws-auth <MODE>\n--ws-token-sha256 <HASH>"
+            mode, root, revision, argument = argv[-4:]
+            assert revision == tested_head
+            checkout = local_root(root) / "checkout"
+            if mode == "init":
+                checkout.parent.mkdir()
+                return ""
+            if mode == "resources":
+                return json.dumps([200000, 100000, 6 << 30, 0, 0])
+            if mode == "codex-distribution":
+                return json.dumps("/usr/local/bin/codex")
+            if mode == "test":
+                tests.append(argument)
+                return "0" if (checkout / "job.txt").read_text() == corrected_text() else "1"
+            if mode == "read-changes":
+                return json.dumps(payload._read_slice(checkout, revision, *json.loads(argument)))
+            assert mode in {"executor-home", "seal-instance", "verify-instance"}
+
+    @asynccontextmanager
+    async def relay(_port, *, host, authorize):
+        assert host == await authorize()
+        yield "ws://fixture"
+
+    async def app_server(_binary, home, _working, model, cwd, endpoint, bearer, prompt, output, *, turn_factory):
+        reader = asyncio.StreamReader()
+        rollout = home / "fresh-rollout"
+        rollout.write_text("offline app-server rollout\n")
+        environments = [{"environmentId": "fixture", "cwd": cwd}]
+        checkout = local_root(Path(cwd).parent) / "checkout"
+        thread_id = f"thread-{len(threads) + 1}"
+        completed = {"id": f"turn-{202 + methods.count('turn/start')}", "status": "completed", "error": None}
+
+        def send(frame):
+            reader.feed_data(json.dumps(frame).encode() + b"\n")
+
+        class AppServer:
+            drain = staticmethod(offline)
+
+            def write(self, data):
+                nonlocal thread_id, fail_pause_read
+                req = json.loads(data)
+                method = req["method"]
+                methods.append(method)
+                if method == "initialized":
+                    return
+                if method == "thread/start":
+                    threads[thread_id] = []
+                elif method == "thread/resume":
+                    thread_id = req["params"]["threadId"]
+                    assert thread_id in threads
+                thread = {"id": thread_id, "ephemeral": False, "status": {"type": "idle"}, "environments": environments, "turns": list(threads.get(thread_id, ())), "path": str(rollout)}
+                metadata = {"thread": thread, "cwd": cwd, "model": model, "approvalPolicy": "never", "sandbox": {"type": "dangerFullAccess"}}
+                replies = {
+                    "initialize": {},
+                    "environment/add": {},
+                    "environment/info": {"cwd": "file://" + cwd},
+                    "thread/start": metadata,
+                    "thread/resume": metadata,
+                    "thread/settings/update": {},
+                    "turn/start": {"turn": {**completed, "status": "inProgress"}},
+                    "thread/read": {"thread": thread},
+                }
+                if method == "thread/start" and refused_start and methods.count("thread/start") == 1:
+                    fail_pause_read = delayed_pause
+                    send({"id": req["id"], "error": {"code": -1, "message": "startup refused"}})
+                    return
+                send({"id": req["id"], "result": replies[method]})
+                if method == "turn/start":
+                    assert req["params"]["threadId"] == thread_id
+                    assert git(checkout, "rev-parse", "HEAD") == tested_head
+                    assert f"PR #{number}" in prompt and f"workflow:101:run:{run_id}:attempt:1" in prompt
+                    if reply.startswith("ACTION_SUMMARY:"):
+                        (checkout / "job.txt").write_text(corrected_text())
+                    elif reply == "CANNOT_FIX" and run_id == "205":
+                        (checkout / "job.txt").write_text("Tentative edit accompanying a refusal\n")
+                    elif reply == "NO_CHANGE" and (case == "fresh_contradiction" or run_id == "206"):
+                        (checkout / "job.txt").write_text("Tentative edit contradicting no change\n")
+                    threads[thread_id].append(completed)
+                    send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": completed["id"], "item": {"type": "agentMessage", "phase": "final_answer", "text": reply}}})
+                    send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": completed}})
+
+        return await turn_factory(reader, AppServer(), output, None).implement(model, cwd, endpoint, bearer, prompt)
+
+    monkeypatch.setattr(broker, "Execd", OfflineExecd)
+    monkeypatch.setattr(broker, "executor_relay", relay)
+    monkeypatch.setattr(broker, "require_executor_auth", offline)
+    monkeypatch.setattr(broker, "run_codex", app_server)
+    receipt_path = tmp_path / "result.json"
+
+    def submit():
+        args = ["--force", "process-issues", "--repo", REPO, "--only", f"https://github.com/{REPO}/pull/{number}", "--retry", "--repair-backend", "isolated-repair", "--result-file", str(receipt_path)]
+        if repair_only:
+            args.append("--no-auto-merge")
+        with active_repo_context(None):
+            response = CliRunner().invoke(main, args, catch_exceptions=False)
+        assert response.exit_code == 0, response.output
+        return response
+
+    response = asyncio.run(exercise(submit, service))
+    assert response.exit_code == 0, response.output
+    receipt = json.loads(receipt_path.read_text())
+    assert (receipt["target_type"], receipt["target_number"], receipt["target_outcome"]) == ("pr", number, "deferred"), receipt
+    assert receipt["repair"]["local_handoff"], receipt
+    job = route.jobs.get(receipt["repair"]["local_handoff"]["job_id"])
+    assert job and job.job_id != prior.job_id and job.backend_name == "isolated-repair", receipt
+    assert job.provider_entered and len(exported) == (0 if synchronous else 1)
+    assert route.jobs.get(prior.job_id) == previous and route.jobs.get(issue_id) == original
+    assert route.llm_config.get_ordinary_priority_groups() == [[ordinary_backend]]
+    assert len(route.creates) == 1 and git(route.remote, "rev-parse", "main") == base
+    with sqlite3.connect(journal.path) as db:
+        sessions = db.execute("SELECT pr_target,publication FROM codex_session WHERE pr_target>0").fetchall()
+        leases = db.execute("SELECT job, issue, repair_head, disposition FROM leases WHERE issue<0").fetchall()
+    if case == "stale_after_export":
+        assert not sessions
+        assert git(route.remote, "rev-parse", ref) == head
+        assert receipt["editing_invocations"] == [] and tests == []
+        assert not methods and not leases
+        assert job.invocation_outcome is InvocationOutcome.FAILED and job.state is LocalJobState.SETTLED
+        return
+    invocation_evidence = [{"actions": None, "backend_alias": "isolated-repair", "backend_type": selected_backend_type, "model": settings.model, "purpose": "local-ci-repair"}]
+    initial_methods = ["initialize", "initialized", "environment/add", "environment/info", "thread/start"]
+    assert methods == ([] if synchronous else initial_methods if refused_start else [*initial_methods, "turn/start", "thread/read"])
+    if case == "lost_worker_ack":
+        assert job.invocation_outcome is InvocationOutcome.FAILED and job.state is LocalJobState.SETTLED
+        assert git(route.remote, "rev-parse", ref) == head and not tests and not lifecycle.removed
+        (retention,) = readbacks
+        assert not journal.accepted_repair(retention)
+        with sqlite3.connect(journal.path) as db:
+            assert db.execute("SELECT pr_terminal FROM codex_session").fetchall() == [("pending",)]
+        asyncio.run(exercise(submit, Broker(settings, None, lifecycle, reopen(settings))))
+        retry = json.loads(receipt_path.read_text())
+        blocked = route.jobs.get(retry["repair"]["local_handoff"]["job_id"])
+        assert blocked.job_id != job.job_id and blocked.invocation_outcome is InvocationOutcome.FAILED
+        assert methods == [*initial_methods, "turn/start", "thread/read"] and len(lifecycle.states) == 1
+        assert git(route.remote, "rev-parse", ref) == head and not lifecycle.removed
+        return
+    assert receipt["editing_invocations"] == ([] if refused_start else invocation_evidence), receipt
+
+    def select_ci(output, *, same_failure=False):
+        nonlocal authority, tested_head, run_id, reply
+        tested_head = git(route.remote, "rev-parse", ref)
+        if not same_failure:
+            run_id = str(int(run_id) + 1)
+        next_ci = snapshot(tested_head)
+        (failure,) = next_ci.facts
+        next_failure = replace(failure, execution=replace(failure.execution, run_id=run_id))
+        next_snapshot = replace(next_ci, subject=replace(next_ci.subject, repository=REPO, pr_number=number), facts=(next_failure,))
+        authority = CIRepairAuthority(True, "next failure", tested_head, next_snapshot)
+        reply = output
+
+    def run_next(output, *, expected, same_failure=False):
+        select_ci(output, same_failure=same_failure)
+        asyncio.run(exercise(submit, Broker(settings, None, lifecycle, reopen(settings))))
+        result = json.loads(receipt_path.read_text())
+        following = route.jobs.get(result["repair"]["local_handoff"]["job_id"])
+        assert following.state is LocalJobState.SETTLED and following.invocation_outcome is expected, result
+        assert result["editing_invocations"] == invocation_evidence
+        new_head = git(route.remote, "rev-parse", ref)
+        if expected is InvocationOutcome.COMPLETED:
+            assert (result["repair"]["disposition"], result["repair"]["input_head"], result["repair"]["resulting_head"]) == ("applied", tested_head, new_head)
+            assert git(route.remote, "rev-parse", ref + "^") == tested_head
+            assert git(route.remote, "show", f"{ref}:job.txt") == corrected_text().strip()
+        else:
+            assert new_head == tested_head
+        return following, new_head
+
+    if terminal or refused_start or case == "fresh_contradiction":
+        assert (job.invocation_outcome, job.state) == (InvocationOutcome(terminal.lower()) if terminal else InvocationOutcome.FAILED, LocalJobState.SETTLED)
+        assert git(route.remote, "rev-parse", ref) == head and not tests and not native_pr_history(route.jobs, REPO, number)
+        (terminal_lease,) = lifecycle.states
+        if delayed_pause:
+            assert lifecycle.states == {terminal_lease: "Running"}
+            pending_manifest = json.loads(route.jobs.get_result_artifact(job.result_reference).output)
+            if case == "lost_pending_start_refusal":
+                (query,) = readbacks
+                assert refusal_readbacks == [{**query, "cleanup_confirmed": False}]
+                assert pending_manifest["pending_pause_digest"] == query["admission_digest"]
+                assert journal.start_refusal_pause({**query, "admission_digest": "b" * 64}) is None
+            live_pending = read(REPO, number)
+            live_pending.update(state="closed", merged=True, merged_at="2027-01-02T00:00:00Z", merge_commit_sha="d" * 40)
+            github.get_pull_request_metadata_strict.side_effect = lambda *_: live_pending
+
+            def pending_cleanup():
+                return reconcile_native_pr_cleanup(route.jobs, github, REPO, number)
+
+            assert not asyncio.run(exercise(pending_cleanup, service))
+            pending_query = readbacks[-1]
+            assert pending_manifest["pending_pause_digest"] == pending_query["admission_digest"]
+            assert not journal.retired_start_refusal(pending_query)
+            assert not lifecycle.removed and not journal.pending_cleanups()
+            asyncio.run(Broker(settings, None, lifecycle, reopen(settings)).reconcile())
+            assert journal.retired_start_refusal(pending_query)
+            github.get_pull_request_metadata_strict.side_effect = read
+        assert lifecycle.states == {terminal_lease: "Paused"} and not lifecycle.removed
+        assert journal.pending_cleanups() == []
+        with sqlite3.connect(journal.path) as db:
+            assert db.execute("SELECT pr_terminal FROM codex_session").fetchall() == [("retired",)]
+
+        if refused_start:
+            manifest = json.loads(route.jobs.get_result_artifact(job.result_reference).output)
+            assert manifest["observed_output"] == opensandbox_issue.START_REFUSAL and manifest["changed_files"] == []
+            journal_entries = [json.loads(line) for line in (settings.state / f"{terminal_lease}.jsonl").read_text().splitlines()]
+            assert any(entry.get("outcome") == "provider_refused" and "Codex refused thread/start" in entry["reason"] for entry in journal_entries)
+            if case == "lost_start_refusal":
+                (refusal,) = readbacks
+                assert journal.retired_start_refusal(refusal)
+                for key, wrong in (("source_commit", "a" * 40), ("execution_incarnation", str(uuid4())), ("admission_digest", "b" * 64), ("job_id", "c" * 64)):
+                    assert not journal.retired_start_refusal({**refusal, key: wrong})
+        if case == "fresh_contradiction":
+            manifest = json.loads(route.jobs.get_result_artifact(job.result_reference).output)
+            assert manifest["observed_output"] == "NO_CHANGE" and [name for name, _ in manifest["changed_files"]] == ["job.txt"]
+
+        result_head = head
+        if case != "fresh_cannot_fix":
+            following, result_head = run_next("ACTION_SUMMARY: Corrected CI", expected=InvocationOutcome.COMPLETED, same_failure=True)
+            (publication,) = native_pr_history(route.jobs, REPO, number)
+            assert (publication.job, publication.admitted_head, publication.resulting_head) == (following.job_id, head, result_head)
+            assert len(lifecycle.states) == 2 and not resumes and not lifecycle.removed
+            assert methods.count("thread/start") == 2
+
+        restarted_service = Broker(settings, None, lifecycle, reopen(settings))
+        live = read(REPO, number)
+        github.get_pull_request_metadata_strict.side_effect = lambda *_: live
+
+        def cleanup_terminal():
+            return reconcile_native_pr_cleanup(route.jobs, github, REPO, number)
+
+        assert not asyncio.run(exercise(cleanup_terminal, restarted_service))
+        live.update(state="closed", merged=True, merged_at="2027-01-02T00:00:00Z", merge_commit_sha="d" * 40)
+        live["head"]["sha"] = "a" * 40
+        assert not asyncio.run(exercise(cleanup_terminal, restarted_service))
+        assert not lifecycle.removed and journal.pending_cleanups() == []
+        live["head"]["sha"] = result_head
+        if result_head != head:
+
+            def unrelated_cleanup():
+                with pytest.raises(OpenSandboxIssueError, match="disconnected"):
+                    edge = dict(repository=REPO, pr=number + 1, ref=ref, job=following.job_id, incarnation=following.execution_incarnation, admitted_head=head, resulting_head=result_head)
+                    _Broker.configured().authorize_merge_cleanup(dict(repository=REPO, pr=number, publication_attempt=job.job_id, head=result_head, merge=live["merge_commit_sha"], publication_lineage=[edge]))
+
+            asyncio.run(exercise(unrelated_cleanup, restarted_service))
+            assert not journal.pending_cleanups() and not lifecycle.removed
+        assert asyncio.run(exercise(cleanup_terminal, restarted_service))
+        if delayed_pause:
+            assert readbacks == [pending_query] * (3 if case == "lost_pending_start_refusal" else 2)
+            if case == "lost_pending_start_refusal":
+                assert refusal_readbacks == [{**pending_query, "cleanup_confirmed": False}, {**pending_query, "cleanup_confirmed": False}, pending_query]
+        assert not lifecycle.removed
+        with sqlite3.connect(settings.resources.pool) as db:
+            assert set(db.execute("SELECT * FROM bookings")) == {(label, 2, 6, 0) for label in lifecycle.states}
+        asyncio.run(restarted_service.reconcile())
+        assert set(lifecycle.removed) == {"box-" + label for label in lifecycle.states} and not journal.pending_cleanups()
+        with sqlite3.connect(settings.resources.pool) as db:
+            assert not db.execute("SELECT 1 FROM bookings").fetchall()
+        return
+
+    if ordinary_case:
+        from auto_coder.invocation_admission import InvocationAdmissionGate
+        from auto_coder.local_job_runner import LocalJobRunner
+        from auto_coder.opensandbox_ci_repair import repair_history
+        from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters, build_pr_repair_finalizer
+        from auto_coder.pr_repair_finalizer import PRRepairPublicationDisposition
+
+        following, second = run_next("ACTION_SUMMARY: Repaired the second failure", expected=InvocationOutcome.COMPLETED)
+        if case == "merged_after_two":
+            from auto_coder.managed_work_settlement import _reconcile_retained_sandbox
+            from auto_coder.specification_product_merge import product_merge_policy
+            from auto_coder.specification_work_state import FinalTarget
+
+            policy = product_merge_policy(github)
+            role = policy.contracts.product_role(REPO, number, require_managed=True)
+            state = policy.work.work(REPO, original.target_number)
+            tree = git(route.remote, "rev-parse", f"{second}^{{tree}}")
+            merge = git(route.remote, "commit-tree", tree, "-p", base, "-p", second, "-m", "Native product merge")
+            verification = f"external-delivery:{role.binding_id}:{state.generation}:{merge}"
+            target = FinalTarget("pr", REPO, role.target_branch, second, number, role.binding_id, verification)
+            terminal_delivery = policy.work.record_external_delivery(state, target, merge, apply=True)
+            live = read(REPO, number)
+            github.get_pull_request_metadata_strict.side_effect = lambda *_: live
+            restarted_service = Broker(settings, None, lifecycle, reopen(settings))
+
+            def settle_merge():
+                _reconcile_retained_sandbox(github, terminal_delivery)
+                return reconcile_native_pr_cleanup(route.jobs, github, REPO, number)
+
+            assert not asyncio.run(exercise(settle_merge, restarted_service))
+            assert not journal.pending_cleanups() and not lifecycle.removed
+            live.update(state="closed", merged=True, merged_at="2027-01-02T00:00:00Z", merge_commit_sha=merge)
+            assert asyncio.run(exercise(settle_merge, restarted_service))
+            assert {label for _, label, _ in journal.pending_cleanups()} == set(lifecycle.states)
+            assert not lifecycle.removed
+            asyncio.run(restarted_service.reconcile())
+            assert set(lifecycle.removed) == {"box-" + label for label in lifecycle.states}
+            with sqlite3.connect(settings.resources.pool) as db:
+                assert not db.execute("SELECT 1 FROM bookings").fetchall()
+            return
+        if case == "ordinary_after_revert":
+            assert not git(route.remote, "diff", "--name-only", head, second)
+        select_ci("ACTION_SUMMARY: Ordinary Issue-session repair")
+        publisher = build_pr_repair_finalizer(github, route.jobs, lambda *_: True, route.slots)
+        adapters = build_pr_local_job_adapters(github, route.engine.config, route.jobs)
+
+        def ordinary_repair():
+            context = pr_processor.LocalPRRepairContext(route.jobs, "ordinary-issue-repair")
+            with pr_processor.local_pr_repair_context(context):
+                offered = pr_processor._offer_selected_local_pr_repair(REPO, read(REPO, number), RepairKind.CI_FAILURE, github, ci_authority=authority, explicit_local_checkout=True)
+            assert offered.local_handoff, offered.reason
+            runner = LocalJobRunner(route.jobs, InvocationAdmissionGate(), repository=REPO, capacity=1, adapters=adapters, job_ids=frozenset({offered.receipt}))
+            try:
+                assert runner.poll() == 1
+            finally:
+                runner.close(wait=True)
+            result = publisher.finalize(offered.receipt)
+            assert result.disposition is PRRepairPublicationDisposition.PUBLISHED, result
+            return route.jobs.get(offered.receipt)
+
+        ordinary = asyncio.run(exercise(ordinary_repair, Broker(settings, None, lifecycle, reopen(settings))))
+        assert ordinary.backend_name == OPENSANDBOX_PROVIDER and ordinary.invocation_outcome is InvocationOutcome.COMPLETED
+        assert git(route.remote, "rev-parse", f"{ref}^") == second
+        if case == "ordinary_after_revert":
+            (header,) = successor_headers
+            assert header["successor_paths"] == ["job.txt"]
+            empty_paths = {**header, "successor_paths": []}
+            empty_paths["admission_digest"] = admission_digest(empty_paths)
+            assert len(FixtureRequest.parse(empty_paths, settings).repair.lineage) == 2
+            protected_paths = {**header, "successor_paths": [settings.repair_test_case]}
+            protected_paths["admission_digest"] = admission_digest(protected_paths)
+            with pytest.raises(BrokerError, match="protected successor"):
+                FixtureRequest.parse(protected_paths, settings)
+        native_leases = [label for label in lifecycle.states if label != issue_lease]
+        assert resumes == [*native_leases, issue_lease]
+        assert [turn.job for turn in native_pr_history(route.jobs, REPO, number)] == ([] if synchronous else [job.job_id, following.job_id])
+        with sqlite3.connect(journal.path) as db:
+            (raw,) = db.execute("SELECT publication FROM codex_session WHERE lease_label=?", (issue_lease,)).fetchone()
+        issue_publication = SessionPublication.parse(json.loads(raw))
+        assert [turn.job for turn in repair_history(route.jobs, ordinary, issue_publication, include_current=True)] == [ordinary.job_id]
+        assert reopen(settings).available_session(issue_publication).history == ("issue-turn", "turn-202" if synchronous else "turn-204")
+
+        if native_leases:
+            restarted_service = Broker(settings, None, lifecycle, reopen(settings))
+            live = read(REPO, number)
+            github.get_pull_request_metadata_strict.side_effect = lambda *_: live
+
+            def cleanup_native():
+                return reconcile_native_pr_cleanup(route.jobs, github, REPO, number)
+
+            assert not asyncio.run(exercise(cleanup_native, restarted_service))
+            live.update(state="closed", merged=True, merged_at="2027-01-02T00:00:00Z", merge_commit_sha="d" * 40)
+            assert asyncio.run(exercise(cleanup_native, restarted_service))
+            assert not lifecycle.removed
+            asyncio.run(restarted_service.reconcile())
+            assert lifecycle.removed == ["box-" + label for label in native_leases]
+            with sqlite3.connect(settings.resources.pool) as db:
+                assert db.execute("SELECT * FROM bookings").fetchall() == [(issue_lease, 2, 6, 0)]
+        return
+
+    if case == "lost_final_receipt":
+        (retention,) = readbacks
+        assert journal.accepted_repair(retention)
+        for field, wrong in (("source_commit", "a" * 40), ("ack", "b" * 64), ("admission_digest", "c" * 64), ("execution_incarnation", str(uuid4()))):
+            assert not journal.accepted_repair({**retention, field: wrong})
+    assert tests == [settings.repair_test_case] and leases == [(job.job_id, -number, "", "accepted-retained")]
+    assert job.invocation_outcome is InvocationOutcome.COMPLETED and job.state is LocalJobState.SETTLED
+    candidate = receipt["repair"]["resulting_head"]
+    [(target, binding)] = sessions
+    assert target == number
+    assert json.loads(binding) == dict(kind="pr-ci-repair", repository=REPO, pr=number, job=job.job_id, incarnation=job.execution_incarnation, source=head, ref=ref, head=candidate)
+    assert (receipt["repair"]["disposition"], receipt["repair"]["input_head"], git(route.remote, "rev-parse", ref), git(route.remote, "rev-parse", ref + "^")) == ("applied", head, candidate, head)
+    assert git(route.remote, "show", f"{ref}:job.txt") == corrected_text().strip()
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=number)
+    (invocation,) = [event for event in trace.events if event.stage_id == "llm.local-execution" and event.kind == EventKind.STAGE_RESULT.value and event.facts["invocation_id"] == job.execution_incarnation]
+    (admitted,) = [event for event in trace.events if event.stage_id == "pr.repair-delegation" and event.execution_id == invocation.execution_id and event.facts["admission_status"] == "admitted"]
+    assert invocation.execution_id == admitted.execution_id
+    assert (invocation.facts["backend_type"], invocation.facts["invocation_mode"], invocation.facts["invocation_id"]) == (OPENSANDBOX_PROVIDER, "fresh", job.execution_incarnation)
+    with patch("auto_coder.dashboard.ui") as ui:
+        summary = _mounted_detail(ui, "pr", number, REPO)
+        assert "isolated-repair" in summary
+
+    (publication,) = native_pr_history(route.jobs, REPO, number)
+    assert (publication.job, publication.admitted_head, publication.resulting_head) == (job.job_id, head, candidate)
+    restarted = reopen(settings)
+    (original_lease,) = lifecycle.states
+    sandbox = "box-" + original_lease
+    binding = broker.PRSessionPublication.parse(json.loads(binding))
+    assert restarted.available_session(binding) == Evidence(sandbox, "thread-1", "turn-202")
+    with pytest.raises(BrokerError, match="unavailable"):
+        restarted.available_session(replace(binding, pr=number + 1))
+
+    if case in {"published", "published_unix"}:
+        following, second = run_next("ACTION_SUMMARY: Repaired the second failure", expected=InvocationOutcome.COMPLETED)
+        empty, _ = run_next("NO_CHANGE", expected=InvocationOutcome.NO_CHANGE)
+        refused, _ = run_next("CANNOT_FIX", expected=InvocationOutcome.CANNOT_FIX)
+        refusal = route.jobs.get_execution_result_artifact(refused.job_id, refused.execution_incarnation)
+        assert [name for name, _ in json.loads(refusal.output)["changed_files"]] == ["job.txt"]
+        contradictory, _ = run_next("NO_CHANGE", expected=InvocationOutcome.FAILED)
+        contradiction = json.loads(route.jobs.get_result_artifact(contradictory.result_reference).output)
+        assert contradiction["observed_output"] == "NO_CHANGE" and [name for name, _ in contradiction["changed_files"]] == ["job.txt"]
+        recovered, candidate = run_next("ACTION_SUMMARY: Repaired after terminal turns", expected=InvocationOutcome.COMPLETED, same_failure=True)
+        history = native_pr_history(route.jobs, REPO, number)
+        assert [(turn.job, turn.admitted_head, turn.resulting_head) for turn in history] == [
+            (job.job_id, head, publication.resulting_head),
+            (following.job_id, publication.resulting_head, second),
+            (empty.job_id, second, second),
+            (refused.job_id, second, second),
+            (contradictory.job_id, second, second),
+            (recovered.job_id, second, candidate),
+        ]
+        assert resumes == [original_lease] * 5 and len(lifecycle.states) == 1 and not lifecycle.removed
+        assert methods.count("thread/resume") == 5 and methods.count("thread/start") == 1
+        assert reopen(settings).available_session(binding).history == tuple(f"turn-{number}" for number in range(202, 208))
+        trace = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=number)
+        continued = [event for event in trace.events if event.stage_id == "llm.local-execution" and event.kind == EventKind.STAGE_RESULT.value and event.facts.get("invocation_id") == following.execution_incarnation]
+        assert [event.facts["invocation_mode"] for event in continued] == ["continuation"]
+
+    live = read(REPO, number)
+    github.get_pull_request_metadata_strict.side_effect = lambda *_: live
+    restarted_service = Broker(settings, None, lifecycle, restarted)
+
+    def cleanup():
+        return reconcile_native_pr_cleanup(route.jobs, github, REPO, number)
+
+    assert not asyncio.run(exercise(cleanup, restarted_service))
+    live.update(state="closed", merged=True, merged_at="2027-01-02T00:00:00Z", merge_commit_sha="d" * 40)
+    live["head"]["sha"] = head
+    assert not asyncio.run(exercise(cleanup, restarted_service))
+    assert restarted.pending_cleanups() == [] and lifecycle.removed == []
+    live["head"]["sha"] = candidate
+    assert asyncio.run(exercise(cleanup, restarted_service))
+    assert restarted.pending_cleanups() == [(sandbox, original_lease, "pending")]
+    asyncio.run(restarted_service.reconcile())
+    assert restarted.pending_cleanups() == [] and lifecycle.removed == [sandbox]
+
+
 @pytest.mark.usefixtures("repair_controller_identity")
 def test_ordinary_continuous_conflicts_publish_exact_owner_and_clean_up(settings, monkeypatch, tmp_path):
     from auto_coder import development_pr_admission as fence

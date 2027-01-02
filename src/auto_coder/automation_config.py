@@ -769,6 +769,7 @@ class AutomationConfig:
 
     # Invocation-only capability, never loaded from operator configuration.
     cloud_followup: Optional["CloudFollowup"] = None
+    pr_repair_backend: str | None = None
     review_without_merge_pr_url: Optional[str] = None
     development_pr_admission: Optional[DevelopmentPRAdmission] = None
     review_after_ci_recovery: Optional[str] = None

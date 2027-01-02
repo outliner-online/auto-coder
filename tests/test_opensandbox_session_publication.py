@@ -935,6 +935,7 @@ _EXPORT_DRIFT = (
         )
     ],
 )
+@pytest.mark.usefixtures("_use_real_sleep")
 def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publisher(tmp_path, monkeypatch, case, advanced, resources):
     from auto_coder import cloud_pr_followup
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts

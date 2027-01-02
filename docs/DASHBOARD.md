@@ -286,6 +286,15 @@ publication validation. With complete retained publication evidence, including
 the session receipt, the ordinary local repair admission shows the repair job
 ID. This view also applies when the ordinary backend pool is empty.
 
+An [explicit PR CI resubmission](client-features/operator-pr-repair-resubmission.md)
+shows the selected backend and repair job in PR repair delegation. The local
+LLM stage shows whether OpenSandbox started a fresh session or continued a
+published one. The explicit result file records the actual editor and model,
+including terminal CI replies. A same-head receipt records the completed
+turn, including a rejected `NO_CHANGE` reply that came with edits. A
+verified startup refusal records a failed invocation without an editor
+start. The repair publisher confirms any updated head separately.
+
 For fixture and continuous OpenSandbox merge-conflict repairs,
 `pr.repair-delegation` shows the admitted repair job and backend. The worker's `llm.local-execution`
 continuation reports the broker handoff. The PR repair publisher separately

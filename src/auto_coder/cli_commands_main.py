@@ -270,9 +270,10 @@ async def _run_process_issues_daemon(
 @click.option(
     "--retry",
     is_flag=True,
-    help="Authorize a durable Issue retry or a targeted --cloud-followup PR CI retry. Requires --only and --force.",
+    help="Authorize a durable Issue retry or a targeted PR CI retry. Requires --only and --force.",
 )
 @click.option("--cloud-followup", nargs=2, metavar="JOB_ID FILE", help="Send operator instructions from a file (- for stdin) to a retained PR repair or stopped Cloud Issue. Requires --force, --retry and one matching URL.")
+@click.option("--repair-backend", metavar="BACKEND", help="Resubmit CI repair for one PR to the selected backend. Requires --force, --retry and a canonical PR URL via --only.")
 @click.option("--hosted-check", help="Require .github/workflows/file.yml::Exact job name on the published head.")
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
@@ -320,6 +321,7 @@ def process_issues(
     outliner_admitted_head: Optional[str] = None,
     review_after_ci_recovery: Optional[str] = None,
     review_recovery_receipt: Optional[Path] = None,
+    repair_backend: str | None = None,
 ) -> None:
     """Process GitHub issues and PRs using AI CLI (codex or gemini)."""
 
@@ -374,6 +376,10 @@ def process_issues(
 
     # Get repository name (from parameter, auto-detect, or --only URL)
     repo_name = get_repo_or_detect(repo, fallback_url=only_target)
+    if repair_backend is not None and (
+        not retry or cloud_followup or force_clean_before_checkout or not skip_main_update or click.get_current_context().meta.get("process_issues_only_count", 1) != 1 or not re.fullmatch(rf"https://github\.com/{re.escape(repo_name)}/pull/[1-9][0-9]*", only_target or "")
+    ):
+        raise click.UsageError("--repair-backend requires --force --retry and one matching canonical PR URL. It is incompatible with follow-up, base update or forced checkout cleanup")
     if review_after_ci_recovery is not None and repo_name != "outliner-online/outliner":
         raise click.UsageError("--review-after-ci-recovery is restricted to Outliner")
     if review_without_merge and (only_target is None or only_target != f"https://github.com/{repo_name}/pull/{only_target.rsplit('/', 1)[-1]}"):
@@ -403,8 +409,15 @@ def process_issues(
     config = get_llm_config(repo_name=repo_name)
     configured_cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
-    selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
+    selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group] if repair_backend is None else [repair_backend]
     broker_only_followup = False
+    if repair_backend is not None:
+        from .operator_followup import pr_repair_backend_type
+
+        try:
+            pr_repair_backend_type(config, repair_backend)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
     if followup:
         from .local_job_handoff import LocalJobStore
         from .operator_followup import select_pr_followup, validate_pr_followup_backend
@@ -450,7 +463,7 @@ def process_issues(
     # local executable or workspace does not block an earlier remote handoff.
     if resume:
         ensure_test_script_or_fail()
-    elif primary_backend and not broker_only_followup:
+    elif primary_backend and not broker_only_followup and repair_backend is None:
         check_backend_prerequisites([primary_backend])
         if config.resolve_backend_type(primary_backend) not in TASK_ONLY_BACKEND_TYPES:
             ensure_test_script_or_fail()
@@ -501,12 +514,13 @@ def process_issues(
     # Initialize clients
     github_client = create_controller_client(repo_name, provided_token=github_token, disable_labels=bool(disable_labels))
 
-    manager, message_manager = _initialize_prompt_managers(config, selected_backends, models, resume=resume or broker_only_followup)
+    manager, message_manager = _initialize_prompt_managers(config, selected_backends, models, resume=resume or broker_only_followup or repair_backend is not None)
 
     engine_config.SKIP_MAIN_UPDATE_WHEN_CHECKS_FAIL = bool(skip_main_update)
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
     engine_config.cloud_followup = followup
+    engine_config.pr_repair_backend = repair_backend
     engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
     engine_config.development_pr_admission = development_admission
     engine_config.review_after_ci_recovery = review_after_ci_recovery

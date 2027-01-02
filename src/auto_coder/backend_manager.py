@@ -259,6 +259,7 @@ class BackendManager(LLMBackendManagerBase):
         provider_manager: Optional[BackendProviderManager] = None,
         automatic_session_resume: bool = True,
         local_supervisor_factory: Optional[Callable[[], InvocationProcessSupervisor]] = None,
+        factory_types: dict[str, str] | None = None,
     ) -> None:
         # Backend order (circular)
         self._all_backends = order[:] if order else list(factories.keys())
@@ -270,6 +271,7 @@ class BackendManager(LLMBackendManagerBase):
             self._all_backends.insert(0, default_backend)
         # Client cache (lazy generation)
         self._factories = factories
+        self._factory_types = dict(factory_types or {})
         self._clients: Dict[str, Optional[Any]] = {k: None for k in self._all_backends}
         self._clients[default_backend] = default_client
         self._current_idx = 0
@@ -284,6 +286,7 @@ class BackendManager(LLMBackendManagerBase):
         # Also record the most recently used model name to leave correct information in test CSV
         # Initialize from default client if available
         self._last_model: Optional[str] = getattr(default_client, "model_name", None)
+        self._last_execution_identity: tuple[str, str, str] | None = None
         # If model_name is not available from client, try to get it from the client directly
         if self._last_model is None and hasattr(default_client, "get_last_backend_and_model"):
             # Some clients might have this method to get backend info
@@ -614,8 +617,7 @@ class BackendManager(LLMBackendManagerBase):
             if prompt_argv_max_bytes is not None and prompt_bytes > prompt_argv_max_bytes and getattr(cli, "supports_non_argv_prompt", False) is not True:
                 raise ValueError(f"Backend '{backend_name}' cannot safely transport the complete {prompt_bytes}-byte prompt above the {prompt_argv_max_bytes}-byte argv budget")
 
-            config_backend = getattr(cli, "config_backend", None)
-            backend_type = str(getattr(config_backend, "backend_type", "") or backend_name).lower()
+            backend_type = self._execution_backend_type(backend_name, cli).lower()
             # Only explicit continue_session calls can bind a single delivery
             # to a session. A failed automatic resume could otherwise submit twice.
             should_resume = not single_delivery and backend_type in CLOUD_BACKEND_TYPES and self._automatic_session_resume and backend_name == self._last_backend and bool(self._last_session_id)
@@ -741,8 +743,11 @@ class BackendManager(LLMBackendManagerBase):
                 config = get_llm_config().get_backend_config(backend_name)
             except Exception:
                 config = None
-        backend_type = str(getattr(config, "backend_type", "") or backend_name)
+        backend_type = self._factory_types.get(backend_name) or str(getattr(config, "backend_type", "") or backend_name)
         return backend_name, backend_type, str(getattr(client, "model_name", "") or "")
+
+    def _execution_backend_type(self, backend_name: str, client: object) -> str:
+        return self._factory_types.get(backend_name) or str(getattr(getattr(client, "config_backend", None), "backend_type", "") or backend_name)
 
     def continue_session(self, session_id: str, prompt: str, is_noedit: bool = False, *, single_delivery: bool = False) -> str:
         """Ask the current client to continue an opaque session explicitly.
@@ -757,8 +762,7 @@ class BackendManager(LLMBackendManagerBase):
         client = self._get_or_create_client(backend_name)
         if session_id in self._released_local_workspace_sessions:
             raise SessionWorkspaceCompatibilityError("local continuation refused because its original private workspace and generation checkpoint are no longer retained")
-        config_backend = getattr(client, "config_backend", None)
-        backend_type = str(getattr(config_backend, "backend_type", "") or backend_name).lower()
+        backend_type = self._execution_backend_type(backend_name, client).lower()
         is_local_backend = backend_type not in CLOUD_BACKEND_TYPES
         if is_local_backend and getattr(client, "supports_retained_local_continuation", False) is not True:
             raise LocalContinuationError("selected local adapter cannot prove retained-workspace continuation compatibility")
@@ -887,8 +891,7 @@ class BackendManager(LLMBackendManagerBase):
 
                 interaction_rec = None
                 if review_ctx:
-                    config_backend = getattr(cli, "config_backend", None)
-                    backend_type = str(getattr(config_backend, "backend_type", "") or backend_name)
+                    backend_type = self._execution_backend_type(backend_name, cli)
                     requested_model = getattr(cli, "model_name", None) or getattr(cli, "model", None)
 
                     interaction_rec = ReviewInteractionRecord(
@@ -928,8 +931,7 @@ class BackendManager(LLMBackendManagerBase):
                     workspace_ownership = None
                     local_boundary = None
                     retained_session: Optional[RetainedLocalSession] = None
-                    config_backend = getattr(cli, "config_backend", None)
-                    backend_type = str(getattr(config_backend, "backend_type", "") or backend_name)
+                    backend_type = self._execution_backend_type(backend_name, cli)
                     is_local = backend_type.lower() not in CLOUD_BACKEND_TYPES
                     if is_local and session_id is None:
                         # Retire unused history, preserving an explicit pending
@@ -1130,6 +1132,7 @@ class BackendManager(LLMBackendManagerBase):
 
                     self._last_backend = backend_name
                     self._last_model = getattr(cli, "model_name", None)
+                    self._last_execution_identity = (backend_name, backend_type, str(self._last_model or ""))
                     self._provider_manager.mark_provider_used(backend_name, provider_name)
                     # Track session ID from the client
                     self._last_session_id = cli.get_last_session_id()
@@ -1285,6 +1288,10 @@ class BackendManager(LLMBackendManagerBase):
             except Exception:
                 model = None
         return backend, model
+
+    def get_last_execution_identity(self) -> tuple[str, str, str] | None:
+        """Return the alias, provider type and model of the completed execution."""
+        return self._last_execution_identity
 
     def get_last_interaction_log_path(self) -> Optional[str]:
         """Return the structured interaction log path for the last backend."""

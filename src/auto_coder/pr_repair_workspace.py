@@ -76,6 +76,8 @@ class PRRepairResultManifest:
     changed_files: tuple[tuple[str, FileIdentity | None], ...]
     workspace_files: tuple[tuple[str, FileIdentity], ...]
     editing_invocations: tuple[EditingInvocationEvidence, ...] = ()
+    native_pr_origin: str = ""
+    pending_pause_digest: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))

@@ -42,9 +42,16 @@ def build_pr_repair_finalizer(
     def session_target(job: LocalJobRecord, manifest: PRRepairResultManifest, expected: str) -> PRRepairTargetObservation:
         from .managed_implementation_contract import ManagedImplementationContracts
         from .opensandbox_ci_repair import original_publication, require_session_target
+        from .operator_followup import pr_resubmission_input, pr_resubmission_owner
 
-        publication = original_publication(store, job, manifest.head_repository, manifest.head_ref)
         ManagedImplementationContracts(github_client).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
+        retry = pr_resubmission_input(job)
+        if retry is not None:
+            metadata = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
+            if pr_resubmission_owner(store, github_client, job.repository, job.target_number, metadata) != retry.publication_owner:
+                raise ValueError("PR repair publication owner changed after resubmission")
+            return target(job.repository, job.target_number, metadata)
+        publication = original_publication(store, job, manifest.head_repository, manifest.head_ref)
         conflict = job.kind is LocalJobKind.PR_MERGE_CONFLICT
         metadata = require_session_target(github_client, job, publication, expected, None if conflict else manifest.base_sha, conflict_store=store if conflict else None)
         return target(job.repository, job.target_number, metadata)
@@ -96,6 +103,7 @@ def build_pr_local_job_adapters(
     from .local_ci_repair_job import LocalCIRepairJobPorts, build_local_ci_repair_job_adapter
     from .opensandbox_ci_repair import original_publication, require_session_ownership
     from .opensandbox_issue import OPENSANDBOX_PROVIDER, opensandbox_conflict_blocked
+    from .operator_followup import pr_resubmission_input, pr_resubmission_owner
     from .pr_processor import (
         ReviewRepairRouteDisposition,
         _has_local_implementation_origin,
@@ -123,6 +131,9 @@ def build_pr_local_job_adapters(
     def ci_route(job: Any, metadata: dict[str, Any]) -> bool:
         if not assess_pr_automation(github_client, job.repository, job.target_number).allowed:
             return False
+        retry = pr_resubmission_input(job)
+        if retry is not None:
+            return pr_resubmission_owner(store, github_client, job.repository, job.target_number, metadata) == retry.publication_owner
         publication = _select_recovered_review_repair_route(job.repository, {"number": job.target_number, **metadata}, github_client, None, ci=True)
         origin = json.loads(job.invocation_input).get("recovered_origin", "")
         if publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE) or publication.recovered_origin != origin or (origin and publication.backend_name != job.backend_name):

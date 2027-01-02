@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from .pr_repair_dispatch import PRRepairResult, RepairFactState
 from .security_utils import redact_data
+
+if TYPE_CHECKING:
+    from .backend_manager import BackendManager
 
 SCHEMA_VERSION = 1
 
@@ -72,24 +75,14 @@ def observed_independent_review() -> IndependentReviewEvidence | None:
     return _independent_review.get()
 
 
-def record_editing_invocation(manager: object | None, purpose: str, repository: str) -> None:
-    if manager is None:
-        return
-    getter = getattr(manager, "get_last_backend_and_model", None)
-    if not callable(getter):
-        return
-    backend, model = getter()
-    if not backend:
-        return
-    from .llm_backend_config import get_llm_config
+def record_editing_invocation(manager: BackendManager | None, purpose: str) -> None:
+    identity = manager.get_last_execution_identity() if manager is not None else None
+    if isinstance(identity, tuple):
+        record_confirmed_editing_invocation(EditingInvocationEvidence(*identity, purpose))
 
-    config = get_llm_config(repo_name=repository)
-    try:
-        backend_type = config.resolve_backend_type(str(backend))
-    except ValueError:
-        backend_type = "unresolved"
-    current = _invocations.get()
-    _invocations.set((*current, EditingInvocationEvidence(str(backend), backend_type, str(model or ""), purpose)))
+
+def record_confirmed_editing_invocation(evidence: EditingInvocationEvidence) -> None:
+    _invocations.set((*_invocations.get(), evidence))
 
 
 def observed_invocations() -> tuple[EditingInvocationEvidence, ...]:

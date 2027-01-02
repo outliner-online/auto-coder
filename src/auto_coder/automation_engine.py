@@ -6949,7 +6949,7 @@ class AutomationEngine:
         """
         from .label_manager import LabelManager
 
-        pr_followup = candidate.type == "pr" and config.cloud_followup is not None
+        pr_followup = candidate.type == "pr" and (config.cloud_followup is not None or config.pr_repair_backend is not None)
         manual_retry = explicit_only and force and retry and candidate.type == "issue"
         if manual_retry and not retry_request_id:
             retry_request_id = f"implementation-retry-{uuid.uuid4().hex}"
@@ -6964,7 +6964,7 @@ class AutomationEngine:
 
         if pr_followup and not (explicit_only and force and retry):
             result.target_outcome = ExplicitTargetOutcome.FAILED
-            result.target_reason = "PR CI follow-up requires explicit single-target retry authority"
+            result.target_reason = "PR CI retry requires explicit single-target retry authority"
             return result
 
         # Reject candidates that cannot enter an implementation lifecycle before
@@ -7793,7 +7793,7 @@ class AutomationEngine:
 
                 previous_binding = CloudManager(repo_name).read_bindings_strict().get(str(item_number))
 
-            pr_followup = item_type == "pr" and config.cloud_followup is not None
+            pr_followup = item_type == "pr" and (config.cloud_followup is not None or config.pr_repair_backend is not None)
             if item_type == "pr":
                 from .pr_processor import _reject_unsafe_codex_cloud_pr, _require_pr_automation, evaluate_pr_ingress
 
@@ -7856,7 +7856,7 @@ class AutomationEngine:
                 from .pr_processor import admit_pr_followup
 
                 if not explicit_only:
-                    raise ValueError("PR CI follow-up requires explicit single-target retry authority")
+                    raise ValueError("PR CI retry requires explicit single-target retry authority")
                 owner = implementation_slots.resolve_owner("pr", candidate.data, self.github)
                 context = LocalPRRepairContext(self._get_local_job_store(), implementation_slots.current_execution_id(owner) or "")
                 result.repair_result = admit_pr_followup(repo_name, item_number, self.github, config, context)
@@ -8717,7 +8717,7 @@ class AutomationEngine:
 
             with ProgressStage("Processing single PR/IS"):
                 # Check if current branch corresponds to a closed PR/Issue
-                if not resume and not self.config.cloud_followup and not self.config.review_without_merge_pr_url and admission is None and not self._check_and_handle_closed_branch(repo_name):
+                if not resume and not self.config.cloud_followup and self.config.pr_repair_backend is None and not self.config.review_without_merge_pr_url and admission is None and not self._check_and_handle_closed_branch(repo_name):
                     # check_and_handle_closed_state will handle branch switching and exit
                     # This line should not be reached, but just in case
                     closed_result: Dict[str, Any] = {
@@ -8771,8 +8771,10 @@ class AutomationEngine:
                             result.errors.append(result.target_reason)
                         return explicit_result()
 
-                    if retry and candidate.type != "issue" and not (candidate.type == "pr" and self.config.cloud_followup):
-                        raise ValueError("--retry supports Issue targets only")
+                    if self.config.pr_repair_backend is not None and not (retry and explicit_only and force and candidate.type == "pr" and not self.config.cloud_followup):
+                        raise ValueError("Backend selection requires an explicit PR CI retry")
+                    if retry and candidate.type != "issue" and not (candidate.type == "pr" and (self.config.cloud_followup or self.config.pr_repair_backend)):
+                        raise ValueError("--retry requires an Issue or an explicit PR CI retry selection")
 
                     if explicit_only:
                         result.target_type = candidate.type if candidate.type in {"issue", "pr"} else None
@@ -8812,10 +8814,10 @@ class AutomationEngine:
 
                     from .issue_dispatch import DispatchOutcome
 
-                    # A PR follow-up admits and runs one job in the same execution scope.
+                    # An operator PR retry admits and runs one job in the same execution scope.
                     with ExitStack() as trace_scope:
                         handle = None
-                        if followup and candidate.type == "pr":
+                        if (followup or self.config.pr_repair_backend is not None) and candidate.type == "pr":
                             ambient = current_scope()
                             if ambient is None or (ambient.repository, ambient.item_type, ambient.item_number) != (repo_name, "pr", number):
                                 handle = trace_scope.enter_context(get_trace_collector().start_execution(repo_name, "pr", number, origin="explicit-single-target", stage_id="pr.execution"))
