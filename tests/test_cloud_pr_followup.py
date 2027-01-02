@@ -295,6 +295,8 @@ def disconnect(observer):
     [(False, kind) for kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart", "review", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner", "published_review", "unknown", "mismatch", "stale", "busy", "unavailable")]
     + [(True, kind) for kind in ("ci", "review", "unknown", "busy", "wrong_request", "missing_check", "wrong_answer", "wrong_refusal")]
     + [("ui", "review"), ("queued", "ci"), (False, "disconnected_ci"), (False, "disconnected_ci_lost_owner")]
+    + [(True, kind) for kind in ("review_no_edit_verified", "review_no_edit_unverified", "review_no_edit_wrong_base", "review_no_edit_staged", "review_same_summary_with_edit", "review_refusal_with_stage")]
+    + [(False, "ci_exact_no_change")]
     + [("queued", "diagnostics-available"), (False, "diagnostics-dns"), (False, "diagnostics-wrong-attempt"), (False, "diagnostics-projection")],
     indirect=["published"],
 )
@@ -323,7 +325,7 @@ def test_original_thread(published, monkeypatch, kind):
     source = fixture.case.record
     head = fixture.native.pr["head"]["sha"]
     tested = head
-    cloud_ci = kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart", "ci", "no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner")
+    cloud_ci = kind in ("upgrade", "upgrade_watch", "upgrade_counters", "upgrade_restart", "ci", "no_change", "ci_exact_no_change", "stale_ci", "ci_unavailable", "ci_advance", "ci_busy", "ci_conflict", "ci_lost_owner")
     stale_publication = kind in ("stale_ci", "ci_unavailable")
     if fixture.queued or kind == "no_change":
         # Prepare B before moving the branch at the selected handoff boundary.
@@ -331,7 +333,18 @@ def test_original_thread(published, monkeypatch, kind):
         head = git(remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit-tree", git(remote, "rev-parse", tested + "^{tree}"), "-p", tested, "-m", "newer PR head")
     original = CommandExecutor.run_command
     calls = fixture.calls
-    answer = "NO_CHANGE" if kind in ("no_change", "ci_advance") else "CANNOT_FIX"
+    answer = "NO_CHANGE" if kind in ("no_change", "ci_exact_no_change", "ci_advance") else "CANNOT_FIX"
+    review_summary = "ACTION_SUMMARY: Declined the mandatory production-bundle test. No changes were needed."
+    review_staging = kind in {"review_same_summary_with_edit", "review_refusal_with_stage", "review_no_edit_staged"}
+    if review_staging:
+        staged = stage_correction(fixture, head)
+    if kind == "review_same_summary_with_edit":
+        answer = f"PUSHED_COMMIT: {staged}\n{review_summary}"
+    if kind in {"review_no_edit_verified", "review_no_edit_wrong_base", "review_no_edit_staged"}:
+        reply_base = "a" * 40 if kind == "review_no_edit_wrong_base" else head
+        answer = f"BASE_COMMIT: {reply_base}\n{review_summary}\n<<<PATCH>>>\n<<<END_PATCH>>>"
+    if kind == "review_no_edit_unverified":
+        answer = review_summary
     # A previous correction receipt for this PR cannot become its origin.
     with fixture.store._connect() as db:
         db.execute("INSERT INTO codex_cloud_starts VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("prior", "other", "/prior", "prior-repair", "owner/repo", 91, "prior", "other", "", "55555555-5555-5555-5555-555555555555", "observed"))
@@ -362,7 +375,10 @@ def test_original_thread(published, monkeypatch, kind):
         if argv[0] != "fixture-codex":
             return original(argv, *args, **kwargs)
         calls.append((argv, kwargs["stdin_text"]))
-        if (stale_publication or kind in ("ci", "published_review")) and len(calls) == 1:
+        if kind == "review_no_edit_verified":
+            assert f"BASE_COMMIT: {head}\nACTION_SUMMARY: your explanation\n<<<PATCH>>>\n<<<END_PATCH>>>" in kwargs["stdin_text"]
+            assert "Leave the reserved ref unused. Do not commit or push." in kwargs["stdin_text"]
+        if (stale_publication or kind in ("ci", "published_review") or review_staging) and len(calls) == 1:
             ref = calls[-1][1].split("Reserved new ref: ")[1].splitlines()[0]
             git(fixture.case.remote, "update-ref", ref, staged, "0" * 40)
         reply = answer if len(calls) == 1 else "CANNOT_FIX"
@@ -565,8 +581,9 @@ def test_original_thread(published, monkeypatch, kind):
             expected_links = [f"https://github.com/owner/repo/actions/runs/{replay.run_id}/attempts/1", *(f"https://github.com/owner/repo/runs/{check}" for check in replay.check_data)]
             assert prompt.partition("Failed CI:\n")[2].split("\n\n", 1)[0].splitlines() == expected_links
         assert "NO_CHANGE" in prompt
-    if kind == "no_change":
-        assert completed.source_commit == head != tested
+    if kind in ("no_change", "ci_exact_no_change"):
+        assert completed.source_commit == head
+        assert (head == tested) is (kind == "ci_exact_no_change")
         assert completed.invocation_outcome.value == "no_change"
         publisher = build_pr_repair_finalizer(fixture.native, LocalJobStore(), lambda *_: pytest.fail("unexpected CI wake"))
         for _ in range(2):
@@ -613,7 +630,7 @@ def test_original_thread(published, monkeypatch, kind):
     elif kind == "ci_advance":
         assert completed.invocation_outcome.value == "no_change"
         assert git(remote, "rev-parse", source.work_branch) == advanced
-    elif kind == "published_review":
+    elif kind in {"published_review", "review_same_summary_with_edit"}:
         advanced = git(fixture.case.remote, "rev-parse", source.work_branch)
         assert advanced != head and git(fixture.case.remote, "rev-parse", advanced + "^") == head
         fixture.native.pr["head"]["sha"] = advanced
@@ -621,6 +638,33 @@ def test_original_thread(published, monkeypatch, kind):
         assert route.recovered_origin == json.loads(job.invocation_input)["recovered_origin"], route
     else:
         assert git(fixture.case.remote, "rev-parse", source.work_branch) == head
+    if kind == "review" or kind.startswith(("review_no_edit_", "review_same_summary_", "review_refusal_")):
+        from auto_coder.durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
+
+        expected_outcome, phase, terminal = {
+            "review": (InvocationOutcome.CANNOT_FIX, "terminal_failure", "CANNOT_FIX"),
+            "review_refusal_with_stage": (InvocationOutcome.CANNOT_FIX, "terminal_failure", "CANNOT_FIX"),
+            "review_no_edit_verified": (InvocationOutcome.COMPLETED, "completed_no_change", review_summary),
+            "review_same_summary_with_edit": (InvocationOutcome.COMPLETED, "awaiting_validation", review_summary),
+            "review_no_edit_unverified": (InvocationOutcome.FAILED, "indeterminate", None),
+            "review_no_edit_wrong_base": (InvocationOutcome.FAILED, "indeterminate", None),
+            "review_no_edit_staged": (InvocationOutcome.FAILED, "indeterminate", None),
+        }[kind]
+        assert completed.invocation_outcome is expected_outcome
+        review = LocalReviewRepairStore(local_review_repair_db_path("owner/repo")).get(PRCorrectionJobAdapter._request(completed))
+        assert review.phase == phase
+        artifact = json.loads(fixture.store.get_result_artifact(completed.result_reference).output)
+        assert artifact["phase"] == phase and artifact.get("terminal_response") == terminal
+        assert artifact["published"] is (phase == "awaiting_validation")
+        generation = RepairAllowanceLedger().get_snapshot("https://api.github.com", "owner/repo", 91).get_outstanding_generation()
+        assert generation.lifecycle_state is (GenerationLifecycleState.CONFIRMED_DELIVERED if phase == "indeterminate" else GenerationLifecycleState.PENDING_REVALIDATION)
+        if kind in {"review_no_edit_unverified", "review_no_edit_wrong_base"}:
+            assert "Invalid Cloud delivery receipt" in completed.diagnostic
+        if kind == "review_no_edit_staged":
+            assert "Cloud delivery remote refs changed or unavailable" in completed.diagnostic
+        if kind == "review_no_edit_verified":
+            reserved = prompt.split("Reserved new ref: ")[1].splitlines()[0]
+            assert git(fixture.case.remote, "for-each-ref", reserved) == ""
     if kind in ("unknown", "mismatch"):
         assert pr_processor._select_review_repair_route("owner/repo", fixture.native.pr, fixture.native).disposition == pr_processor.ReviewRepairRouteDisposition.UNAVAILABLE
         assert not offer_ci(fixture, monkeypatch).receipt
@@ -653,7 +697,7 @@ def test_original_thread(published, monkeypatch, kind):
             prefix = [turn, *json.loads(prior)]
             assert prefix[-1] == "original"
         sends = [(row[0], json.loads(row[1]), row[2]) for row in db.execute("SELECT thread_id, prior_turns, native_turn FROM cloud_pr_sends ORDER BY rowid")]
-        expected = [(THREAD_ID, prefix, None if kind in ("unknown", "mismatch") else "repair")]
+        expected = [(THREAD_ID, prefix, None if kind in ("unknown", "mismatch", "review_no_edit_unverified", "review_no_edit_wrong_base") else "repair")]
         if kind == "ci":
             expected.append((THREAD_ID, ["repair", *prefix], "review"))
         assert sends == expected
@@ -1051,6 +1095,7 @@ def test_manual_child_verification(published, monkeypatch, tmp_path, fault):
             "immediate_wrong_ref",
             "late",
             "staged",
+            "staged_no_change",
             "lease",
             "stale",
             "wrong",
@@ -1083,6 +1128,8 @@ def test_disconnected_review(published, monkeypatch, case):
     if case in ("staged", "lease", "stale", "wrong_ref", "crash_staged", "crash_handoff", "identity_retry", "crash_dirty", "crash_head"):
         staged = stage_correction(fixture, head)
         answer = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: Corrected fixture output"
+    if case == "staged_no_change":
+        answer = f"BASE_COMMIT: {head}\nACTION_SUMMARY: Declined the mandatory production-bundle test. No changes were needed.\n<<<PATCH>>>\n<<<END_PATCH>>>"
 
     def command(argv, *args, **kwargs):
         if argv[0] != "fixture-codex":
@@ -1298,7 +1345,7 @@ def test_disconnected_review(published, monkeypatch, case):
         case = {"crash_late": "late", "crash_staged": "staged", "crash_handoff": "staged"}.get(case, case)
     support.ordinary(fixture)
     after = repairs.get(request)
-    valid = crashed or case in ("late", "staged", "lease")
+    valid = crashed or case in ("late", "staged", "staged_no_change", "lease")
     if case == "late":
         assert (after.phase, after.reason, after.result_sha) == ("terminal_failure", "local backend returned CANNOT_FIX", "")
         assert any(event.stage_id == "pr.repair-delegation" and event.outcome == "failed" and event.facts["local_phase"] == "terminal_failure" for event in fixture.events)
@@ -1312,6 +1359,9 @@ def test_disconnected_review(published, monkeypatch, case):
         assert git(fixture.case.remote, "rev-parse", after.result_sha + "^") == head
         assert git(fixture.case.remote, "show", after.result_sha + ":value.txt") == "corrected fixture value"
         fixture.native.pr["head"]["sha"] = after.result_sha
+    elif case == "staged_no_change":
+        assert after.phase == "completed_no_change" and after.result_sha == head
+        assert after.publication_send_state == "not_entered"
     else:
         assert after == before
     if case not in ("staged", "lease"):
@@ -1322,7 +1372,7 @@ def test_disconnected_review(published, monkeypatch, case):
         assert history.calls == ["list"]
     if case in ("attempt", "stale", "thread"):
         assert history.calls == []
-    if case in ("late", "staged", "owner"):
+    if case in ("late", "staged", "staged_no_change", "owner"):
         assert history.calls == ["list", "repair", "list"]
     if case == "owner":
         assert jobs.get(job.job_id).runner_owner == "other"
@@ -1726,7 +1776,7 @@ def test_outliner_6282_ordinary_ci_admission(published, monkeypatch, case):
                 ((argv, prompt),) = f.calls
                 assert argv == ["fixture-codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]
                 assert f"Tested SHA: {sha}" in prompt and detail["failed_ci_urls"][0] in prompt
-                assert completed.provider_entered and completed.invocation_outcome is InvocationOutcome.FAILED
+                assert completed.provider_entered and completed.invocation_outcome is InvocationOutcome.CANNOT_FIX
             else:
                 assert not f.calls, completed.diagnostic
                 if case != "runner-late-id":
@@ -1775,7 +1825,7 @@ def _exercise_operator_cli(f, monkeypatch, stopped, case, real_command):
     checkout = f.root
     thread = f.history.thread_id
     assert stopped.state.value == "settled"
-    assert stopped.invocation_outcome is InvocationOutcome.FAILED
+    assert stopped.invocation_outcome is InvocationOutcome.CANNOT_FIX
     with store._operation_connection() as db:
         assert tuple(db.execute("SELECT thread_id,native_turn FROM cloud_pr_sends WHERE job_id=?", (stopped.job_id,)).fetchone()) == (thread, "01a2aa10-324f-710d-8aae-d17bd0bcc1f2")
     f.calls.clear()

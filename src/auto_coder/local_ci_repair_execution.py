@@ -18,7 +18,24 @@ from .pr_repair_dispatch import PRRepairResult, RepairDisposition, RepairFactSta
 
 
 class NoCICorrectionRequired(Exception):
-    """The original Cloud thread confirmed that the defect is already fixed."""
+    """An admitted CI correction explicitly reported NO_CHANGE."""
+
+
+class CICorrectionRefused(Exception):
+    """An admitted CI correction explicitly returned CANNOT_FIX."""
+
+
+CI_NO_CHANGE = "NO_CHANGE"
+
+
+def require_ci_terminal_response(response: str) -> None:
+    """Route explicit CI terminal replies through the shared correction result."""
+    if response == CI_NO_CHANGE:
+        raise NoCICorrectionRequired()
+    if (response or "").strip() == "CANNOT_FIX":
+        raise CICorrectionRefused()
+    if not response or not response.strip():
+        raise RuntimeError("CI correction returned no terminal response")
 
 
 class ActionResult(Protocol):
@@ -83,6 +100,7 @@ class LocalCIRepairResult:
     close_for_quality: bool = False
     repair_result: PRRepairResult | None = None
     no_change: bool = False
+    cannot_fix: bool = False
 
 
 @dataclass(frozen=True)
@@ -325,8 +343,11 @@ def execute_correction(
             failure_reason="local CI repair was not synchronized" if submission.synchronized is False else "",
         )
     except NoCICorrectionRequired:
-        actions.append("NO_CHANGE: the original implementation thread found no correction necessary")
+        actions.append("NO_CHANGE: the CI correction reported no edit was necessary")
         return LocalCIRepairResult(tuple(actions), attempt_started=attempt_started, no_change=True)
+    except CICorrectionRefused:
+        actions.append("CANNOT_FIX")
+        return LocalCIRepairResult(tuple(actions), attempt_started=attempt_started, cannot_fix=True)
     except AutoCoderRetryableBackendError:
         raise
     except Exception as exc:

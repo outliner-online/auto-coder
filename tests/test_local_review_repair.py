@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from auto_coder.durable_repair_allowance import RepairAllowanceLedger
+from auto_coder.durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
 from auto_coder.git_commit import git_push
 from auto_coder.llm_backend_config import get_active_repo_name
 from auto_coder.local_review_repair import (
@@ -509,7 +509,9 @@ def test_publication_pending_resumes_without_rerunning_executor(tmp_path: Path, 
     prepare.assert_not_called()
 
 
-def test_unstaged_output_is_committed_and_published_to_existing_branch(tmp_path: Path, monkeypatch, _use_custom_subprocess_mock) -> None:
+@pytest.mark.parametrize("reply", ["summary", "refusal"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_unstaged_output_is_committed_and_published_to_existing_branch(tmp_path: Path, monkeypatch, _use_custom_subprocess_mock, reply, changed) -> None:
     repository, head = _repository(tmp_path)
     remote = tmp_path / "remote.git"
     _git(tmp_path, "init", "--bare", str(remote))
@@ -519,17 +521,29 @@ def test_unstaged_output_is_committed_and_published_to_existing_branch(tmp_path:
 
     def edit(_request, worktree: str) -> str:
         path = Path(worktree)
-        (path / "tracked.txt").write_text("corrected\n", encoding="utf-8")
-        (path / "test_regression.py").write_text("def test_fixed():\n    assert True\n", encoding="utf-8")
-        return "ACTION_SUMMARY: corrected"
+        if changed:
+            (path / "tracked.txt").write_text("corrected\n", encoding="utf-8")
+            (path / "test_regression.py").write_text("def test_fixed():\n    assert True\n", encoding="utf-8")
+        return "CANNOT_FIX" if reply == "refusal" else "ACTION_SUMMARY: Declined the mandatory production-bundle test. No changes were needed."
 
     request = replace(_request(), head_sha=head, head_ref="repair-head")
     store = LocalReviewRepairStore(tmp_path / "repairs.sqlite3")
-    outcome = execute_local_review_repair(request, store=store, executor=edit)
+    ledger = RepairAllowanceLedger(tmp_path / "allowance.sqlite3")
+    authority, reason = admit_local_repair_allowance(request, ledger)
+    assert authority is not None, reason
+    outcome = execute_local_review_repair(request, store=store, executor=edit, allowance_authority=authority)
+    generation = ledger.get_snapshot("https://api.github.com", "owner/repo", 42).get_outstanding_generation()
+    assert generation.lifecycle_state is GenerationLifecycleState.PENDING_REVALIDATION
 
-    assert outcome.phase == "awaiting_validation" and outcome.published
     retained = store.get(request)
-    assert retained is not None and retained.phase == "awaiting_validation"
+    if reply == "refusal" or not changed:
+        assert outcome.phase == retained.phase == ("terminal_failure" if reply == "refusal" else "completed_no_change")
+        assert outcome.executed and not outcome.published
+        assert retained.result_sha == ("" if reply == "refusal" else head)
+        assert retained.publication_send_state == "not_entered"
+        assert _git(tmp_path, "--git-dir", str(remote), "rev-parse", "refs/heads/repair-head") == head
+        return
+    assert outcome.phase == retained.phase == "awaiting_validation" and outcome.published
     assert retained.publication_send_state == "entered"
     published = _git(repository, "show", f"{retained.result_sha}:tracked.txt")
     added_test = _git(repository, "show", f"{retained.result_sha}:test_regression.py")

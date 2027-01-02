@@ -6,7 +6,7 @@ import json
 import subprocess
 import time
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock, patch
@@ -342,6 +342,51 @@ def test_production_selection_runs_focused_nonpublishing_job(mode: str, tmp_path
     if mode == "exhausted":
         assert any("Max fix attempts (0) reached" in action for action in observed["actions"])
     runner.close()
+
+
+@pytest.mark.parametrize(
+    "reply,changed,outcome",
+    [
+        ("NO_CHANGE", False, InvocationOutcome.NO_CHANGE),
+        ("NO_CHANGE", True, InvocationOutcome.FAILED),
+        ("CANNOT_FIX", True, InvocationOutcome.CANNOT_FIX),
+        ("ACTION_SUMMARY: Existing files explain the failure.", False, InvocationOutcome.CANNOT_FIX),
+        ("", False, InvocationOutcome.FAILED),
+    ],
+)
+def test_durable_local_ci_terminal_reply_and_workspace_agree(tmp_path, monkeypatch, _use_real_commands, reply, changed, outcome):
+    harness = Harness.create(tmp_path)
+    offer = harness.offer_from_pr_handler()
+    original = harness.correction
+
+    def compose(job, prepared):
+        correction = original(job, prepared)
+
+        def model(*_args, **_kwargs):
+            if changed:
+                (prepared.workspace / "feature.txt").write_text("tentative edit\n")
+            return reply
+
+        def initial(_diagnostics, _backend, _targets, started):
+            return pr_processor._apply_github_actions_fix(job.repository, {"number": job.target_number}, correction.request.config, "fixture CI failure", on_invocation_started=started)
+
+        monkeypatch.setattr(pr_processor, "run_llm_prompt", model)
+        ports = replace(correction.ports, initial_correction=initial)
+        return replace(correction, ports=ports, failed_tests=[])
+
+    monkeypatch.setattr(harness, "correction", compose)
+    monkeypatch.setattr(pr_processor, "get_commit_log", lambda **_: "")
+    monkeypatch.setattr(pr_processor, "get_linked_issues_context", lambda *_: "")
+    runner = harness.runner()
+    try:
+        assert runner.poll() == 1
+    finally:
+        runner.close(wait=True)
+    finished = harness.store.get(offer)
+    assert finished.invocation_outcome is outcome, finished.diagnostic
+    manifest = json.loads(harness.store.get_result_artifact(finished.result_reference).output)
+    assert bool(manifest["changed_files"]) is changed
+    assert git(harness.remote, "rev-parse", "refs/heads/feature") == harness.head
 
 
 @pytest.mark.parametrize("moving_base", [False, True])

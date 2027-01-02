@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from . import codex_exec_cloud_push
+from .cli_event_stream import is_action_summary
 from .codex_exec_cloud_push import CloudDelivery, _git, staging_ref
 from .durable_repair_allowance import GenerationLifecycleState, GenerationSnapshot
 from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore
@@ -25,35 +26,48 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _failed_before_commit(jobs: LocalJobStore, job: LocalJobRecord, row: LocalReviewRepairRecord) -> bool:
-    artifact = jobs.get_execution_result_artifact(job.job_id, job.execution_incarnation)
-    if not artifact or artifact.outcome != job.invocation_outcome or artifact.outcome != InvocationOutcome.FAILED:
-        return False
-    digest = _digest(json.dumps([job.job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":")))
-    if artifact.artifact_id != job.result_reference or artifact.artifact_id != digest:
-        return False
+def _failed_commit_response(jobs: LocalJobStore, job: LocalJobRecord, row: LocalReviewRepairRecord) -> str | None:
+    """Return the sealed response, or an empty string for a valid older artifact."""
+    from .pr_correction_job import verified_correction_artifact
+
+    artifact = verified_correction_artifact(jobs, job, InvocationOutcome.FAILED)
+    if artifact is None:
+        return None
+    try:
+        result = json.loads(artifact.output)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(result, dict):
+        return None
     prefix = "corrective commit failed after execution: "
     reason = row.reason
     if row.phase == "publication_pending":
         # The checkpoint clears the mutable diagnostic. The immutable failed
         # execution is still the source of the original commit failure.
-        result = json.loads(artifact.output)
-        diagnostic = result.get("reason") if isinstance(result, dict) else None
+        diagnostic = result.get("reason")
         if not isinstance(diagnostic, str) or not diagnostic.startswith(prefix):
-            return False
+            return None
         reason = diagnostic.removeprefix(prefix)
     legacy = reason.startswith(("Author identity unknown\n", "Committer identity unknown\n")) and ("fatal: unable to auto-detect email address" in reason or reason.rstrip().endswith("fatal: no email was given and auto-detection is disabled"))
     if not (reason.startswith(IDENTITY_FAILURE) or legacy):
-        return False
-    expected = LocalReviewRepairOutcome("indeterminate", prefix + reason, executed=True)
-    return artifact.output == json.dumps(asdict(expected), sort_keys=True)
+        return None
+    expected = asdict(LocalReviewRepairOutcome("indeterminate", prefix + reason, executed=True))
+    response = ""
+    if "terminal_response" in result:
+        response = result["terminal_response"]
+        if not isinstance(response, str) or not is_action_summary(response):
+            return None
+        expected["terminal_response"] = response
+    return response if artifact.output == json.dumps(expected, sort_keys=True) else None
+
+
+def _has_unsent_checkpoint(row: LocalReviewRepairRecord) -> bool:
+    return row.phase == "publication_pending" and bool(row.result_sha) and row.publication_started and not row.reason and row.publication_send_state == "not_entered" and row.invocation_entered and not row.pre_push_evidence_json and not is_reviewer_output(row)
 
 
 def is_unsent_identity_checkpoint(jobs: LocalJobStore, job: LocalJobRecord, row: LocalReviewRepairRecord) -> bool:
     """Identify a saved candidate for reconciliation at the unchanged PR head."""
-    return (
-        row.phase == "publication_pending" and bool(row.result_sha) and row.publication_started and not row.reason and row.publication_send_state == "not_entered" and row.invocation_entered and not row.pre_push_evidence_json and not is_reviewer_output(row) and _failed_before_commit(jobs, job, row)
-    )
+    return _has_unsent_checkpoint(row) and _failed_commit_response(jobs, job, row) is not None
 
 
 def owns_identity_recovery_generation(job: LocalJobRecord, row: LocalReviewRepairRecord, generation: GenerationSnapshot | None) -> bool:
@@ -83,7 +97,7 @@ def _receipt(db: sqlite3.Connection, job: LocalJobRecord, origin: str) -> tuple[
     return execution, receipt[0], receipt[1], receipt[2]
 
 
-def _delivery(job: LocalJobRecord, origin: str, receipt: tuple[str, str, str, str]) -> tuple[str, str]:
+def _delivery(job: LocalJobRecord, origin: str, receipt: tuple[str, str, str, str], response: str) -> tuple[str, str]:
     from .cloud_followup_history import read_history
 
     _, thread, _ = origin.split(":", 2)
@@ -92,7 +106,9 @@ def _delivery(job: LocalJobRecord, origin: str, receipt: tuple[str, str, str, st
     ref = staging_ref(job, execution)
     if key != turn or ids != (turn, *json.loads(prior)) or result.refused or _digest(result.request) != digest or ref not in result.request:
         raise ValueError("Native correction evidence changed")
-    sha, _ = CloudDelivery.parse_receipt(result.answer)
+    sha, summary = CloudDelivery.parse_receipt(result.answer)
+    if response and response != summary:
+        raise ValueError("Native correction response differs from the saved result")
     return ref, sha
 
 
@@ -128,9 +144,12 @@ def recover_identity_failure(jobs: LocalJobStore, job: LocalJobRecord, repairs: 
     ):
         return None
     if resuming:
-        if not is_unsent_identity_checkpoint(jobs, job, row):
+        if not _has_unsent_checkpoint(row):
             return None
-    elif row.phase != "indeterminate" or row.result_sha or row.publication_started or not _failed_before_commit(jobs, job, row):
+    elif row.phase != "indeterminate" or row.result_sha or row.publication_started:
+        return None
+    response = _failed_commit_response(jobs, job, row)
+    if response is None:
         return None
 
     def owns_output() -> bool:
@@ -185,7 +204,7 @@ def recover_identity_failure(jobs: LocalJobStore, job: LocalJobRecord, repairs: 
     with jobs._operation_connection() as db:
         db.execute("BEGIN")
         receipt = _receipt(db, job, request.recovered_origin)
-    ref, sha = _delivery(job, request.recovered_origin, receipt)
+    ref, sha = _delivery(job, request.recovered_origin, receipt, response)
     branch = "refs/heads/" + request.head_ref
 
     def refs_match() -> bool:
@@ -215,7 +234,7 @@ def recover_identity_failure(jobs: LocalJobStore, job: LocalJobRecord, repairs: 
             db.execute("BEGIN")
             if _receipt(db, job, request.recovered_origin) != receipt:
                 return False
-        return _failed_before_commit(jobs, job, row) and jobs.get_effect_strict(job.job_id, job.execution_incarnation, "commit") is None
+        return _failed_commit_response(jobs, job, row) == response and jobs.get_effect_strict(job.job_id, job.execution_incarnation, "commit") is None
 
     def enter_resumed_send() -> bool:
         with lock_owners() as db:

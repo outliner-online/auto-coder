@@ -28,19 +28,21 @@ def resolve_session_publication(store: LocalJobStore, job: LocalJobRecord, *, gi
     return source
 
 
-def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: SessionPublication, *, include_current: bool = False) -> tuple[RepairPublication, ...]:
-    """Reconstruct verified CI, review, and conflict publications and settled empty CI turns in order."""
+def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: SessionPublication, *, include_current: bool = False, followup_failures: tuple[str, ...] = ()) -> tuple[RepairPublication, ...]:
+    """Reconstruct verified repair publications and settled same-head turns in order."""
     from .local_job_workspace_cleanup import authenticated_successful_disposition
     from .operator_followup import ci_followup_input, verify_empty_ci_result
 
     history: list[RepairPublication] = []
     current = store.get_pr_repair_claim(job.job_id) if job.kind is LocalJobKind.PR_CI_FAILURE and not include_current else None
-    followup = ci_followup_input(job) if current else None
+    selected_failures = set(current.failed_check_identities if current else followup_failures)
+    followup = ci_followup_input(job) if current else bool(followup_failures)
     for prior in store.retained_correction_candidates(job, include_current=include_current):
         require_job_route(prior)
         offer = LocalJobOffer(prior.kind, prior.repository, prior.target_number, prior.upstream_attempt, prior.backend_name, prior.invocation_input, adopted_specification_id=prior.adopted_specification_id)
         if not prior.provider_entered or prior.adopted_specification_id != job.adopted_specification_id or prior.state is not LocalJobState.SETTLED or (prior.job_id, prior.input_identity) != (offer.job_id, offer.input_identity):
             raise OpenSandboxIssueError("Unsettled or conflicting previous repair")
+        empty_ci = prior.kind is LocalJobKind.PR_CI_FAILURE and prior.invocation_outcome in {InvocationOutcome.CANNOT_FIX, InvocationOutcome.NO_CHANGE}
         if prior.kind in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT}:
             claim = store.get_pr_repair_claim(prior.job_id)
             if (
@@ -56,11 +58,11 @@ def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: Sessi
             if prior.kind is LocalJobKind.PR_CI_FAILURE:
                 if not claim.failed_check_identities or json.loads(captured["invocation_input"])["failed_check_identities"] != list(claim.failed_check_identities):
                     raise OpenSandboxIssueError("Prior CI evidence changed")
-                if current and set(current.failed_check_identities).intersection(claim.failed_check_identities) and not (prior.invocation_outcome is InvocationOutcome.CANNOT_FIX and followup):
+                if selected_failures.intersection(claim.failed_check_identities) and not (prior.invocation_outcome is InvocationOutcome.CANNOT_FIX and followup):
                     raise OpenSandboxIssueError("Previously consumed CI evidence")
             elif captured["base_identity"] != claim.base_identity:
                 raise OpenSandboxIssueError("Prior conflict base changed")
-            if prior.kind is LocalJobKind.PR_CI_FAILURE and prior.invocation_outcome is InvocationOutcome.CANNOT_FIX:
+            if empty_ci:
                 verify_empty_ci_result(store, prior, claim)
                 candidate = prior.source_commit
             else:
@@ -69,17 +71,17 @@ def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: Sessi
                     raise OpenSandboxIssueError("Unverified previous PR repair")
                 candidate = result[1].split(":", 1)[1]
         else:
-            candidate = _review_publication(store, prior, publication)
+            candidate = _review_result_head(store, prior, publication)
         history.append(
             RepairPublication.parse(
                 dict(repository=publication.repository, pr=publication.pr, ref=publication.ref, job=prior.job_id, incarnation=prior.execution_incarnation, admitted_head=prior.source_commit, resulting_head=candidate),
-                allow_no_change=prior.kind is LocalJobKind.PR_CI_FAILURE and prior.invocation_outcome is InvocationOutcome.CANNOT_FIX,
+                allow_no_change=prior.kind is LocalJobKind.PR_REVIEW_CORRECTION or empty_ci,
             )
         )
     return tuple(history)
 
 
-def followup_coordinates(store: LocalJobStore, stopped: LocalJobRecord) -> tuple[str, str, str, str, str, str]:
+def followup_coordinates(store: LocalJobStore, stopped: LocalJobRecord, *, ci_failures: tuple[str, ...] = ()) -> tuple[str, str, str, str, str, str]:
     """Bind the latest settled OpenSandbox turn to the exact current PR revision."""
     if stopped.kind is LocalJobKind.PR_CI_FAILURE:
         claim = store.get_pr_repair_claim(stopped.job_id)
@@ -100,13 +102,13 @@ def followup_coordinates(store: LocalJobStore, stopped: LocalJobRecord) -> tuple
         if owner is None or not owner.implementation_target_branch:
             raise OpenSandboxIssueError("Missing OpenSandbox publication destination")
         base_ref = owner.implementation_target_branch
-    history = repair_history(store, stopped, publication, include_current=True)
+    history = repair_history(store, stopped, publication, include_current=True, followup_failures=ci_failures)
     if not history or history[-1].job != stopped.job_id:
         raise OpenSandboxIssueError("Selected OpenSandbox repair is not the latest verified settled turn")
     return head_repository, head_ref, history[-1].resulting_head, base_repository, base_ref, base_sha
 
 
-def _review_publication(store: LocalJobStore, prior: LocalJobRecord, publication: SessionPublication) -> str:
+def _review_result_head(store: LocalJobStore, prior: LocalJobRecord, publication: SessionPublication) -> str:
     from .local_review_repair import LocalReviewRepairStore, local_review_repair_db_path
     from .pr_correction_job import PRCorrectionJobAdapter, verified_correction_artifact
 
@@ -116,12 +118,9 @@ def _review_publication(store: LocalJobStore, prior: LocalJobRecord, publication
     if not artifact:
         raise OpenSandboxIssueError("Missing previous review result")
     outcome = json.loads(artifact.output)
-    recovered = store.get_effect_strict(prior.job_id, prior.execution_incarnation, "opensandbox_review_recovery")
     if (
         not retained
-        or retained.phase != "awaiting_validation"
         or not retained.invocation_entered
-        or retained.publication_send_state != "entered"
         or (retained.local_job_id, retained.head_sha, retained.head_ref) != (prior.job_id, prior.source_commit, publication.ref)
         or (request.repository, request.pr_number, request.head_repository, request.head_ref, request.head_sha, request.adopted_specification_id) != (publication.repository, publication.pr, publication.repository, publication.ref, prior.source_commit, prior.adopted_specification_id)
         or request.attempt_id != prior.upstream_attempt
@@ -129,6 +128,17 @@ def _review_publication(store: LocalJobStore, prior: LocalJobRecord, publication
         or not request.scoped_discussions
         or prior.upstream_incarnation != f"{retained.incarnation}:{prior.owner_generation}"
         or not isinstance(outcome, dict)
+    ):
+        raise OpenSandboxIssueError("Unverified previous review repair")
+    if retained.phase == "completed_no_change":
+        if artifact.outcome is InvocationOutcome.COMPLETED and outcome.get("phase") == retained.phase and outcome.get("executed") is True and outcome.get("published") is False and retained.result_sha == prior.source_commit and retained.publication_send_state == "not_entered":
+            return retained.result_sha
+        raise OpenSandboxIssueError("Unverified previous no-change review repair")
+    recovered = store.get_effect_strict(prior.job_id, prior.execution_incarnation, "opensandbox_review_recovery")
+    if (
+        retained.phase != "awaiting_validation"
+        or retained.publication_send_state != "entered"
+        or retained.result_sha == prior.source_commit
         or not (
             (artifact.outcome is InvocationOutcome.COMPLETED and outcome.get("published") is True and outcome.get("phase") == "awaiting_validation")
             or (artifact.outcome is InvocationOutcome.FAILED and outcome.get("phase") in ("publication_pending", "awaiting_validation") and recovered and recovered.state == "completed" and recovered.evidence == f"{artifact.artifact_id}:{retained.result_sha}")

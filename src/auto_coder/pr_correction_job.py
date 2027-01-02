@@ -437,9 +437,11 @@ class PRCorrectionJobAdapter:
         from .llm_backend_config import get_llm_config
 
         backend_type = OPENSANDBOX_PROVIDER if job.backend_name == OPENSANDBOX_PROVIDER else get_llm_config(repo_name=job.repository).resolve_backend_type(job.backend_name)
-        observe_job = backend_type == "muse" or (backend_type == "codex-exec-cloud" and job.cloud_edit_transport == "push")
+        observe_job = backend_type in {"muse", "codex-exec-cloud"}
+        terminal_response = ""
 
         def observed_executor(current_request: LocalReviewRepairRequest, worktree: str) -> str:
+            nonlocal terminal_response
             workspace = Path(worktree).resolve()
             claim = LocalJobClaim(job, True)
             if not self.job_store.bind_workspace(
@@ -459,7 +461,10 @@ class PRCorrectionJobAdapter:
             token = _recovered_provider_authority.set((lambda: self._authority_is_current(job, prepared_provider=True)) if request.recovered_origin else None)
             try:
                 with bind_muse_job_observation(self.job_store, observed_job, observed_job.runner_owner, authorize_entry=lambda _: self._authority_is_current(job, prepared_provider=True)):
-                    return executor(current_request, worktree)
+                    response = executor(current_request, worktree)
+                    if backend_type in {OPENSANDBOX_PROVIDER, "codex-exec-cloud"}:
+                        terminal_response = response
+                    return response
             finally:
                 _recovered_provider_authority.reset(token)
 
@@ -475,8 +480,12 @@ class PRCorrectionJobAdapter:
             provider_entry_checkpoint=checkpoint,
             publication_authorizer=lambda: self._can_publish(job, request),
         )
+        artifact = asdict(outcome)
+        if terminal_response:
+            artifact["terminal_response"] = terminal_response
+        output = json.dumps(artifact, sort_keys=True)
         if job.backend_name == OPENSANDBOX_PROVIDER and outcome.published and not self._confirm_native_publication(job, request, store):
-            return LocalJobExecutionResult(InvocationOutcome.FAILED, json.dumps(asdict(outcome), sort_keys=True), "broker repair publication receipt is unconfirmed")
+            return LocalJobExecutionResult(InvocationOutcome.FAILED, output, "broker repair publication receipt is unconfirmed")
         result = InvocationOutcome.COMPLETED
         if outcome.phase == "terminal_failure":
             result = InvocationOutcome.CANNOT_FIX
@@ -484,7 +493,7 @@ class PRCorrectionJobAdapter:
             result = InvocationOutcome.FAILED
         return LocalJobExecutionResult(
             result,
-            json.dumps(asdict(outcome), sort_keys=True),
+            output,
             outcome.reason,
             definitely_not_started=outcome.phase == "not_started",
         )
@@ -711,6 +720,14 @@ def _consume_disconnected_review(jobs: LocalJobStore, repository: str, number: i
                     raise ValueError("Refused correction has unexpected edits")
                 delivery.verify()
             else:
+                from .codex_exec_cloud_edits import is_cloud_review_no_edit
+
+                if is_cloud_review_no_edit(job.source_commit, answer):
+                    if dirty:
+                        raise ValueError("Cloud no-change recovery has unexpected edits")
+                    delivery.verify()
+                    expected_tree = apply_cloud_edit(binding.workspace, job.source_commit, answer, allow_empty=True).tree
+                    return
                 pushed = delivery.fetch(answer)
                 expected_tree = _git(binding.workspace, "rev-parse", pushed[0] + "^{tree}")
                 if dirty:

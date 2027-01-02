@@ -12,6 +12,7 @@ from .ci_observation import ObservationSubject
 from .ci_repair_authority import CIRepairAuthority
 from .ci_repair_diagnostics import CIRepairDiagnostics, collect_ci_repair_diagnostics
 from .local_ci_repair_execution import (
+    CI_NO_CHANGE,
     CorrectionPorts,
     LocalCIRepairRequest,
     LocalCIRepairResult,
@@ -230,15 +231,8 @@ class LocalCIRepairJobAdapter:
 
                 with observe_local_llm_call(backend=OPENSANDBOX_PROVIDER, backend_type=OPENSANDBOX_PROVIDER, provider="codex", model=None, invocation_id=job.execution_incarnation, continuation=True, is_noedit=False):
                     output = invoke_opensandbox_issue(execution, prepared.workspace, prompt, repair=source, authorize_repair=authorize_repair).output
-                refused = output.strip() == "CANNOT_FIX"
-                outcome = InvocationOutcome.CANNOT_FIX if refused else InvocationOutcome.COMPLETED
-                manifest = self._workspace.capture_result(claim, prepared, outcome, output, editing_invocations=observed_invocations())
-                if not manifest.changed_files:
-                    stopped = replace(manifest, outcome=InvocationOutcome.CANNOT_FIX.value)
-                    return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, stopped.to_json(), "OpenSandbox repair produced no changed files")
-                if refused:
-                    return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX", "OpenSandbox repair returned CANNOT_FIX")
-                return LocalJobExecutionResult(InvocationOutcome.COMPLETED, manifest.to_json(), "publication pending")
+                result = LocalCIRepairResult(attempt_started=True, no_change=output == CI_NO_CHANGE, cannot_fix=output.strip() == "CANNOT_FIX")
+                return self._capture_outcome(claim, prepared, result, output)
             assert correction is not None
             diagnostic_text, failed_tests = correction.diagnostics, correction.failed_tests
             if correction.cloud_metadata is not None:
@@ -270,20 +264,20 @@ class LocalCIRepairJobAdapter:
                     correction.extract_failed_tests,
                 )
 
-        output = json.dumps(asdict(result), sort_keys=True, default=str)
-        invocations = observed_invocations()
-        changed = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=invocations).changed_files
-        if result.failure_reason or (result.no_change and (changed or not cloud_ci)):
+        return self._capture_outcome(claim, prepared, result, json.dumps(asdict(result), sort_keys=True, default=str))
+
+    def _capture_outcome(self, claim: LocalJobClaim, prepared: PreparedPRRepairWorkspace, result: LocalCIRepairResult, output: str) -> LocalJobExecutionResult:
+        manifest = self._workspace.capture_result(claim, prepared, InvocationOutcome.COMPLETED, output, editing_invocations=observed_invocations())
+        if result.failure_reason or (result.no_change and manifest.changed_files):
             outcome = InvocationOutcome.FAILED
         elif result.no_change:
             outcome = InvocationOutcome.NO_CHANGE
-        elif result.attempt_started and changed:
+        elif not result.cannot_fix and result.attempt_started and manifest.changed_files:
             outcome = InvocationOutcome.COMPLETED
         else:
             outcome = InvocationOutcome.CANNOT_FIX
-        manifest = self._workspace.capture_result(claim, prepared, outcome, output, editing_invocations=invocations)
         diagnostic = "publication pending" if outcome is InvocationOutcome.COMPLETED else "no publishable correction"
-        return LocalJobExecutionResult(outcome, manifest.to_json(), diagnostic)
+        return LocalJobExecutionResult(outcome, replace(manifest, outcome=outcome.value).to_json(), diagnostic)
 
 
 def build_local_ci_repair_job_adapter(

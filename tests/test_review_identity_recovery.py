@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ pytestmark = cloud.pytestmark
 published = cloud.published
 client = cloud.client
 native_target_test_script = cloud.native_target_test_script
+SUMMARY = "ACTION_SUMMARY: Corrected fixture output"
 
 
 @pytest.fixture
@@ -37,7 +39,7 @@ def correction_delivery(published, monkeypatch):
     git(scratch, "add", "value.txt")
     staged = git(scratch, "commit-tree", git(scratch, "write-tree"), "-p", head, "-m", "fixture delivery")
     git(fixture.case.remote, "fetch", str(scratch), staged)
-    answer = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: Corrected fixture output"
+    answer = f"PUSHED_COMMIT: {staged}\n{SUMMARY}"
 
     original = CommandExecutor.run_command
 
@@ -78,6 +80,8 @@ def correction_delivery(published, monkeypatch):
         "identity_allowance",
         "identity_authority",
         "identity_artifact",
+        "identity_legacy_artifact",
+        "identity_response",
         "restart_unsent",
         "restart_remote_head",
         "restart_workspace_head",
@@ -97,7 +101,7 @@ def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path,
     identity_case = kind != "published_review"
     legacy = kind in ("identity_retry", "identity_native")
     restart = kind.startswith("restart_")
-    recoverable = legacy or kind in ("identity_missing", "restart_unsent")
+    recoverable = legacy or kind in ("identity_missing", "identity_legacy_artifact", "restart_unsent")
     # Only the fixture's temporary caller lacks a default Git actor.
     assert Path.cwd().is_relative_to(tmp_path)
     if subprocess.run(["git", "config", "--local", "--get-regexp", "^user\\."], capture_output=True).returncode == 0:
@@ -148,11 +152,27 @@ def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path,
     monkeypatch.setattr(local_review_repair, "git_commit_with_retry", commit)
     monkeypatch.setattr(local_review_repair, "git_push", push)
 
-    assert cloud.run_job(fixture, job) == 1
+    if kind == "identity_legacy_artifact":
+        original_invoke = PRCorrectionJobAdapter.invoke_at_provider_entry
+
+        def record_legacy_output(adapter, record, checkpoint):
+            execution = original_invoke(adapter, record, checkpoint)
+            artifact = json.loads(execution.output)
+            assert artifact.pop("terminal_response") == SUMMARY
+            return replace(execution, output=json.dumps(artifact, sort_keys=True))
+
+        with monkeypatch.context() as legacy_writer:
+            legacy_writer.setattr(PRCorrectionJobAdapter, "invoke_at_provider_entry", record_legacy_output)
+            assert cloud.run_job(fixture, job) == 1
+    else:
+        assert cloud.run_job(fixture, job) == 1
     completed = fixture.store.get(job.job_id)
     assert len(calls) == 1
     assert cloud.run_job(fixture, job) == 0
     if identity_case:
+        failed_artifact = fixture.store.get_result_artifact(completed.result_reference)
+        assert failed_artifact is not None
+        assert json.loads(failed_artifact.output).get("terminal_response") == (None if kind == "identity_legacy_artifact" else SUMMARY)
         row = repairs.get(request)
         assert (row.phase, row.result_sha, row.publication_started, row.publication_send_state) == ("indeterminate", "", False, "not_entered")
         assert row.local_job_id == completed.job_id and completed.owner_incarnation == f"{row.incarnation}:{completed.owner_generation}"
@@ -223,6 +243,10 @@ def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path,
             git(fixture.case.remote, "update-ref", "refs/heads/" + source.work_branch, staged, head)
         if kind == "identity_history":
             history.rows["repair"][-1] = history.rows["repair"][-1].replace(staged.encode(), b"a" * 40)
+        if kind == "identity_response":
+            previous = history.rows["repair"][-1]
+            history.rows["repair"][-1] = previous.replace(SUMMARY.encode(), b"ACTION_SUMMARY: Different response")
+            assert history.rows["repair"][-1] != previous
         if kind == "identity_allowance":
             ledger = local_review_repair.RepairAllowanceLedger()
             with ledger._connect() as db:
@@ -293,8 +317,9 @@ def test_review_identity_publication(correction_delivery, monkeypatch, tmp_path,
             assert repairs.get(request) == before
             assert operations == []
             assert git(fixture.case.remote, "rev-parse", source.work_branch) == (staged if kind in ("identity_head", "restart_remote_head") else head)
-            if restart:
+            if restart or kind == "identity_response":
                 assert not any(event.stage_id == "pr.repair-delegation" and (event.facts or {}).get("local_phase") == "awaiting_validation" for event in fixture.events)
+            if restart:
                 generation = local_review_repair.RepairAllowanceLedger().get_snapshot("https://api.github.com", job.repository, 91).get_outstanding_generation()
                 assert generation.generation_id == completed.owner_generation
                 assert generation.owning_identity == ("other" if kind == "restart_allowance" else "local-review-repair")

@@ -1107,10 +1107,14 @@ def recover_confirmed_local_review_repair(
         if not store.transition(request, claim, "terminal_failure", reason="local backend returned CANNOT_FIX", expected=disconnected):
             return LocalReviewRepairOutcome("indeterminate", "retained refusal lost ownership")
         return _complete_recovered_refusal(allowance_authority)
-    if disconnected and (not expected_tree or not status.stdout.strip()):
-        return LocalReviewRepairOutcome("indeterminate", "missing verified Cloud changes")
+    if disconnected:
+        from .codex_exec_cloud_push import _git
+
+        if not expected_tree or (not status.stdout.strip() and _git(worktree, "rev-parse", "HEAD^{tree}") != expected_tree):
+            return LocalReviewRepairOutcome("indeterminate", "missing verified Cloud changes")
     if not status.stdout.strip():
-        store.transition(request, claim, "completed_no_change", result_sha=request.head_sha)
+        if not store.transition(request, claim, "completed_no_change", result_sha=request.head_sha, expected=disconnected):
+            return LocalReviewRepairOutcome("indeterminate", "retained no-change result lost ownership")
         allowance_authority.mark_completion(code_changed=False, evidence="local correction completed with no change")
         return LocalReviewRepairOutcome(
             "completed_no_change",

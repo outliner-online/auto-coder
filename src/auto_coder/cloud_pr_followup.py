@@ -352,13 +352,14 @@ def claim_correction(delivery: CloudDelivery, identity: CloudInvocationIdentity,
     return ids
 
 
-def confirm_correction(store: CloudProgressStore, identity: CloudInvocationIdentity, before: tuple[str, ...], payload: str, answer: str, *, ci: bool = False) -> None:
+def confirm_correction(store: CloudProgressStore, identity: CloudInvocationIdentity, before: tuple[str, ...], payload: str, answer: str, *, ci: bool = False, review_base: str = "") -> None:
     from .cloud_followup_history import read_history
+    from .codex_exec_cloud_edits import is_cloud_review_no_edit
 
     ids, turn, result = read_history(identity.requested_thread, before=before, expected=payload)
     if ids != (turn, *before) or result.answer != answer or result.refused:
         raise ValueError("Uncertain Cloud PR correction. Do not resend")
-    if answer != "CANNOT_FIX" and not (ci and answer == "NO_CHANGE"):
+    if answer != "CANNOT_FIX" and not (ci and answer == "NO_CHANGE") and not (review_base and is_cloud_review_no_edit(review_base, answer)):
         CloudDelivery.parse_receipt(answer)
     with store._connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -477,6 +478,7 @@ def correction_authorized(managed: MuseJobObservationContext, pending: PendingCo
 def recover_correction(managed: MuseJobObservationContext, identity: CloudInvocationIdentity, pending: PendingCorrection, *, prepare: Callable[[str], None] | None = None) -> str:
     """Confirm one disconnected send, never a newest-turn guess or a new send."""
     from .cloud_followup_history import read_history
+    from .codex_exec_cloud_edits import is_cloud_review_no_edit
 
     job = managed.job
     store = managed.store
@@ -537,7 +539,8 @@ def recover_correction(managed: MuseJobObservationContext, identity: CloudInvoca
             raise ValueError("Cloud correction lacks matching staging authority")
     else:
         answer = retained
-    if answer != "CANNOT_FIX" and not (job.kind == LocalJobKind.PR_CI_FAILURE and answer == "NO_CHANGE"):
+    review_no_edit = job.kind is LocalJobKind.PR_REVIEW_CORRECTION and is_cloud_review_no_edit(job.source_commit, answer)
+    if answer != "CANNOT_FIX" and not (job.kind == LocalJobKind.PR_CI_FAILURE and answer == "NO_CHANGE") and not review_no_edit:
         CloudDelivery.parse_receipt(answer)
     if prepare:
         if store.get(job.job_id) != job:

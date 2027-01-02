@@ -79,6 +79,16 @@ authoritative PR head is refreshed. Ordinary unstaged model edits are staged by 
 controller; if staging or committing fails, the detached workspace path is retained
 with the durable attempt for recovery.
 
+An OpenSandbox review correction reaches the same local workflow after the
+broker and worker verify completion and the workspace delta. The private job
+artifact retains the agent's final response, including a refusal, an explanation
+of why no edit is needed, or a request for a specification amendment. Only
+independent review can adjudicate that explanation. See
+[OpenSandbox result handoff](opensandbox-issue-implementation.md).
+Once new-head verification settles the prior allowance, a distinct authorized
+review correction can continue the retained OpenSandbox session on the
+verified successor head.
+
 A completed allowance generation is never reused as delivery authority for a
 new attempt. Its pending-revalidation state instead sends ordinary PR processing
 through independent verification of only its unsettled covered roots, even when

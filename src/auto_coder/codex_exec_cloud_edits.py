@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .cli_event_stream import is_action_summary
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES, WorkspaceHandoffError
 
 
@@ -21,7 +22,12 @@ class CloudEditResult:
     tree: str
 
 
-def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree: str | None = None, pushed: tuple[str, str] | None = None) -> CloudEditResult:
+def is_cloud_review_no_edit(base: str, response: str) -> bool:
+    lines = response.removesuffix("\n").split("\n")
+    return len(lines) == 4 and lines[0] == f"BASE_COMMIT: {base}" and lines[1].startswith("ACTION_SUMMARY: ") and "\x00" not in lines[1] and is_action_summary(lines[1]) and lines[2:] == ["<<<PATCH>>>", "<<<END_PATCH>>>"]
+
+
+def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree: str | None = None, pushed: tuple[str, str] | None = None, allow_empty: bool = False) -> CloudEditResult:
     """Import a base-bound cumulative diff without changing the real index or HEAD."""
     # Never let ambient Git settings redirect validation or mutation to a peer.
     env = {key: value for key, value in os.environ.items() if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}}
@@ -53,7 +59,7 @@ def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree
         if not summary.startswith("ACTION_SUMMARY: ") or len(summary.splitlines()) != 1 or "\x00" in summary:
             raise WorkspaceHandoffError("Missing or invalid Codex Cloud action summary")
         patch = parts[3].removesuffix("<<<END_PATCH>>>").encode("utf-8")
-        if (patch and not patch.startswith(b"diff --git ")) or (not patch and previous_tree is None) or b"\x00" in patch or b"\n<<<END_PATCH>>>" in patch:
+        if (patch and not patch.startswith(b"diff --git ")) or (not patch and previous_tree is None and not allow_empty) or b"\x00" in patch or b"\n<<<END_PATCH>>>" in patch:
             raise WorkspaceHandoffError("Invalid Codex Cloud edit payload")
 
     def changes(before: str, after: str) -> dict[bytes, tuple[bytes, bytes, bytes, bytes]]:
@@ -77,7 +83,11 @@ def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree
         tree = git("write-tree", index=index).strip().decode()
         cumulative = changes(base_tree, tree)
         if not cumulative and previous_tree is None:
-            raise WorkspaceHandoffError("Codex Cloud edit contains no changes")
+            if not allow_empty:
+                raise WorkspaceHandoffError("Codex Cloud edit contains no changes")
+            untracked = git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+            if git("status", "--porcelain", "--untracked-files=no") or any(path and not DISPOSABLE_DIRECTORY_NAMES.intersection(Path(os.fsdecode(path)).parts) for path in untracked):
+                raise WorkspaceHandoffError("Codex Cloud no-change result does not match the checkout")
         additions = {path for path, (old_mode, _old_object, new_mode, _new_object) in cumulative.items() if old_mode == b"000000" and new_mode != b"000000"}
         if any(new_mode == b"160000" for _old_mode, _old_object, new_mode, _new_object in cumulative.values()):
             raise WorkspaceHandoffError("Codex Cloud edit adds an unsupported gitlink")

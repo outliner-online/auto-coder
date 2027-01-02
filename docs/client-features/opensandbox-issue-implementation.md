@@ -141,10 +141,13 @@ client connection. The worker does not retry ambiguous delivery.
   A valid `ACTION_SUMMARY:` for an initial Issue implementation can accompany
   an empty delta after the configured acceptance test passes and the snapshot
   still matches. A successful summary with changes also requires passing
-  acceptance. An empty CI repair settles as `CANNOT_FIX` while preserving
-  the model's terminal text. Its verified empty delta keeps the turn in
-  native history for operator follow-up. Empty review results require an
-  exact `CANNOT_FIX`. Socket I/O is bounded by
+  acceptance. An explicit CI `NO_CHANGE` with a verified empty delta settles
+  as no change. An empty CI delta without that declaration settles as
+  `CANNOT_FIX`, preserving the terminal text. A completed empty review
+  correction reaches the ordinary no-change handler after source, harness,
+  and collection checks. Changed review results other than an exact
+  `CANNOT_FIX` require acceptance and an unchanged post-test snapshot.
+  Socket I/O is bounded by
   the worker lease plus a 30-second allowance. The broker bounds upload
   intake, execution, authenticated pause, and result delivery.
 - The broker compares path, Git mode, size and digest metadata and retrieves
@@ -162,6 +165,13 @@ client connection. The worker does not retry ambiguous delivery.
   receipt's second challenge followed by EOF lets the broker record an
   accepted handoff. Essential evidence is already durable at that point.
   The broker records `accepted-retained` only after confirming pause.
+  For review and CI correction the worker waits for the exact final retention
+  receipt after sending the second challenge response. If that receipt is lost,
+  the worker reconnects to read the accepted paused lease by the original
+  challenge and execution identity. This read can confirm an already accepted
+  turn after broker restart. A missing acknowledgment leaves the turn
+  ineligible as a predecessor. An unavailable readback leaves the worker
+  result indeterminate.
   Failed and unconfirmed handoffs stay `retained` for investigation after
   pause. Only the currently admitted repair can resume the accepted sibling.
   [Verified merge](opensandbox-retained-merge-evidence.md) governs deletion.
@@ -178,8 +188,15 @@ client connection. The worker does not retry ambiguous delivery.
 - CI and review continuation share the same verified terminal response.
   Both consumers settle `CANNOT_FIX` without publication, even when the handoff
   includes verified tentative edits.
-  Successful correction still depends on their existing change and
-  publication checks.
+  The review job retains the terminal response in its private result artifact.
+  A completed empty review correction follows ordinary local no-change
+  handling. The broker retains the exact same-head turn in native history
+  without a PR publication. Scoped verification reports the correction as
+  unverified at the unchanged head and suppresses a repeat reviewer invocation
+  there. A later head can receive independent verification under the existing
+  local rules. Changed review results follow ordinary commit, publication and
+  verification checks. Missing completion or a failed collection leaves an
+  indeterminate correction, with no completed terminal response.
 
 Deploy matching v6 worker and broker code together. Existing checkpointed v5
 Issue manifests retain their session selection for publication recovery.
@@ -445,14 +462,20 @@ auto-coder --force process-issues --repo "$repository" \
 ```
 
 The PR must still be open at the repair's verified resulting head and exact
-base, with fresh CI failure authority on that revision. A published review
-correction can supply the settled predecessor for this CI repair. Use ordinary
+base, with fresh CI failure authority on that revision. A published review or a
+completed no-change review with accepted retention can supply the settled
+predecessor for this CI repair. Use ordinary
 review admission for review-only findings and ordinary CI admission to evaluate
-a direct-child head. An empty CI turn settles as `CANNOT_FIX` and keeps its
-place in native history. Ordinary processing defers the same head, base and
-failure evidence. The operator can select the latest settled empty turn for
-another follow-up while that evidence is current. Publication of file changes
-requires the configured acceptance tests and exact-head checks.
+a direct-child head. An empty CI turn settles as explicit `NO_CHANGE` or
+`CANNOT_FIX` and keeps its place in native history. Ordinary processing defers
+the same head, base and failure evidence. An operator can reuse still-current
+failure evidence after a settled empty `CANNOT_FIX`. A prior `NO_CHANGE` consumes
+that failure evidence. Operator admission checks the retained history before
+reservation, and provider entry repeats that check. Ordinary admission checks
+for settled `NO_CHANGE` evidence in the reservation transaction, including
+operator turns whose durable attempt identities differ from ordinary jobs.
+A fresh Actions attempt remains eligible for ordinary admission. Publication
+of file changes requires the configured acceptance tests and exact-head checks.
 
 The recorded PR owner and original broker route determine the continuation
 even after the ordinary default backend changes. An explicitly disabled

@@ -149,6 +149,13 @@ After passing the configured acceptance test and snapshot verification, the
 worker uses the ordinary no-change finalizer. That path creates no commit, push
 or product PR.
 
+An admitted review correction can hand off an empty delta after verified
+completion and collection. Changed review results other than `CANNOT_FIX`
+still require the configured acceptance test and its post-test snapshot. The
+worker retains the response and uses ordinary local correction handling once
+the broker confirms accepted retention. Same-head history records the native
+turn, with the PR head still at the original commit.
+
 The acceptance driver runs the pinned repository's `bash scripts/test.sh <case>`
 with the operator-selected relative regular file. Successful results require
 exit 0 after the turn. Changes to the selected test file or test runner
@@ -171,8 +178,14 @@ handoff and issues an authenticated, identity-bound completion receipt only
 after validating that ACK. The receipt confirms the worker handoff.
 The worker echoes a second one-time challenge and closes its send half.
 Only this confirmation permits the broker to journal `retain-authorized`
-with the original ACK. A lost confirmation can leave a completed worker
-handoff on the diagnostic retention path.
+with the original ACK. Review and CI workers wait for the broker's final
+retention receipt with the original ACK and confirmed pause. After a lost final
+receipt, the authenticated readback checks the same job, incarnation, source,
+image, acknowledgment, and continuous admission binding against the accepted
+paused lease. This readback requires exact durable acceptance. If the broker
+never received the acknowledgment, the turn remains indeterminate and
+ineligible as a predecessor. Issue implementation retains its earlier
+completion boundary.
 
 ### Sibling retention
 

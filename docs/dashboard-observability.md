@@ -3323,7 +3323,10 @@ conflicting candidate evidence, and ambiguous send state leave the settled
 correction awaiting reconciliation. Publication grants no CI or review approval.
 The restart cases assert the existing production stage facts and Git effects,
 including an allowance epoch or job owner change immediately before the send
-latch. A refused latch leaves publication pending.
+latch. A refused latch leaves publication pending. For #3590 the same tests
+cover authenticated failure artifacts with and without a saved final response.
+A contradiction with the native response leaves the failure retained and emits
+no `awaiting_validation` stage detail. The response stays in the private artifact.
 Run `bash scripts/test.sh --ci-tests-only tests/test_review_identity_recovery.py`.
 
 The separately authenticated recovered synchronous route (issue #3219) uses the
@@ -6831,13 +6834,30 @@ claim and verified terminal response. Their existing local refusal handling
 consumes `CANNOT_FIX` without publication even when the broker verifies and
 hands off tentative edits. The broker records `cannot_fix` in its private
 terminal evidence and skips post-edit acceptance for these refusals.
-An empty CI turn also records `cannot_fix` and preserves the terminal text and
-the verified same-head receipt for operator follow-up. The continuation trace
-still reports execution completion. PR publication remains a separate outcome.
-`tests/test_opensandbox_session_publication.py` exercises both repair consumers
-with tentative edits and verifies that neither advances the PR branch or records
-a repair publication receipt. It also covers the review executor's refusal of
-a missing publication and disabled selector.
+An explicit empty CI `NO_CHANGE` records `no_change` in private broker
+evidence. An empty CI summary settles as `cannot_fix`. Both retain the
+verified terminal text and same-head history for the existing continuation
+checks. The execution trace records completion separately from publication.
+
+An empty completed review correction (#3589) also emits completed
+`llm.local-execution` in continuation mode. The response and same-head broker
+receipt stay in private artifacts. Ordinary scoped review verification at the
+unchanged head reports `pr.repair-delegation` with
+`effect=local-validation-scoped`, `outcome=blocked` and an unverified target.
+The unchanged head suppresses reviewer entry. Failed collection, missing
+completion or unconfirmed review or CI retention emits a failed continuation.
+Readback of an accepted lease after receipt loss preserves the completed
+continuation outcome. The exact-head CI gate reports consumed evidence as a
+deferred repair delegation before job reservation. This also applies when
+ordinary processing sees failure evidence from a settled OpenSandbox
+`NO_CHANGE` operator turn. A distinct operator request
+with fresh authority can continue after an accepted no-change review.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_opensandbox_session_publication.py tests/test_local_review_validation.py`.
+The tests exercise the broker and worker frames, no-change settlement and
+same-head verification, tentative refusal edits, changed publication and
+failure paths. The scoped verification tests also exercise the existing
+mounted detail trace.
 
 The broker journals accepted retention after the final acknowledgment
 and authenticated pause. An uncertain reactivation leaves the lease active.

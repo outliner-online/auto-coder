@@ -361,8 +361,10 @@ pr:
     5) Do NOT run git commit/push; the system will handle committing and pushing.
 
     Output requirements:
-    - First, provide a concise summary of what you changed and why.
-    - Return only a short summary line; no commit/push output is needed.
+    $if(durable_ci)
+    - If the current checkout already satisfies the selected correction, leave it unchanged and return exactly NO_CHANGE. If you cannot fix the failure, return exactly CANNOT_FIX.
+    $endif
+    - For an edit, return only a short summary line describing what changed and why.
 
   github_actions_fix_direct: |-
     Fix the GitHub Actions issues in this PR.
@@ -2633,7 +2635,19 @@ codex_exec_cloud:
     For this Cloud turn only, these transport instructions supersede local
     checkout restrictions on staging, committing and pushing and the task's
     answer format. Implement and verify the task only in the verified $checkout_kind
-    checkout, then create one nonempty commit directly on $base. Recheck
+    checkout.
+    $if(review_delivery)
+    If the completed review correction needs no edit, verify HEAD is $base
+    and the index and worktree have no changes, including untracked files.
+    Leave the reserved ref unused. Do not commit or push. Return exactly this
+    empty patch envelope with your actual one-line explanation:
+    BASE_COMMIT: $base
+    ACTION_SUMMARY: your explanation
+    <<<PATCH>>>
+    <<<END_PATCH>>>
+    If you make changes, use the commit delivery below.
+    $endif
+    Create one nonempty commit directly on $base. Recheck
     the exact $checkout_kind origin fetch and push URLs before pushing. Confirm
     the reserved ref is absent. If it exists or absence cannot be verified,
     stop with CANNOT_FIX. Use exactly one create-only push. The empty
@@ -2741,7 +2755,15 @@ codex_exec_cloud:
     $base in your final answer. Use git diff --binary for tracked edits
     and git diff --no-index -- /dev/null PATH for new files. Preserve every
     diff line including leading spaces. Do not use Markdown fences, ellipses,
-    prose outside the envelope or empty patches. Return exactly this format,
+    or prose outside the envelope. An empty patch is only valid when the
+    review-specific instructions below apply.
+    $if(review_delivery)
+    If the completed review correction needs no edit, verify HEAD is $base
+    and the index and worktree have no changes, including untracked files.
+    Leave the patch delimiters adjacent and give your actual one-line
+    explanation. Do not create a commit.
+    $endif
+    Return exactly this format,
     replacing the summary and patch placeholders:
     BASE_COMMIT: $base
     ACTION_SUMMARY: one line describing the completed task
@@ -3065,6 +3087,9 @@ opensandbox:
     against the source and run focused offline tests where possible. Report
     missing evidence and unverified outcomes explicitly. Do not guess a fix
     from a check name, request credentials or try to access GitHub.
+    If the admitted checkout already satisfies the correction, leave it unchanged
+    and return exactly NO_CHANGE. If you cannot fix the failure, return exactly
+    CANNOT_FIX.
 
   prepared_test_profile: |-
     This job uses an operator-prepared offline test profile. The following tracked
