@@ -50,8 +50,12 @@ exec "$REAL_GIT" -c "url.$FIXTURE_REMOTE.insteadOf=$FIXTURE_URL" "$@"
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
 
 
-def _assert_bootstrap(prompt, source, base, repository="owner/repo"):
-    assert "<<<PATCH>>>" not in prompt
+def _assert_bootstrap(prompt, source, base, repository="owner/repo", *, review=False):
+    if review:
+        assert f"BASE_COMMIT: {base}\nACTION_SUMMARY: your explanation\n<<<PATCH>>>\n<<<END_PATCH>>>" in prompt
+        assert "Leave the reserved ref unused. Do not commit or push." in prompt
+    else:
+        assert "<<<PATCH>>>" not in prompt
     assert "Never inspect, read, use,\nedit or reconfigure the initial checkout or its origin" in prompt
     assert "Do not retry or use another route" in prompt
     assert "Never inspect or\nchange credentials, switch transports, change origin" in prompt
@@ -326,7 +330,7 @@ def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa
         cli.assert_called_once()
 
 
-@pytest.mark.parametrize("advanced", [False, True])
+@pytest.mark.parametrize("advanced", [False, True, "patch"])
 def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path, monkeypatch, advanced):  # noqa: F811
     from auto_coder.durable_repair_allowance import RepairAllowanceLedger
     from auto_coder.local_review_repair import LocalReviewRepairStore, admit_local_repair_allowance
@@ -341,6 +345,9 @@ def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path
     ledger = RepairAllowanceLedger(tmp_path / "allowance.sqlite3")
     assert admit_local_repair_allowance(request, ledger)[0] is not None
     job = offer_pr_correction_job(request, "hosted", store=jobs, repair_store=repairs, allowance_ledger=ledger)
+    if advanced == "patch":
+        with jobs._connect() as db:
+            db.execute("UPDATE local_jobs SET cloud_edit_transport='patch' WHERE job_id=?", (job.job_id,))
     claim = jobs.claim(job.job_id, "controller")
     observed = []
     remote = tmp_path / "remote.git"
@@ -352,7 +359,9 @@ def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path
 
     def dispatch(*args, **kwargs):
         answer = "CANNOT_FIX"
-        if advanced:
+        if advanced == "patch":
+            answer = f"BASE_COMMIT: {request.head_sha}\n{SUMMARY}\n<<<PATCH>>>\n<<<END_PATCH>>>"
+        elif advanced:
             ref = kwargs["stdin_text"].split("Reserved new ref: ")[1].splitlines()[0]
             commit = ["-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit-tree", "HEAD^{tree}", "-p", request.head_sha]
             staged = _git(remote, *commit, "-m", "review").strip()
@@ -380,14 +389,19 @@ def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path
         patch("auto_coder.pr_correction_job.RepairAllowanceLedger", return_value=ledger),
     ):
         assert adapter.authorize_provider_entry(claim.record)
-        adapter.invoke(claim.record)
-    assert refused == (["Cloud delivery remote refs changed or unavailable"] if advanced else [])
+        result = adapter.invoke(claim.record)
+    assert refused == (["Cloud delivery remote refs changed or unavailable"] if advanced is True else [])
     ((context, path),) = observed
     assert context.job == jobs.get(job.job_id)
     assert (context.job.workspace_path, context.job.source_commit, context.job.source_ref, context.executor_token) == (path, request.head_sha, request.head_ref, "controller")
-    assert (context.job.publication_remote, context.job.cloud_edit_transport) == ("origin", "push")
+    assert (context.job.publication_remote, context.job.cloud_edit_transport) == ("origin", "patch" if advanced == "patch" else "push")
     cli.assert_called_once()
-    _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/repair", request.head_sha)
+    if advanced == "patch":
+        artifact = json.loads(result.output)
+        assert artifact["phase"] == "completed_no_change" and artifact["terminal_response"] == SUMMARY
+        assert _git(remote, "rev-parse", "refs/heads/repair").strip() == request.head_sha
+    else:
+        _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/repair", request.head_sha, review=True)
 
 
 @pytest.mark.parametrize("legacy_admission", [True, False])

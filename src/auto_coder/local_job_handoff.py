@@ -1011,7 +1011,7 @@ class LocalJobStore:
                     consumed = connection.execute(
                         """SELECT j.job_id FROM local_jobs j JOIN local_pr_repair_claims c ON c.job_id=j.job_id
                            WHERE j.repository=? AND j.target_number=? AND j.backend_name=? AND j.kind=?
-                           AND j.state=? AND j.invocation_outcome=? AND j.provider_entered=1
+                           AND j.state=? AND j.invocation_outcome IN (?,?) AND j.provider_entered=1
                            AND (c.source_evidence_identity=? OR EXISTS (
                                SELECT 1 FROM json_each(c.failed_check_identities_json) AS retained_check
                                JOIN json_each(?) AS offered_check ON offered_check.value=retained_check.value
@@ -1023,6 +1023,7 @@ class LocalJobStore:
                             offer.kind.value,
                             LocalJobState.SETTLED.value,
                             InvocationOutcome.CANNOT_FIX.value,
+                            InvocationOutcome.NO_CHANGE.value,
                             admission.source_evidence_identity,
                             json.dumps(admission.failed_check_identities, separators=(",", ":")),
                         ),
@@ -1123,7 +1124,7 @@ class LocalJobStore:
                 """SELECT * FROM local_jobs WHERE repository=? AND target_number=? AND backend_name=?
                    AND (kind IN (?,?) OR (kind=? AND opensandbox_route<>'' AND provider_entered=1))
                    AND job_id<>? AND (invocation_outcome=? OR
-                       (kind=? AND invocation_outcome=? AND provider_entered=1) OR EXISTS (
+                       (kind=? AND invocation_outcome IN (?,?) AND provider_entered=1) OR EXISTS (
                        SELECT 1 FROM local_job_effects e WHERE e.job_id=local_jobs.job_id
                        AND e.execution_incarnation=local_jobs.execution_incarnation AND e.name='opensandbox_review_recovery'))
                    ORDER BY rowid""",
@@ -1138,6 +1139,7 @@ class LocalJobStore:
                     InvocationOutcome.COMPLETED.value,
                     LocalJobKind.PR_CI_FAILURE.value,
                     InvocationOutcome.CANNOT_FIX.value,
+                    InvocationOutcome.NO_CHANGE.value,
                 ),
             ).fetchall()
         return tuple(self._record(row) for row in rows)

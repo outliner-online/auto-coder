@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from .codex_exec_cloud_edits import apply_cloud_edit
+from .codex_exec_cloud_edits import apply_cloud_edit, is_cloud_review_no_edit
 from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, CloudStartObserver, CloudStartReceipt, cloud_disconnect, thread_uuid
 from .codex_exec_cloud_push import CloudDelivery
 from .exceptions import LocalWriterSettlementError, ProviderLaunchRefused
@@ -222,6 +222,7 @@ class CodexExecCloudClient(LLMClientBase):
         cmd.append("-")
         mode = "noedit" if noedit else "edit"
         base = state.base if state else binding.initial_commit if binding else ""
+        review_delivery = not noedit and managed is not None and managed.job.kind is LocalJobKind.PR_REVIEW_CORRECTION
         continuing_result = session_id is not None and (noedit or (state is not None and state.has_edit_result))
         boundary = get_current_local_execution_boundary()
         store = CloudProgressStore.for_job_store(managed.store) if managed else CloudProgressStore()
@@ -259,6 +260,7 @@ class CodexExecCloudClient(LLMClientBase):
                 repository=identity.repository,
                 source_ref=source_ref,
                 ref=delivery.ref,
+                review_delivery=review_delivery,
             )
         else:
             payload = render_prompt(
@@ -266,6 +268,7 @@ class CodexExecCloudClient(LLMClientBase):
                 include_header=False,
                 task_prompt=prompt,
                 base=base,
+                review_delivery=review_delivery,
             )
             payload += f"\n\n[auto-coder-invocation:{uuid4().hex}]"
         if origin:
@@ -402,7 +405,7 @@ class CodexExecCloudClient(LLMClientBase):
             confirm_turn(store, identity, history, payload, turn.message, managed.job.cloud_hosted_check or "none")
         if correction:
             if not recovered_correction:
-                confirm_correction(store, identity, history, payload, turn.message, ci=ci_correction)
+                confirm_correction(store, identity, history, payload, turn.message, ci=ci_correction, review_base=base if review_delivery else "")
             if ci_correction and turn.message == "NO_CHANGE":
                 assert delivery
                 delivery.verify()
@@ -414,11 +417,13 @@ class CodexExecCloudClient(LLMClientBase):
             assert binding is not None
             pushed = None
             if delivery:
-                if turn.message != "CANNOT_FIX":
+                if review_delivery and is_cloud_review_no_edit(base, turn.message):
+                    delivery.verify()
+                elif turn.message != "CANNOT_FIX":
                     pushed = delivery.fetch(turn.message)
                 if store.read(identity.execution_id, owner=identity) != receipt:
                     raise RuntimeError("Cloud delivery lost its start receipt")
-            edit = apply_cloud_edit(binding.workspace, base, turn.message, previous_tree=state.tree if state else None, pushed=pushed)
+            edit = apply_cloud_edit(binding.workspace, base, turn.message, previous_tree=state.tree if state else None, pushed=pushed, allow_empty=review_delivery and pushed is None)
             answer, accepted_tree = edit.summary, edit.tree
             has_edit_result = has_edit_result or answer != "CANNOT_FIX"
         if binding is not None:

@@ -139,6 +139,7 @@ class FixtureRequest:
     repository: str = ""
     allow_empty_repair: bool = False
     merge_tree: str = ""
+    review_correction: bool = False
 
     def execution_revision(self, settings: Settings) -> str:
         """Use the same admitted source for the handoff identity and stock preflight."""
@@ -158,6 +159,9 @@ class FixtureRequest:
         allow_empty_repair = publication is not None and value.get("allow_empty_repair") is True
         if allow_empty_repair:
             expected.add("allow_empty_repair")
+        review_correction = publication is not None and value.get("review_correction") is True
+        if review_correction:
+            expected.add("review_correction")
         if publication:
             expected.add("repair")
             followup_job = value.get("repair_followup_job", "")
@@ -187,6 +191,8 @@ class FixtureRequest:
                     raise BrokerError("Missing or protected successor changes")
             else:
                 repair = RepairSource(publication, history[-1].resulting_head if history else publication.head, history=history, followup_job=cast(str, followup_job))
+        if review_correction and (allow_empty_repair or merge_tree):
+            raise BrokerError("Conflicting review correction scope")
         admission = None
         digest = ""
         if settings.continuous:
@@ -227,7 +233,9 @@ class FixtureRequest:
             admission.validate(settings.repository, publication.pr if publication else issue, job_id, repair, branch, staged_conflict=bool(merge_tree))
             if allow_empty_repair and admission.kind != "pr_ci_failure":
                 raise BrokerError("Empty repair results require CI repair admission")
-        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, allow_empty_repair=allow_empty_repair, merge_tree=merge_tree)
+            if review_correction and admission.kind != "pr_review_correction":
+                raise BrokerError("Review correction scope requires review repair admission")
+        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, allow_empty_repair=allow_empty_repair, merge_tree=merge_tree, review_correction=review_correction)
 
 
 @dataclass(frozen=True)
@@ -788,6 +796,18 @@ class LeaseJournal:
             # A pre-upgrade confirmed handoff can only authorize retention on restart.
             return db.execute("SELECT disposition FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND normal_ack<>''", (lease.label, lease.sandbox_id)).fetchone() in {("retain-authorized",), ("delete-authorized",)}
 
+    def accepted_repair(self, receipt: dict[str, object]) -> bool:
+        args = (receipt["job_id"], receipt["execution_incarnation"], receipt["source_commit"], receipt["ack"])
+        scope = " AND json_extract(assignment,'$.digest')=?" if self.continuous else ""
+        with sqlite3.connect(self.path) as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM leases WHERE job=? AND incarnation=? AND repair_head=? AND normal_ack=? " "AND generation>0 AND native_turn<>'' AND active=0 AND disposition='accepted-retained'" + scope,
+                    (*args, receipt["admission_digest"]) if self.continuous else args,
+                ).fetchone()
+                is not None
+            )
+
     def retire_paused(self, lease: Lease, resources: ResourceProfile, *, expected: str) -> None:
         """Release CPU only for the current, confirmed paused owner."""
         success = expected in {"retain-authorized", "delete-authorized"}
@@ -1254,7 +1274,11 @@ class Broker:
                         self.journal.complete_repair(request.repair.publication, progress.native, lease, no_change=progress.no_change)
                     else:
                         self.journal.complete_session(request, lease, progress.native)
-                terminal_outcome = "cannot_fix" if progress.no_change or progress.output.strip() == "CANNOT_FIX" else "verified"
+                terminal_outcome = "verified"
+                if progress.output.strip() == "CANNOT_FIX":
+                    terminal_outcome = "cannot_fix"
+                elif progress.no_change and request.allow_empty_repair:
+                    terminal_outcome = "no_change" if progress.output == "NO_CHANGE" else "cannot_fix"
                 _append_evidence(evidence, {"type": "terminal", "outcome": terminal_outcome, "stage": progress.stage, "deleted": False})
                 ack = await handoff({**identity, "uid": JOB_UID, "status": "provisional", "cleanup_confirmed": False, "turn_completed": True, "output": progress.output, **({"durable_session": True} if progress.native is not None else {})})
                 self.journal.authorize_retention(lease, ack)
@@ -1590,9 +1614,9 @@ class Broker:
         if affected:
             raise ProtectedHarnessChanged(affected)
         cannot_fix = progress.output.strip() == "CANNOT_FIX"
-        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None, allow_empty_repair=request.allow_empty_repair))
-        progress.no_change = request.allow_empty_repair and not delta
-        if not cannot_fix and not progress.no_change:
+        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None, allow_empty_repair=request.allow_empty_repair or request.review_correction))
+        empty_ci_repair = request.allow_empty_repair and not delta
+        if not cannot_fix and not empty_ci_repair and (delta or not request.review_correction):
             progress.stage = "acceptance"
             await setup(changed)
             if (await run_test()).strip() != "0":
@@ -1606,6 +1630,7 @@ class Broker:
             logger.info("OpenSandbox lease {} verified acceptance test exit 0 (required failing baseline: {})", lease.label, self.settings.require_failing_baseline)
         progress.stage = "collection"
         await _read_changes(execd, [*guard, "read-changes", root, revision], delta, spool)
+        progress.no_change = empty_ci_repair or (request.review_correction and not delta and not cannot_fix)
 
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         admitted = False
@@ -1623,6 +1648,23 @@ class Broker:
                 scope = issue_scope_response(header, self.settings.repository, None if self.settings.continuous else self.settings.issue, self.settings.image)
                 if scope is not None:
                     payload = json.dumps(scope, separators=(",", ":")).encode()
+                    writer.write(struct.pack("!I", len(payload)) + payload)
+                    await writer.drain()
+                    return
+                if set(header) == {"protocol", "repair_retention"} and type(header["protocol"]) is int and header["protocol"] == _PROTOCOL and self.settings.retain_codex_session:
+                    receipt = object_response(header["repair_retention"])
+                    pins = {"protocol": _PROTOCOL, "image": self.settings.image, "status": "completed", "cleanup_confirmed": True}
+                    fields = {"job_id": "[0-9a-f]{64}", "execution_incarnation": "[0-9a-f-]{36}", "source_commit": "[0-9a-f]{40}", "ack": "[0-9a-f]{64}"}
+                    if self.settings.continuous:
+                        fields["admission_digest"] = "[0-9a-f]{64}"
+                    if set(receipt) != pins.keys() | fields.keys() or any(type(receipt[key]) is not type(value) or receipt[key] != value for key, value in pins.items()):
+                        raise BrokerError("Invalid repair retention readback")
+                    if any(not isinstance(value := receipt[key], str) or not re.fullmatch(pattern, value) for key, pattern in fields.items()):
+                        raise BrokerError("Invalid repair retention identity")
+                    issue = self.journal.control_issue({"job": receipt["job_id"]})
+                    async with self.operations[issue]:
+                        accepted = self.journal.accepted_repair(receipt)
+                    payload = json.dumps(header if accepted else {"status": "unconfirmed"}).encode()
                     writer.write(struct.pack("!I", len(payload)) + payload)
                     await writer.drain()
                     return
@@ -1710,7 +1752,7 @@ class Broker:
                     if disconnected in done and not disconnected.cancelled():
                         return
                     result = await operation
-                    if not completion_sent:
+                    if not completion_sent or request.review_correction or request.allow_empty_repair:
                         async with asyncio.timeout(_CLEANUP_SECONDS):
                             await send(result)
                 finally:

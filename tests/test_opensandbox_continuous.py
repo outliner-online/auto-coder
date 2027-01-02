@@ -566,6 +566,19 @@ def test_retired_issue_refuses_different_original_attempt(settings):
         assert db.execute("SELECT job,ref FROM codex_session").fetchall() == [(original.job_id, original.branch)]
 
 
+def test_review_result_scope_matches_the_continuous_admission(settings):
+    publication, _ = retained(settings, 1)
+    for kind in (LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_CI_FAILURE):
+        frame = admission_frame(1, publication, kind)
+        frame["review_correction"] = True
+        frame["admission_digest"] = admission_digest(frame)
+        if kind is LocalJobKind.PR_REVIEW_CORRECTION:
+            assert FixtureRequest.parse(frame, settings).review_correction is True
+        else:
+            with pytest.raises(BrokerError, match="requires review repair admission"):
+                FixtureRequest.parse(frame, settings)
+
+
 def retained(settings, number):
     journal = reopen(settings)
     request = FixtureRequest.parse(admission_frame(number), settings)

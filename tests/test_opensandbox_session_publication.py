@@ -1,9 +1,10 @@
 """Exact ordinary Issue publication and CI repair with a synthetic broker boundary."""
 
 import json
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -19,7 +20,7 @@ from auto_coder.execution_trace import EventKind, get_trace_collector
 from auto_coder.issue_dispatch import IssueDispatchGuard
 from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState
-from auto_coder.local_review_repair import LocalReviewRepairStore
+from auto_coder.local_review_repair import LocalReviewRepairStore, local_review_repair_db_path
 from auto_coder.opensandbox_broker import FixtureRequest, LeaseJournal
 from auto_coder.opensandbox_broker_transport import BrokerError
 from auto_coder.opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxResult, _Broker
@@ -381,13 +382,33 @@ def _operator_cli(monkeypatch, tmp_path, source, github, store, slots, stopped, 
         assert len(broker_calls) == prior_calls + 2
 
 
-def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, resources, *, no_change=False, refusal=False):
+REVIEW_REPLIES = {
+    "review_no_edit": "ACTION_SUMMARY: Declined the mandatory production-bundle test. No changes were needed.",
+    "review_specification_gap": "ACTION_SUMMARY: The adopted requirement omits the requested behavior. See the specification-change proposal for owner review.",
+    "review_other_reply": "REQ-004 の既存のエディター操作を確認しました。",
+    "review_empty_refusal": "CANNOT_FIX",
+}
+REVIEW_WIRE_FAILURES = {
+    "review_missing_completion": "model",
+    "review_missing_receipt": "handoff",
+    "review_missing_confirmation": "handoff",
+    "review_collection_fault": "collection",
+    "review_acceptance_failure": "acceptance",
+}
+LOST_RETENTION_RECEIPTS = {"review_lost_retention_receipt", "ci_lost_retention_receipt"}
+LOST_CONFIRMATIONS = {"review_missing_confirmation", "ci_missing_confirmation"}
+
+
+def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, publication, first, resources, *, no_change=False, refusal=False, wire_case="", worker_execute=None):
     """Exercise the broker with only lifecycle, executor transport and model offline."""
     import asyncio
     import json
+    import socket
     import subprocess
     from contextlib import asynccontextmanager, redirect_stdout
     from io import BytesIO, StringIO
+    from queue import Queue
+    from struct import pack as pack_struct
 
     from auto_coder import opensandbox_broker as broker
     from auto_coder import opensandbox_broker_payload as payload
@@ -395,8 +416,8 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
 
     settings = broker.Settings(
         tmp_path / "unused",
-        1001,
-        1001,
+        os.getuid(),
+        os.getuid(),
         tmp_path,
         "offline",
         tmp_path / "unused",
@@ -467,7 +488,7 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
                     assert later and uid == 1000
                     payload._prepare(sibling, revision, frozenset(json.loads(argument)), wire=True)
                     assert git(checkout, "rev-parse", "HEAD") == head
-                    assert (checkout / "counter.txt").read_text() == "2\n"
+                    assert (checkout / "counter.txt").read_text() == (workspace / "counter.txt").read_text()
                     events.append("checkout")
                 elif mode == "prepare-successor":
                     assert uid == 1000
@@ -481,6 +502,9 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
                     events.append("checkout")
                 else:
                     assert mode == "collect" and uid == 0
+                    if wire_case == "review_collection_fault":
+                        emit("invalid snapshot\n")
+                        return
                     payload._emit_snapshot(payload._snapshot(checkout, head, frozenset(), set(), set()))
             emit(out.getvalue())
 
@@ -516,10 +540,21 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         assert turn.current.sandbox == first.sandbox_id
         turn.before_resume()
         events.append("turn")
-        if not no_change:
+        if wire_case == "review_missing_completion":
+            return REVIEW_REPLIES["review_no_edit"]
+        empty_wire = wire_case in LOST_RETENTION_RECEIPTS | LOST_CONFIRMATIONS | {"review_missing_receipt", "review_unrun_acceptance", "ci_wire_no_change"}
+        if not no_change and wire_case not in REVIEW_REPLIES and not empty_wire:
             (checkout / ("later.txt" if later else "counter.txt")).write_text("partial\n" if refusal else "3\n" if later else "2\n")
         turn.current.thread, turn.current.turn = turn.prior.thread, f"turn-{len(turn_ids) + 1}"
-        return "CANNOT_FIX" if refusal else "ACTION_SUMMARY: Repaired counter"
+        if empty_wire and wire_case.startswith("review"):
+            return REVIEW_REPLIES["review_no_edit"]
+        if wire_case == "review_same_summary_with_edit":
+            return REVIEW_REPLIES["review_no_edit"]
+        if wire_case == "review_refusal_with_edits":
+            return "CANNOT_FIX"
+        if empty_wire:
+            return "NO_CHANGE"
+        return REVIEW_REPLIES.get(wire_case, "CANNOT_FIX" if refusal else "ACTION_SUMMARY: Repaired counter")
 
     monkeypatch.setattr(broker, "Execd", Executor)
     monkeypatch.setattr(broker, "executor_relay", relay)
@@ -549,6 +584,112 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         if not later:
             assert db.execute("SELECT disposition,normal_ack,repair_head FROM leases").fetchall() == [("accepted-retained", "fixture-ack", "")]
     service = broker.Broker(settings, None, Lifecycle(), reopened)
+    if wire_case:
+
+        async def exchange():
+            peer = _Broker(str(settings.socket_path), os.getuid(), settings.image)
+            identity = {key: request[key] for key in ("protocol", "job_id", "execution_incarnation", "source_commit", "image")}
+            # Keep peer identity and byte transport in-process. The actual
+            # worker and broker own every frame, challenge and completion.
+            loop = asyncio.get_running_loop()
+            operations = []
+
+            class Peer:
+                def getsockopt(self, level, option, size):
+                    assert (level, option) == (socket.SOL_SOCKET, socket.SO_PEERCRED)
+                    credentials = pack_struct("iII", os.getpid(), os.getuid(), os.getgid())
+                    assert len(credentials) == size
+                    return credentials
+
+            class BrokerStream(Peer):
+                drain = staticmethod(offline)
+
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def get_extra_info(self, name):
+                    assert name == "socket"
+                    return self
+
+                def write(self, data):
+                    if b'"confirm":' in data:
+                        if wire_case == "review_missing_receipt":
+                            self.close()
+                            raise BrokenPipeError("fixture lost the completion receipt")
+                        self.stream.confirmation = bytes.fromhex(json.loads(data[4:])["confirm"])
+                    if self.stream.confirmation and wire_case in LOST_RETENTION_RECEIPTS and b'"cleanup_confirmed": true' in data:
+                        self.close()
+                        raise BrokenPipeError("fixture lost the final retention receipt")
+                    self.stream.outgoing.put(data)
+
+                def close(self):
+                    self.stream.outgoing.put(b"")
+
+            class WorkerStream(Peer):
+                pending = b""
+                confirmation = b""
+
+                def __init__(self):
+                    self.outgoing = Queue()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    self.shutdown(socket.SHUT_WR)
+
+                def connect(self, path):
+                    assert path == peer.path
+
+                    def accept():
+                        self.reader = asyncio.StreamReader()
+                        server = service if not operations else broker.Broker(settings, None, Lifecycle(), LeaseJournal(journal.path, "scope", resources))
+                        operations.append(asyncio.create_task(server.connection(self.reader, BrokerStream(self))))
+
+                    loop.call_soon_threadsafe(accept)
+
+                def settimeout(self, seconds):
+                    self.timeout = min(seconds, 5)
+
+                def sendall(self, data):
+                    if wire_case not in LOST_CONFIRMATIONS or data != self.confirmation:
+                        loop.call_soon_threadsafe(lambda: self.reader.feed_data(data))
+
+                def recv(self, size):
+                    if not self.pending:
+                        self.pending = self.outgoing.get(timeout=self.timeout)
+                    result, self.pending = self.pending[:size], self.pending[size:]
+                    return result
+
+                def shutdown(self, how):
+                    assert how == socket.SHUT_WR
+                    loop.call_soon_threadsafe(lambda: self.reader.feed_eof())
+
+            class OfflineSocket:
+                def __getattr__(self, name):
+                    return getattr(socket, name)
+
+                def socket(self, family, kind):
+                    assert (family, kind) == (socket.AF_UNIX, socket.SOCK_STREAM)
+                    return WorkerStream()
+
+            with monkeypatch.context() as endpoint:
+                endpoint.setattr(opensandbox_issue, "socket", OfflineSocket())
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    worker = executor.submit(worker_execute, peer, request, workspace, identity, pack, 7200)
+                    try:
+                        while not worker.done():
+                            await asyncio.sleep(0.01)
+                        return worker.result()
+                    finally:
+                        await asyncio.wait_for(asyncio.gather(*operations), 5)
+                        assert len(operations) == (2 if wire_case in LOST_RETENTION_RECEIPTS else 1)
+
+        result = asyncio.run(exchange())
+        acceptance = wire_case in {"review_wire_changed", "review_same_summary_with_edit", "ci_wire_changed"}
+        assert events == ["resume", "checkout", "turn", *(["acceptance"] if acceptance else []), "pause"]
+        return result
+
     result = asyncio.run(service._run(parsed, spool, pack, handoff))
     assert result["status"] == "completed" and result["source_commit"] == head
     assert events == ["resume", "checkout", "turn", *([] if no_change or refusal else ["acceptance"]), "pause"]
@@ -565,6 +706,68 @@ def _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal,
         assert db.execute("SELECT sandbox_id,native_turn FROM leases WHERE generation=1").fetchone() == (first.sandbox_id, "turn-2")
         assert db.execute("SELECT repair_head FROM leases WHERE job=?", (request["job_id"],)).fetchone() == (head,)
     return expected, OpenSandboxResult(output, durable_session=True)
+
+
+def _verify_wire_review(tmp_path, job, request, discussion, source, head, *, unchanged):
+    from auto_coder.durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
+    from auto_coder.local_review_validation import LocalRepairVerificationStore, run_pending_local_repair_verification
+    from auto_coder.review_thread_validation import ClaimedReviewThread
+
+    ledger = RepairAllowanceLedger()
+    generation = ledger.get_snapshot("https://api.github.com", request.repository, request.pr_number).get_outstanding_generation()
+    assert generation.generation_id == job.owner_generation
+    assert generation.lifecycle_state is GenerationLifecycleState.PENDING_REVALIDATION
+    assert generation.covered_blocker_ids == request.feedback_identities
+    verification_store = LocalRepairVerificationStore(tmp_path / "wire-review-verification.sqlite3")
+    publish = MagicMock(return_value=True)
+    response = json.dumps({"thread_dispositions": [{"thread_id": discussion.id, "status": "STILL_VALID", "rationale": "Verified the original scope", "evidence": "Checked counter.txt at the exact observed head"}]})
+    target = ClaimedReviewThread(
+        thread_id=discussion.id,
+        root_comment_database_id=discussion.comments[0].database_id,
+        root_author_login=discussion.comments[0].author_login,
+        original_finding=discussion.comments[0].body,
+    )
+    checkout = tmp_path / f"verification-{head}"
+    if not unchanged:
+        git(source, "worktree", "add", "--detach", str(checkout), head)
+
+    with patch("auto_coder.local_review_validation.run_llm_prompt", return_value=response) as reviewer:
+
+        def evaluate():
+            return run_pending_local_repair_verification(
+                request.repository,
+                request.pr_number,
+                head,
+                base_sha=request.scoped_base_sha,
+                select_threads=lambda: (target,),
+                linked_issue_contract=lambda: "REQ-004: Exercise the real editor interaction path.",
+                worktree=lambda: nullcontext(checkout),
+                publish=publish,
+                head_is_current=lambda: True,
+                ledger=ledger,
+                verification_store=verification_store,
+                backend_manager=object(),
+            )
+
+        report = evaluate()
+        if unchanged:
+            replay = evaluate()
+            reviewer.assert_not_called()
+            assert replay.unverified_local_repairs == report.unverified_local_repairs
+            assert not report.thread_dispositions
+            (unverified,) = report.unverified_local_repairs
+            assert unverified.blocker_id == request.feedback_identities[0]
+            assert "local correction produced no new commit" in unverified.reason
+            assert ledger.get_snapshot("https://api.github.com", request.repository, request.pr_number).get_outstanding_generation() == generation
+        else:
+            reviewer.assert_called_once()
+            assert reviewer.call_args.kwargs["is_noedit"] is True
+            assert head in reviewer.call_args.args[0]
+            assert not report.unverified_local_repairs
+            assert [(item.thread_id, item.status) for item in report.thread_dispositions] == [(discussion.id, "STILL_VALID")]
+            assert ledger.get_snapshot("https://api.github.com", request.repository, request.pr_number).get_outstanding_generation() is None
+    publish.assert_called_once()
+    assert verification_store.get(generation.generation_id, head).published is True
 
 
 def _assert_conflict_refused_after_authority_drift(case, store, published, github, source, remote, monkeypatch, continuous):
@@ -709,6 +912,17 @@ _EXPORT_DRIFT = (
             "review_formatter",
             "review_refusal",
             "review_hook_rewrite",
+            *REVIEW_REPLIES,
+            "review_wire_changed",
+            "review_same_summary_with_edit",
+            "review_refusal_with_edits",
+            "review_unrun_acceptance",
+            "review_lost_retention_receipt",
+            "review_to_review",
+            "ci_wire_no_change",
+            "ci_lost_retention_receipt",
+            "ci_missing_confirmation",
+            *REVIEW_WIRE_FAILURES,
             "stale_result",
             "foreign",
             "concurrent",
@@ -745,7 +959,8 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             (workspace / FORMAT_PATH).parent.mkdir(parents=True)
             (workspace / FORMAT_PATH).write_text('if (!(node instanceof Text)) throw new Error("Expected plain editable text");\n')
             (workspace / "scripts").mkdir()
-            (workspace / "scripts/test.sh").write_text('test "$(cat counter.txt)" = 2 && test "$(cat "$1")" = original\n')
+            accepted_value = 1 if case in REVIEW_REPLIES or case in {"review_missing_receipt", "review_acceptance_failure", "review_to_review"} else 2
+            (workspace / "scripts/test.sh").write_text(f'test "$(cat counter.txt)" = {accepted_value} && test "$(cat "$1")" = original\n')
         return OpenSandboxResult("ACTION_SUMMARY: Implemented counter", durable_session=True)
 
     branch = "issue-41-attempt-0" if advanced else "issue-41-attempt-2" if case == "retry" else "issue-41-attempt-1"
@@ -985,19 +1200,25 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         return prior
 
     monkeypatch.setattr(_Broker, "record_repair_publication", record_receipt)
+    real_worker_execute = _Broker.execute
 
     discussion = None
 
-    def run_review():
+    def run_review(*, next_review=False):
         nonlocal discussion
         from auto_coder.invocation_admission import InvocationAdmissionGate
         from auto_coder.local_job_runner import LocalJobRunner
         from auto_coder.pr_correction_job import PRCorrectionJobAdapter, build_captured_executor
         from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 
-        managed.render = lambda: "Fixture adopted counter contract"
-        finding = "Add the missing later.txt value 3." if case.startswith("second_review") else "Correct counter.txt to 2."
-        discussion = ReviewThread(id="review-thread", comments=[ReviewThreadComment(database_id=101, body=finding, author_login="reviewer", author_id=52)])
+        if case in {"review_no_edit", "review_to_review"} and not next_review:
+            managed.render = lambda: "REQ-004: Exercise the real editor interaction path."
+            finding = "Add the mandatory production-bundle test for REQ-004."
+        else:
+            managed.render = lambda: "Fixture adopted counter contract"
+            finding = "Add the missing later.txt value 3." if next_review or case.startswith("second_review") else "Correct counter.txt to 2."
+        review_id = "distinct-review-thread" if next_review else "review-thread"
+        discussion = ReviewThread(id=review_id, comments=[ReviewThreadComment(database_id=102 if next_review else 101, body=finding, author_login="reviewer", author_id=52)])
         github.get_pr_review_threads_strict.return_value = [discussion]
         github.get_pull_request_routing_metadata_strict.return_value = PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 17, "open", published["body"], "owner/repo", branch, head, "alice")
         monkeypatch.setattr(pr_processor, "controller_author_set_for_client", lambda *_: "controller")
@@ -1008,10 +1229,16 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             hook.chmod(0o700)
 
         review_calls = []
+        wire_case = case if case in REVIEW_REPLIES or case in REVIEW_WIRE_FAILURES or case in LOST_RETENTION_RECEIPTS | {"review_wire_changed", "review_unrun_acceptance", "review_same_summary_with_edit", "review_refusal_with_edits"} else ""
+        if case == "review_to_review":
+            wire_case = "review_wire_changed" if next_review else "review_lost_retention_receipt"
+        worker_execute = real_worker_execute
 
         def review_execute(_self, request, workspace, identity, pack, _seconds, *, on_started):
             review_calls.append(request)
             assert git(workspace, "rev-parse", "HEAD") == head == identity["source_commit"]
+            if wire_case:
+                return _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, wire_case=wire_case, worker_execute=worker_execute)
             if advanced:
                 _, result = _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, refusal=case == "review_refusal")
                 return result
@@ -1028,10 +1255,84 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         assert len(jobs) == 1, list(outcome)
         adapter = PRCorrectionJobAdapter(github, build_captured_executor, store)
         runner = LocalJobRunner(store, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters={LocalJobKind.PR_REVIEW_CORRECTION: adapter})
-        try:
-            assert runner.poll() == 1
-        finally:
-            runner.close(wait=True)
+        trace = get_trace_collector()
+        with trace.start_execution("owner/repo", "pr", 17, origin="local-backend") if wire_case else nullcontext():
+            try:
+                assert runner.poll() == 1
+            finally:
+                runner.close(wait=True)
+        if wire_case:
+            from auto_coder.opensandbox_ci_repair import repair_history
+            from auto_coder.pr_correction_job import resume_pr_correction_publication, verified_correction_artifact
+
+            finished = store.get(jobs[0].job_id)
+            artifact = verified_correction_artifact(store, finished, finished.invocation_outcome)
+            request = adapter._request(finished)
+            retained = LocalReviewRepairStore(local_review_repair_db_path("owner/repo")).get(request)
+            with sqlite3.connect(journal.path) as db:
+                label, disposition = db.execute("SELECT label,disposition FROM leases WHERE job=?", (finished.job_id,)).fetchone()
+            terminal = json.loads((tmp_path / f"{label}.jsonl").read_text().splitlines()[-1])
+            result = json.loads(artifact.output)
+            assert len(review_calls) == 1
+            events = trace.get_snapshot(repository="owner/repo", item_type="pr", item_number=17).events
+            (invocation,) = [event for event in events if event.stage_id == "llm.local-execution" and event.outcome and event.facts["invocation_id"] == finished.execution_incarnation]
+            assert invocation.facts["invocation_mode"] == "continuation"
+            if wire_case in REVIEW_WIRE_FAILURES:
+                assert invocation.outcome == "failed"
+                assert finished.invocation_outcome is InvocationOutcome.FAILED
+                assert result["phase"] == retained.phase == "indeterminate"
+                diagnostic = {
+                    "review_missing_receipt": "disconnected before returning a result",
+                    "review_missing_confirmation": "did not confirm accepted repair retention",
+                }.get(wire_case, "OpenSandbox broker reported a failed job")
+                assert diagnostic in finished.diagnostic
+                assert "non-root" not in finished.diagnostic
+                assert not result.get("terminal_response")
+                assert (terminal["outcome"], terminal["stage"], disposition) == ("failed", REVIEW_WIRE_FAILURES[wire_case], "retained")
+                assert not receipts and git(remote, "rev-parse", branch) == head
+                if wire_case == "review_missing_confirmation":
+                    from auto_coder.cloud_issue_followup import CloudFollowup
+                    from auto_coder.opensandbox_ci_repair import followup_coordinates
+
+                    reopened = local_job_handoff.LocalJobStore(store.path)
+                    assert reopened.settle(local_job_handoff.LocalJobClaim(finished, True), "PR validation wake scheduled")
+                    with pytest.raises(opensandbox_issue.OpenSandboxIssueError, match="latest verified settled turn"):
+                        followup_coordinates(reopened, reopened.get(finished.job_id))
+                    config = AutomationConfig()
+                    config.cloud_followup = CloudFollowup(finished.job_id, "Check a distinct CI failure.")
+                    with fence.development_pr_scope(admission):
+                        blocked = pr_processor.admit_pr_followup("owner/repo", 17, github, config, pr_processor.LocalPRRepairContext(reopened, "lost-confirmation"))
+                    assert blocked.disposition is RepairDisposition.DEFERRED
+                    assert "latest verified settled turn" in blocked.reason
+                    assert not reopened.discover_unsettled()
+                    with pytest.raises(BrokerError, match="consumed"):
+                        LeaseJournal(journal.path, "scope", resources).available_session(bindings[0])
+                return
+            assert invocation.outcome == "completed"
+            assert disposition == "accepted-retained"
+            assert resume_pr_correction_publication(finished, store, github_client=github) == result["phase"]
+            assert store.settle(local_job_handoff.LocalJobClaim(finished, True), "PR validation wake scheduled")
+            finished = store.get(finished.job_id)
+            if wire_case in REVIEW_REPLIES or wire_case in {"review_unrun_acceptance", "review_refusal_with_edits", "review_lost_retention_receipt"}:
+                assert finished.state is LocalJobState.SETTLED
+                if wire_case in {"review_empty_refusal", "review_refusal_with_edits"}:
+                    assert finished.invocation_outcome is InvocationOutcome.CANNOT_FIX
+                    assert result["phase"] == retained.phase == "terminal_failure"
+                else:
+                    assert finished.invocation_outcome is InvocationOutcome.COMPLETED, finished.diagnostic
+                    assert result["phase"] == retained.phase == "completed_no_change"
+                    assert retained.result_sha == head
+                    (same_head,) = repair_history(store, finished, bindings[0], include_current=True)
+                    assert (same_head.job, same_head.admitted_head, same_head.resulting_head) == (finished.job_id, head, head)
+                    resumed = LeaseJournal(journal.path, "scope", resources)
+                    assert resumed.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-2", ("turn-1",))
+                    _verify_wire_review(tmp_path, finished, request, discussion, source, head, unchanged=True)
+                expected_reply = "CANNOT_FIX" if wire_case == "review_refusal_with_edits" else REVIEW_REPLIES.get(wire_case, REVIEW_REPLIES["review_no_edit"])
+                assert result["terminal_response"] == expected_reply
+                assert not receipts and git(remote, "rev-parse", branch) == head
+                return finished
+            assert result["terminal_response"] == (REVIEW_REPLIES["review_no_edit"] if wire_case == "review_same_summary_with_edit" else "ACTION_SUMMARY: Repaired counter")
+            _verify_wire_review(tmp_path, finished, request, discussion, source, git(remote, "rev-parse", branch), unchanged=False)
         if "_export_" in case:
             assert review_calls == []
             assert len(exported) == 1 and exported[0] > 0
@@ -1053,7 +1354,10 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
             assert git(remote, "show", f"{branch}:counter.txt") == "1"
             return
         assert git(remote, "rev-parse", f"{branch}^") == head, store.get(jobs[0].job_id)
-        assert git(remote, "show", f"{branch}:counter.txt") == "2"
+        if next_review:
+            assert git(remote, "show", f"{branch}:later.txt") == "3"
+        else:
+            assert git(remote, "show", f"{branch}:counter.txt") == "2"
         if case == "second_review_lost":
             from auto_coder.pr_correction_job import resume_pr_correction_publication
 
@@ -1065,7 +1369,79 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
         return store.get(jobs[0].job_id)
 
     if case.startswith("review"):
-        run_review()
+        reviewed = run_review()
+        if case == "review_to_review":
+            from auto_coder.pr_correction_job import PRCorrectionJobAdapter
+
+            # A later authoritative head permits the ordinary verifier to
+            # adjudicate A. Same-head review remains fenced in run_review.
+            parent = head
+            previous = git(source, "rev-parse", "HEAD^{tree}")
+            (source / FORMAT_PATH).write_text(FORMATTED + "\n")
+            git(source, "-c", "user.name=actions-user", "commit", "-a", "-m", "Auto-fix: Format code with dprint")
+            git(source, "push", "origin", f"HEAD:refs/heads/{branch}")
+            head = git(remote, "rev-parse", branch)
+            tree = git(remote, "rev-parse", f"{head}^{{tree}}")
+            published["head"]["sha"] = head
+            _verify_wire_review(tmp_path, reviewed, PRCorrectionJobAdapter._request(reviewed), discussion, source, head, unchanged=False)
+            store = local_job_handoff.LocalJobStore(store.path)
+            journal = LeaseJournal(journal.path, "scope", resources)
+            later = run_review(next_review=True)
+            assert later.source_commit == head and later.job_id != reviewed.job_id
+            assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-3", ("turn-1", "turn-2"))
+            return
+        if case != "review_no_edit":
+            return
+        from auto_coder.cloud_issue_followup import CloudFollowup
+
+        store = local_job_handoff.LocalJobStore(store.path)
+        journal = LeaseJournal(journal.path, "scope", resources)
+        assert store.get(reviewed.job_id) == reviewed
+        duplicate = pr_processor._delegate_cloud_review_thread_repair("owner/repo", published, github_client=github, unresolved_threads=(discussion,), config=AutomationConfig())
+        assert duplicate.local_phase == "awaiting_validation"
+        separate_review = replace(discussion, id="new-review-thread", comments=[replace(discussion.comments[0], database_id=102, body="Correct a separate editor boundary.")])
+        github.get_pr_review_threads_strict.return_value = [discussion, separate_review]
+        pending_review = pr_processor._delegate_cloud_review_thread_repair("owner/repo", published, github_client=github, unresolved_threads=(separate_review,), config=AutomationConfig())
+        assert pending_review.local_phase == "awaiting_validation"
+        assert not store.discover_unsettled()
+
+        config = AutomationConfig()
+        config.cloud_followup = CloudFollowup(reviewed.job_id, "Repair the independently selected later.txt CI failure.")
+        authority = CIRepairAuthority(True, "fresh exact-head CI failure", head, snapshot(head))
+        monkeypatch.setattr(pr_processor, "current_ci_failure_authority", lambda *_a, **_kw: nullcontext(authority))
+        monkeypatch.setattr("auto_coder.ci_repair_authority.current_ci_failure_authority", lambda *_a, **_kw: nullcontext(authority))
+        monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", lambda *_a, **_kw: SimpleNamespace(failed_checks=()))
+        context = pr_processor.LocalPRRepairContext(store, "distinct-ci-job")
+        with fence.development_pr_scope(admission):
+            offered = pr_processor.admit_pr_followup("owner/repo", 17, github, config, context)
+        assert offered.receipt, offered.reason
+        assert offered.receipt != reviewed.job_id
+        worker_execute = real_worker_execute
+
+        def execute_followup(_self, request, workspace, identity, pack, _seconds, *, on_started):
+            assert request["repair_followup_job"] == reviewed.job_id
+            assert request["source_commit"] == head
+            assert [row["job"] for row in request["repair_history"]] == [reviewed.job_id]
+            return _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, wire_case="ci_wire_changed", worker_execute=worker_execute)
+
+        monkeypatch.setattr(_Broker, "execute", execute_followup)
+        adapter = build_pr_local_job_adapters(github, config, store, repository_path=source)[LocalJobKind.PR_CI_FAILURE]
+        runner = Harness(tmp_path, source, remote, head, record.source_commit, store, github).runner(adapter)
+        try:
+            assert runner.poll() == 1
+        finally:
+            runner.close(wait=True)
+        later = store.get(offered.receipt)
+        assert later.invocation_outcome is InvocationOutcome.COMPLETED, later.diagnostic
+        wakes = []
+        with fence.development_pr_scope(admission):
+            repaired = build_pr_repair_finalizer(github, store, lambda *args: wakes.append(args) or True).finalize(later.job_id)
+        assert repaired.disposition is PRRepairPublicationDisposition.PUBLISHED, repaired.diagnostic
+        new_head = git(remote, "rev-parse", branch)
+        assert wakes == [("owner/repo", 17, new_head)]
+        assert git(remote, "rev-parse", f"{branch}^") == head
+        assert git(remote, "show", f"{branch}:later.txt") == "3"
+        assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-3", ("turn-1", "turn-2"))
         return
 
     authority = CIRepairAuthority(True, "current exact-head CI failure", head, snapshot(head))
@@ -1087,6 +1463,8 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     def execute(_self, request, workspace, identity, pack, _seconds, *, on_started):
         broker_entries.append(tuple(active))
         if advanced:
+            if case in {"ci_wire_no_change", "ci_lost_retention_receipt", "ci_missing_confirmation"}:
+                return _offline_successor(monkeypatch, tmp_path, request, workspace, pack, journal, bindings[0], lease, resources, wire_case=case, worker_execute=real_worker_execute)
             no_change = case in {"operator_followup", "operator_repeat"} and len(broker_calls) == 1
             if case == "operator_followup" and len(broker_calls) == 2:
                 assert "The second failure is in the later.txt check." in request["prompt"]
@@ -1147,9 +1525,53 @@ def test_confirmed_issue_publication_controls_normal_ci_runner_and_repair_publis
     assert git(remote, "rev-parse", branch) == head
     if case == "ci_refusal":
         assert completed.invocation_outcome is InvocationOutcome.CANNOT_FIX
-        assert store.get_result_artifact(completed.result_reference).output == "CANNOT_FIX"
+        assert json.loads(store.get_result_artifact(completed.result_reference).output)["observed_output"] == "CANNOT_FIX"
         assert broker_calls == [Evidence("sandbox-1", "thread-1", "turn-1")] and not receipts
         assert git(remote, "show", f"{branch}:counter.txt") == "1"
+        return
+    if case == "ci_missing_confirmation":
+        assert completed.invocation_outcome is InvocationOutcome.FAILED
+        assert "did not confirm accepted repair retention" in store.get_result_artifact(completed.result_reference).output
+        with pytest.raises(BrokerError, match="consumed"):
+            LeaseJournal(journal.path, "scope", resources).available_session(bindings[0])
+        return
+    if case in {"ci_wire_no_change", "ci_lost_retention_receipt"}:
+        assert completed.invocation_outcome is InvocationOutcome.NO_CHANGE
+        artifact = json.loads(store.get_result_artifact(completed.result_reference).output)
+        assert artifact["observed_output"] == "NO_CHANGE" and artifact["changed_files"] == []
+        assert build_pr_repair_finalizer(github, store, lambda *_: pytest.fail("unexpected CI wake")).finalize(completed.job_id).disposition is PRRepairPublicationDisposition.NO_CHANGE
+        assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-2", ("turn-1",))
+        if case == "ci_wire_no_change":
+            from auto_coder.cloud_issue_followup import CloudFollowup
+
+            store = local_job_handoff.LocalJobStore(store.path)
+            config = AutomationConfig()
+            config.cloud_followup = CloudFollowup(completed.job_id, "Inspect the newly observed CI failure.")
+            monkeypatch.setattr(pr_processor, "current_ci_failure_authority", current_ci)
+            monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", lambda *_a, **_kw: SimpleNamespace(failed_checks=()))
+            context = pr_processor.LocalPRRepairContext(store, "fresh-ci")
+            with fence.development_pr_scope(admission):
+                blocked = pr_processor.admit_pr_followup("owner/repo", 17, github, config, context)
+            assert blocked.disposition is RepairDisposition.DEFERRED
+            assert "Previously consumed CI evidence" in blocked.reason
+            assert not store.discover_unsettled()
+            fact = authority.snapshot.facts[0]
+            fresh = replace(authority.snapshot, facts=(replace(fact, execution=replace(fact.execution, attempt=fact.execution.attempt + 1)),))
+            authority = replace(authority, snapshot=fresh)
+            with fence.development_pr_scope(admission):
+                offered = pr_processor.admit_pr_followup("owner/repo", 17, github, config, context)
+            assert offered.receipt, offered.reason
+            assert store.get_pr_repair_claim(offered.receipt).failed_check_identities == authority.failure_identities
+            after_export = authority
+            adapter = build_pr_local_job_adapters(github, config, store, repository_path=source)[LocalJobKind.PR_CI_FAILURE]
+            runner = Harness(tmp_path, source, remote, head, record.source_commit, store, github).runner(adapter)
+            try:
+                assert runner.poll() == 1
+            finally:
+                runner.close(wait=True)
+            next_ci = store.get(offered.receipt)
+            assert next_ci.invocation_outcome is InvocationOutcome.NO_CHANGE, next_ci.diagnostic
+            assert journal.available_session(bindings[0]) == Evidence("sandbox-1", "thread-1", "turn-3", ("turn-1", "turn-2"))
         return
     chain_case = case in {"second", "operator_followup", "operator_repeat", "later_revoked", "later_wrong_role", "second_review", "second_review_lost", "second_formatter", "reused_ci", "stale_ci", "lost_receipt", "corrupt_result"}
     if not chain_case and case not in ("success", "formatter", "stale_result"):

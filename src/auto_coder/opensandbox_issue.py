@@ -61,6 +61,10 @@ class OpenSandboxIssueError(RuntimeError):
     """A bounded diagnostic safe to retain in the Issue job result."""
 
 
+class _OpenSandboxReadInterrupted(OpenSandboxIssueError):
+    """The response stream ended before delivering its next frame."""
+
+
 @dataclass(frozen=True)
 class OpenSandboxResult:
     output: str
@@ -230,7 +234,8 @@ class _Broker:
         if len(wire) > _REQUEST_LIMIT:
             raise OpenSandboxIssueError("OpenSandbox invocation exceeds the allowed frame size")
         deadline = time.monotonic() + handoff_seconds + _CLEANUP_SECONDS
-        confirmed = None
+        completed_result = None
+        readback = None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(5)
@@ -273,7 +278,11 @@ class _Broker:
                     elif "repair" in request:
                         _require_clean_source(workspace, str(identity["source_commit"]))
 
-                allow_empty = _allows_empty_delta(output, is_repair="repair" in request, allow_empty_repair=request.get("allow_empty_repair") is True)
+                allow_empty = _allows_empty_delta(
+                    output,
+                    is_repair="repair" in request,
+                    allow_empty_repair=request.get("allow_empty_repair") is True or request.get("review_correction") is True,
+                )
                 _import_changes(workspace, lambda size: _receive(client, size, deadline), finish, allow_empty=allow_empty)
                 client.settimeout(max(deadline - time.monotonic(), 0))
                 client.sendall(receipt_token)
@@ -284,18 +293,27 @@ class _Broker:
                 confirmation = receipt.pop("confirm", None) if isinstance(receipt, dict) else None
                 if not isinstance(confirmation, str) or not re.fullmatch("[0-9a-f]{64}", confirmation) or receipt != {**identity, "status": "completed", "ack": receipt_token.hex()}:
                     raise OpenSandboxIssueError("OpenSandbox broker did not confirm validated completion")
-                confirmed = OpenSandboxResult(output, durable)
-                # Completion is already verified. A lost confirmation conservatively retains the sandbox.
+                require_retention = request.get("review_correction") is True or request.get("allow_empty_repair") is True
+                expected = {**identity, "status": "completed", "cleanup_confirmed": True, "ack": receipt_token.hex()}
                 try:
                     client.settimeout(max(deadline - time.monotonic(), 0))
                     client.sendall(bytes.fromhex(confirmation))
                     client.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
+                    if require_retention and read_header(_RESULT_HEADER_LIMIT) != expected:
+                        raise OpenSandboxIssueError("OpenSandbox broker did not confirm accepted repair retention")
+                except (OSError, _OpenSandboxReadInterrupted):
+                    if require_retention:
+                        readback = {"protocol": _PROTOCOL, "repair_retention": expected}
+                completed_result = OpenSandboxResult(output, durable)
+        except _OpenSandboxReadInterrupted as exc:
+            raise OpenSandboxIssueError(str(exc)) from exc
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
-            if confirmed is None:
+            if completed_result is None:
                 raise OpenSandboxIssueError("OpenSandbox broker unavailable or returned an unreadable result") from exc
-        return confirmed
+        if readback is not None and self._control(readback, timeout=_CLEANUP_SECONDS) != readback:
+            raise OpenSandboxIssueError("OpenSandbox broker did not confirm accepted repair retention")
+        assert completed_result is not None
+        return completed_result
 
 
 def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -312,11 +330,11 @@ def _receive(client: socket.socket, length: int, deadline: float) -> bytearray:
     while len(data) < length:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise OpenSandboxIssueError("OpenSandbox broker result deadline elapsed")
+            raise _OpenSandboxReadInterrupted("OpenSandbox broker result deadline elapsed")
         client.settimeout(remaining)
         chunk = client.recv(min(length - len(data), 64 * 1024))
         if not chunk:
-            raise OpenSandboxIssueError("OpenSandbox broker disconnected before returning a result")
+            raise _OpenSandboxReadInterrupted("OpenSandbox broker disconnected before returning a result")
         data.extend(chunk)
     return data
 
@@ -462,13 +480,15 @@ def _validate_result(result: object, identity: dict[str, object]) -> str:
         raise OpenSandboxIssueError("OpenSandbox result does not match the admitted job, source and image")
     if result.get("status") == "failed":
         raise OpenSandboxIssueError("OpenSandbox broker reported a failed job")
+    if result.get("status") != "provisional":
+        raise OpenSandboxIssueError("Invalid OpenSandbox result status")
     if result.get("cleanup_confirmed") is not False:
         raise OpenSandboxIssueError("Invalid provisional OpenSandbox cleanup status")
-    uid = result.get("uid")
-    if result.get("status") != "provisional" or type(uid) is not int or not 0 < uid < 2**32 - 1:
-        raise OpenSandboxIssueError("OpenSandbox job did not complete as a non-root user")
     if result.get("turn_completed") is not True:
         raise OpenSandboxIssueError("OpenSandbox returned no verified turn completion")
+    uid = result.get("uid")
+    if type(uid) is not int or not 0 < uid < 2**32 - 1:
+        raise OpenSandboxIssueError("OpenSandbox job did not complete as a non-root user")
     if not isinstance(output := result.get("output"), str) or not output.strip():
         raise OpenSandboxIssueError("OpenSandbox returned no terminal agent message")
     return output
@@ -500,6 +520,8 @@ def invoke_opensandbox_issue(job: LocalJobRecord, workspace: Path, prompt: str, 
         session["repair"] = asdict(repair.publication)
         if job.kind is LocalJobKind.PR_CI_FAILURE:
             session["allow_empty_repair"] = True
+        elif job.kind is LocalJobKind.PR_REVIEW_CORRECTION:
+            session["review_correction"] = True
         if repair.history:
             session["repair_history"] = [asdict(item) for item in repair.history]
         if repair.followup_job:

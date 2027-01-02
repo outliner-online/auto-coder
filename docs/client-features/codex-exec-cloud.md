@@ -212,6 +212,15 @@ explicit stopped Issue operation below can admit a distinct editable turn.
 
 ### Standalone edits and previous patch turns
 
+An admitted PR review correction can report an unchanged tree using the
+base-bound empty patch envelope. The push and patch prompts both describe this
+case and retain the reviewer's one-line explanation. Push delivery verifies
+native completion, the exact source ref, the unused reserved staging ref,
+and the clean controller checkout. An empty envelope with a mismatched base,
+an occupied staging ref, or a bare summary leaves the managed push correction
+unverified. Changed push results still need the exact nonempty staged commit,
+sole parent, and remote ref checks.
+
 A Cloud checkout does not include uncommitted local files. For unmanaged edits,
 Auto-Coder asks the agent to work from the exact source commit and return
 a Git patch and a one-line summary in its final message. The adapter checks

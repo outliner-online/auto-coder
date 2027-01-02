@@ -255,6 +255,12 @@ in processing status and the trace. Confirming original anchors after a later
 commit allows normal validation and repair routing to resume; it does not grant
 merge approval from an older verdict.
 
+A completed OpenSandbox review correction with an unchanged head shows a
+completed `llm.local-execution` continuation. Scoped verification can separately
+report that the covered correction remains unverified at that head. The
+terminal agent reply is retained in the private job artifact. Review and
+publication evidence continue to control their respective decisions.
+
 An invalid canonical correction reference appears as an `ERROR` review with
 `correction_reference_invalid`, the rejected binding reason, and the existing
 bounded raw-answer preview. The native GitHub review also labels the original

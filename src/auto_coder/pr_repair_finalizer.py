@@ -200,7 +200,7 @@ class PRRepairJobFinalizer:
                     return self._finish_terminal(record, PRRepairPublicationDisposition.STALE, "Conflict repair base branch tip changed before provider entry")
                 if record.invocation_outcome is InvocationOutcome.NO_CHANGE:
                     if record.kind is LocalJobKind.PR_CI_FAILURE:
-                        return self._finish_terminal(record, PRRepairPublicationDisposition.NO_CHANGE, "original implementation thread reported no change")
+                        return self._finish_terminal(record, PRRepairPublicationDisposition.NO_CHANGE, "CI correction reported no change")
                     return self._finalize_current_conflict_head(record)
                 # A settled replay is deliberately receipt-only: cleanup may
                 # already have removed every Git object in the workspace.

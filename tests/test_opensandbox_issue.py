@@ -872,6 +872,23 @@ for line in sys.stdin:
     assert route.creates == route.pushes == route.prompts == []
 
 
+@pytest.mark.parametrize(
+    "result, diagnostic",
+    [
+        ({"status": "failed", "uid": None, "turn_completed": False}, "broker reported a failed job"),
+        ({"status": "interrupted", "uid": None, "turn_completed": False}, "Invalid OpenSandbox result status"),
+        ({"status": "provisional", "uid": None, "turn_completed": False}, "no verified turn completion"),
+        ({"status": "provisional", "uid": 0, "turn_completed": True}, "did not complete as a non-root user"),
+    ],
+)
+def test_result_status_and_turn_completion_have_distinct_diagnostics(result, diagnostic):
+    from auto_coder.opensandbox_issue import OpenSandboxIssueError, _validate_result
+
+    identity = {"protocol": opensandbox_issue._PROTOCOL, "job_id": "fixture"}
+    with pytest.raises(OpenSandboxIssueError, match=diagnostic):
+        _validate_result({**identity, "cleanup_confirmed": False, **result}, identity)
+
+
 @pytest.mark.parametrize("fault", ["missing", "peer", "lost", "foreign-start", "failed", "no-turn", "no-cleanup", "wrong-revision", "root", "empty", "unchanged", "escape", "ignored", "missing-receipt"])
 def test_broker_failure_cannot_publish_or_fall_back(configured_route, monkeypatch, fault):
     route, socket_path = configured_route

@@ -4,6 +4,15 @@ Eligible locally owned CI-failure and merge-conflict repairs are admitted as dur
 
 The ordinary PR worker releases its transient processing and checkout scopes after admission while the durable job retains the resolved logical owner's implementation execution. The repository-scoped local runner later performs model work in its private workspace, and the repair finalizer publishes exact-head artifacts, retires that execution while preserving lifetime ownership, and wakes a fresh PR evaluation. Cloud-owned work, dependency bots, and green-CI review/merge deferrals retain their existing routing. The supported explicit checked-out local override is retained in the immutable job input and revalidated by the runner instead of being flattened into ordinary local ownership.
 
+Durable CI correction classifies the verified workspace and the explicit
+terminal response together across the local, Cloud, and OpenSandbox routes.
+`NO_CHANGE` requires an explicit reply and an unchanged captured workspace.
+Cloud also requires its native completion and staging-ref checks. An ordinary
+summary with zero edits settles as `CANNOT_FIX`. A refusal discards tentative
+edits for publication purposes. An unavailable completion or a `NO_CHANGE`
+claim with edits fails the attempt. Publication of actual edits and GitHub CI
+remain independent of this outcome.
+
 A missing or contradictory durable ownership read is fail-closed: the execution is retained rather than being retired while a committed handoff may exist. Repeated explicit observations, including `--force`, attach to the retained job and execution identity instead of attempting another admission, while ordinary observations use the stable current-head operation identity and cannot infer success from an offer.
 
 Stale-process cleanup preserves execution IDs owned by any unsettled local job,

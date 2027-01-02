@@ -2906,6 +2906,7 @@ def admit_pr_followup(repo: str, number: int, github: GitHubClient, config: Auto
     """Offer one correction for the exact retained repair selected by the operator."""
     from .ci_observation import WorkflowObservation
     from .ci_repair_authority import ci_fact_identity
+    from .opensandbox_issue import OPENSANDBOX_PROVIDER
     from .operator_followup import ci_followup_attempt, followup_coordinates, select_pr_followup, verify_followup_route
 
     followup = config.cloud_followup
@@ -2939,6 +2940,11 @@ def admit_pr_followup(repo: str, number: int, github: GitHubClient, config: Auto
         with current_ci_failure_authority(github, repo, number, head["sha"], recovery_policies=config.CI_CANCELLATION_RECOVERY) as authority:
             if not authority.allowed or authority.head_sha != head["sha"]:
                 return refuse(f"Current exact-head CI repair authority is unavailable: {authority.reason}")
+            if stopped.backend_name == OPENSANDBOX_PROVIDER:
+                from .opensandbox_ci_repair import followup_coordinates as opensandbox_followup_coordinates
+
+                if opensandbox_followup_coordinates(store, stopped, ci_failures=authority.failure_identities) != exact:
+                    return refuse("Selected PR repair does not match the open PR's exact head and base")
             failures = set(authority.failure_identities)
             run_ids = sorted({int(fact.execution.run_id) for fact in authority.current_facts if isinstance(fact, WorkflowObservation) and ci_fact_identity(fact) in failures})
             details = get_detailed_checks_from_history(GitHubActionsStatusResult(success=False, ids=run_ids), repo, github_client=github) if run_ids else DetailedChecksResult()
@@ -17232,15 +17238,11 @@ def _submit_ci_repair_candidate(repo_name: str, pr_number: int) -> CIRepairSubmi
     )
 
 
-def _managed_cloud_ci() -> bool:
-    """A refused Cloud delivery must not enter the focused-test retry loop."""
-    from .llm_backend_config import get_llm_config
+def _managed_ci_correction() -> bool:
     from .muse_background_observation import current_muse_job_observation
 
     managed = current_muse_job_observation()
-    if managed is None or managed.job.kind is not LocalJobKind.PR_CI_FAILURE or managed.job.cloud_edit_transport != "push":
-        return False
-    return get_llm_config(repo_name=managed.job.repository).resolve_backend_type(managed.job.backend_name) == "codex-exec-cloud"
+    return managed is not None and managed.job.kind is LocalJobKind.PR_CI_FAILURE
 
 
 def _apply_github_actions_fix(
@@ -17269,6 +17271,9 @@ def _apply_github_actions_fix(
     if not _is_automatic_test_fix_enabled(config, repo_name):
         return [f"Automatic test fix is disabled for PR #{pr_number}; skipping GitHub Actions fix"]
 
+    from .local_ci_repair_execution import require_ci_terminal_response
+
+    durable_ci = _managed_ci_correction()
     try:
         # Get commit log since branch creation
         commit_log = get_commit_log(base_branch=config.MAIN_BRANCH)
@@ -17292,6 +17297,7 @@ def _apply_github_actions_fix(
             framework_type=(test_result.framework_type if test_result else None),
             focused_targets="\n".join(f"- {t}" for t in dedupe_targets(focused_targets)),
             compatibility_repair_context=compatibility_repair_context,
+            durable_ci=durable_ci,
         )
         logger.debug(
             "Prepared GitHub Actions fix prompt for PR #%s (preview: %s)",
@@ -17308,12 +17314,8 @@ def _apply_github_actions_fix(
             if on_invocation_started is not None:
                 on_invocation_started()
             response = run_llm_prompt(fix_prompt, backend_manager=backend_manager)
-            if response == "NO_CHANGE" and _managed_cloud_ci():
-                from .local_ci_repair_execution import NoCICorrectionRequired
-
-                raise NoCICorrectionRequired()
-            if response == "CANNOT_FIX" and _managed_cloud_ci():
-                raise RuntimeError("Cloud CI delivery refused")
+            if durable_ci:
+                require_ci_terminal_response(response)
 
         if response:
             response_preview = response.strip()[: config.MAX_RESPONSE_SIZE] if response.strip() else "No response"
@@ -17324,7 +17326,7 @@ def _apply_github_actions_fix(
     except AutoCoderRetryableBackendError:
         raise
     except Exception as e:
-        if _managed_cloud_ci():
+        if durable_ci:
             raise
         logger.error(f"Error applying GitHub Actions fix for PR #{pr_number}: {e}")
         actions.append(f"Error applying GitHub Actions fix for PR #{pr_number}: {e}")
@@ -17364,6 +17366,9 @@ def _apply_local_test_fix(
         return [f"Automatic test fix is disabled for PR #{pr_data['number']}; skipping local test repair"], ""
     if not new_work_allowed():
         return [f"Deferred local repair for PR #{pr_data['number']}: graceful shutdown is draining"], ""
+    from .local_ci_repair_execution import require_ci_terminal_response
+
+    durable_ci = _managed_ci_correction()
     llm_response = ""
     with ProgressStage(f"Local test fix"):
         pr_number = pr_data["number"]
@@ -17446,8 +17451,8 @@ def _apply_local_test_fix(
                 if on_invocation_started is not None:
                     on_invocation_started()
                 llm_response = manager.run_test_fix_prompt(fix_prompt, current_test_file=tr.test_file)
-                if llm_response == "CANNOT_FIX" and _managed_cloud_ci():
-                    raise RuntimeError("Cloud CI delivery refused")
+                if durable_ci:
+                    require_ci_terminal_response(llm_response)
 
             if llm_response:
                 response_preview = llm_response.strip()[: config.MAX_RESPONSE_SIZE] if llm_response.strip() else "No response"
@@ -17458,7 +17463,7 @@ def _apply_local_test_fix(
         except AutoCoderRetryableBackendError:
             raise
         except Exception as e:
-            if _managed_cloud_ci():
+            if durable_ci:
                 raise
             actions.append(f"Error applying local test fix for PR #{pr_number}: {e}")
             logger.error(f"Error applying local test fix for PR #{pr_number}: {e}", exc_info=True)
