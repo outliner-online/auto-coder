@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import pytest
 
 from auto_coder.automation_config import AutomationConfig, Candidate, ProcessedPRResult, PRProcessingOutcome
 from auto_coder.automation_engine import AutomationEngine
+from auto_coder.backend_manager import BackendManager
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
@@ -21,12 +23,14 @@ from auto_coder.local_job_handoff import (
     DependabotRepairParticipation,
     InvocationOutcome,
     LocalJobKind,
+    LocalJobRecord,
     LocalJobState,
     LocalJobStore,
     LocalJobStoreUnavailable,
 )
 from auto_coder.local_job_runner import LocalJobExecutionResult, LocalJobRunner
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters
+from auto_coder.pr_processing_evidence import EditingInvocationEvidence
 from auto_coder.pr_processor import (
     _offer_selected_local_pr_repair,
     evaluate_dependency_bot_admission,
@@ -107,12 +111,24 @@ def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters
     }
     github = Mock()
     config = SimpleNamespace(CI_CANCELLATION_RECOVERY=(), ENABLE_MERGEABILITY_REMEDIATION=True)
-    job = SimpleNamespace(repository="owner/repo", target_number=42, backend_name="codex", invocation_input="{}")
+    job = LocalJobRecord(
+        job_id="repair",
+        kind=LocalJobKind.PR_CI_FAILURE,
+        repository="owner/repo",
+        target_number=42,
+        upstream_attempt="attempt",
+        upstream_incarnation="incarnation",
+        backend_name="codex",
+        input_identity="input",
+        invocation_input="{}",
+        state=LocalJobState.RUNNING,
+    )
 
     with patch("auto_coder.pr_local_job_runtime.assess_pr_automation", return_value=SimpleNamespace(allowed=True)):
         adapters = build_pr_local_job_adapters(github, config, store, repository_path=tmp_path)
         assert adapters[LocalJobKind.PR_CI_FAILURE]._ports.local_route(job, metadata) is True
-        assert adapters[LocalJobKind.PR_MERGE_CONFLICT]._route_authority(job, metadata) is True
+        conflict_job = replace(job, kind=LocalJobKind.PR_MERGE_CONFLICT)
+        assert adapters[LocalJobKind.PR_MERGE_CONFLICT]._route_authority(conflict_job, metadata) is True
 
 
 @pytest.mark.usefixtures("repair_controller_identity")
@@ -157,9 +173,11 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
         result = subprocess.run(["bash", "scripts/test.sh", test_file], cwd=workspace_root, capture_output=True, text=True)
         return {"success": result.returncode == 0, "output": result.stdout, "errors": result.stderr, "return_code": result.returncode, "test_file": test_file}
 
+    manager = Mock(spec=BackendManager)
+    manager.get_last_execution_identity.return_value = ("codex", "codex", "fixture-model")
     with (
         patch("auto_coder.ci_repair_authority.current_ci_failure_authority", harness.authority),
-        patch("auto_coder.cli_helpers.build_backend_manager", return_value=SimpleNamespace()),
+        patch("auto_coder.cli_helpers.build_backend_manager", return_value=manager),
         patch("auto_coder.pr_processor._get_github_actions_logs", return_value="missing example+2.0.0.patch"),
         patch("auto_coder.pr_processor.extract_all_failed_tests", return_value=["package.json"]),
         patch("auto_coder.pr_processor.get_commit_log", return_value="Bump example to 2.0.0"),
@@ -190,6 +208,7 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
     artifact = harness.store.get_result_artifact(completed.result_reference)
     assert artifact is not None
     verified = PRRepairWorkspaceProducer(harness.store, harness.root / "workspaces").revalidate_result(completed, artifact)
+    assert verified.manifest.editing_invocations == (EditingInvocationEvidence("codex", "codex", "fixture-model", "local-ci-repair"),)
     workspace = Path(verified.manifest.workspace)
     assert set(dict(verified.manifest.changed_files)) == {"patches/example+1.0.0.patch", PATCH_PATH}
     assert (workspace / PATCH_PATH).read_text() == compatibility_patch(2)

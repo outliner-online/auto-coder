@@ -107,6 +107,9 @@ def harness(tmp_path, monkeypatch, _use_real_commands) -> Harness:
         return "ACTION_SUMMARY: initial"
 
     class Manager:
+        def get_last_execution_identity(self) -> tuple[str, str, str]:
+            return ("codex", "codex", "fixture-model")
+
         def run_test_fix_prompt(self, prompt, current_test_file=None):
             h.prompts.append(prompt)
             h.designated.append(ci_repair_designated())

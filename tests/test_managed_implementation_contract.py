@@ -388,6 +388,7 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
 
     from auto_coder import pr_processor
     from auto_coder.automation_config import AutomationConfig
+    from auto_coder.backend_manager import BackendManager
     from auto_coder.local_ci_repair_execution import execute_correction_without_publication
     from auto_coder.local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobState
 
@@ -461,8 +462,9 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     config = AutomationConfig()
     config.repo_name = PRODUCT
     config.MAX_FIX_ATTEMPTS = 1
-    manager = MagicMock()
-    manager.get_last_backend_and_model.return_value = ("codex", "fixture")
+    manager = MagicMock(spec=BackendManager)
+    executed_backend = "antigravity" if legacy_backend else "codex"
+    manager.get_last_execution_identity.return_value = (executed_backend, executed_backend, "fixture")
     manager.run_test_fix_prompt.return_value = "focused"
     initial = MagicMock(return_value="initial")
     singleton = MagicMock(side_effect=AssertionError("legacy singleton"))
