@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState
 from .opensandbox_issue import OPENSANDBOX_PROVIDER, OpenSandboxIssueError, opensandbox_issue_owner, require_job_route
-from .opensandbox_session_binding import RepairPublication, RepairSource, SessionPublication
+from .opensandbox_session_binding import NativePublication, PRSessionPublication, RepairPublication, RepairSource, SessionPublication, publication_lineage
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobRecord, LocalJobStore
@@ -19,25 +20,73 @@ def resolve_session_publication(store: LocalJobStore, job: LocalJobRecord, *, gi
 
     publication = original_publication(store, job, head_repository, head_ref)
     history = repair_history(store, job, publication)
-    RepairSource.validate_head(publication, head_sha, history)
-    parent = history[-1].resulting_head if history else publication.head
-    tree = "" if parent == head_sha else github.get_direct_successor_tree_strict(job.repository, parent, head_sha)  # type: ignore[attr-defined]
     followup = ci_followup_input(job)
-    source = RepairSource(publication, head_sha, tree, history, followup[0] if followup else "")
+    claim = store.get_pr_repair_claim(job.job_id)
+    # Review corrections use their scoped base SHA and the original Issue's destination.
+    owner = store.get(publication.job)
+    base_ref = claim.base_ref if claim else owner.implementation_target_branch if owner else ""
+    source = _repair_source(store, github, publication, head_sha, history, base_ref, followup[0] if followup else "")
     require_session_target(github, job, publication, head_sha, base_sha, conflict_store=store if conflict else None)
     return source
+
+
+def _verified_pr_publications(store: LocalJobStore, target: NativePublication, base_ref: str, *, ci_only: bool = False, resubmitted_only: bool = False) -> tuple[RepairPublication, ...]:
+    from .local_job_workspace_cleanup import authenticated_successful_disposition
+    from .operator_followup import pr_resubmission_input
+
+    receipts = []
+    for record in store.pr_publication_candidates(target.repository, target.pr, target.ref, base_ref):
+        if ci_only and record.kind is not LocalJobKind.PR_CI_FAILURE:
+            continue
+        if resubmitted_only and pr_resubmission_input(record) is None:
+            continue
+        result = authenticated_successful_disposition(store, record)
+        claim = store.get_pr_repair_claim(record.job_id)
+        if result and result[1].startswith("published:") and claim:
+            receipts.append(
+                RepairPublication.parse(
+                    dict(repository=target.repository, pr=target.pr, ref=target.ref, job=record.job_id, incarnation=record.execution_incarnation, admitted_head=claim.head_sha, resulting_head=result[1].split(":", 1)[1]),
+                    pr_session=True,
+                )
+            )
+    return tuple(receipts)
+
+
+def issue_resubmission_cleanup_receipts(store: LocalJobStore, job: LocalJobRecord, number: int, base_ref: str, merged_head: str) -> list[dict[str, object]]:
+    """Supply only settled one-shot edges for this Issue's exact PR branch."""
+    publication = verified_publication(store, job, number, job.adopted_specification_id, job.work_branch)
+    lineage = []
+    head = merged_head
+    for receipt in reversed(_verified_pr_publications(store, publication, base_ref, resubmitted_only=True)):
+        if receipt.resulting_head == head:
+            lineage.append(asdict(receipt))
+            head = receipt.admitted_head
+    return list(reversed(lineage))
+
+
+def _repair_source(store: LocalJobStore, github: object, publication: NativePublication, head: str, history: tuple[RepairPublication, ...], base_ref: str, followup: str = "") -> RepairSource:
+    RepairSource.validate_head(publication, head, history)
+    parent = history[-1].resulting_head if history else publication.head
+    if parent == head:
+        return RepairSource(publication, head, history=history, followup_job=followup)
+    lineage = publication_lineage(_verified_pr_publications(store, publication, base_ref, ci_only=True), parent, head)
+    predecessor = lineage[-1].admitted_head if lineage else parent
+    tree = github.get_direct_successor_tree_strict(publication.repository, predecessor, head)  # type: ignore[attr-defined]
+    return RepairSource(publication, head, tree, history, followup, lineage if len(lineage) > 1 else ())
 
 
 def repair_history(store: LocalJobStore, job: LocalJobRecord, publication: SessionPublication, *, include_current: bool = False, followup_failures: tuple[str, ...] = ()) -> tuple[RepairPublication, ...]:
     """Reconstruct verified repair publications and settled same-head turns in order."""
     from .local_job_workspace_cleanup import authenticated_successful_disposition
-    from .operator_followup import ci_followup_input, verify_empty_ci_result
+    from .operator_followup import ci_followup_input, pr_resubmission_input, verify_empty_ci_result
 
     history: list[RepairPublication] = []
     current = store.get_pr_repair_claim(job.job_id) if job.kind is LocalJobKind.PR_CI_FAILURE and not include_current else None
     selected_failures = set(current.failed_check_identities if current else followup_failures)
     followup = ci_followup_input(job) if current else bool(followup_failures)
     for prior in store.retained_correction_candidates(job, include_current=include_current):
+        if pr_resubmission_input(prior) is not None:
+            continue
         require_job_route(prior)
         offer = LocalJobOffer(prior.kind, prior.repository, prior.target_number, prior.upstream_attempt, prior.backend_name, prior.invocation_input, adopted_specification_id=prior.adopted_specification_id)
         if not prior.provider_entered or prior.adopted_specification_id != job.adopted_specification_id or prior.state is not LocalJobState.SETTLED or (prior.job_id, prior.input_identity) != (offer.job_id, offer.input_identity):
@@ -228,3 +277,125 @@ def require_session_ownership(github: object, publication: SessionPublication, a
         or (role.publication_attempt, role.members, role.implementation_adoption, role.target_branch) != (publication.job, (publication.issue,), adoption_id, live["base"]["ref"])
     ):
         raise OpenSandboxIssueError("OpenSandbox repair ownership changed")
+
+
+def _native_pr_receipts(store: LocalJobStore, repository: str, number: int) -> tuple[tuple[RepairPublication, ...], tuple[tuple[RepairPublication, str], ...]]:
+    """Recover native history and unpublished fresh turns with pending pause evidence."""
+    from .local_job_workspace_cleanup import authenticated_successful_disposition
+    from .operator_followup import pr_resubmission_input, verify_empty_ci_result
+
+    history: list[RepairPublication] = []
+    retired: list[tuple[RepairPublication, str]] = []
+    for record in store.native_pr_repair_candidates(repository, number):
+        terminal = record.invocation_outcome in {InvocationOutcome.NO_CHANGE, InvocationOutcome.CANNOT_FIX, InvocationOutcome.FAILED}
+        retry = pr_resubmission_input(record)
+        if terminal and retry is None:
+            continue
+        claim = store.get_pr_repair_claim(record.job_id)
+        if not (retry and retry.backend_type == OPENSANDBOX_PROVIDER and record.provider_entered and claim and claim.repository == claim.head_repository == repository and claim.pr_number == number and record.source_commit == claim.head_sha):
+            raise OpenSandboxIssueError("Native PR publication history is incomplete")
+        if terminal:
+            origin, pending_pause = verify_empty_ci_result(store, record, claim, native_pr=True)
+            candidate = claim.head_sha
+            if origin != (history[0].job if history else record.job_id):
+                raise OpenSandboxIssueError("Native PR terminal receipt has a different session origin")
+        else:
+            receipt = store.get_effect_strict(record.job_id, record.execution_incarnation, "opensandbox_pr_publication")
+            result = authenticated_successful_disposition(store, record)
+            if not receipt or receipt.state != "completed" or not result or result[1] != f"published:{receipt.evidence}":
+                raise OpenSandboxIssueError("Native PR publication history is incomplete")
+            candidate = receipt.evidence
+        entry = RepairPublication.parse(
+            dict(repository=repository, pr=number, ref=claim.head_ref, job=record.job_id, incarnation=record.execution_incarnation, admitted_head=claim.head_sha, resulting_head=candidate),
+            pr_session=True,
+            allow_no_change=terminal,
+        )
+        if terminal and not history:
+            retired.append((entry, pending_pause))
+        else:
+            history.append(entry)
+    return tuple(history), tuple(retired)
+
+
+def native_pr_history(store: LocalJobStore, repository: str, number: int) -> tuple[RepairPublication, ...]:
+    history, _ = _native_pr_receipts(store, repository, number)
+    return history
+
+
+def resolve_native_pr_session(store: LocalJobStore, job: LocalJobRecord, github: object, head_ref: str, head: str) -> RepairSource | None:
+    history = native_pr_history(store, job.repository, job.target_number)
+    if not history:
+        return None
+    origin, *repairs = history
+    if any(receipt.ref != head_ref for receipt in history):
+        raise OpenSandboxIssueError("Native PR session branch changed")
+    prior = store.get(origin.job)
+    current = store.get_pr_repair_claim(job.job_id)
+    if not prior or not current or prior.adopted_specification_id != job.adopted_specification_id:
+        raise OpenSandboxIssueError("Native PR session adoption changed")
+    for receipt in history:
+        claim = store.get_pr_repair_claim(receipt.job)
+        if not claim or (not receipt.no_change and set(claim.failed_check_identities).intersection(current.failed_check_identities)):
+            raise OpenSandboxIssueError("Native PR session already spent the selected CI failure")
+    publication = PRSessionPublication(origin.repository, origin.pr, origin.job, origin.incarnation, origin.admitted_head, origin.ref, origin.resulting_head)
+    return _repair_source(store, github, publication, head, tuple(repairs), current.base_ref)
+
+
+def reconcile_native_pr_cleanup(store: LocalJobStore | None, github: object, repository: str, number: int) -> bool:
+    """Authorize release only from an exact, independently observed native merge."""
+    from .opensandbox_issue import _Broker, opensandbox_development_worker
+
+    if not opensandbox_development_worker():
+        return False
+    if store is None:
+        from .local_job_handoff import LocalJobStore, default_local_job_db_path
+
+        if not default_local_job_db_path().is_file():
+            return False
+        store = LocalJobStore()
+    history, retired = _native_pr_receipts(store, repository, number)
+    if not (history or retired):
+        return False
+    live = github.get_pull_request_metadata_strict(repository, number)  # type: ignore[attr-defined]
+    head, base = live["head"], live["base"]
+    merge = live.get("merge_commit_sha")
+    if (
+        (live["number"], live["state"]) != (number, "closed")
+        or live.get("merged") is not True
+        or not live.get("merged_at")
+        or not isinstance(merge, str)
+        or not re.fullmatch("[0-9a-f]{40}", merge)
+        or merge == "0" * 40
+        or head["repo"]["full_name"] != repository
+        or base["repo"]["full_name"] != repository
+    ):
+        return False
+    pairs = [(entry, entry, pending_pause) for entry, pending_pause in retired]
+    if history:
+        pairs.append((history[0], history[-1], ""))
+    authorized = False
+    for origin, last, pending_pause in pairs:
+        if head["ref"] != last.ref:
+            continue
+        own = store.get(origin.job)
+        claim = store.get_pr_repair_claim(last.job)
+        if own is None or claim is None:
+            raise OpenSandboxIssueError("Missing native PR cleanup owner")
+        if base["ref"] != claim.base_ref:
+            continue
+        lineage: tuple[RepairPublication, ...] = ()
+        if head["sha"] != last.resulting_head:
+            target = PRSessionPublication(repository, number, origin.job, origin.incarnation, origin.admitted_head, origin.ref)
+            lineage = publication_lineage(_verified_pr_publications(store, target, claim.base_ref), last.resulting_head, head["sha"])
+            if not lineage:
+                continue
+        require_job_route(own)
+        client = _Broker.configured()
+        if pending_pause and not client.confirm_start_refusal(own, pending_pause):
+            continue
+        proof = dict(repository=repository, pr=number, publication_attempt=own.job_id, head=head["sha"], merge=merge)
+        if lineage:
+            proof["publication_lineage"] = [asdict(receipt) for receipt in lineage]
+        client.authorize_merge_cleanup(proof)
+        authorized = True
+    return authorized

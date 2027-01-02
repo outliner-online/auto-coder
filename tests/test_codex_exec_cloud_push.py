@@ -6,6 +6,8 @@ import re
 import shlex
 import shutil
 import subprocess
+from contextlib import closing
+from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -15,7 +17,7 @@ import pytest
 from auto_coder.local_job_handoff import LocalJobStore
 from auto_coder.local_session_continuation import LocalContinuationError
 from auto_coder.muse_background_observation import bind_muse_job_observation
-from auto_coder.utils import CommandExecutor
+from auto_coder.utils import CommandExecutor, bind_command_execution_cwd
 from auto_coder.worktree_utils import WorkspaceHandoffError, isolated_local_llm_worktree
 from tests.test_codex_exec_cloud_client import DONE, THREAD, THREAD_ID, _message, _result, _stream_results, client  # noqa: F401
 from tests.test_codex_exec_cloud_continuation import SUMMARY, cumulative_responses  # noqa: F401
@@ -268,7 +270,10 @@ def test_managed_delivery(client, repo, tmp_path, monkeypatch, case):  # noqa: F
 def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa: F811
     from auto_coder import pr_processor
     from auto_coder.automation_config import AutomationConfig
+    from auto_coder.backend_manager import BackendManager
     from auto_coder.local_ci_repair_execution import CICorrectionRefused
+    from auto_coder.local_execution_boundary import get_current_local_execution_boundary
+    from auto_coder.pr_processing_evidence import EditingInvocationEvidence, begin_invocation_observation, observed_invocations
     from auto_coder.pr_repair_workspace import PRRepairSource, PRRepairWorkspaceProducer
     from tests.test_z_local_ci_repair_job import Harness
 
@@ -310,17 +315,34 @@ def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa
             newer = _git(harness.controller, "commit-tree", tree, "-p", harness.head, "-m", "independent advance").strip()
             _git(harness.remote, "fetch", str(harness.controller), newer)
             _git(harness.remote, "update-ref", "refs/heads/feature", newer, harness.head)
-        return _stream_results(_result(THREAD, _message(answer), DONE))(*args, **kwargs)
+        result = _stream_results(_result(THREAD, _message(answer), DONE))(*args, **kwargs)
+        boundary = get_current_local_execution_boundary()
+        assert boundary is not None
+        if result.direct_process_complete:
+            boundary.record_direct_process_completion(boundary.binding.invocation_id)
+        boundary.record_violation_observation(boundary.binding.invocation_id)
+        return result
 
-    with isolated_local_llm_worktree(prepared.workspace) as directory, bind_muse_job_observation(harness.store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", side_effect=run) as cli:
+    manager = BackendManager(
+        default_backend="hosted",
+        default_client=client,
+        factories={"hosted": lambda: client},
+        automatic_session_resume=False,
+        factory_types={"hosted": "codex-exec-cloud"},
+    )
+    with closing(manager), bind_muse_job_observation(harness.store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", side_effect=run) as cli:
+        invocation_context = copy_context()
+        invocation_context.run(bind_command_execution_cwd, str(prepared.workspace))
+        invocation_context.run(begin_invocation_observation)
 
         def invoke():
-            return pr_processor._apply_github_actions_fix(job.repository, {"number": 17}, AutomationConfig(), "CI diagnostics", backend_manager=client)
+            return invocation_context.run(pr_processor._apply_github_actions_fix, job.repository, {"number": 17}, AutomationConfig(), "CI diagnostics", backend_manager=manager)
 
         if case in {"source", "remote"}:
             with pytest.raises(WorkspaceHandoffError, match="CI source mismatch" if case == "source" else "lost job or workspace authority"):
                 invoke()
             cli.assert_not_called()
+            assert invocation_context.run(observed_invocations) == ()
             return
         if case == "success":
             assert invoke() == [f"Applied GitHub Actions fix: {SUMMARY}..."]
@@ -332,7 +354,9 @@ def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa
         else:
             with pytest.raises(RuntimeError, match="remote refs changed"):
                 invoke()
-        assert (Path(directory) / "feature.txt").read_text() == ("repaired\n" if case == "success" else "broken\n")
+        expected_evidence = (EditingInvocationEvidence("hosted", "codex-exec-cloud", "example", "local-ci-repair"),) if case in {"success", "permission"} else ()
+        assert invocation_context.run(observed_invocations) == expected_evidence
+        assert (prepared.workspace / "feature.txt").read_text() == ("repaired\n" if case == "success" else "broken\n")
         cli.assert_called_once()
 
 

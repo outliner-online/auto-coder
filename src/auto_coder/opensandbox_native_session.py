@@ -21,6 +21,10 @@ class Evidence:
         return (*self.earlier_turns, self.turn)
 
 
+class ThreadStartRefused(BrokerError):
+    """The app server explicitly refused the fresh thread before any turn."""
+
+
 class PersistentTurn(CodexTurn):
     def __init__(self, reader, writer, home: Path, audit: Callable[[dict[str, object]], None], current: Evidence, prior: Evidence | None, public_output=None, partial_output=None, *, before_resume: Callable[[], None] | None = None) -> None:
         super().__init__(reader, writer, public_output, partial_output)
@@ -54,7 +58,8 @@ class PersistentTurn(CodexTurn):
                 elif "invalid params" in bounded or "invalid parameters" in bounded:
                     classification = "invalid_parameters"
             numeric = f" code={code}" if type(code) is int and -(2**63) <= code < 2**63 else ""
-            raise BrokerError(f"Codex refused {self.rpc_method}{numeric} classification={classification}")
+            error_type = ThreadStartRefused if self.rpc_method == "thread/start" and type(code) is int and isinstance(message, str) and "result" not in reply else BrokerError
+            raise error_type(f"Codex refused {self.rpc_method}{numeric} classification={classification}")
         return reply
 
     @staticmethod

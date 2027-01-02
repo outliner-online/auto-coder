@@ -95,9 +95,9 @@ class ForceAwareGroup(click.Group):
             raise click.UsageError("--review-without-merge cannot be combined with --force")
         if ctx.params.get("force") and any(arg == "--outliner-admitted-head" or arg.startswith("--outliner-admitted-head=") for arg in ctx.args):
             raise click.UsageError("--outliner-admitted-head cannot be combined with --force")
-        if any(arg == "--cloud-followup" or arg.startswith("--cloud-followup=") for arg in ctx.args):
+        if any(arg.split("=", 1)[0] in {"--cloud-followup", "--repair-backend"} for arg in ctx.args):
             # Explicit retry authority must never break the checkout lock.
-            ctx.meta["cloud_followup_lock"] = True
+            ctx.meta["pr_retry_lock"] = True
         if any(arg in ctx.help_option_names for arg in ctx.args):
             _, command, remaining = self.resolve_command(ctx, [*ctx.protected_args, *ctx.args])
             if command is not None:
@@ -134,7 +134,7 @@ def lock_manager_context(force: bool = False, *, expected_path: Path | None = No
 )
 @click.pass_context
 def main(ctx: click.Context, force: bool) -> None:
-    if ctx.meta.get("cloud_followup_lock"):
+    if ctx.meta.get("pr_retry_lock"):
         force = False
     # Only run initialization if not showing help
     # Check for multiple help-related flags to avoid initialization during help display

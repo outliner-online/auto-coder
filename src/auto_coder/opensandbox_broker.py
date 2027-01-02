@@ -35,10 +35,10 @@ from .opensandbox_broker_payload import REGULAR_MODES, TREE_LEAF_MODES, check_co
 from .opensandbox_broker_transport import EXEC_SERVER_PORT, EXECD_PORT, JOB_UID, BrokerError, CodexTurn, Execd, SandboxAPI, codex_version, executor_relay, object_response, redact_public_output, require_codex_options, require_executor_auth, run_codex
 from .opensandbox_closed_bridge import load_attachment, load_repair_attachment, verify_attachment
 from .opensandbox_dependency_stock import OUTLINER, OUTLINER_EXECUTOR_ENV, DependencyStockKey, dependency_stock_policy, prepared_stock_image
-from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, OpenSandboxIssueError, _allows_empty_delta, _handoff_seconds, _unique_object, issue_scope_response, opensandbox_development_worker
-from .opensandbox_native_session import Evidence, PersistentTurn
+from .opensandbox_issue import _CLEANUP_SECONDS, _DEFAULT_JOB_SECONDS, _MAX_JOB_SECONDS, _MIN_JOB_SECONDS, _PROMPT_LIMIT, _PROTOCOL, _REQUEST_LIMIT, OpenSandboxIssueError, _allows_empty_delta, _handoff_seconds, _unique_object, issue_scope_response, opensandbox_development_worker, start_refusal_frame
+from .opensandbox_native_session import Evidence, PersistentTurn, ThreadStartRefused
 from .opensandbox_resources import ResourceError, ResourceProfile
-from .opensandbox_session_binding import Admission, RepairPublication, RepairSource, SessionPublication, admission_digest, valid_issue_work_branch
+from .opensandbox_session_binding import Admission, NativePublication, PRSessionPublication, RepairPublication, RepairSource, SessionPublication, admission_digest, parse_native_publication, publication_lineage, require_publication_lineage, valid_issue_work_branch
 from .prompt_loader import render_prompt
 from .worktree_utils import DISPOSABLE_DIRECTORY_NAMES
 
@@ -140,6 +140,12 @@ class FixtureRequest:
     allow_empty_repair: bool = False
     merge_tree: str = ""
     review_correction: bool = False
+    pr_number: int = 0
+
+    @property
+    def assignment_target(self) -> int:
+        # Keep PR leases distinct from Issue leases with the same number.
+        return self.repair.publication.assignment_target if self.repair else -self.pr_number if self.pr_number else self.issue
 
     def execution_revision(self, settings: Settings) -> str:
         """Use the same admitted source for the handoff identity and stock preflight."""
@@ -149,14 +155,20 @@ class FixtureRequest:
 
     @classmethod
     def parse(cls, value: dict[str, object], settings: Settings) -> FixtureRequest:
-        expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "issue_number", "work_branch", "lease_seconds", "prompt", "source_size"}
+        expected = {"protocol", "job_id", "execution_incarnation", "source_commit", "image", "repository", "work_branch", "lease_seconds", "prompt", "source_size"}
         durable = value.get("durable_session") is True
-        publication = SessionPublication.parse(value["repair"]) if "repair" in value else None
+        publication = parse_native_publication(value["repair"]) if "repair" in value else None
+        pr_session = isinstance(publication, PRSessionPublication)
+        fresh_pr = "pr_number" in value and publication is None
+        pr_target = fresh_pr or pr_session
+        if fresh_pr and (publication or not settings.continuous or not durable):
+            raise BrokerError("Fresh PR repair requires an independent continuous assignment")
+        expected.add("pr_number" if pr_target else "issue_number")
         if durable:
             expected.add("durable_session")
         repair = None
         merge_tree = ""
-        allow_empty_repair = publication is not None and value.get("allow_empty_repair") is True
+        allow_empty_repair = (publication is not None or fresh_pr) and value.get("allow_empty_repair") is True
         if allow_empty_repair:
             expected.add("allow_empty_repair")
         review_correction = publication is not None and value.get("review_correction") is True
@@ -181,13 +193,19 @@ class FixtureRequest:
                 items = value["repair_history"]
                 if not isinstance(items, list) or not items:
                     raise BrokerError("Missing repair history")
-                history = tuple(RepairPublication.parse(item, allow_no_change=True) for item in items)
+                history = tuple(RepairPublication.parse(item, allow_no_change=True, pr_session=pr_session) for item in items)
             if "successor_tree" in value:
                 expected.update(("successor_tree", "successor_paths"))
-                repair = RepairSource(publication, cast(str, value.get("source_commit")), cast(str, value["successor_tree"]), history, cast(str, followup_job))
+                lineage: tuple[RepairPublication, ...] = ()
+                if "publication_lineage" in value:
+                    expected.add("publication_lineage")
+                    if not settings.continuous or not isinstance(edges := value["publication_lineage"], list) or not edges:
+                        raise BrokerError("Invalid published successor lineage")
+                    lineage = tuple(RepairPublication.parse(edge, pr_session=True) for edge in edges)
+                repair = RepairSource(publication, cast(str, value.get("source_commit")), cast(str, value["successor_tree"]), history, cast(str, followup_job), lineage)
                 paths = value.get("successor_paths")
                 protected = {settings.test_script or "scripts/test.sh", settings.test_case, settings.repair_test_case, *settings.test_args, *settings.test_protect}
-                if not repair.successor_tree or not isinstance(paths, list) or not paths or any(not isinstance(path, str) or not valid_path(path) or path in protected for path in paths):
+                if not repair.successor_tree or not isinstance(paths, list) or (not paths and not lineage) or any(not isinstance(path, str) or not valid_path(path) or path in protected for path in paths):
                     raise BrokerError("Missing or protected successor changes")
             else:
                 repair = RepairSource(publication, history[-1].resulting_head if history else publication.head, history=history, followup_job=cast(str, followup_job))
@@ -206,22 +224,28 @@ class FixtureRequest:
                 raise BrokerError("Mismatched admission identity")
         if (durable and not settings.retain_codex_session) or (repair and not durable) or set(value) != expected or type(value["protocol"]) is not int or value["protocol"] != _PROTOCOL or type(value["lease_seconds"]) is not int or value["lease_seconds"] != _handoff_seconds(settings.job_seconds):
             raise BrokerError("Unsupported fixture request protocol")
-        issue = value["issue_number"]
+        number = value["pr_number" if pr_target else "issue_number"]
         revision = value["source_commit"]
-        if type(issue) is not int or not 1 <= issue <= 999999999 or not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision) or revision == "0" * 40:
-            raise BrokerError("Invalid Issue or pinned revision")
+        if type(number) is not int or number < 1 or (not pr_target and number > 999999999) or not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision) or revision == "0" * 40:
+            raise BrokerError("Invalid target number or pinned revision")
+        issue = -number if pr_session else 0 if fresh_pr else number
         if (value["image"], value["repository"]) != (settings.image, settings.repository) or (repair and repair.head != revision):
             raise BrokerError("Request does not match the permitted fixture")
         if not settings.continuous and (issue, publication.source if publication else revision) != (settings.issue, settings.revision):
             raise BrokerError("Request does not match the permitted fixture")
-        if publication and (publication.repository, publication.issue, publication.ref) != (settings.repository, issue, value["work_branch"]):
+        if isinstance(publication, PRSessionPublication) and (not settings.continuous or not publication.head):
+            raise BrokerError("PR continuation requires its verified continuous publication")
+        if publication and (publication.repository, publication.assignment_target, publication.ref) != (settings.repository, issue, value["work_branch"]):
             raise BrokerError("Repair does not match the permitted fixture publication")
         job_id, incarnation, branch = (value[key] for key in ("job_id", "execution_incarnation", "work_branch"))
         if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{64}", job_id):
             raise BrokerError("Invalid Issue job identifier")
         if not isinstance(incarnation, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", incarnation):
             raise BrokerError("Invalid Issue execution incarnation")
-        if not valid_issue_work_branch(branch, issue):
+        if pr_target:
+            if not isinstance(branch, str) or not branch or "\0" in branch:
+                raise BrokerError("Invalid PR work branch")
+        elif not valid_issue_work_branch(branch, issue):
             raise BrokerError("Invalid fixture work branch")
         prompt = value["prompt"]
         if not isinstance(prompt, str) or not 0 < len(prompt.encode()) <= _PROMPT_LIMIT:
@@ -230,12 +254,12 @@ class FixtureRequest:
         if type(size) is not int or size <= 0:
             raise BrokerError("Invalid pinned source size")
         if admission:
-            admission.validate(settings.repository, publication.pr if publication else issue, job_id, repair, branch, staged_conflict=bool(merge_tree))
+            admission.validate(settings.repository, publication.pr if publication else number, job_id, repair, branch, staged_conflict=bool(merge_tree), fresh_pr=fresh_pr)
             if allow_empty_repair and admission.kind != "pr_ci_failure":
                 raise BrokerError("Empty repair results require CI repair admission")
             if review_correction and admission.kind != "pr_review_correction":
                 raise BrokerError("Review correction scope requires review repair admission")
-        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, allow_empty_repair=allow_empty_repair, merge_tree=merge_tree, review_correction=review_correction)
+        return cls(job_id, incarnation, prompt, size, repair, branch, issue, revision, admission, digest, settings.repository, allow_empty_repair=allow_empty_repair, merge_tree=merge_tree, review_correction=review_correction, pr_number=number if fresh_pr else 0)
 
 
 @dataclass(frozen=True)
@@ -325,9 +349,17 @@ class LeaseJournal:
 
             if continuous:
                 db.execute("CREATE UNIQUE INDEX IF NOT EXISTS original_job ON codex_session(job)")
-                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS original_branch ON codex_session(ref)")
+                if "pr_target" not in {row[1] for row in db.execute("PRAGMA table_info(codex_session)")}:
+                    db.execute("ALTER TABLE codex_session ADD COLUMN pr_target INTEGER NOT NULL DEFAULT 0")
+                    db.execute("DROP INDEX IF EXISTS original_branch")
+                    db.execute("DROP INDEX IF EXISTS original_pr")
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS original_branch ON codex_session(ref) WHERE pr_target=0")
+                if "pr_terminal" not in {row[1] for row in db.execute("PRAGMA table_info(codex_session)")}:
+                    db.execute("ALTER TABLE codex_session ADD COLUMN pr_terminal TEXT NOT NULL DEFAULT ''")
+                    db.execute("DROP INDEX IF EXISTS native_pr_target")
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS native_pr_target ON codex_session(pr_target) WHERE pr_target>0 AND pr_terminal<>'retired'")
                 db.execute("CREATE UNIQUE INDEX IF NOT EXISTS original_thread ON codex_session(thread) WHERE thread<>''")
-                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS original_pr ON codex_session(json_extract(publication,'$.pr')) WHERE publication<>''")
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS original_pr ON codex_session(json_extract(publication,'$.pr')) WHERE publication<>'' AND pr_target=0")
                 db.execute("CREATE TABLE IF NOT EXISTS assignment_networks (label TEXT PRIMARY KEY, network TEXT UNIQUE, subnet TEXT UNIQUE, registration TEXT UNIQUE, digest TEXT UNIQUE, container TEXT UNIQUE)")
                 db.execute("CREATE TABLE IF NOT EXISTS closed_bridge_repair (lease TEXT PRIMARY KEY, generation TEXT UNIQUE, digest TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS network_phases (lease TEXT PRIMARY KEY, generation TEXT UNIQUE, digest TEXT UNIQUE)")
@@ -374,20 +406,43 @@ class LeaseJournal:
                 return
             if not self.continuous and db.execute("SELECT 1 FROM leases WHERE active=1").fetchone():
                 raise BrokerError("Merge cleanup cannot overlap an active lease")
-            original = SessionPublication.parse(json.loads(row[0]))
+            original = parse_native_publication(json.loads(row[0]))
             if (proof["repository"], proof["pr"], proof["publication_attempt"]) != (original.repository, original.pr, original.job):
                 raise BrokerError("Merge cleanup contradicts the original publication")
-            chain = self._chain(db, original, cleanup=True)
-            clean = db.execute(
-                "SELECT receipt FROM clean_merge_publications WHERE slot=? AND generation=? ORDER BY sequence DESC LIMIT 1",
-                (row[1], len(chain.history)),
-            ).fetchone()
-            head = RepairPublication.parse(json.loads(clean[0])).resulting_head if clean else chain.head
-            if proof["head"] != head:
+            if isinstance(original, PRSessionPublication) and not original.head:
+                retired = db.execute(
+                    """SELECT s.sandbox,s.lease_label FROM codex_session s JOIN leases l ON l.label=s.lease_label
+                       WHERE s.slot=? AND s.pr_target=? AND s.pr_terminal='retired' AND s.used=0
+                       AND l.job=s.job AND l.incarnation=s.incarnation AND l.sandbox_id=s.sandbox AND s.sandbox<>''
+                       AND l.active=0 AND l.generation=0 AND l.lifecycle_label='' AND l.repair_head=''
+                       AND ((l.disposition='retained' AND l.normal_ack='' AND s.thread='' AND s.turn='')
+                            OR (l.disposition='accepted-retained' AND l.normal_ack<>'' AND s.thread<>'' AND s.turn<>''))""",
+                    (row[1], original.pr),
+                ).fetchone()
+                if not retired:
+                    raise BrokerError("Merge cleanup lacks the retired PR sibling")
+                sandbox, label = retired
+                head = original.source
+            else:
+                chain = self._chain(db, original, cleanup=True)
+                clean = db.execute(
+                    "SELECT receipt FROM clean_merge_publications WHERE slot=? AND generation=? ORDER BY sequence DESC LIMIT 1",
+                    (row[1], len(chain.history)),
+                ).fetchone()
+                head = RepairPublication.parse(json.loads(clean[0])).resulting_head if clean else chain.head
+                sandbox, label = chain.evidence.sandbox, chain.lifecycle
+            if "publication_lineage" in proof:
+                if not self.continuous or not isinstance(edges := proof["publication_lineage"], list):
+                    raise BrokerError("Invalid PR merge publication lineage")
+                lineage = tuple(RepairPublication.parse(edge, pr_session=True) for edge in edges)
+                if isinstance(original, SessionPublication):
+                    lineage = publication_lineage(lineage, head, cast(str, proof["head"]))
+                self._verify_publication_lineage(db, original, head, cast(str, proof["head"]), lineage)
+            elif proof["head"] != head:
                 raise BrokerError("Merge cleanup does not match the accepted lease and observed head")
-            if self.continuous and db.execute("SELECT 1 FROM leases WHERE active=1 AND issue=?", (original.issue,)).fetchone():
+            if self.continuous and db.execute("SELECT 1 FROM leases WHERE active=1 AND issue=?", (original.assignment_target,)).fetchone():
                 raise BrokerError("Merge cleanup cannot overlap an active assignment")
-            db.execute("INSERT INTO merge_cleanup VALUES(?,?,?,?,'pending')", (row[1], payload, chain.evidence.sandbox, chain.lifecycle))
+            db.execute("INSERT INTO merge_cleanup VALUES(?,?,?,?,'pending')", (row[1], payload, sandbox, label))
 
     def pending_cleanups(self) -> list[tuple[str, str, str]]:
         with sqlite3.connect(self.path) as db:
@@ -448,6 +503,7 @@ class LeaseJournal:
             if row == ("claimed",):
                 if db.execute("UPDATE leases SET disposition='no-sandbox',active=0 WHERE label=? AND active=1 AND disposition='claimed'", (lease.label,)).rowcount != 1:
                     raise BrokerError("Unallocated lease changed")
+                self._release_unsent_pr_session(db, lease)
                 return True
         if row != (self.create_ready,):
             return False
@@ -455,20 +511,62 @@ class LeaseJournal:
             if db.execute("UPDATE leases SET disposition='no-sandbox',active=0 WHERE label=? AND active=1 AND disposition=? AND sandbox_id='' AND lifecycle_label=''", (lease.label, self.create_ready)).rowcount != 1:
                 raise BrokerError("Sandbox create intent changed")
             resources.release(db, lease.label, active=True)
+            self._release_unsent_pr_session(db, lease)
         return True
 
-    def complete_session(self, request: FixtureRequest, lease: Lease, evidence: Evidence) -> None:
+    @staticmethod
+    def _release_unsent_pr_session(db: sqlite3.Connection, lease: Lease) -> None:
+        if lease.issue < 0:
+            db.execute(
+                """DELETE FROM codex_session WHERE pr_target=? AND publication='' AND sandbox='' AND thread=''
+                   AND job=(SELECT job FROM leases WHERE label=? AND repair_head='')""",
+                (-lease.issue, lease.label),
+            )
+
+    def complete_session(self, request: FixtureRequest, lease: Lease, evidence: Evidence, *, terminal_pr: bool = False) -> None:
         if not evidence.thread or not evidence.turn or evidence.sandbox != lease.sandbox_id or not lease.sandbox_id:
             raise BrokerError("Native session evidence is incomplete")
+        origin = PRSessionPublication(request.repository, request.pr_number, request.job_id, request.incarnation, request.revision, request.branch) if request.pr_number else None
         with sqlite3.connect(self.path) as db:
             if (
                 db.execute(
-                    "UPDATE codex_session SET thread=?,turn=?,sandbox=?,lease_label=? WHERE job=? AND incarnation=? AND thread='' AND expires>? " "AND EXISTS (SELECT 1 FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND job=? AND incarnation=?)",
-                    (evidence.thread, evidence.turn, evidence.sandbox, lease.label, request.job_id, request.incarnation, time.time(), lease.label, lease.sandbox_id, request.job_id, request.incarnation),
+                    "UPDATE codex_session SET thread=?,turn=?,sandbox=?,lease_label=?,publication=? WHERE job=? AND incarnation=? AND thread='' AND expires>? " "AND EXISTS (SELECT 1 FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND job=? AND incarnation=?)",
+                    (evidence.thread, evidence.turn, evidence.sandbox, lease.label, json.dumps(asdict(origin), sort_keys=True) if origin else "", request.job_id, request.incarnation, time.time(), lease.label, lease.sandbox_id, request.job_id, request.incarnation),
                 ).rowcount
                 != 1
             ):
                 raise BrokerError("Native session completion could not be recorded")
+            if origin and terminal_pr:
+                db.execute("UPDATE codex_session SET pr_terminal='pending' WHERE job=? AND incarnation=?", (request.job_id, request.incarnation))
+
+    def record_start_refusal(self, request: FixtureRequest, lease: Lease) -> None:
+        origin = PRSessionPublication(request.repository, request.pr_number, request.job_id, request.incarnation, request.revision, request.branch)
+        with sqlite3.connect(self.path) as db:
+            changed = db.execute(
+                """UPDATE codex_session SET sandbox=?,lease_label=?,publication=?,pr_terminal='refused'
+                   WHERE job=? AND incarnation=? AND pr_target=? AND publication='' AND thread=''
+                   AND EXISTS (SELECT 1 FROM leases WHERE label=? AND sandbox_id=? AND active=1 AND disposition='pending' AND normal_ack='')""",
+                (lease.sandbox_id, lease.label, json.dumps(asdict(origin), sort_keys=True), request.job_id, request.incarnation, request.pr_number, lease.label, lease.sandbox_id),
+            )
+            if changed.rowcount != 1:
+                raise BrokerError("Fresh PR startup refusal lost its lease")
+
+    def retired_start_refusal(self, identity: dict[str, object]) -> bool:
+        return self.start_refusal_pause(identity) is True
+
+    def start_refusal_pause(self, identity: dict[str, object]) -> bool | None:
+        """Read the authenticated request's recorded refusal and pause state."""
+        with sqlite3.connect(self.path) as db:
+            row = db.execute(
+                """SELECT s.pr_terminal='retired' FROM codex_session s JOIN leases l ON l.label=s.lease_label AND l.sandbox_id=s.sandbox
+                   WHERE l.job=? AND l.incarnation=? AND json_extract(l.assignment,'$.source')=? AND json_extract(l.assignment,'$.digest')=?
+                   AND s.job=l.job AND s.incarnation=l.incarnation AND s.pr_target>0 AND l.issue=-s.pr_target
+                   AND s.thread='' AND s.turn='' AND l.generation=0 AND l.normal_ack=''
+                   AND ((s.pr_terminal='refused' AND l.active=1 AND l.disposition='pending')
+                        OR (s.pr_terminal='retired' AND l.active=0 AND l.disposition='retained'))""",
+                (identity["job_id"], identity["execution_incarnation"], identity["source_commit"], identity["admission_digest"]),
+            ).fetchone()
+            return bool(row[0]) if row else None
 
     def bind_session(self, publication: SessionPublication) -> None:
         binding = json.dumps(asdict(publication), sort_keys=True)
@@ -476,8 +574,8 @@ class LeaseJournal:
             db.execute("BEGIN IMMEDIATE")
             if self.continuous:
                 assignment = db.execute("SELECT issue,json_extract(assignment,'$.source'),json_extract(assignment,'$.repository') FROM leases WHERE job=? AND incarnation=? AND repair_head=''", (publication.job, publication.incarnation)).fetchone()
-                conflict = db.execute("SELECT 1 FROM codex_session WHERE publication<>'' AND json_extract(publication,'$.pr')=? AND publication<>?", (publication.pr, binding)).fetchone()
-                if assignment != (publication.issue, publication.source, publication.repository) or conflict:
+                conflict = db.execute("SELECT 1 FROM codex_session WHERE pr_target=0 AND publication<>'' AND json_extract(publication,'$.pr')=? AND publication<>?", (publication.pr, binding)).fetchone()
+                if assignment != (publication.assignment_target, publication.source, publication.repository) or conflict:
                     raise BrokerError("Publication contradicts the admitted source or PR owner")
             if (
                 db.execute(
@@ -490,7 +588,7 @@ class LeaseJournal:
                 raise BrokerError("Native session publication cannot be bound")
 
     @staticmethod
-    def _chain(db: sqlite3.Connection, publication: SessionPublication, *, attached: bool = False, cleanup: bool = False) -> _Chain:
+    def _chain(db: sqlite3.Connection, publication: NativePublication, *, attached: bool = False, cleanup: bool = False, recovery: bool = False) -> _Chain:
         """Rejoin every published generation to its accepted physical lease in one snapshot."""
         row = db.execute(
             """SELECT s.sandbox,s.thread,s.turn,s.lease_label,s.used,l.disposition
@@ -500,7 +598,7 @@ class LeaseJournal:
                AND l.job=s.job AND l.incarnation=s.incarnation AND l.generation=0 AND l.native_turn='' AND l.publication_receipt='' AND l.active=0 AND l.normal_ack<>''
                AND (s.expires>? OR s.used>0 OR ?) AND NOT EXISTS (SELECT 1 FROM merge_cleanup WHERE slot=s.slot OR label=s.lease_label OR sandbox=s.sandbox)
                AND (s.used>0 OR (s.repair_turn='' AND s.repair_lease='' AND s.repair_sandbox='' AND s.repair_publication=''))""",
-            (json.dumps(asdict(publication), sort_keys=True), publication.job, publication.incarnation, publication.ref, time.time(), cleanup),
+            (json.dumps(asdict(publication), sort_keys=True), publication.job, publication.incarnation, publication.ref, time.time(), cleanup or recovery or isinstance(publication, PRSessionPublication)),
         ).fetchone()
         if not row:
             raise BrokerError("Native session publication is unavailable, expired or consumed")
@@ -508,7 +606,9 @@ class LeaseJournal:
         turns = [initial]
         accepted = lifecycle
         history: list[RepairPublication] = []
-        head = publication.head
+        if not publication.head and (not recovery or used):
+            raise BrokerError("Native PR session has no verified branch publication")
+        head = publication.head or publication.source
         seen = {publication.source, head}
         jobs = {publication.job}
         incarnations = {publication.incarnation}
@@ -519,10 +619,17 @@ class LeaseJournal:
                FROM leases WHERE generation>0 AND sandbox_id=? AND lifecycle_label=? AND active=0 AND normal_ack<>'' ORDER BY generation""",
             (sandbox, lifecycle),
         ):
-            if generation != len(history) + 1 or not turn or turn in turns or not payload or state != ("reattached" if generation < used or attached else "accepted-retained"):
+            if generation != len(turns) or not turn or turn in turns or state != ("reattached" if generation < used or attached else "accepted-retained"):
                 raise BrokerError("Unverified or consumed repair generation")
+            if not payload:
+                if not (recovery and isinstance(publication, PRSessionPublication) and generation == used and parent == head and job not in jobs and incarnation not in incarnations):
+                    raise BrokerError("Accepted repair publication is unresolved" if isinstance(publication, PRSessionPublication) else "Unverified or consumed repair generation")
+                RepairSource(publication, admitted, tree, tuple(history))
+                turns.append(turn)
+                accepted = label
+                continue
             try:
-                receipt = RepairPublication.parse(json.loads(payload, object_pairs_hook=_unique_object), allow_no_change=True)
+                receipt = RepairPublication.parse(json.loads(payload, object_pairs_hook=_unique_object), allow_no_change=True, pr_session=isinstance(publication, PRSessionPublication))
             except (ValueError, TypeError, RecursionError, OpenSandboxIssueError) as exc:
                 raise BrokerError("Malformed repair publication receipt") from exc
             # Only the legacy first lease predates explicit predecessor and tree storage.
@@ -553,11 +660,40 @@ class LeaseJournal:
                AND (generation<>0 OR native_turn<>'' OR publication_receipt<>'' OR (lifecycle_label<>'' AND normal_ack<>''))""",
             (lifecycle, sandbox),
         ).fetchone()
-        if len(history) != used or spent != (used,):
+        if len(turns) - 1 != used or spent != (used,):
             raise BrokerError("Native session consumed without verified publication")
         return _Chain(Evidence(sandbox, thread, turns[-1], tuple(turns[:-1])), lifecycle, accepted, head, tuple(history))
 
-    def available_session(self, publication: SessionPublication) -> Evidence:
+    @staticmethod
+    def _verify_publication_lineage(db: sqlite3.Connection, target: NativePublication, source: str, head: str, lineage: tuple[RepairPublication, ...]) -> None:
+        require_publication_lineage(target, source, head, lineage)
+        for receipt in lineage:
+            rows = db.execute(
+                """SELECT l.job,l.incarnation,l.active,l.disposition,l.normal_ack,l.publication_receipt,s.publication
+                   FROM leases l LEFT JOIN codex_session s ON s.lease_label=l.label
+                   WHERE l.job=? OR l.incarnation=?""",
+                (receipt.job, receipt.incarnation),
+            ).fetchall()
+            if not rows:
+                # The authenticated worker attests shared publications from
+                # the controller's settled commit, push and wake receipts.
+                continue
+            if len(rows) != 1:
+                raise BrokerError("Publication lineage matches competing native leases")
+            job, incarnation, active, disposition, ack, repair, initial = rows[0]
+            if (job, incarnation) != (receipt.job, receipt.incarnation) or active or disposition not in {"accepted-retained", "reattached"} or not ack:
+                raise BrokerError("Publication lineage lacks the exact accepted native lease")
+            if repair:
+                saved = RepairPublication.parse(json.loads(repair), pr_session=True)
+            elif initial:
+                original = parse_native_publication(json.loads(initial))
+                saved = RepairPublication(original.repository, original.pr, original.ref, original.job, original.incarnation, original.source, original.head)
+            else:
+                raise BrokerError("Publication lineage lacks a native publication receipt")
+            if saved != receipt:
+                raise BrokerError("Publication lineage contradicts the native receipt")
+
+    def available_session(self, publication: NativePublication) -> Evidence:
         with sqlite3.connect(self.path) as db:
             db.execute("BEGIN")
             # A runtime check may inspect the still-unspent session during setup.
@@ -567,7 +703,7 @@ class LeaseJournal:
             ).fetchone()
             return self._chain(db, publication, attached=bool(attached)).evidence
 
-    def consume_session(self, publication: SessionPublication, lease: Lease) -> Evidence:
+    def consume_session(self, publication: NativePublication, lease: Lease) -> Evidence:
         with sqlite3.connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
             if self.continuous and (
@@ -595,7 +731,7 @@ class LeaseJournal:
             db.execute("UPDATE codex_session SET used=used+1 WHERE lease_label=?", (chain.lifecycle,))
             return chain.evidence
 
-    def complete_repair(self, publication: SessionPublication, evidence: Evidence, lease: Lease, *, no_change: bool = False) -> None:
+    def complete_repair(self, publication: NativePublication, evidence: Evidence, lease: Lease, *, no_change: bool = False) -> None:
         with sqlite3.connect(self.path) as db:
             if (
                 not evidence.turn
@@ -615,7 +751,7 @@ class LeaseJournal:
                 db.execute("UPDATE leases SET publication_receipt=? WHERE label=?", (json.dumps(asdict(receipt), sort_keys=True), lease.label))
 
     def claim(self, job: FixtureRequest, ttl: int) -> Lease:
-        lease = Lease(secrets.token_hex(16), time.time() + ttl + 60, issue=job.issue if self.continuous else 0)
+        lease = Lease(secrets.token_hex(16), time.time() + ttl + 60, issue=job.assignment_target if self.continuous else 0)
         try:
             with sqlite3.connect(self.path) as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -632,18 +768,23 @@ class LeaseJournal:
                     if job.admission is None:
                         raise BrokerError("Missing admitted execution")
                     if job.repair:
+                        if job.repair.lineage:
+                            self._verify_publication_lineage(db, job.repair.publication, job.repair.parent, job.repair.head, job.repair.lineage)
                         binding = json.dumps(asdict(job.repair.publication), sort_keys=True)
                         if not db.execute(
                             "SELECT 1 FROM codex_session c JOIN leases l ON c.lease_label=l.label " "WHERE c.publication=? AND l.issue=? " "AND json_extract(l.assignment,'$.adoption')=? AND NOT EXISTS (SELECT 1 FROM merge_cleanup WHERE slot=c.slot)",
                             (binding, job.issue, job.admission.adoption),
                         ).fetchone():
                             raise BrokerError("Unverified repair assignment")
-                    else:
+                    elif not job.pr_number:
                         if db.execute("SELECT 1 FROM leases WHERE issue=?", (job.issue,)).fetchone():
                             raise BrokerError("Issue lease already recorded")
-                        db.execute("INSERT INTO codex_session(job,incarnation,ref,expires) VALUES(?,?,?,?)", (job.job_id, job.incarnation, job.branch, time.time() + 86400))
-                    assignment = json.dumps({**asdict(job.admission), "repository": job.repository, "digest": job.digest, "source": job.revision, "original": job.repair.publication.job if job.repair else job.job_id}, sort_keys=True)
-                    db.execute("INSERT INTO leases(job,incarnation,label,recover_until,disposition,repair_head,issue,assignment) VALUES (?,?,?,?,'claimed',?,?,?)", (*args, job.issue, assignment))
+                    if not job.repair:
+                        db.execute("INSERT INTO codex_session(job,incarnation,ref,expires,pr_target) VALUES(?,?,?,?,?)", (job.job_id, job.incarnation, job.branch, time.time() + 86400, job.pr_number))
+                    assignment = {**asdict(job.admission), "repository": job.repository, "digest": job.digest, "source": job.revision, "original": job.repair.publication.job if job.repair else job.job_id}
+                    if job.assignment_target < 0:
+                        assignment["ref"] = job.branch
+                    db.execute("INSERT INTO leases(job,incarnation,label,recover_until,disposition,repair_head,issue,assignment) VALUES (?,?,?,?,'claimed',?,?,?)", (*args, job.assignment_target, json.dumps(assignment, sort_keys=True)))
                 if job.repair:
                     db.execute("UPDATE leases SET prior_head=?, successor_tree=? WHERE label=?", (job.repair.parent, job.repair.successor_tree, lease.label))
         except sqlite3.IntegrityError as exc:
@@ -656,6 +797,29 @@ class LeaseJournal:
         payload = json.dumps(asdict(receipt), sort_keys=True)
         with sqlite3.connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
+            origin = (
+                db.execute(
+                    """SELECT s.publication FROM codex_session s JOIN leases l ON l.label=s.lease_label
+                   WHERE s.job=? AND s.incarnation=? AND s.publication<>'' AND l.issue<0
+                   AND l.active=0 AND l.normal_ack<>'' AND s.pr_terminal=''""",
+                    (receipt.job, receipt.incarnation),
+                ).fetchone()
+                if self.continuous
+                else None
+            )
+            if origin:
+                publication = PRSessionPublication.parse(json.loads(origin[0]))
+                if (publication.repository, publication.pr, publication.ref, publication.source) != (receipt.repository, receipt.pr, receipt.ref, receipt.admitted_head):
+                    raise BrokerError("Receipt contradicts the admitted native PR")
+                if publication.head == receipt.resulting_head:
+                    return
+                if publication.head:
+                    raise BrokerError("Native PR publication is already bound")
+                self._chain(db, publication, recovery=True)
+                published = replace(publication, head=receipt.resulting_head)
+                db.execute("UPDATE codex_session SET publication=? WHERE job=? AND incarnation=?", (json.dumps(asdict(published), sort_keys=True), receipt.job, receipt.incarnation))
+                self._chain(db, published)
+                return
             row = db.execute(
                 """SELECT s.publication,l.repair_head,l.label FROM codex_session s JOIN leases l ON l.generation=s.used
                    WHERE l.generation>0 AND l.native_turn<>'' AND l.sandbox_id=s.sandbox AND l.lifecycle_label=s.lease_label
@@ -664,7 +828,7 @@ class LeaseJournal:
             ).fetchone()
             if not row:
                 raise BrokerError("Exact accepted repair lease or receipt is unavailable")
-            original = SessionPublication.parse(json.loads(row[0]))
+            original = parse_native_publication(json.loads(row[0]))
             if (original.repository, original.pr, original.ref, row[1]) != (receipt.repository, receipt.pr, receipt.ref, receipt.admitted_head):
                 raise BrokerError("Repair publication contradicts the original session binding")
             db.execute("UPDATE leases SET publication_receipt=? WHERE label=?", (payload, row[2]))
@@ -674,7 +838,7 @@ class LeaseJournal:
 
     @staticmethod
     def _clean_merge_session(db: sqlite3.Connection, receipt: RepairPublication) -> tuple[int, SessionPublication]:
-        row = db.execute("SELECT slot,publication FROM codex_session WHERE ref=? AND publication<>''", (receipt.ref,)).fetchone()
+        row = db.execute("SELECT slot,publication FROM codex_session WHERE ref=? AND publication<>'' AND json_extract(publication,'$.kind') IS NULL", (receipt.ref,)).fetchone()
         if row is None:
             raise BrokerError("No retained session for clean merge publication")
         original = SessionPublication.parse(json.loads(row[1]))
@@ -687,7 +851,7 @@ class LeaseJournal:
             return 0
         with sqlite3.connect(self.path) as db:
             _, original = self._clean_merge_session(db, receipt)
-            return original.issue
+            return original.assignment_target
 
     def record_clean_merge_publication(self, receipt: RepairPublication) -> None:
         """Retain a verified controller publication solely for merge cleanup."""
@@ -711,7 +875,7 @@ class LeaseJournal:
             if db.execute("UPDATE leases SET execd_token=? WHERE label=? AND active=1 AND execd_token=''", (token, lease.label)).rowcount != 1:
                 raise BrokerError("Cannot retain the executor capability")
 
-    def attach_repair(self, lease: Lease, publication: SessionPublication, prior: Evidence, resources: ResourceProfile) -> tuple[Lease, str]:
+    def attach_repair(self, lease: Lease, publication: NativePublication, prior: Evidence, resources: ResourceProfile) -> tuple[Lease, str]:
         with resources.transaction(self.path, self.scope) as db:
             chain = self._chain(db, publication)
             row = db.execute("SELECT label, execd_token FROM leases WHERE label=? AND execd_token<>''", (chain.lifecycle,)).fetchone()
@@ -800,10 +964,20 @@ class LeaseJournal:
         args = (receipt["job_id"], receipt["execution_incarnation"], receipt["source_commit"], receipt["ack"])
         scope = " AND json_extract(assignment,'$.digest')=?" if self.continuous else ""
         with sqlite3.connect(self.path) as db:
+            retained = db.execute(
+                "SELECT 1 FROM leases WHERE job=? AND incarnation=? AND repair_head=? AND normal_ack=? " "AND generation>0 AND native_turn<>'' AND active=0 AND disposition='accepted-retained'" + scope,
+                (*args, receipt["admission_digest"]) if self.continuous else args,
+            ).fetchone()
+            if retained or not self.continuous:
+                return retained is not None
             return (
                 db.execute(
-                    "SELECT 1 FROM leases WHERE job=? AND incarnation=? AND repair_head=? AND normal_ack=? " "AND generation>0 AND native_turn<>'' AND active=0 AND disposition='accepted-retained'" + scope,
-                    (*args, receipt["admission_digest"]) if self.continuous else args,
+                    """SELECT 1 FROM leases l JOIN codex_session s ON s.lease_label=l.label AND s.sandbox=l.sandbox_id
+                   WHERE l.job=? AND l.incarnation=? AND json_extract(l.assignment,'$.source')=? AND l.normal_ack=?
+                   AND json_extract(l.assignment,'$.digest')=? AND l.issue=-s.pr_target AND s.pr_target>0
+                   AND s.job=l.job AND s.incarnation=l.incarnation AND s.thread<>'' AND s.turn<>''
+                   AND l.repair_head='' AND l.generation=0 AND l.lifecycle_label='' AND l.active=0 AND l.disposition='accepted-retained'""",
+                    (*args, receipt["admission_digest"]),
                 ).fetchone()
                 is not None
             )
@@ -822,6 +996,11 @@ class LeaseJournal:
             if retired is None:
                 raise BrokerError("Containment no longer owns the pending lease")
             resources.paused(db, lease.lifecycle_label or lease.label)
+            if lease.issue < 0 and not lease.lifecycle_label:
+                # Release the PR reservation with the pause checkpoint. Keep the
+                # sibling, its memory booking and the exact merge-cleanup identity.
+                terminal = "pending" if retired == ("accepted-retained",) else "refused"
+                db.execute("UPDATE codex_session SET pr_terminal='retired' WHERE lease_label=? AND pr_target=? AND sandbox=? AND pr_terminal=?", (lease.label, -lease.issue, lease.sandbox_id, terminal))
             if not lease.lifecycle_label or retired == ("accepted-retained",):
                 return
             db.execute(
@@ -1162,8 +1341,10 @@ class Broker:
             return False
 
     async def _run(self, request: FixtureRequest, spool: BinaryIO, pack: BinaryIO, handoff: Callable[[dict[str, object]], Awaitable[str]] | None = None, *, on_started: Callable[[str], Awaitable[None]] | None = None) -> dict[str, object]:
-        lock = self.operations[request.issue if self.settings.continuous else 0]
+        lock = self.operations[request.assignment_target if self.settings.continuous else 0]
         if lock.locked():
+            if request.assignment_target < 0:
+                raise BrokerError("OpenSandbox PR already has an active operation")
             raise BrokerError("OpenSandbox Issue already has an active operation")
         async with lock:
             settings = self.settings
@@ -1270,13 +1451,17 @@ class Broker:
                 if settings.retain_codex_session and progress.native is None:
                     raise BrokerError("Native session did not supply completed history")
                 if progress.native is not None:
+                    # A refusal never publishes its tentative edits.
+                    same_head = progress.no_change or (request.assignment_target < 0 and (progress.output == "NO_CHANGE" or progress.output.strip() == "CANNOT_FIX"))
                     if request.repair:
-                        self.journal.complete_repair(request.repair.publication, progress.native, lease, no_change=progress.no_change)
+                        self.journal.complete_repair(request.repair.publication, progress.native, lease, no_change=same_head)
                     else:
-                        self.journal.complete_session(request, lease, progress.native)
+                        self.journal.complete_session(request, lease, progress.native, terminal_pr=bool(request.pr_number and same_head))
                 terminal_outcome = "verified"
                 if progress.output.strip() == "CANNOT_FIX":
                     terminal_outcome = "cannot_fix"
+                elif request.assignment_target < 0 and progress.output == "NO_CHANGE" and not progress.no_change:
+                    terminal_outcome = "contradictory_no_change"
                 elif progress.no_change and request.allow_empty_repair:
                     terminal_outcome = "no_change" if progress.output == "NO_CHANGE" else "cannot_fix"
                 _append_evidence(evidence, {"type": "terminal", "outcome": terminal_outcome, "stage": progress.stage, "deleted": False})
@@ -1284,6 +1469,12 @@ class Broker:
                 self.journal.authorize_retention(lease, ack)
                 complete = True
                 outcome = terminal_outcome
+            except ThreadStartRefused as exc:
+                outcome = "provider_refused"
+                refusal = str(exc)
+                if request.pr_number:
+                    self.journal.record_start_refusal(request, lease)
+                logger.warning("OpenSandbox lease {}: {}", lease.label, refusal)
             except TimeoutError:
                 outcome = "timeout"
                 logger.warning("OpenSandbox lease {} timed out (stage={})", lease.label, progress.stage)
@@ -1316,6 +1507,8 @@ class Broker:
                 )
             if complete:
                 return {**identity, "status": "completed", "cleanup_confirmed": cleaned, "ack": ack}
+            if outcome == "provider_refused" and request.pr_number:
+                return start_refusal_frame(identity, paused=self.journal.retired_start_refusal(identity))
             return {**identity, "status": "failed", "cleanup_confirmed": False, "uid": None, "turn_completed": False}
 
     async def _verify_dependency_stock(self, execd: Execd, command: list[str]) -> tuple[str, dict[str, str]] | None:
@@ -1418,18 +1611,19 @@ class Broker:
         stock = await self._verify_dependency_stock(execd, [*clean, *python, "dependency-stock", root, revision, ""])
         mode, argument = "prepare", disposable
         successor = request.repair if request.repair and request.repair.successor_tree else None
+        predecessor = successor.successor_parent if successor else ""
         if request.merge_tree:
             mode = "prepare-conflict"
-            argument = json.dumps([json.loads(disposable), successor.parent if successor else "", successor.successor_tree if successor else "", stock, request.merge_tree])
+            argument = json.dumps([json.loads(disposable), predecessor, successor.successor_tree if successor else "", stock, request.merge_tree])
         elif stock is not None:
             mode = "prepare-stock"
-            argument = json.dumps([json.loads(disposable), *stock, successor.parent if successor else "", successor.successor_tree if successor else ""])
+            argument = json.dumps([json.loads(disposable), *stock, predecessor, successor.successor_tree if successor else ""])
         elif successor:
             mode = "prepare-successor"
-            argument = json.dumps([json.loads(disposable), successor.parent, successor.successor_tree])
+            argument = json.dumps([json.loads(disposable), predecessor, successor.successor_tree])
         before = await _snapshot_records(execd, [*fixed, mode, root, revision, argument], uid=JOB_UID)
         settings = self.settings
-        if request.repair:
+        if request.repair or request.pr_number:
             settings = replace(settings, test_case=settings.repair_test_case, test_protect=(*settings.test_protect, settings.test_case))
         elif settings.retain_codex_session:
             settings = replace(settings, test_protect=(*settings.test_protect, settings.repair_test_case))
@@ -1614,9 +1808,10 @@ class Broker:
         if affected:
             raise ProtectedHarnessChanged(affected)
         cannot_fix = progress.output.strip() == "CANNOT_FIX"
-        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None, allow_empty_repair=request.allow_empty_repair or request.review_correction))
+        delta = _changes(before, changed, allow_empty=_allows_empty_delta(progress.output, is_repair=request.repair is not None or bool(request.pr_number), allow_empty_repair=request.allow_empty_repair or request.review_correction))
         empty_ci_repair = request.allow_empty_repair and not delta
-        if not cannot_fix and not empty_ci_repair and (delta or not request.review_correction):
+        rejected_no_change = request.assignment_target < 0 and progress.output == "NO_CHANGE" and bool(delta)
+        if not cannot_fix and not rejected_no_change and not empty_ci_repair and (delta or not request.review_correction):
             progress.stage = "acceptance"
             await setup(changed)
             if (await run_test()).strip() != "0":
@@ -1654,7 +1849,12 @@ class Broker:
                 if set(header) == {"protocol", "repair_retention"} and type(header["protocol"]) is int and header["protocol"] == _PROTOCOL and self.settings.retain_codex_session:
                     receipt = object_response(header["repair_retention"])
                     pins = {"protocol": _PROTOCOL, "image": self.settings.image, "status": "completed", "cleanup_confirmed": True}
-                    fields = {"job_id": "[0-9a-f]{64}", "execution_incarnation": "[0-9a-f-]{36}", "source_commit": "[0-9a-f]{40}", "ack": "[0-9a-f]{64}"}
+                    fields = {"job_id": "[0-9a-f]{64}", "execution_incarnation": "[0-9a-f-]{36}", "source_commit": "[0-9a-f]{40}"}
+                    refused = self.settings.continuous and receipt.get("reason") == "provider_refused"
+                    if refused:
+                        pins = start_refusal_frame(pins)
+                    else:
+                        fields["ack"] = "[0-9a-f]{64}"
                     if self.settings.continuous:
                         fields["admission_digest"] = "[0-9a-f]{64}"
                     if set(receipt) != pins.keys() | fields.keys() or any(type(receipt[key]) is not type(value) or receipt[key] != value for key, value in pins.items()):
@@ -1662,9 +1862,15 @@ class Broker:
                     if any(not isinstance(value := receipt[key], str) or not re.fullmatch(pattern, value) for key, pattern in fields.items()):
                         raise BrokerError("Invalid repair retention identity")
                     issue = self.journal.control_issue({"job": receipt["job_id"]})
+                    response: dict[str, object] = {"status": "unconfirmed"}
                     async with self.operations[issue]:
-                        accepted = self.journal.accepted_repair(receipt)
-                    payload = json.dumps(header if accepted else {"status": "unconfirmed"}).encode()
+                        if refused:
+                            paused = self.journal.start_refusal_pause(receipt)
+                            if paused is not None:
+                                response = {**header, "repair_retention": start_refusal_frame(receipt, paused=paused)}
+                        elif self.journal.accepted_repair(receipt):
+                            response = header
+                    payload = json.dumps(response).encode()
                     writer.write(struct.pack("!I", len(payload)) + payload)
                     await writer.drain()
                     return
@@ -1679,12 +1885,15 @@ class Broker:
                     async with self.operations[issue]:
                         if control_kind == "bind_session":
                             publication = SessionPublication.parse(header[control_kind])
-                            if publication.repository != self.settings.repository or (not self.settings.continuous and (publication.issue, publication.source) != (self.settings.issue, self.settings.revision)):
+                            if publication.repository != self.settings.repository or (not self.settings.continuous and (publication.assignment_target, publication.source) != (self.settings.issue, self.settings.revision)):
                                 raise BrokerError("Publication is outside the broker scope")
                             self.journal.bind_session(publication)
                         elif control_kind == "merge_cleanup":
                             proof = object_response(header[control_kind])
-                            if set(proof) != {"repository", "pr", "publication_attempt", "head", "merge"} or proof["repository"] != self.settings.repository or type(proof["pr"]) is not int:
+                            expected = {"repository", "pr", "publication_attempt", "head", "merge"}
+                            if "publication_lineage" in proof and self.settings.continuous:
+                                expected.add("publication_lineage")
+                            if set(proof) != expected or proof["repository"] != self.settings.repository or type(proof["pr"]) is not int:
                                 raise BrokerError("Invalid merge cleanup scope")
                             if any(not isinstance(proof[key], str) or not re.fullmatch(pattern, str(proof[key])) for key, pattern in (("publication_attempt", r"[0-9a-f]{64}"), ("head", r"[0-9a-f]{40}"), ("merge", r"[0-9a-f]{40}"))):
                                 raise BrokerError("Invalid merge cleanup identity")
@@ -1692,7 +1901,7 @@ class Broker:
                         elif clean_receipt is not None:
                             self.journal.record_clean_merge_publication(clean_receipt)
                         else:
-                            self.journal.record_repair_publication(RepairPublication.parse(header[control_kind]))
+                            self.journal.record_repair_publication(RepairPublication.parse(header[control_kind], pr_session=issue < 0))
                     payload = json.dumps(header, separators=(",", ":")).encode()
                     writer.write(struct.pack("!I", len(payload)) + payload)
                     await writer.drain()
@@ -1746,7 +1955,7 @@ class Broker:
                     return challenge.hex()
 
                 disconnected = asyncio.create_task(reader.read(1))
-                operation = asyncio.create_task(self._run(request, spool, pack, handoff, on_started=started if request.repair is None else None))
+                operation = asyncio.create_task(self._run(request, spool, pack, handoff, on_started=started if request.repair is None or request.assignment_target < 0 else None))
                 try:
                     done, _ = await asyncio.wait((operation, disconnected), return_when=asyncio.FIRST_COMPLETED)
                     if disconnected in done and not disconnected.cancelled():

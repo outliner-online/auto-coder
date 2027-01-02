@@ -800,9 +800,10 @@ class LocalJobStore:
     @staticmethod
     def _insert(connection: sqlite3.Connection, offer: LocalJobOffer, upstream_incarnation: str) -> None:
         from .llm_backend_config import OPENSANDBOX_PROVIDER
+        from .operator_followup import pr_resubmission_input
 
         route = offer.opensandbox_route
-        if offer.kind in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_MERGE_CONFLICT} and offer.backend_name == OPENSANDBOX_PROVIDER:
+        if offer.kind in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_MERGE_CONFLICT} and offer.backend_name == OPENSANDBOX_PROVIDER and pr_resubmission_input(offer) is None:
             owners = LocalJobStore._issue_publications(connection, offer.repository, offer.target_number)
             if len(owners) == 1:
                 route = owners[0].opensandbox_route
@@ -997,17 +998,18 @@ class LocalJobStore:
         if not common_valid or not kind_valid:
             return None
         from .opensandbox_issue import OPENSANDBOX_PROVIDER
-        from .operator_followup import ci_followup_input
+        from .operator_followup import ci_followup_input, pr_resubmission_input
 
         try:
-            ordinary_session_ci = offer.kind is LocalJobKind.PR_CI_FAILURE and offer.backend_name == OPENSANDBOX_PROVIDER and ci_followup_input(offer) is None
+            ordinary_session_ci = offer.kind is LocalJobKind.PR_CI_FAILURE and offer.backend_name == OPENSANDBOX_PROVIDER and ci_followup_input(offer) is None and pr_resubmission_input(offer) is None
             repair_store = repair_store or LocalReviewRepairStore(local_review_repair_db_path(offer.repository))
             with self._operation_connection() as connection:
                 self._attach(connection, repair_store.path, "review_repair")
                 self._pr_repair_cas_checkpoint()
                 connection.execute("BEGIN IMMEDIATE")
                 if ordinary_session_ci:
-                    # Operator attempts use the predecessor's job ID to derive their attempt key.
+                    # Include Issue-backed follow-ups, whose attempt keys use
+                    # their predecessor job ID. Explicit resubmissions own a separate session.
                     consumed = connection.execute(
                         """SELECT j.job_id FROM local_jobs j JOIN local_pr_repair_claims c ON c.job_id=j.job_id
                            WHERE j.repository=? AND j.target_number=? AND j.backend_name=? AND j.kind=?
@@ -1015,7 +1017,11 @@ class LocalJobStore:
                            AND (c.source_evidence_identity=? OR EXISTS (
                                SELECT 1 FROM json_each(c.failed_check_identities_json) AS retained_check
                                JOIN json_each(?) AS offered_check ON offered_check.value=retained_check.value
-                           )) ORDER BY j.rowid DESC LIMIT 1""",
+                           )) AND CASE WHEN json_valid(j.invocation_input) THEN
+                               CASE WHEN json_valid(json_extract(j.invocation_input,'$.invocation_input')) THEN
+                                   json_type(json_extract(j.invocation_input,'$.invocation_input'),'$.operator_resubmission') IS NULL
+                               ELSE 1 END
+                           ELSE 1 END ORDER BY j.rowid DESC LIMIT 1""",
                         (
                             offer.repository,
                             offer.target_number,
@@ -1158,6 +1164,35 @@ class LocalJobStore:
         if len(rows) > limit or len(attempts) != len(rows):
             raise ValueError("Hosted verification pending ambiguous or excessive repair history")
         return attempts
+
+    def native_pr_repair_candidates(self, repository: str, number: int) -> tuple[LocalJobRecord, ...]:
+        """Read branch publications and terminal jobs for native PR receipt verification."""
+        with self._operation_connection() as db:
+            rows = db.execute(
+                """SELECT j.* FROM local_jobs j WHERE j.repository=? AND j.target_number=? AND j.kind=? AND (
+                       (j.state=? AND j.provider_entered=1 AND j.opensandbox_route<>'' AND (j.invocation_outcome IN (?,?)
+                        OR (j.invocation_outcome=? AND EXISTS (SELECT 1 FROM local_job_results r
+                            WHERE r.artifact_id=j.result_reference AND r.job_id=j.job_id AND r.execution_incarnation=j.execution_incarnation
+                            AND CASE WHEN json_valid(r.output) THEN json_extract(r.output,'$.native_pr_origin')<>'' ELSE 0 END))))
+                       OR EXISTS (SELECT 1 FROM local_job_effects e WHERE e.job_id=j.job_id
+                                  AND e.execution_incarnation=j.execution_incarnation AND e.name='opensandbox_pr_publication' AND e.state='completed'))
+                   ORDER BY j.rowid""",
+                (repository, number, LocalJobKind.PR_CI_FAILURE.value, LocalJobState.SETTLED.value, InvocationOutcome.NO_CHANGE.value, InvocationOutcome.CANNOT_FIX.value, InvocationOutcome.FAILED.value),
+            ).fetchall()
+        return tuple(self._record(row) for row in rows)
+
+    def pr_publication_candidates(self, repository: str, number: int, head_ref: str, base_ref: str) -> tuple[LocalJobRecord, ...]:
+        """Find settled exact-branch repairs with a controller push receipt."""
+        with self._operation_connection() as db:
+            rows = db.execute(
+                """SELECT j.* FROM local_pr_repair_claims c JOIN local_jobs j ON j.job_id=c.job_id AND j.repository=c.repository AND j.target_number=c.pr_number
+                   JOIN local_job_effects e ON e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation
+                   WHERE c.repository=? AND c.pr_number=? AND c.head_repository=c.repository AND c.base_repository=c.repository
+                   AND c.head_ref=? AND c.base_ref=? AND j.state=? AND j.invocation_outcome=?
+                   AND e.name='push' AND e.state='completed' ORDER BY j.rowid""",
+                (repository, number, head_ref, base_ref, LocalJobState.SETTLED.value, InvocationOutcome.COMPLETED.value),
+            ).fetchall()
+        return tuple(self._record(row) for row in rows)
 
     def get_pr_repair_claim(self, job_id: str) -> Optional[RetainedPRRepairClaim]:
         """Read the exact admitted PR H/B authority; legacy incomplete rows fail closed."""

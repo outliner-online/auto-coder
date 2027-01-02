@@ -65,6 +65,7 @@ def offer_local_pr_repair_job(
     store: LocalJobStore | None = None,
     repair_store: LocalReviewRepairStore | None = None,
     diagnostic: LocalPRRepairAdmissionDiagnostic | None = None,
+    opensandbox_route: str = "",
 ) -> LocalJobRecord | None:
     """Reconfirm routing/target facts and atomically offer an exact operation."""
 
@@ -132,7 +133,18 @@ def offer_local_pr_repair_job(
     if not request.adopted_specification_id:
         captured.pop("adopted_specification_id")
     payload = json.dumps(captured, sort_keys=True, separators=(",", ":"), default=lambda value: value.value)
-    offer = LocalJobOffer(kind, request.repository, request.pr_number, request.upstream_attempt, request.backend_name, payload, request.implementation_execution_id, adopted_specification_id=request.adopted_specification_id)
+    offer = LocalJobOffer(
+        kind,
+        request.repository,
+        request.pr_number,
+        request.upstream_attempt,
+        request.backend_name,
+        payload,
+        request.implementation_execution_id,
+        implementation_target_branch=request.base_ref if opensandbox_route else "main",
+        adopted_specification_id=request.adopted_specification_id,
+        opensandbox_route=opensandbox_route,
+    )
     admission = PRRepairAdmission(
         request.head_repository,
         request.head_ref,

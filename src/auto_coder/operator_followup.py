@@ -5,14 +5,104 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from .local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore, RetainedPRRepairClaim
-from .opensandbox_issue import OPENSANDBOX_PROVIDER
+from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobRecord, LocalJobState, LocalJobStore, RetainedPRRepairClaim
+from .opensandbox_issue import OPENSANDBOX_PROVIDER, START_REFUSAL
 
 if TYPE_CHECKING:
     from .llm_backend_config import LLMBackendConfiguration
     from .pr_processor import ReviewRepairRouteDecision
+
+
+def pr_repair_backend_type(config: LLMBackendConfiguration, name: str) -> str:
+    """Resolve a one-shot selection from the supported PR editors."""
+    backend = config.get_backend_config(name)
+    if backend is None or not backend.enabled:
+        raise ValueError(f"PR repair backend {name!r} is unavailable or disabled")
+    backend_type = config.resolve_backend_type(name)
+    if backend_type != OPENSANDBOX_PROVIDER and not config.is_synchronous_backend(name):
+        raise ValueError(f"Backend {name!r} does not support PR CI repair")
+    return backend_type
+
+
+@dataclass(frozen=True)
+class PRRepairResubmission:
+    backend_type: str
+    publication_owner: str
+
+
+def _captured_ci_input(job: LocalJobOffer | LocalJobRecord) -> dict[str, object]:
+    if job.kind is LocalJobKind.PR_CI_FAILURE and job.invocation_input.lstrip().startswith("{"):
+        payload = json.loads(job.invocation_input).get("invocation_input")
+        if isinstance(payload, str) and payload.lstrip().startswith("{"):
+            return json.loads(payload)
+    return {}
+
+
+def pr_resubmission_input(job: LocalJobOffer | LocalJobRecord) -> PRRepairResubmission | None:
+    """Return the pinned backend type and publication owner for an explicit retry."""
+    captured = _captured_ci_input(job)
+    if "operator_resubmission" not in captured:
+        return None
+    retry = captured["operator_resubmission"]
+    if not isinstance(retry, dict) or set(retry) != {"backend_type", "publication_owner"} or not all(isinstance(item, str) for item in retry.values()) or not retry["backend_type"] or hashlib.sha256(job.invocation_input.encode()).hexdigest() != job.input_identity:
+        raise ValueError("PR repair resubmission input changed")
+    return PRRepairResubmission(retry["backend_type"], retry["publication_owner"])
+
+
+def pr_resubmission_owner(store: LocalJobStore, github: Any, repository: str, number: int, metadata: dict) -> str:
+    """Verify the existing publication independently of its original editor."""
+    from .cloud_manager import CloudManager
+    from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
+    from .issue_job_finalizer import IssueJobFinalizer
+    from .issue_publication_recovery import is_local_job_publication_key, validate_publication_receipts
+    from .pr_processor import _is_local_llm_pr, _is_unsafe_codex_cloud_branch, _matches_native_controller_author, _native_cloud_ci_actor_type
+    from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrPurpose
+
+    head, base = metadata["head"], metadata["base"]
+    actor = _native_cloud_ci_actor_type(metadata)
+    controller = github.get_authenticated_controller_identity(repository) if actor == "Bot" else None
+    if (
+        (metadata["number"], metadata["state"], head["repo"]["full_name"], base["repo"]["full_name"]) != (number, "open", repository, repository)
+        or metadata.get("merged")
+        or metadata.get("merged_at")
+        or head["ref"] == base["ref"]
+        or actor is None
+        or (actor == "Bot" and not _matches_native_controller_author(metadata, controller))
+        or _is_unsafe_codex_cloud_branch(metadata)
+    ):
+        raise ValueError("PR repair resubmission requires the existing open, controller-repairable branch")
+    if CloudManager(repository).read_bindings_strict().get(str(number)) is not None or CodexPrAttributionRepository(repository).get(number).disposition is not AttributionDisposition.UNRESOLVED:
+        raise ValueError("PR repair resubmission has competing provider ownership")
+    located = IssueJobFinalizer.publication_ledger(repository, store).get_by_pr(number)
+    if located.disposition is WorkflowBindingDisposition.NOT_FOUND:
+        if store.issue_publications(repository, number):
+            raise ValueError("PR repair resubmission is missing its publication role")
+        if not _is_local_llm_pr(metadata, controller):
+            raise ValueError("PR repair resubmission requires existing controller repair authority")
+        return ""
+    role = located.binding
+    if located.disposition is not WorkflowBindingDisposition.CONFIRMED or role is None or (role.purpose, role.repository, role.pr_number, role.head_repository, role.head_ref, role.target_branch) != (WorkflowPrPurpose.IMPLEMENTATION.value, repository, number, repository, head["ref"], base["ref"]):
+        raise ValueError("PR repair resubmission has an unavailable or contradictory publication role")
+    if is_local_job_publication_key(role.publication_attempt):
+        owner = store.get(role.publication_attempt)
+        if (
+            owner is None
+            or owner.kind is not LocalJobKind.ISSUE_IMPLEMENTATION
+            or (owner.repository, (owner.target_number,), owner.diagnostic, owner.work_branch, owner.adopted_specification_id) != (repository, role.members, f"pr:{number}", head["ref"], role.implementation_adoption)
+            or (owner.state, owner.invocation_outcome, owner.provider_entered) != (LocalJobState.SETTLED, InvocationOutcome.COMPLETED, True)
+        ):
+            raise ValueError("PR repair resubmission is missing its settled publication owner")
+        for name in ("pr", "association"):
+            effect = store.get_effect_strict(owner.job_id, owner.execution_incarnation, name)
+            if effect is None or effect.state != "completed" or effect.evidence != str(number):
+                raise ValueError("PR repair resubmission is missing its publication association")
+        validate_publication_receipts(store, owner, number)
+    elif not _is_local_llm_pr(metadata, controller):
+        raise ValueError("PR repair resubmission requires existing controller repair authority")
+    return role.publication_attempt
 
 
 def validate_pr_followup_backend(config: LLMBackendConfiguration, job: LocalJobRecord) -> bool:
@@ -34,12 +124,7 @@ def ci_followup_attempt(job_id: str) -> str:
 
 
 def ci_followup_input(job: LocalJobOffer | LocalJobRecord) -> tuple[str, str] | None:
-    if job.kind is not LocalJobKind.PR_CI_FAILURE or not job.invocation_input.lstrip().startswith("{"):
-        return None
-    payload = json.loads(job.invocation_input).get("invocation_input")
-    if not isinstance(payload, str) or not payload.lstrip().startswith("{"):
-        return None
-    captured = json.loads(payload)
+    captured = _captured_ci_input(job)
     if "ci_followup_job" not in captured:
         return None
     predecessor, instruction = captured["ci_followup_job"], captured.get("ci_followup_instruction")
@@ -56,7 +141,7 @@ def ci_followup_input(job: LocalJobOffer | LocalJobRecord) -> tuple[str, str] | 
     return predecessor, instruction
 
 
-def verify_empty_ci_result(store: LocalJobStore, job: LocalJobRecord, claim: RetainedPRRepairClaim) -> None:
+def verify_empty_ci_result(store: LocalJobStore, job: LocalJobRecord, claim: RetainedPRRepairClaim, *, native_pr: bool = False) -> tuple[str, str]:
     job_id = job.job_id
     artifact = store.get_execution_result_artifact(job_id, job.execution_incarnation)
     if not artifact or artifact.artifact_id != job.result_reference or artifact.outcome is not job.invocation_outcome:
@@ -77,11 +162,24 @@ def verify_empty_ci_result(store: LocalJobStore, job: LocalJobRecord, claim: Ret
         "base_repository": claim.base_repository,
         "base_ref": claim.base_ref,
         "base_sha": claim.base_identity,
-        "changed_files": [],
     }
+    if not native_pr or job.invocation_outcome is InvocationOutcome.NO_CHANGE:
+        expected["changed_files"] = []
     seal = hashlib.sha256(json.dumps([job_id, job.execution_incarnation, artifact.outcome.value, artifact.output], separators=(",", ":")).encode()).hexdigest()
     if not isinstance(manifest, dict) or seal != artifact.artifact_id or any(manifest.get(k) != v for k, v in expected.items()):
         raise ValueError("Selected PR CI repair lacks a verified no-edit result")
+    if native_pr:
+        refused = job.invocation_outcome is InvocationOutcome.FAILED and job_id == manifest.get("native_pr_origin") and manifest.get("observed_output") == START_REFUSAL and manifest.get("changed_files") == []
+        if job.invocation_outcome is InvocationOutcome.FAILED and not (refused or (manifest.get("observed_output") == "NO_CHANGE" and manifest.get("changed_files"))):
+            raise ValueError("Selected PR CI failure lacks a verified nonpublishing outcome")
+        origin = manifest.get("native_pr_origin")
+        if not isinstance(origin, str) or not re.fullmatch("[0-9a-f]{64}", origin):
+            raise ValueError("Selected PR CI repair lacks verified native retention")
+        digest = manifest.get("pending_pause_digest", "")
+        if not isinstance(digest, str) or (digest and (not refused or not re.fullmatch("[0-9a-f]{64}", digest))):
+            raise ValueError("Selected PR CI repair has invalid pending pause evidence")
+        return origin, digest
+    return "", ""
 
 
 def select_pr_followup(store: LocalJobStore, repository: str, number: int, job_id: str) -> LocalJobRecord:
@@ -92,7 +190,7 @@ def select_pr_followup(store: LocalJobStore, repository: str, number: int, job_i
         return stopped_ci_repair(store, repository, number, job_id)[0]
     if (job.repository, job.target_number) != (repository, number) or job.kind not in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_REVIEW_CORRECTION}:
         raise ValueError("Selected OpenSandbox job does not identify a repair of this PR")
-    if job.state is not LocalJobState.SETTLED or not job.provider_entered or not job.execution_incarnation:
+    if job.state is not LocalJobState.SETTLED or not job.provider_entered or not job.execution_incarnation or pr_resubmission_input(job) is not None:
         raise ValueError("OpenSandbox repair has no settled execution")
     return job
 

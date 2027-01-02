@@ -475,6 +475,117 @@ def test_production_runner_decodes_failed_checks_captured_by_handler(tmp_path: P
     runner.close()
 
 
+@pytest.mark.parametrize(
+    ("backend_type", "initial_reply", "focused_reply", "outcome"),
+    [
+        ("codex-exec-cloud", "ACTION_SUMMARY: Repaired fixture", "", InvocationOutcome.COMPLETED),
+        ("qwen", "ACTION_SUMMARY: Repaired fixture", "", InvocationOutcome.COMPLETED),
+        ("qwen", "NO_CHANGE", "", InvocationOutcome.NO_CHANGE),
+        ("qwen", "CANNOT_FIX", "", InvocationOutcome.CANNOT_FIX),
+        ("qwen", "ACTION_SUMMARY: Investigated fixture", "NO_CHANGE", InvocationOutcome.NO_CHANGE),
+        ("qwen", "ACTION_SUMMARY: Investigated fixture", "CANNOT_FIX", InvocationOutcome.CANNOT_FIX),
+    ],
+)
+def test_resubmitted_ci_repair_uses_only_selected_synchronous_factory(tmp_path, monkeypatch, _use_real_commands, backend_type, initial_reply, focused_reply, outcome):
+    from types import SimpleNamespace
+
+    from auto_coder import qwen_client
+    from auto_coder.cli_helpers import _ClientFactories
+    from auto_coder.llm_backend_config import LLMBackendConfiguration
+    from auto_coder.local_execution_boundary import get_current_local_execution_boundary, uses_direct_process_supervision
+    from auto_coder.operator_followup import PRRepairResubmission, pr_resubmission_input
+    from auto_coder.utils import CommandExecutor
+
+    harness = Harness.create(tmp_path)
+    backends = {"operator-editor": {"backend_type": backend_type, "model": "fixture-model"}}
+    if backend_type == "qwen":
+        backends["team-qwen"] = {"backend_type": "qwen"}
+        backends["operator-editor"]["backend_type"] = "team-qwen"
+    configured = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex"]}, "backends": backends})
+    reloaded = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex"]}, "backends": {"operator-editor": {"backend_type": "codex", "model": "different-model"}}})
+    current_config = configured
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_: current_config)
+    monkeypatch.setattr(LLMBackendConfiguration, "load_from_file", lambda **_: current_config)
+    monkeypatch.setattr("auto_coder.ci_repair_authority.current_ci_failure_authority", harness.authority)
+    monkeypatch.setattr(pr_processor, "current_ci_failure_authority", harness.authority)
+    monkeypatch.setattr(pr_processor, "check_pr_repair_exhaustion", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pr_processor, "get_detailed_checks_from_history", lambda *_a, **_kw: DetailedChecksResult(failed_checks=[{"name": "fixture-test"}]))
+    monkeypatch.setattr(pr_processor, "_get_github_actions_logs", lambda *_a, **_kw: "")
+    if focused_reply:
+        failed = TargetResult("feature.txt", TargetStatus.FAILED, raw={"test_file": "feature.txt", "errors": "fixture assertion failed"})
+        monkeypatch.setattr(pr_processor, "extract_all_failed_tests", lambda _: ["feature.txt"])
+        monkeypatch.setattr(pr_processor, "verify_targets", lambda *_a, **_kw: FocusedVerification([failed]))
+        monkeypatch.setattr(pr_processor, "extract_important_errors", lambda result: result.errors)
+    monkeypatch.setattr(_ClientFactories, "codex", lambda *_a: pytest.fail("Ordinary editor factory was consulted"))
+    calls = []
+
+    original_qwen = _ClientFactories.qwen
+
+    def selected_factory(factories, name):
+        nonlocal current_config
+        assert name == "operator-editor"
+        if backend_type == "qwen":
+            current_config = reloaded
+            client = original_qwen(factories, name)
+            assert client.config_backend == configured.get_backend_config(name)
+            assert client.model_name == "fixture-model"
+            client._run_llm_cli = edit
+            return client
+        client = MagicMock()
+        client.model_name = "fixture-model"
+        client.config_backend = configured.get_backend_config(name)
+        client.get_last_session_id.return_value = None
+        client._run_llm_cli.side_effect = edit
+        return client
+
+    def edit(prompt, **_kwargs):
+        nonlocal current_config
+        calls.append(prompt)
+        current_config = reloaded
+        if backend_type == "qwen":
+            assert qwen_client.get_llm_config().get_backend_config("operator-editor") == reloaded.get_backend_config("operator-editor")
+        workspace = Path(CommandExecutor.run_command(["git", "rev-parse", "--show-toplevel"]).stdout.strip())
+        assert workspace != harness.controller
+        if outcome is InvocationOutcome.COMPLETED:
+            (workspace / "feature.txt").write_text("repaired\n")
+            boundary = get_current_local_execution_boundary()
+            assert boundary is not None
+            invocation_id = boundary.binding.invocation_id
+            if uses_direct_process_supervision(backend_type, editable=True):
+                boundary.record_direct_process_completion(invocation_id)
+            else:
+                boundary.record_writer_completion(invocation_id)
+            boundary.record_violation_observation(invocation_id)
+        return initial_reply if len(calls) == 1 else focused_reply
+
+    def qwen_version(argv, **_kwargs):
+        assert argv == ["qwen", "--version"]
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.delenv("AUTOCODER_QWEN_CLI", raising=False)
+    monkeypatch.setattr(qwen_client, "subprocess", SimpleNamespace(run=qwen_version))
+    monkeypatch.setattr(_ClientFactories, "codex_exec_cloud" if backend_type == "codex-exec-cloud" else "qwen", selected_factory)
+    config = AutomationConfig()
+    config.pr_repair_backend = "operator-editor"
+    admitted = pr_processor.admit_pr_followup("owner/repo", 17, harness.github, config, pr_processor.LocalPRRepairContext(harness.store, harness.implementation_execution_id))
+    job = harness.store.get(admitted.receipt)
+    assert job and pr_resubmission_input(job) == PRRepairResubmission(backend_type, ""), admitted.reason
+    adapters = build_pr_local_job_adapters(harness.github, config, harness.store, harness.controller)
+    runner = harness.runner(adapters[LocalJobKind.PR_CI_FAILURE])
+    try:
+        assert runner.poll() == 1
+    finally:
+        runner.close(wait=True)
+    completed = harness.store.get(job.job_id)
+    assert completed.invocation_outcome is outcome, completed.diagnostic
+    assert len(calls) == (2 if focused_reply else 1) and configured.get_ordinary_priority_groups() == [["codex"]]
+    artifact = harness.store.get_result_artifact(completed.result_reference)
+    verified = PRRepairWorkspaceProducer(harness.store).revalidate_result(completed, artifact)
+    assert [name for name, _identity in verified.manifest.changed_files] == (["feature.txt"] if outcome is InvocationOutcome.COMPLETED else [])
+    purposes = ["local-ci-repair", "local-ci-repair-follow-up"] if focused_reply else ["local-ci-repair"]
+    assert [(entry.backend_alias, entry.backend_type, entry.model, entry.purpose) for entry in verified.manifest.editing_invocations] == [("operator-editor", backend_type, "fixture-model", purpose) for purpose in purposes]
+
+
 def test_explicit_checked_out_external_pr_authority_survives_into_production_runner(tmp_path: Path, _use_real_commands) -> None:
     harness = Harness.create(tmp_path)
     external_pr = metadata(harness.head, harness.base)

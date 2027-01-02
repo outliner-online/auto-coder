@@ -279,7 +279,7 @@ def build_conflict_editor(backend_name: str, job: LocalJobRecord) -> ConflictEdi
             token = bind_command_execution_cwd(str(root))
             try:
                 response = manager.run_prompt(prompt)
-                record_editing_invocation(manager, "local-conflict-repair", job.repository)
+                record_editing_invocation(manager, "local-conflict-repair")
                 return response
             finally:
                 reset_command_execution_cwd(token)

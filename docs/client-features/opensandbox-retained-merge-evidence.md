@@ -61,6 +61,18 @@ writable layer is transferred or made reusable.
 Cleanup never releases the sibling for another job. The independent
 ordinary review workspace is unchanged.
 
+For an explicit PR repair, a confirmed merge can release a retired fresh
+sibling at its admitted head or a retained session at its accepted head.
+When the branch advances, the controller attests the exact publication
+chain to the merged head of the same PR and branch. The chain can include
+synchronous and ordinary Issue-backed repairs. The broker cross-checks
+receipts for its native leases and verifies the original paused lifecycle
+before deletion. The sibling occupies memory until deletion is confirmed.
+For a managed Issue whose PR merges at a verified one-shot successor, the
+same publication chain can authorize cleanup of the original Issue sibling
+after the controller confirms canonical delivery. The chain starts at the
+head accepted for that sibling.
+
 A repair that definitively fails before native resume can release its
 exclusive attachment only after authenticated pause verification. The
 journal atomically retires the failed repair and restores the most recent

@@ -147,7 +147,7 @@ from .ordinary_repair_provenance import OrdinaryRepairRequest, capture_ordinary_
 from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
 from .pr_blocker_closure import _BLOCKER_ID_RE, _GAP_ID_RE
 from .pr_correction_job import SettledCorrection
-from .pr_processing_evidence import FinalGateEvidence
+from .pr_processing_evidence import FinalGateEvidence, record_editing_invocation
 from .pr_progress_policy import CIEvidenceState, ProgressPhase, ProgressRoute, PRProgressInputs, PRProgressScope, select_pr_progress
 from .pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
 from .pr_repair import controller_feedback_client as _controller_feedback_client
@@ -2903,23 +2903,30 @@ def _local_pr_repair_operation_identity(
 
 
 def admit_pr_followup(repo: str, number: int, github: GitHubClient, config: AutomationConfig, context: LocalPRRepairContext) -> PRRepairResult:
-    """Offer one correction for the exact retained repair selected by the operator."""
-    from .ci_observation import WorkflowObservation
+    """Admit an operator-selected fresh CI repair or exact session follow-up."""
+    from .ci_observation import ObservationSubject, WorkflowObservation
     from .ci_repair_authority import ci_fact_identity
     from .opensandbox_issue import OPENSANDBOX_PROVIDER
-    from .operator_followup import ci_followup_attempt, followup_coordinates, select_pr_followup, verify_followup_route
+    from .operator_followup import ci_followup_attempt, followup_coordinates, pr_resubmission_owner, select_pr_followup, verify_followup_route
 
     followup = config.cloud_followup
-    assert followup is not None
+    backend = config.pr_repair_backend
+    assert followup is not None or backend is not None
     store = context.store
 
     def refuse(reason: str) -> PRRepairResult:
-        _record_pr_stage(number, "pr.repair-delegation", f"pr#{number} local repair admission", Outcome.DEFERRED, {"effect": "local-pr-repair-admission", "admission_status": "deferred", "job_id": followup.job_id, "repair_kind": RepairKind.CI_FAILURE.value, "reason": reason})
+        _record_pr_stage(
+            number,
+            "pr.repair-delegation",
+            f"pr#{number} local repair admission",
+            Outcome.DEFERRED,
+            {"effect": "local-pr-repair-admission", "admission_status": "deferred", "job_id": followup.job_id if followup else "", "backend": backend or "", "repair_kind": RepairKind.CI_FAILURE.value, "reason": reason},
+        )
         return PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
 
     try:
-        stopped = select_pr_followup(store, repo, number, followup.job_id)
-        if store.pr_repair_for_attempt(repo, number, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id)):
+        stopped = select_pr_followup(store, repo, number, followup.job_id) if followup else None
+        if stopped and store.pr_repair_for_attempt(repo, number, LocalJobKind.PR_CI_FAILURE, ci_followup_attempt(stopped.job_id)):
             return refuse("PR CI follow-up already has a durable attempt. Reconcile without resending")
         if store.unsettled_pr_repair(repo, number):
             return refuse("PR has an active or unsettled repair. Reconcile before following up")
@@ -2929,31 +2936,52 @@ def admit_pr_followup(repo: str, number: int, github: GitHubClient, config: Auto
         metadata = github.get_pull_request_metadata_strict(repo, number)
         head, base = metadata["head"], metadata["base"]
         exact = (head["repo"]["full_name"], head["ref"], head["sha"], base["repo"]["full_name"], base["ref"], base["sha"])
-        coordinates = followup_coordinates(store, stopped)
-        if metadata["number"] != number or metadata["state"] != "open" or metadata.get("merged") or metadata.get("merged_at") or exact != coordinates:
-            return refuse("Selected PR repair does not match the open PR's exact head and base")
         if _is_unsafe_codex_cloud_branch(metadata):
             return refuse("PR CI follow-up requires an owned feature branch")
-        route = _select_recovered_review_repair_route(repo, metadata, github, None, ci=True)
-        verify_followup_route(store, stopped, route)
-        explicit_checkout = not route.controller_ci_author and get_current_branch() == head["ref"]
+        publication_owner = ""
+        route = None
+        explicit_checkout = False
+        if stopped:
+            coordinates = followup_coordinates(store, stopped)
+            if metadata["number"] != number or metadata["state"] != "open" or metadata.get("merged") or metadata.get("merged_at") or exact != coordinates:
+                return refuse("Selected PR repair does not match the open PR's exact head and base")
+            route = _select_recovered_review_repair_route(repo, metadata, github, None, ci=True)
+            verify_followup_route(store, stopped, route)
+            explicit_checkout = not route.controller_ci_author and get_current_branch() == head["ref"]
+        else:
+            publication_owner = pr_resubmission_owner(store, github, repo, number, metadata)
         with current_ci_failure_authority(github, repo, number, head["sha"], recovery_policies=config.CI_CANCELLATION_RECOVERY) as authority:
             if not authority.allowed or authority.head_sha != head["sha"]:
                 return refuse(f"Current exact-head CI repair authority is unavailable: {authority.reason}")
-            if stopped.backend_name == OPENSANDBOX_PROVIDER:
+            if stopped is not None and stopped.backend_name == OPENSANDBOX_PROVIDER:
                 from .opensandbox_ci_repair import followup_coordinates as opensandbox_followup_coordinates
 
                 if opensandbox_followup_coordinates(store, stopped, ci_failures=authority.failure_identities) != exact:
                     return refuse("Selected PR repair does not match the open PR's exact head and base")
+            if backend is not None and (authority.snapshot is None or authority.snapshot.subject != ObservationSubject("https://api.github.com", repo, number, head["sha"])):
+                return refuse("Current CI evidence does not identify the selected PR and revision")
             failures = set(authority.failure_identities)
             run_ids = sorted({int(fact.execution.run_id) for fact in authority.current_facts if isinstance(fact, WorkflowObservation) and ci_fact_identity(fact) in failures})
             details = get_detailed_checks_from_history(GitHubActionsStatusResult(success=False, ids=run_ids), repo, github_client=github) if run_ids else DetailedChecksResult()
             with local_pr_repair_context(context):
-                result = _offer_selected_local_pr_repair(repo, metadata, RepairKind.CI_FAILURE, github, ci_authority=authority, explicit_local_checkout=explicit_checkout, failed_checks=details.failed_checks, selected_publication=route, cloud_followup=followup)
+                result = _offer_selected_local_pr_repair(
+                    repo,
+                    metadata,
+                    RepairKind.CI_FAILURE,
+                    github,
+                    ci_authority=authority,
+                    explicit_local_checkout=explicit_checkout,
+                    failed_checks=details.failed_checks,
+                    selected_publication=route,
+                    cloud_followup=followup,
+                    repair_backend=backend,
+                    publication_owner=publication_owner,
+                )
             assert result is not None
             return result
-    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
-        return refuse(f"PR CI follow-up refused: {exc}")
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
+        operation = "resubmission" if backend is not None else "follow-up"
+        return refuse(f"PR CI {operation} refused: {exc}")
 
 
 def _offer_selected_local_pr_repair(
@@ -2970,6 +2998,8 @@ def _offer_selected_local_pr_repair(
     failed_checks: Sequence[object] = (),
     selected_publication: Optional["ReviewRepairRouteDecision"] = None,
     cloud_followup: Optional["CloudFollowup"] = None,
+    repair_backend: str | None = None,
+    publication_owner: str = "",
 ) -> Optional[PRRepairResult]:
     """Stop a selected local route at its durable first-effect boundary."""
     from .local_pr_repair_job import LocalPRRepairAdmissionDiagnostic, LocalPRRepairOffer, local_pr_repair_evidence_identity, offer_local_pr_repair_job
@@ -2985,7 +3015,7 @@ def _offer_selected_local_pr_repair(
     native_conflict = conflict_fence is not None
     if native_conflict and (store is None or context is None):
         return conflict_fence
-    publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True) if kind is RepairKind.CI_FAILURE else None
+    publication = _select_recovered_review_repair_route(repo_name, pr_data, github_client, None, ci=True) if kind is RepairKind.CI_FAILURE and repair_backend is None else None
     if selected_publication is not None and publication != selected_publication:
         return PRRepairResult(RepairDisposition.DEFERRED, reason="Synchronous publication authority changed before CI admission")
     if publication and publication.disposition in (ReviewRepairRouteDisposition.CONFLICT, ReviewRepairRouteDisposition.UNAVAILABLE):
@@ -2995,7 +3025,7 @@ def _offer_selected_local_pr_repair(
     if native_session and (origin or _is_codex_or_claude_pr(pr_data)):
         return PRRepairResult(RepairDisposition.DEFERRED, reason="OpenSandbox session conflicts with provider ownership")
     if context is None or not context.implementation_execution_id:
-        return PRRepairResult(RepairDisposition.DEFERRED, reason="Correction requires durable PR admission") if origin or native_session else None
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="Correction requires durable PR admission") if origin or native_session or repair_backend is not None else None
     if store is None:
         store = context.store
 
@@ -3005,7 +3035,7 @@ def _offer_selected_local_pr_repair(
     # authority always supplies a snapshot and therefore cannot bypass durable
     # admission through this compatibility boundary.
     if kind is RepairKind.CI_FAILURE and getattr(ci_authority, "snapshot", None) is None:
-        return PRRepairResult(RepairDisposition.DEFERRED, reason="Correction requires current CI evidence") if origin or native_session else None
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="Correction requires current CI evidence") if origin or native_session or repair_backend is not None else None
 
     head = pr_data.get("head") or {}
     base = pr_data.get("base") or {}
@@ -3058,15 +3088,34 @@ def _offer_selected_local_pr_repair(
             )
             return PRRepairResult(RepairDisposition.DEFERRED, reason=reason)
     evidence_identity = local_pr_repair_evidence_identity(adoption_id, head_sha, base_identity, kind, failed)
-    backend_name = OPENSANDBOX_PROVIDER if native_session else publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
-    try:
-        if cloud_followup:
-            from .operator_followup import ci_followup_attempt
+    backend_name = repair_backend if repair_backend is not None else OPENSANDBOX_PROVIDER if native_session else publication.backend_name if publication and origin else _selected_local_backend_name(repo_name)
+    opensandbox_route = ""
+    history_reason = ""
+    if repair_backend is not None:
+        from uuid import uuid4
 
-            operation_identity = ci_followup_attempt(cloud_followup.job_id)
-            settled_prior = None
-            provenance.update(ci_followup_job=cloud_followup.job_id, ci_followup_instruction=cloud_followup.instruction)
-        else:
+        from .cloud_pr_followup import ci_evidence
+        from .llm_backend_config import get_llm_config
+        from .opensandbox_issue import broker_issue_scope, opensandbox_development_worker
+        from .operator_followup import PRRepairResubmission, pr_repair_backend_type
+
+        backend_type = pr_repair_backend_type(get_llm_config(repo_name=repo_name), repair_backend)
+        if backend_type == OPENSANDBOX_PROVIDER:
+            if not opensandbox_development_worker():
+                raise ValueError("OpenSandbox PR repair requires a development worker")
+            _, opensandbox_route = broker_issue_scope(repo_name, int(pr_data["number"]))
+            if not opensandbox_route:
+                raise ValueError("Fresh OpenSandbox PR repair requires the continuous broker for this repository")
+        operation_identity, settled_prior = uuid4().hex, None
+        provenance.update(operator_resubmission=asdict(PRRepairResubmission(backend_type, publication_owner)), **ci_evidence(repo_name, head_sha, failed))
+    elif cloud_followup:
+        from .operator_followup import ci_followup_attempt
+
+        operation_identity = ci_followup_attempt(cloud_followup.job_id)
+        settled_prior = None
+        provenance.update(ci_followup_job=cloud_followup.job_id, ci_followup_instruction=cloud_followup.instruction)
+    else:
+        try:
             operation_identity, settled_prior = _local_pr_repair_operation_identity(
                 store,
                 repo_name,
@@ -3078,10 +3127,9 @@ def _offer_selected_local_pr_repair(
                 head_ref=str(head.get("ref") or ""),
                 base_ref=str(base.get("ref") or ""),
             )
-        history_reason = ""
-    except RuntimeError as exc:
-        operation_identity, settled_prior = evidence_identity, None
-        history_reason = f"Local PR repair admission deferred: local repair attempt history is unavailable ({exc})"
+        except RuntimeError as exc:
+            operation_identity, settled_prior = evidence_identity, None
+            history_reason = f"Local PR repair admission deferred: local repair attempt history is unavailable ({exc})"
     if settled_prior is not None:
         outcome = settled_prior.invocation_outcome.value if settled_prior.invocation_outcome is not None else "settled"
         detail = f": {settled_prior.diagnostic}" if settled_prior.diagnostic else ""
@@ -3143,7 +3191,11 @@ def _offer_selected_local_pr_repair(
         # Re-evaluate the selected origin on the same strict metadata read used
         # for exact H/B admission. Cloud and dependency-bot ownership cannot be
         # converted into local ownership merely because H/B stayed unchanged.
-        if kind is RepairKind.CI_FAILURE:
+        if repair_backend is not None:
+            from .operator_followup import pr_resubmission_owner
+
+            local_route = pr_resubmission_owner(store, github_client, repo_name, _request.pr_number, final_metadata) == publication_owner
+        elif kind is RepairKind.CI_FAILURE:
             if _select_recovered_review_repair_route(repo_name, {"number": _request.pr_number, **final_metadata}, github_client, None, ci=True) != publication:
                 return False
             # Equality includes the Controller author verified on this final read.
@@ -3172,6 +3224,7 @@ def _offer_selected_local_pr_repair(
         store=store,
         repair_store=repair_store,
         diagnostic=diagnostic,
+        opensandbox_route=opensandbox_route,
     )
     reason = f"Durably admitted local {kind.value} repair job {job.job_id}" if job is not None else f"Local PR repair admission deferred: {diagnostic.reason}"
     _record_pr_stage(
@@ -16310,8 +16363,8 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     ``_close_linked_issues`` swallows its own failures internally, so a
     post-processing problem is observable via its own logging without ever
     turning a confirmed merge back into a reported failure or triggering a
-    re-merge/re-approval. Historical provider sessions are intentionally left
-    untouched: a merged PR is not authority to mutate or replace them.
+    re-merge/re-approval. After delivery, an exact native PR receipt can
+    authorize its own sandbox cleanup.
     """
     from .specification_product_merge import product_merge_policy
 
@@ -16332,6 +16385,14 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
             from .managed_work_settlement import reconcile_managed_delivery
 
             reconcile_managed_delivery(github_client, result.decision)
+        from .opensandbox_ci_repair import reconcile_native_pr_cleanup
+
+        try:
+            if reconcile_native_pr_cleanup(None, github_client, repo_name, pr_number):
+                _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} native PR cleanup", Outcome.COMPLETED, {"effect": "native-pr-cleanup-authorized"})
+        except (OSError, ValueError, RuntimeError, KeyError):
+            _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} native PR cleanup", Outcome.DEFERRED, {"effect": "native-pr-cleanup-pending"})
+            logger.warning("Native OpenSandbox PR cleanup is awaiting exact merge reconciliation for {}#{}", repo_name, pr_number)
         return True
 
 
@@ -17088,7 +17149,7 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
         from .cloud_pr_followup import follows_pr_head
         from .local_job_handoff import LocalJobRecord
         from .managed_implementation_contract import ManagedImplementationContracts
-        from .operator_followup import ci_followup_input
+        from .operator_followup import ci_followup_input, pr_repair_backend_type, pr_resubmission_input
 
         cloud_ci_resolution = None
         controller_ci_authority = None
@@ -17121,6 +17182,9 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
             pr_data["_dependency_update_diff"] = diff.stdout[: config.MAX_PR_DIFF_SIZE]
         with active_repo_context(job.repository):
             backend_config = get_llm_config(repo_name=job.repository)
+            retry = pr_resubmission_input(job) if isinstance(job, LocalJobRecord) else None
+            if retry and pr_repair_backend_type(backend_config, job.backend_name) != retry.backend_type:
+                return None
             try:
                 cloud_backend = backend_config.resolve_backend_type(job.backend_name) == "codex-exec-cloud"
             except ValueError:
@@ -17135,6 +17199,8 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
                 primary_backend=job.backend_name,
                 models={job.backend_name: backend_config.get_model_for_backend(job.backend_name) or job.backend_name},
                 automatic_session_resume=False,
+                required_provider=retry.backend_type if retry else None,
+                config=backend_config if retry else None,
             )
         diagnostics = _get_github_actions_logs(job.repository, config, failed_checks, pr_data, github_client=github_client) if failed_checks and not cloud_backend else ""
         failed_tests = None if cloud_backend else extract_all_failed_tests(diagnostics)
@@ -17314,6 +17380,7 @@ def _apply_github_actions_fix(
             if on_invocation_started is not None:
                 on_invocation_started()
             response = run_llm_prompt(fix_prompt, backend_manager=backend_manager)
+            record_editing_invocation(backend_manager, "local-ci-repair")
             if durable_ci:
                 require_ci_terminal_response(response)
 
@@ -17451,6 +17518,7 @@ def _apply_local_test_fix(
                 if on_invocation_started is not None:
                     on_invocation_started()
                 llm_response = manager.run_test_fix_prompt(fix_prompt, current_test_file=tr.test_file)
+                record_editing_invocation(manager, "local-ci-repair-follow-up")
                 if durable_ci:
                     require_ci_terminal_response(llm_response)
 

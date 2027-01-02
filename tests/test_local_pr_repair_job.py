@@ -500,6 +500,42 @@ def test_opensandbox_consumed_failure_evidence_defers_ordinary_admission(tmp_pat
     assert [job.job_id for job in jobs.discover_unsettled()] == [fresh.job_id]
 
 
+@pytest.mark.parametrize("alias", [OPENSANDBOX_PROVIDER, "isolated-repair"])
+@pytest.mark.parametrize("outcome", [InvocationOutcome.NO_CHANGE, InvocationOutcome.CANNOT_FIX])
+def test_ordinary_opensandbox_retry_ignores_one_shot_terminal_evidence(tmp_path: Path, alias: str, outcome: InvocationOutcome) -> None:
+    jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
+    repair_store = LocalReviewRepairStore(tmp_path / "repairs.sqlite3")
+    github = client()
+    diagnostic = LocalPRRepairAdmissionDiagnostic()
+    authority = CIRepairAuthority(True, "current exact-head CI failure", "H1", snapshot())
+    failures = authority.failure_identities
+    evidence = local_pr_repair_evidence_identity("", "H1", "B1", RepairKind.CI_FAILURE, failures)
+    ordinary = request(
+        backend_name=OPENSANDBOX_PROVIDER,
+        source_evidence_identity=evidence,
+        upstream_incarnation=evidence,
+        upstream_attempt=evidence,
+        invocation_input=json.dumps({"failed_check_identities": failures}),
+    )
+    override = replace(
+        ordinary,
+        backend_name=alias,
+        upstream_attempt="operator-one-shot",
+        invocation_input=json.dumps({"failed_check_identities": failures, "operator_resubmission": {"backend_type": OPENSANDBOX_PROVIDER, "publication_owner": ""}}),
+    )
+
+    def admit(item):
+        return offer_local_pr_repair_job(item, github, owner_admission=lambda *_: True, ci_authority=authority, store=jobs, repair_store=repair_store, diagnostic=diagnostic)
+
+    previous = admit(override)
+    assert previous is not None
+    _settle_ci_repair(jobs, previous.job_id, provider_entered=True, outcome=outcome)
+    admitted = admit(ordinary)
+    assert admitted is not None and admitted.state is LocalJobState.PENDING, diagnostic.reason
+    assert [record.job_id for record in jobs.discover_unsettled()] == [admitted.job_id]
+    assert jobs.get(previous.job_id).invocation_outcome is outcome
+
+
 def test_settled_same_evidence_is_refused_unless_forced_and_force_admits_successor(tmp_path: Path) -> None:
     from auto_coder import pr_processor
 
